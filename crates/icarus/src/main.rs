@@ -17,6 +17,7 @@ mod gps;
 mod maintenance;
 mod mcp;
 mod record;
+mod tuning;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -50,8 +51,12 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
   icarus obd info  --adapter A               adapter, protocol, VIN, modules, calibration IDs, check-engine light, monitors
   icarus obd codes --adapter A               stored, pending and permanent trouble codes, per module
   icarus obd pids  --adapter A               the live values each module offers, and what they mean
-  icarus obd live  --adapter A [PID...] [--every MS] [--count N] [--csv FILE] [--gps SOURCE] [--all]
-                                             watch live values (PIDs in hex, e.g. 0C 05 06 07); Ctrl+C stops
+  icarus obd live  --adapter A [PID...] [--every MS] [--count N] [--csv FILE] [--gps SOURCE] [--all] [--derived]
+                                             watch live values (PIDs in hex, e.g. 0C 05 06 07); Ctrl+C stops. --derived
+                                             adds what the values asked for give: manifold vacuum in inHg (33 and 0B),
+                                             AFR as lambda x 14.7 (44, 24/34, 28/38), each bank's total fuel trim
+                                             (06+07, 08+09) and the gear by ratio (0C and 0D, with the vehicle's garage
+                                             gears: named once the ratio has held for 3 readings)
   icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE] [--no-modules] [--watch NAME]...
                                              record a drive (~/Documents/Icarus/logs, as the window's Record drive):
                                              every value the vehicle offers, the fast ones every sweep, and each
@@ -177,6 +182,26 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              the same with the drives pooled by their estimated blend (91 E0, 88 E8...),
                                              the highest octane first: the recordings given, else the vehicle's (its
                                              Logs and the shared folder, another vehicle's drives left out)
+  icarus logs compare --by-calibration [A B...] [--vin VIN] [--min-rows N]
+                                             the same with the drives pooled by the calibration each ran (its
+                                             # calibration: line: the calibration IDs and CVNs read when it was
+                                             connected to), the one that ran first the one the others are measured
+                                             against: before and after a tune or a dealer reflash
+  icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]
+                                             each full-throttle stretch (the accelerator pedal at 90 % or more, or the
+                                             throttle position at 70 % or more, for a second or longer) with commanded
+                                             lambda beside what each bank's front wide-band sensor measured, as lambda
+                                             and as an AFR (lambda x 14.7), and the pedal and throttle during it; a
+                                             bank 0.03 lambda or more leaner than commanded in 3 judged rows in a row
+                                             (half a second or longer) is flagged LEAN, a stretch with fewer rows says
+                                             too few to judge; a limiter's fuel cut and the rows a second either side of
+                                             it are left out; a drive with no such stretch says so
+  icarus logs derived FILE [--vin VIN]       values worked out from a recording: manifold vacuum (barometric less
+                                             manifold pressure, inHg), AFR (lambda x 14.7), each bank's total fuel
+                                             trim, and the time in each gear: as the transmission reports it when the
+                                             recording holds its gear value, the gear by ratio (engine speed, corrected
+                                             road speed and the ratios entered with garage gears; never guessed) as a
+                                             cross-check, or alone when it does not
   icarus logs experiment NAME A B [--min-seconds 60] [--vin VIN]
                                              an A/B question (A and B each a fuel tag, \"91 E0\" or \"87 E10\", matched on
                                              each drive's estimated blend, or recordings separated by commas), kept in
@@ -233,6 +258,14 @@ Vehicles:
   icarus garage tires VIN STOCK INSTALLED [--at wheels|transmission] [--gear 3.91 --installed 4.88]
                                              save a vehicle's tires (and regear) for its corrected speed in obd live
                                              and Live data; VIN off forgets it
+  icarus garage gears [VIN] FIRST SECOND... [--axle 3.91] [--tire 265/70R17] [--revs-per-mile 640]
+                                             enter a vehicle's transmission ratios (first gear first) and axle ratio
+                                             from its service manual, kept in gearing.toml in its folder: the gear
+                                             by ratio is worked out from them (logs derived, obd live --derived, Live
+                                             data). Without ratios: what is entered; off forgets it
+  icarus garage calibrations [VIN]           every calibration this vehicle's modules have reported (calibration IDs
+                                             and CVNs, read each time Icarus connects), with when each was first and
+                                             last seen (calibrations.toml in its folder)
   icarus garage history VIN                  when each trouble code came and went on this vehicle (every reading of its
                                              codes is kept in its folder, Logs/codes-history.tsv)
   icarus garage read-only VIN on|off         a vehicle's Read-Only switch: on, Icarus clears, tests and changes nothing
@@ -420,6 +453,8 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--quiet",
             "--no-modules",
             "--by-fuel",
+            "--by-calibration",
+            "--derived",
         ]
         .contains(&a[i].as_str())
         {
@@ -2972,20 +3007,43 @@ fn cmd_recalls(a: &[String]) -> Result<(), String> {
 const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]   (each a recording's path, or its file name in \
 ~/Documents/Icarus/logs or a vehicle's Logs folder; the first is the one the others are measured against)
        icarus logs compare --by-fuel [A B...] [--vin VIN] [--min-rows N]   (pooled by estimated blend)
+       icarus logs compare --by-calibration [A B...] [--vin VIN] [--min-rows N]   (pooled by the calibration each ran)
+       icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]   (full-throttle stretches: commanded and measured lambda)
+       icarus logs derived FILE [--vin VIN]   (manifold vacuum, AFR as lambda x 14.7, total trims, the gear in use)
        icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]";
 
 /// `icarus logs compare`: recorded drives side by side at matching conditions (ICA-210).
 fn cmd_logs(a: &[String]) -> Result<(), String> {
     use icarus_obd::drivelog::{self, compare};
-    let args = parse_args(a, &["min-rows", "min-seconds", "vin"])?;
+    let args = parse_args(
+        a,
+        &[
+            "min-rows",
+            "min-seconds",
+            "vin",
+            "throttle",
+            "pedal",
+            "margin",
+        ],
+    )?;
     let Some((what, files)) = args.pos.split_first() else {
         return Err(LOGS_USAGE.into());
     };
     if what == "experiment" {
         return fuel::cmd_experiment(&args);
     }
+    if what == "wot" {
+        return tuning::cmd_wot(&args);
+    }
+    if what == "derived" {
+        return tuning::cmd_derived(&args);
+    }
     let by_fuel = args.opt("by-fuel").is_some();
-    if what != "compare" || (files.len() < 2 && !by_fuel) {
+    let by_calibration = args.opt("by-calibration").is_some();
+    if by_fuel && by_calibration {
+        return Err("--by-fuel or --by-calibration, one at a time".into());
+    }
+    if what != "compare" || (files.len() < 2 && !by_fuel && !by_calibration) {
         return Err(LOGS_USAGE.into());
     }
     let min_rows = args
@@ -3005,6 +3063,9 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
     };
     if by_fuel {
         return fuel::compare_by_fuel(files, args.opt("vin"), min_rows, &warm);
+    }
+    if by_calibration {
+        return tuning::compare_by_calibration(files, args.opt("vin"), min_rows, &warm);
     }
     let dirs = drivelog::folders();
     let paths: Vec<std::path::PathBuf> = files
@@ -3129,6 +3190,8 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
             Ok(())
         }
         [what, rest @ ..] if what == "service" => maintenance::cmd_service(rest),
+        [what, rest @ ..] if what == "gears" => tuning::cmd_gears(rest),
+        [what, rest @ ..] if what == "calibrations" => tuning::cmd_calibrations(rest),
         [what, v, on] if what == "read-only" && (on == "on" || on == "off") => {
             let i = vin::decode(v)?;
             lock::set(&i.vin, on == "on")?;
@@ -3235,6 +3298,57 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             "Vehicle speed, corrected for the tires (x{f:.3}) [km/h]"
         ));
     }
+    // --derived (ICA-119): what the values asked for give, in columns of their own; the gear only with the vehicle's
+    // ratios entered (icarus garage gears), and why not is said once
+    let (derived_cols, drivetrain) = if args.opt("derived").is_some() {
+        let d = if pids.contains(&0x0C) && pids.contains(&0x0D) {
+            match j1979::vin(elm)
+                .ok()
+                .flatten()
+                .map(|v| icarus_obd::derived::drivetrain(&v))
+            {
+                Some(Ok(d)) => Some(d),
+                Some(Err(e)) => {
+                    eprintln!("note: no gear column: {e}");
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let cols = icarus_obd::derived::available(&pids, d.is_some());
+        if cols.is_empty() {
+            eprintln!(
+                "note: --derived adds nothing to these values (it needs 33 and 0B, 44, 24 or 34, 06 and 07, or 0C and 0D)"
+            );
+        }
+        // what an AFR here is, and what the gear by ratio is and cannot tell, each said once
+        let afrs = icarus_obd::derived::AFR_COMMANDED..icarus_obd::derived::AFR_COMMANDED + 3;
+        if cols.iter().any(|k| afrs.contains(k)) {
+            eprintln!("note: {}.", icarus_obd::derived::AFR_NOTE);
+        }
+        if let Some(d) = &d {
+            eprintln!(
+                "note: the gear is by ratio, named once engine speed against road speed has held within {:.0} % of one \
+                 gear's ratio for {} readings in a row (a locked converter); a higher gear slipping steadily by the step \
+                 between two ratios reads as the lower one.",
+                d.tolerance() * 100.0,
+                icarus_obd::derived::GEAR_HOLD_ROWS
+            );
+            if let Some(c) = d.caution() {
+                eprintln!("note: {c}.");
+            }
+        }
+        (cols, d)
+    } else {
+        (vec![], None)
+    };
+    names.extend(
+        derived_cols
+            .iter()
+            .map(|k| icarus_obd::derived::NAMES[*k].to_string()),
+    );
     // --gps SOURCE: position and speed from a receiver in columns of their own (only in this file, never sent)
     let gps = args
         .opt("gps")
@@ -3266,6 +3380,8 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     }
     let start = Instant::now();
     let mut n = 0u64;
+    // the gear by ratio takes the readings before this one too (ICA-119)
+    let mut gear_hold = icarus_obd::derived::GearHold::default();
     // ICA-86: after the first minute, a value never answered or copying another is no longer asked (its column stays,
     // empty), so the rest are read more often; --all asks every value the whole time
     let mut pruner = (args.opt("all").is_none()).then(|| icarus_obd::prune::Pruner::new(&pids));
@@ -3289,6 +3405,21 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
                 value(0x0D)
                     .map(|v| format!("{:.2}", v * f))
                     .unwrap_or_default(),
+            );
+        }
+        if !derived_cols.is_empty() {
+            let gear = drivetrain.as_ref().and_then(|d| {
+                gear_hold.row(
+                    value(0x0C)
+                        .zip(value(0x0D))
+                        .and_then(|(rpm, kmh)| d.candidate(rpm, kmh)),
+                )
+            });
+            let d = icarus_obd::derived::values(&value, gear);
+            row.extend(
+                derived_cols
+                    .iter()
+                    .map(|k| d[*k].map(|v| format!("{v:.2}")).unwrap_or_default()),
             );
         }
         if let Some(g) = &gps {

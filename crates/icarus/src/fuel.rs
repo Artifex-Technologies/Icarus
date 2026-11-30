@@ -227,8 +227,28 @@ fn read_all(paths: &[PathBuf]) -> (Vec<(String, String)>, Vec<String>) {
     (out, unread)
 }
 
+/// The recordings a pooled comparison is over, as (name, text): the files given, else the vehicle's (`scan_paths`); with
+/// them the names of those that do not read, and what the scan says.
+#[allow(clippy::type_complexity)]
+pub fn recordings(
+    files: &[String],
+    vin: Option<&str>,
+) -> Result<(Vec<(String, String)>, Vec<String>, Option<String>), String> {
+    if files.is_empty() {
+        let (paths, note) = scan_paths(vin)?;
+        let (recs, unread) = read_all(&paths);
+        return Ok((recs, unread, note));
+    }
+    let dirs = drivelog::folders();
+    let given = files
+        .iter()
+        .map(|f| resolve(f, &dirs).and_then(|p| read(&p)))
+        .collect::<Result<_, _>>()?;
+    Ok((given, vec![], None))
+}
+
 /// What scanning left out, in lines (none: nothing).
-fn left_out(unread: &[String], note: Option<&str>) -> String {
+pub fn left_out(unread: &[String], note: Option<&str>) -> String {
     let mut o = String::new();
     if !unread.is_empty() {
         o.push_str(&format!(
@@ -250,18 +270,7 @@ pub fn compare_by_fuel(
     min_rows: usize,
     warm: &str,
 ) -> Result<(), String> {
-    let dirs = drivelog::folders();
-    let (recs, unread, note) = if files.is_empty() {
-        let (paths, note) = scan_paths(vin)?;
-        let (recs, unread) = read_all(&paths);
-        (recs, unread, note)
-    } else {
-        let given = files
-            .iter()
-            .map(|f| resolve(f, &dirs).and_then(|p| read(&p)))
-            .collect::<Result<_, _>>()?;
-        (given, vec![], None)
-    };
+    let (recs, unread, note) = recordings(files, vin)?;
     let skipped = left_out(&unread, note.as_deref());
     let (pools, unknown) = compare::by_fuel(recs);
     if pools.len() < 2 {

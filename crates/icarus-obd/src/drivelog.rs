@@ -8,6 +8,7 @@
 
 pub mod compare;
 pub mod experiment;
+pub mod wot;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

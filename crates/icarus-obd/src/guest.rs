@@ -451,8 +451,30 @@ mod tests {
             vin: Some(FRIEND.into()),
             vehicle: None,
             fuel: None,
+            calibration: None,
         };
         guest(crate::drive::Recorder::start(plan).map(|_| ()));
+        // the calibration history (ICA-113): refused where it writes, skipped quietly where a connection keeps it, the
+        // line for a recording still read from the vehicle (reads only), and nothing said of it at each connect
+        let read = crate::calibration::read(&mut car);
+        assert!(!read.modules.is_empty());
+        guest(crate::calibration::keep_in(&mine, &read, "2026-11-29 14:30:05").map(|_| ()));
+        assert_eq!(crate::calibration::keep(Some(FRIEND), &read), Ok(None));
+        assert_eq!(
+            crate::calibration::keep(Some(crate::sim::VIN), &read),
+            Ok(None)
+        );
+        let connected = crate::calibration::read_and_keep(&mut car, Some(FRIEND));
+        assert_eq!(connected.said, None, "skipped, not an error");
+        assert!(connected.line.is_some());
+        // the gearing entered for a vehicle (ICA-119)
+        guest(
+            crate::derived::update(&mine, |g| {
+                g.transmission = vec![3.5, 2.0, 1.0];
+                Ok(())
+            })
+            .map(|_| ()),
+        );
         // logs kept per vehicle, and what is learned
         guest(fuel::FuelLog::default().save(&mine).map(|_| ()));
         guest(fuel::FuelLog::update(&mine, |_| Ok(())).map(|_| ()));

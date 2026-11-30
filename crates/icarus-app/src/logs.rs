@@ -3,11 +3,17 @@
 //! and drawn: stacked charts on one time line (fuel trims of both banks, engine speed and road speed, throttle, the rear
 //! oxygen sensors, timing, air flow, coolant), with a line under the pointer that reads every chart at that moment. The
 //! Compare view puts two drives or more side by side at matching conditions (icarus-obd's drivelog::compare, the same
-//! comparison as `icarus logs compare`).
+//! comparison as `icarus logs compare`). The recordings are listed under the calibration each ran (ICA-113: its
+//! `# calibration:` line), a recording's full-throttle stretches are listed with commanded and measured lambda (ICA-114,
+//! drivelog::wot), and its derived values (ICA-119, icarus-obd's `derived`: manifold vacuum, AFR as lambda x 14.7, total
+//! fuel trims, the gear as the transmission reports it and by ratio from the ratios entered for its vehicle) are charted
+//! beside its own.
 
 use eframe::egui::{self, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
+use icarus_obd::calibration;
 use icarus_obd::drivelog::compare::{self, Comparison, Table};
-use icarus_obd::drivelog::{self, Series, Summary};
+use icarus_obd::drivelog::{self, wot, Series, Summary};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use yggdrasil_ui::theme;
 
@@ -48,6 +54,11 @@ fn units() -> crate::levels::Units {
         3 => Units::Both,
         _ => Units::Auto,
     }
+}
+
+/// Whether the units chosen in the window's settings put the customary one first (mph, °F, inHg).
+pub fn us_first() -> bool {
+    customary_first(units())
 }
 
 /// Whether the first unit shown is the customary one (mph, °F): chosen, or the system's custom for Auto and Both.
@@ -205,6 +216,48 @@ pub struct Logs {
     grid_value: Option<usize>,
     /// The Compare view, when it is the one shown.
     compare: CompareView,
+    /// The calibration each recording names (ICA-113), read once from its first lines: what the lists are grouped by.
+    calibrations: HashMap<PathBuf, Option<calibration::Tag>>,
+    /// The list under those calibrations (`by_calibration`), worked out again whenever the list is read.
+    groups: Vec<calibration::Group<PathBuf>>,
+    /// The chosen recording's full-throttle stretches (ICA-114), and why its gear is not worked out when it is not
+    /// (ICA-119).
+    tuning: Option<(wot::Summary, Option<String>)>,
+}
+
+/// The recordings under the calibration each ran (ICA-113), in the list's order (newest first): a heading per
+/// calibration, the recordings naming none under one of their own; no groups when none names one. A recording's
+/// calibration is read once, from its first lines only (`cache`).
+fn by_calibration(
+    list: &[PathBuf],
+    cache: &mut HashMap<PathBuf, Option<calibration::Tag>>,
+) -> Vec<calibration::Group<PathBuf>> {
+    cache.retain(|p, _| list.contains(p));
+    let drives = list
+        .iter()
+        .map(|p| {
+            let tag = cache
+                .entry(p.clone())
+                .or_insert_with(|| calibration::of_file(p))
+                .clone();
+            (p.clone(), tag)
+        })
+        .collect();
+    calibration::groups(drives)
+}
+
+/// The list as groups to draw: the calibration groups, or the whole list under no heading when no recording names one.
+fn sections(
+    list: &[PathBuf],
+    groups: &[calibration::Group<PathBuf>],
+) -> Vec<(Option<String>, Vec<PathBuf>)> {
+    if groups.is_empty() {
+        return vec![(None, list.to_vec())];
+    }
+    groups
+        .iter()
+        .map(|g| (Some(g.heading()), g.drives.clone()))
+        .collect()
 }
 
 /// Recordings side by side (ICA-210): the ones picked, in the order picked (the first is the one the others are measured
@@ -233,7 +286,13 @@ fn file_name_of(p: &std::path::Path) -> String {
 }
 
 impl CompareView {
-    fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, list: &[PathBuf]) {
+    fn page(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        list: &[PathBuf],
+        groups: &[calibration::Group<PathBuf>],
+    ) {
         let mut min = self.min_rows.unwrap_or(compare::MIN_ROWS);
         ui.horizontal(|ui| {
             ui.label("Thin under");
@@ -260,15 +319,21 @@ impl CompareView {
             .id_salt("compare-pick")
             .max_height(150.0)
             .show(ui, |ui| {
-                for p in list {
-                    let at = self.picked.iter().position(|x| x == p);
-                    let mut on = at.is_some();
-                    let label = match at {
-                        Some(i) => format!("{}. {}", i + 1, file_name_of(p)),
-                        None => file_name_of(p),
-                    };
-                    if ui.checkbox(&mut on, label).changed() {
-                        pick(&mut self.picked, p, on);
+                // under the calibration each ran (ICA-113), when the recordings name one
+                for (heading, drives) in sections(list, groups) {
+                    if let Some(h) = heading {
+                        ui.label(RichText::new(h).small().color(pal.dim));
+                    }
+                    for p in &drives {
+                        let at = self.picked.iter().position(|x| x == p);
+                        let mut on = at.is_some();
+                        let label = match at {
+                            Some(i) => format!("{}. {}", i + 1, file_name_of(p)),
+                            None => file_name_of(p),
+                        };
+                        if ui.checkbox(&mut on, label).changed() {
+                            pick(&mut self.picked, p, on);
+                        }
                     }
                 }
             });
@@ -357,6 +422,8 @@ pub use icarus_obd::drivelog::recording_now;
 impl Logs {
     pub fn refresh(&mut self) {
         self.list = drivelog::list(&drivelog::folders());
+        self.calibrations.clear();
+        self.groups = by_calibration(&self.list, &mut self.calibrations);
         if self.chosen.is_none() {
             self.chosen = self.list.first().cloned();
             self.loaded = None;
@@ -370,8 +437,25 @@ impl Logs {
         if let Some(p) = &self.chosen {
             self.stamp = changed(p);
             let text = std::fs::read_to_string(p).map_err(|e| e.to_string());
+            self.tuning = None;
             self.loaded = Some(match text {
-                Ok(t) => (drivelog::summarize(&t), drivelog::series(&t)),
+                Ok(t) => {
+                    // the gear from the ratios entered for the recording's own vehicle (ICA-119), never guessed
+                    let drivetrain = icarus_obd::derived::drivetrain_of_recording(Some(p), &t);
+                    let series = drivelog::series(&t).map(|s| {
+                        icarus_obd::derived::extended(
+                            s,
+                            drivetrain.as_ref().and_then(|d| d.as_ref().ok()),
+                        )
+                    });
+                    self.tuning = series.as_ref().ok().map(|s| {
+                        (
+                            wot::of_series(s, wot::Options::default()),
+                            drivetrain.and_then(Result::err),
+                        )
+                    });
+                    (drivelog::summarize(&t), series)
+                }
                 Err(e) => (Err(e.clone()), Err(e)),
             });
         }
@@ -387,6 +471,7 @@ impl Logs {
             self.checked = Some(std::time::Instant::now());
             let newest_before = self.list.first().cloned();
             self.list = drivelog::list(&drivelog::folders());
+            self.groups = by_calibration(&self.list, &mut self.calibrations);
             // following the newest recording when it was the one shown and a newer one started
             if self.chosen.is_none()
                 || (self.chosen == newest_before && self.list.first() != newest_before.as_ref())
@@ -414,7 +499,7 @@ impl Logs {
             ui.selectable_value(&mut self.compare.on, true, "Compare");
         });
         if self.compare.on && !self.list.is_empty() {
-            self.compare.page(ui, pal, &self.list);
+            self.compare.page(ui, pal, &self.list, &self.groups);
             return;
         }
         ui.horizontal(|ui| {
@@ -434,12 +519,18 @@ impl Logs {
                         .unwrap_or_else(|| "none yet".into()),
                 )
                 .show_ui(ui, |ui| {
-                    for p in &self.list {
-                        if ui
-                            .selectable_label(Some(p) == self.chosen.as_ref(), name(p))
-                            .clicked()
-                        {
-                            pick = Some(p.clone());
+                    // under the calibration each ran (ICA-113), when the recordings name one
+                    for (heading, drives) in sections(&self.list, &self.groups) {
+                        if let Some(h) = heading {
+                            ui.label(RichText::new(h).small().color(pal.dim));
+                        }
+                        for p in &drives {
+                            if ui
+                                .selectable_label(Some(p) == self.chosen.as_ref(), name(p))
+                                .clicked()
+                            {
+                                pick = Some(p.clone());
+                            }
                         }
                     }
                 });
@@ -469,6 +560,7 @@ impl Logs {
         let Some((summary, series)) = &self.loaded else {
             return;
         };
+        let tuning = self.tuning.as_ref();
         egui::ScrollArea::vertical().id_salt("logs").show(ui, |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin {
@@ -484,6 +576,9 @@ impl Logs {
                             ui.label(RichText::new(format!("No summary: {e}")).color(pal.dim));
                         }
                     }
+                    if let Some((w, gear)) = tuning {
+                        tuning_ui(ui, pal, w, gear.as_deref());
+                    }
                     ui.add_space(10.0);
                     match series {
                         Ok(s) => {
@@ -498,6 +593,28 @@ impl Logs {
                     }
                 });
         });
+    }
+}
+
+/// The recording's full-throttle stretches (ICA-114): commanded lambda against what each bank's front sensor measured,
+/// a stretch leaner than commanded in red; and why the gear by ratio is not charted, when it is not (ICA-119).
+fn tuning_ui(ui: &mut egui::Ui, pal: &theme::Palette, w: &wot::Summary, gear: Option<&str>) {
+    ui.add_space(10.0);
+    ui.label(RichText::new("Full throttle: commanded and measured lambda").strong());
+    let speed = |a: f64, b: f64| {
+        let (x, unit) = shown("km/h", a);
+        format!("{x:.0} to {:.0} {unit}", shown("km/h", b).0)
+    };
+    for (line, lean) in wot::lines(w, &speed) {
+        let r = RichText::new(line);
+        ui.label(if lean { r.color(pal.red) } else { r.small() });
+    }
+    if let Some(why) = gear {
+        ui.label(
+            RichText::new(format!("Gear by ratio: not worked out: {why}."))
+                .small()
+                .color(pal.dim),
+        );
     }
 }
 
@@ -770,6 +887,27 @@ const CHARTS: &[(&str, &[&[&str]], bool)] = &[
             &["throttle position"],
             &["commanded throttle"],
         ],
+        false,
+    ),
+    // worked out from the recording's own values (ICA-119, icarus-obd's `derived`)
+    (
+        "AFR (lambda x 14.7; E10 is chemically correct near 14.1): aimed for, and measured",
+        &[&["afr", "commanded"], &["afr", "bank 1"], &["afr", "bank 2"]],
+        false,
+    ),
+    (
+        "Total fuel trim (short + long term)",
+        &[&["total fuel trim, bank 1"], &["total fuel trim, bank 2"]],
+        true,
+    ),
+    (
+        "Vacuum in the manifold (outside air less manifold pressure)",
+        &[&["manifold vacuum"]],
+        true,
+    ),
+    (
+        "Gear: as the transmission reports it, and by ratio (held 3 rows; a steady slip can read as the gear below)",
+        &[&["gear in use (as the transmission"], &["gear by ratio"]],
         false,
     ),
     ("Load", &[&["engine load"], &["absolute load"]], false),
@@ -1125,6 +1263,77 @@ mod tests {
         assert_eq!(value_at(&s, 0, 1.9), Some(3.0));
         assert_eq!(value_at(&s, 0, 0.4), None);
         assert_eq!(unit_of("Vehicle speed [km/h]"), "km/h");
+    }
+
+    /// ICA-113's done: the Logs page lists the drives under the calibration each ran, newest calibration first, the
+    /// drives naming none under a heading of their own; a folder of drives that name none is listed as before.
+    #[test]
+    fn the_page_groups_drives_by_calibration() {
+        let dir = std::env::temp_dir().join(format!(
+            "icarus-app-logs-calibration-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let drive = |name: &str, cvn: Option<&str>| {
+            let cal = cvn
+                .map(|c| format!("# calibration: 7E8 MADE-UP-CAL (CVN {c})\n"))
+                .unwrap_or_default();
+            let p = dir.join(name);
+            std::fs::write(
+                &p,
+                format!("# adapter: made up\n{cal}time_s,\"Engine speed [rpm]\"\n0,800\n"),
+            )
+            .unwrap();
+            p
+        };
+        // newest first, as the page lists them
+        let list = vec![
+            drive("drive-5.csv", Some("BBBB0000")),
+            drive("drive-4.csv", Some("BBBB0000")),
+            drive("drive-3.csv", None),
+            drive("drive-2.csv", Some("AAAA0000")),
+            drive("drive-1.csv", Some("AAAA0000")),
+        ];
+        let mut cache = HashMap::new();
+        let groups = by_calibration(&list, &mut cache);
+        let shown: Vec<(Option<String>, Vec<String>)> = sections(&list, &groups)
+            .into_iter()
+            .map(|(h, d)| (h, d.iter().map(|p| file_name_of(p)).collect()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    Some("Calibration MADE-UP-CAL (CVN BBBB0000)".to_string()),
+                    vec!["drive-5.csv".to_string(), "drive-4.csv".to_string()]
+                ),
+                (
+                    Some("Calibration not recorded".to_string()),
+                    vec!["drive-3.csv".to_string()]
+                ),
+                (
+                    Some("Calibration MADE-UP-CAL (CVN AAAA0000)".to_string()),
+                    vec!["drive-2.csv".to_string(), "drive-1.csv".to_string()]
+                ),
+            ]
+        );
+        // each file's first lines were read once: gone from the disk, the page still knows them
+        assert_eq!(cache.len(), 5);
+        std::fs::remove_file(&list[0]).unwrap();
+        assert_eq!(by_calibration(&list, &mut cache), groups);
+        // a recording no longer listed is forgotten
+        by_calibration(&list[1..], &mut cache);
+        assert_eq!(cache.len(), 4);
+        // drives that name no calibration: one list, no headings
+        let plain = vec![drive("old-2.csv", None), drive("old-1.csv", None)];
+        let groups = by_calibration(&plain, &mut HashMap::new());
+        assert!(groups.is_empty());
+        assert_eq!(sections(&plain, &groups), [(None, plain.clone())]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

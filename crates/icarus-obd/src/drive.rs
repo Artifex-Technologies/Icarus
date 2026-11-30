@@ -3,8 +3,9 @@
 //!
 //! A recording is a CSV in ~/Documents/Icarus/logs (drivelog reads it): a `# adapter:` line, a `# vehicle:` line naming the
 //! vehicle's garage folder when it has a name (never the VIN), a `# module data:` line when module values are in it, a
-//! `# began:` line (local time, in every part), a `# fuel:` line when the vehicle has a fuel log (the tank it runs on and
-//! its estimated blend, `fuel::line_for`, ICA-211), the header, then one row per sweep. A sweep reads the fast standard
+//! `# calibration:` line when the vehicle gave its calibration IDs and verification numbers at connect (`calibration::line`,
+//! ICA-113), a `# began:` line (local time, in every part), a `# fuel:` line when the vehicle has a fuel log (the tank it
+//! runs on and its estimated blend, `fuel::line_for`, ICA-211), the header, then one row per sweep. A sweep reads the fast standard
 //! values (`FAST`: what fuel
 //! trims, timing, air flow, the throttle and the mixture are read from) every time, two of the other values the vehicle
 //! offers in turn, and, no more often than `MODULE_STEP`, one request of the vehicle's module data (ICA-44: transmission
@@ -663,6 +664,10 @@ pub struct Plan {
     /// Gives the `# fuel:` line (`fuel::source`: the tank the drive runs on, from the vehicle's fuel log), asked again as
     /// each part file begins, so a fill-up logged during a stop for fuel names the tank the next part runs on.
     pub fuel: Option<crate::fuel::FuelSource>,
+    /// The file's `# calibration:` line, in every part (ICA-113): the calibration IDs and verification numbers the
+    /// vehicle's modules reported when it was connected to, what was not read said (`calibration::read_and_keep`'s
+    /// line: read once at connect, not again here); None: no line.
+    pub calibration: Option<String>,
 }
 
 /// What one sweep did.
@@ -785,6 +790,12 @@ impl Recorder {
             }
             head.push(module_line(md.set_name(), md.scope.year));
         }
+        // the tune this drive ran on (ICA-113): the calibration IDs and verification numbers, never the VIN
+        head.extend(
+            plan.calibration
+                .as_deref()
+                .map(|l| l.replace(['\r', '\n'], " ")),
+        );
         if gps.is_some() {
             names.extend(gps::COLUMNS.iter().map(|c| c.to_string()));
         }
@@ -1663,6 +1674,7 @@ mod tests {
             vin: j1979::vin(link).ok().flatten(),
             vehicle: Some("Made-up Truck".into()),
             fuel: None,
+            calibration: None,
         }
     }
 
@@ -1772,6 +1784,61 @@ mod tests {
             None,
             "no log, no line"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-113's done: a simulated drive's recording names the simulated vehicle's calibration ID and verification number
+    /// in every part, after the adapter, vehicle and module data lines and before when it began; a comparison shows it
+    /// beside the drive's name, and a redecoded copy keeps it.
+    #[test]
+    fn a_recording_names_the_calibration_it_ran_on() {
+        let dir = scratch("calibration");
+        let engine = Arc::new(AtomicBool::new(true));
+        let e = engine.clone();
+        let car = SimCar::new().with_engine(Arc::new(move || e.load(Ordering::SeqCst)));
+        let mut elm = Elm::connect(Box::new(car)).unwrap();
+        let mut p = plan(&mut elm, &dir, true);
+        p.calibration = crate::calibration::read(&mut elm).line();
+        let mut r = Recorder::start(p).unwrap();
+        r.sweep(&mut elm, &[], 0.0).unwrap();
+        r.sweep(&mut elm, &[], 0.5).unwrap();
+        engine.store(false, Ordering::SeqCst);
+        r.sweep(&mut elm, &[], 1.0).unwrap();
+        engine.store(true, Ordering::SeqCst);
+        assert!(r.sweep(&mut elm, &[], 1.5).unwrap().new_part.is_some());
+        r.sweep(&mut elm, &[], 2.0).unwrap();
+        let paths = r.close().unwrap();
+        assert_eq!(paths.len(), 2);
+        const SIM: &str = "7E8 ICARUS-SIM-CAL01 (CVN 1CA50F3E); 7E9 ICARUS-SIM-TCM01";
+        let line = format!("# calibration: {SIM}");
+        for p in &paths {
+            let text = std::fs::read_to_string(p).unwrap();
+            let hashes: Vec<&str> = text.lines().take_while(|l| l.starts_with('#')).collect();
+            assert!(
+                hashes[0].starts_with("# adapter: ") && hashes[1] == "# vehicle: Made-up Truck"
+            );
+            assert!(hashes[2].starts_with("# module data: set "), "{hashes:?}");
+            assert_eq!(hashes[3], line);
+            assert!(hashes[4].starts_with("# began: "), "{hashes:?}");
+            assert!(!text.contains(crate::sim::VIN), "never the VIN");
+            let tag = crate::calibration::of_recording(&text).unwrap();
+            assert_eq!(tag.short(), SIM);
+            assert_eq!(crate::calibration::of_file(p), Some(tag));
+            assert!(drivelog::series(&text).is_ok(), "the rows still read");
+        }
+        let text = std::fs::read_to_string(&paths[0]).unwrap();
+        let c = drivelog::compare::compare(
+            &[
+                ("a.csv".into(), text.clone()),
+                ("b.csv".into(), text.clone()),
+            ],
+            drivelog::compare::MIN_ROWS,
+        )
+        .unwrap();
+        assert_eq!(c.recordings[0].tag, Some(format!("calibration {SIM}")));
+        assert!(c.recording_line(1).contains(&format!("calibration {SIM}")));
+        let again = redecode(&text, &sim_modules().set.modules, None).unwrap();
+        assert!(again.contains(&line), "decoded again, it still names it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

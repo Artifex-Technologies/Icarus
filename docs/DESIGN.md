@@ -11,7 +11,7 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Area | What Icarus has |
 | --- | --- |
 | Codes | every module (UDS, KWP2000), meanings, where to start, parts and look-up links, freeze frame, a UDS module's own snapshot records beside its codes (ICA-176), readiness (since the clear and this drive cycle, PID 41), the OBD standard the vehicle meets (PID 1C) and the monitors' in-use counters (09 08 / 0B; ICA-173), a "codes recently cleared?" verdict (ICA-174), a misfire summary (ICA-175), reports, clearing (report first), Mode 06 test results (CAN); a health check (`obd health`, the Vehicle page's card; ICA-214): failed codes, monitors, misfire counts and total fuel trims per bank (warm, closed loop; a cruise only when steady) with the signed gap between banks, each beside the vehicle's own earlier checks (`Logs/health-history.jsonl`, one JSON line a check; none for a blank VIN), drift said in words (5 points or more), reads only |
-| Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (knock feedback, gear, lock-up, shift lever and sport mode by default, matched as whole words, one request a module and name; `--watch NAME` or the window's Settings) every sweep, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants |
+| Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (knock feedback, gear, lock-up, shift lever and sport mode by default, matched as whole words, one request a module and name; `--watch NAME` or the window's Settings) every sweep, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
 | Bidirectional | actuator tests, fenced (hold-to-run, conditions, airbag ban, key modules fenced by address) |
 | Configuration | tires/gears calculator, speedometer check, battery and charging check |
 | Maintenance | each vehicle's maintenance log in its folder (`maintenance.toml`, plain and hand-editable: services by kind with date, odometer and note; intervals per kind in miles and/or months), what is due by miles or months, `icarus garage service` and the Garage page's Maintenance card (ICA-185); the odometer typed in, a vehicle's reading (A6, the module-data set's odometer, a recording's) only offered to confirm, never changed; before and after a service (`garage service compare`, the card's Before and after): the last drives before it pooled against the first after (each row counted once, each drive once: copies and decoded-again files taken once), by when each part began (the recorder's `# began:` line in every part), by ICA-210's comparison under the service's name, a side under the minimum rows said plainly, misfire counts when recorded, over the drives that carry them; another vehicle's drives left out by the recording's `# vehicle:` line (its garage folder's name, never the VIN); worked out beside the window, which never waits on the files (ICA-215) |
@@ -201,7 +201,9 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     `set_tires_in`), the code history (`history::append`, `record`), the health history (`health::append_in`, `keep`),
     the record of what its modules answered (`record::path`, `merge`, `merge_in`), module data's state
     (`moddata::state_path`, `State::save`) and imported sets (`write_set`, `data name`), reports (`report::save`
-    without a path), recordings (`drive`'s part files), the fuel log (`FuelLog::save`, `update`), the maintenance log
+    without a path), recordings (`drive`'s part files), the calibration history (`calibration::keep_in`; `keep` and
+    `read_and_keep`, which run at every connect, skip quietly), the gearing entered for a vehicle (`derived::update`,
+    and `garage gears` before it makes a folder or removes the file), the fuel log (`FuelLog::save`, `update`), the maintenance log
     (`maintenance::save` and its lock), experiments, learning sessions (`learning::save`) and learned entries
     (`vehicles::add_*_to_user_file`, `write_replacing`), as-built files, the settings' change log, the Read-Only list
     (`lock::set_in`), and the window's remembered adapter. Where a refusal would only be noise (the code history at
@@ -298,6 +300,55 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 - **Tests on a made-up computer.** `systree::MadeUp` holds files, links, devices, programs and commands' answers in memory;
   the tests run every check on a healthy one (all pass) and on each broken one (named with what to do), and hold every
   run to no write and no command off the read-only list. No test reads the real computer.
+
+## What a drive log is tied to, and what is worked out from it (ICA-113, ICA-114, ICA-119)
+
+Every rule here counts rows as well as seconds: I record at about two rows a second, and a rule that holds only at ten
+is wrong for my drives. The tests are written at two rows a second.
+
+- **The calibration** (`crates/icarus-obd/src/calibration.rs`). Read with two standard requests when Icarus connects
+  (service 09 PIDs 04 and 06: reads, as `obd info` and a report make them), once for that connection: a recording
+  started on it takes the line from that read and does not ask again. A recording carries it as a `#` line beside the
+  adapter, the vehicle and the module-data set, in every part; the VIN stays out of the file as before. A set is its
+  modules, calibration IDs and CVNs together: the same ID with another CVN is another calibration (an edit of the same
+  software).
+- **A read in part is not a new calibration.** An ELM327 that gives up on a slow answer says "no data", as a module
+  with nothing to say does, so a missing module or missing CVNs cannot be told from the read itself. Each request is
+  asked once more when it gives nothing; then the read is compared with the vehicle's folder. Only a value that
+  *differs* from the set last seen makes a new set. A read that holds nothing the set last seen does not (`fits`) is
+  that set: its `last_seen` moves, nothing is added, no change is said, and the recording's line marks what was not
+  read ("(CVN not read)", "7E9 (not read)"), so the drive is not passed off as verified; such a drive is grouped with
+  the one whole set it is a part of. A whole read after a first read in part fills the entry in. The change is said
+  whenever the set is not the one last seen, a return to an earlier set included.
+- **Full throttle** (`drivelog/wot.rs`). A stretch is found by the pedal or by the throttle plate, either one: the
+  engine computer of a drive-by-wire engine may hold the plate short of wide open with the pedal down, and a pedal
+  sensor's reading need not reach 90 % on the floor, so each alone can miss a pull; both are reported for every
+  stretch, and the highest of each when none is found. What is judged is measured lambda against the commanded one in
+  the same row, after the first two rows, and a bank is flagged only on three judged rows in a row (half a second or
+  longer): one row never flags a stretch at any row rate, and a stretch too short for three says "too few rows to
+  judge". Fuel cut is recognized by either sign (commanded lambda under 0.6, as this kind of engine reports it with the
+  injectors off, ICA-86; or a sensor at 1.5 or more), and the rows a second either side of it are left out with it,
+  since the sensor ramps into a cut and back out. The numbers (90 %, 70 %, 0.03, three rows) are general ones for a
+  gasoline engine, written as constants and said in every summary, with `--pedal`, `--throttle` and `--margin` to
+  change them: not this vehicle's own limits.
+- **Derived values** (`derived.rs`). Arithmetic on values already read; nothing more is asked of the vehicle. An AFR is
+  lambda x 14.7 and is named so wherever it is shown: it is a scale, and E10's own chemically correct ratio is near
+  14.1. Its ranges leave fuel cut out by the full-throttle summary's rule. Manifold pressure is read in turn in a recording (not every row; the fast list is left as it is, since every
+  value added there costs row rate), so the vacuum summary says how often it came.
+- **The gear in use.** The transmission's own gear value is the gear in use wherever a recording holds it. By ratio
+  (engine speed over corrected road speed, the axle ratio and the tire, each entered by me: what is missing is said,
+  and no ratio is ever filled in from a make or a model), a gear is named only where the ratio seen stays within 2 % of
+  one gear's for three rows in a row, which is what a locked converter does. That keeps a converter whose slip moves
+  with the load from being named as the next lower gear, which a single moment within a wide tolerance did (sixth
+  unlocked on a climb read as fifth). It does not, and no rule on the ratio can, tell a higher gear slipping *steadily*
+  by the step between two ratios from the lower gear locked: the two are the same number row after row. So the gear by
+  ratio is never called more than that: it is labeled "by ratio", every summary says what it cannot tell, and beside
+  the transmission's own value it is only a cross-check whose disagreements are counted. Live data has the standard
+  values only (the standard has a transmission gear value, A4, that Icarus does not read yet), so the live gear is by
+  ratio.
+- **The files** (`calibrations.toml`, `gearing.toml`, in the vehicle's folder) follow the fuel and maintenance logs: read
+  and written with the folder locked, written whole or not at all, keys Icarus does not know kept, and a file that does
+  not read reported and left as it is, never replaced.
 
 ## Known limitations
 

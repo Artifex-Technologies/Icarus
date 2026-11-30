@@ -1806,6 +1806,7 @@ mod tests {
                     vin: j1979::vin(link).ok().flatten(),
                     vehicle: None,
                     fuel: None,
+                    calibration: None,
                 })
             }
             fn stop(&self) -> Option<String> {

@@ -200,6 +200,11 @@ impl Driver for Cli {
         self.how = vin
             .clone()
             .map(|v| (v, link.adapter(), link.protocol().describe().to_string()));
+        // ICA-113: the calibrations it runs, read as it connects, kept in the vehicle's folder and named in the recording
+        let calibration = icarus_obd::calibration::read_and_keep(link, vin.as_deref());
+        if let Some(c) = &calibration.said {
+            self.say(c);
+        }
         Ok(Plan {
             offered,
             adapter: link.adapter(),
@@ -212,6 +217,7 @@ impl Driver for Cli {
             vehicle: vin.as_deref().and_then(icarus_obd::garage::folder_label),
             // the tank it runs on, from the vehicle's fuel log as each part begins (ICA-211)
             fuel: Some(icarus_obd::fuel::source(vin.clone())),
+            calibration: calibration.line,
             vin,
         })
     }

@@ -35,8 +35,9 @@ pub struct Recording {
     pub name: String,
     /// The adapter its first line names (`# adapter: ...`), when it does.
     pub adapter: Option<String>,
-    /// The fuel it was driven on, from its `# fuel:` line ("87 E10 tank, blend 88 E8", ICA-211; a calibration's name is
-    /// ICA-113's); a side of drives pooled (`compare_pooled`) says how many it holds. Shown under the name when there is one.
+    /// The fuel it was driven on, from its `# fuel:` line ("87 E10 tank, blend 88 E8", ICA-211), and the calibration its
+    /// `# calibration:` line names (ICA-113: "calibration ICARUS-SIM-CAL01 (CVN 1CA50F3E)"); a side of drives pooled
+    /// (`compare_pooled`) says how many it holds. Shown under the name when there is one.
     pub tag: Option<String>,
     /// For drives pooled as one (`compare_pooled`), each drive's file name.
     pub files: Vec<String>,
@@ -210,7 +211,11 @@ fn one(name: &str, text: &str) -> Result<(Recording, Cells, Cells), String> {
         Recording {
             name: name.to_string(),
             adapter: adapter_of(text),
-            tag: crate::fuel::of_recording(text).map(|t| t.short()),
+            // the fuel it ran on, and the calibration its recording names (ICA-113)
+            tag: crate::calibration::tagged(
+                crate::fuel::of_recording(text).map(|t| t.short()),
+                text,
+            ),
             rows: s.t.len(),
             kept,
             lacking: r.lacking.clone(),

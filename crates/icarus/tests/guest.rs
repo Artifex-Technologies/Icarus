@@ -223,6 +223,20 @@ fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
     for r in [
         &["garage", SIM_VIN, "2017 Toyota Tacoma", "--guest"][..],
         &["garage", "read-only", SIM_VIN, "on", "--guest"],
+        // the gearing entered for a vehicle (ICA-119): not saved, not forgotten, no folder made for it (a made-up VIN,
+        // the textbook example from the check-digit rules)
+        &[
+            "garage",
+            "gears",
+            "1M8GDM9AXKP042788",
+            "3.5",
+            "2.0",
+            "1.0",
+            "--axle",
+            "4.0",
+            "--guest",
+        ],
+        &["garage", "gears", "1M8GDM9AXKP042788", "off", "--guest"],
     ] {
         let out = home.icarus(r);
         assert!(!out.status.success(), "{r:?}");

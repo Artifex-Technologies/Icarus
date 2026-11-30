@@ -533,6 +533,12 @@ struct App {
     t_at_transmission: bool,
     /// The connected vehicle's saved tire setting and what its speed reading is multiplied by for the real speed.
     tires: Option<(icarus_obd::garage::TireSetting, f64)>,
+    /// The connected vehicle's drivetrain for the gear by ratio (ICA-119: the ratios entered for it, its saved tires), or
+    /// why no gear is worked out; None with no VIN.
+    drivetrain: Option<Result<icarus_obd::derived::Drivetrain, String>>,
+    /// The Tools page's transmission ratios field ("3.54 2.06 1.40 1.00 0.71"), and what is saved for the vehicle.
+    t_ratios: String,
+    gearing: Option<String>,
     s_gauge: String,
     s_gps: String,
     /// The GPS source (`/dev/ttyACM0`, `tcp:HOST:PORT`, `sim`...), what it said last (and over how many seconds), and
@@ -741,6 +747,9 @@ impl App {
             t_speed: "65".into(),
             t_at_transmission: false,
             tires: None,
+            drivetrain: None,
+            t_ratios: String::new(),
+            gearing: None,
             s_gauge: String::new(),
             s_gps: String::new(),
             gps_src: start
@@ -2247,6 +2256,20 @@ impl App {
             .and_then(|i| i.vin.as_deref())
             .and_then(icarus_obd::garage::tires)
             .and_then(|t| t.factor().ok().map(|f| (t, f)));
+        self.refresh_gearing();
+    }
+
+    /// The connected vehicle's gearing, read again (after connecting, or saving its tires or its ratios): what the gear
+    /// in use is worked out from (ICA-119), and what is entered, for the Tools page.
+    fn refresh_gearing(&mut self) {
+        let vin = self.info.as_ref().and_then(|i| i.vin.clone());
+        self.drivetrain = vin.as_deref().map(icarus_obd::derived::drivetrain);
+        self.gearing = vin
+            .as_deref()
+            .filter(|v| *v != icarus_obd::sim::VIN)
+            .and_then(|v| icarus_obd::derived::load(&icarus_obd::fuel::folder(v)).ok())
+            .filter(|g| !g.is_empty())
+            .map(|g| g.words());
     }
 
     /// "Save a report and clear" in the clear's confirmation: the clear goes to the worker with the connection it was asked
@@ -2713,6 +2736,7 @@ impl App {
             egui::ScrollArea::vertical()
                 .id_salt("values")
                 .show(&mut cols[1], |ui| {
+                    self.derived_card(ui, pal);
                     for p in &self.chosen {
                         let d = j1979::pid(*p).unwrap();
                         let h = self.history.get(p);
@@ -2751,6 +2775,94 @@ impl App {
                         });
                     }
                 });
+        });
+    }
+
+    /// What the values chosen give when put together (ICA-119, icarus-obd's `derived`): manifold vacuum, AFR as lambda x
+    /// 14.7, each bank's total fuel trim, and the gear by ratio from the ratios entered for this vehicle (Tools), named
+    /// once the ratio has held over the last readings;
+    /// only those whose values are chosen, from each one's latest reading. Nothing more is asked of the vehicle.
+    fn derived_card(&self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        use icarus_obd::derived;
+        let chosen: Vec<u8> = self.chosen.iter().copied().collect();
+        let drivetrain = self.drivetrain.as_ref().and_then(|d| d.as_ref().ok());
+        let which = derived::available(&chosen, drivetrain.is_some());
+        // why no gear, when engine speed and road speed are both chosen
+        let no_gear = match &self.drivetrain {
+            Some(Err(e)) if chosen.contains(&0x0C) && chosen.contains(&0x0D) => Some(e.as_str()),
+            _ => None,
+        };
+        if which.is_empty() && no_gear.is_none() {
+            return;
+        }
+        let latest = |p: u8| self.history.get(&p).and_then(|h| h.back()).map(|x| x.1);
+        // the gear by ratio: the latest readings of engine speed and road speed, oldest first, the ratio held over them
+        let gear = drivetrain.and_then(|d| {
+            let last = |p: u8| -> Vec<f64> {
+                let mut v: Vec<f64> = self.history.get(&p).map_or(vec![], |h| {
+                    h.iter()
+                        .rev()
+                        .take(derived::GEAR_HOLD_ROWS)
+                        .map(|x| x.1)
+                        .collect()
+                });
+                v.reverse();
+                v
+            };
+            let (rpm, kmh) = (last(0x0C), last(0x0D));
+            let rows: Vec<(f64, f64)> = rpm.into_iter().zip(kmh).collect();
+            d.held(&rows)
+        });
+        let values = derived::values(&latest, gear);
+        card(ui, pal, "Worked out from these values", |ui| {
+            egui::Grid::new("derived")
+                .num_columns(2)
+                .spacing(vec2(12.0, 4.0))
+                .show(ui, |ui| {
+                    for &k in &which {
+                        ui.label(derived::label(k));
+                        ui.label(
+                            RichText::new(values[k].map_or("-".to_string(), |v| {
+                                derived::text(k, v, logs::us_first())
+                            }))
+                            .strong(),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if which
+                .iter()
+                .any(|k| (derived::AFR_COMMANDED..derived::AFR_COMMANDED + 3).contains(k))
+            {
+                ui.label(
+                    RichText::new(format!("{}.", derived::AFR_NOTE))
+                        .small()
+                        .weak(),
+                );
+            }
+            if let Some(d) = drivetrain.filter(|_| which.contains(&derived::GEAR)) {
+                ui.label(
+                    RichText::new(format!(
+                        "The gear is by ratio: named once engine speed against road speed has held within {:.0} % of \
+                         one gear's ratio for {} readings (a locked converter); a higher gear slipping steadily by the \
+                         step between two ratios reads as the lower one.",
+                        d.tolerance() * 100.0,
+                        derived::GEAR_HOLD_ROWS
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if let Some(c) = d.caution() {
+                    ui.label(RichText::new(format!("Note: {c}.")).small().weak());
+                }
+            }
+            if let Some(why) = no_gear {
+                ui.label(
+                    RichText::new(format!("Gear by ratio: {why}."))
+                        .small()
+                        .weak(),
+                );
+            }
         });
     }
 
@@ -4399,6 +4511,64 @@ impl App {
         }
     }
 
+    /// The connected vehicle's transmission ratios (ICA-119), typed in from its service manual and kept in its folder's
+    /// `gearing.toml`: with the axle ratio and tire saved above, the gear by ratio is worked out from them (Live data, the
+    /// Logs page). Never filled in by Icarus.
+    fn ratios_row(&mut self, ui: &mut egui::Ui, vin: &str) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Transmission ratios");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.t_ratios)
+                    .hint_text("first gear first, from the service manual: 3.54 2.06 1.40 1.00 0.71")
+                    .desired_width(330.0),
+            );
+            if ui
+                .add_enabled(
+                    !self.t_ratios.trim().is_empty(),
+                    egui::Button::new("Save ratios"),
+                )
+                .on_hover_text(
+                    "Live data and the Logs page then work out the gear by ratio from engine speed and the corrected \
+                     speed, with the axle ratio and tire saved above",
+                )
+                .clicked()
+            {
+                let saved = icarus_obd::derived::parse_ratios(&self.t_ratios).and_then(|r| {
+                    let dir = icarus_obd::garage::ensure(vin).map_err(|e| e.to_string())?;
+                    icarus_obd::derived::update(&dir, |g| {
+                        g.transmission = r;
+                        Ok(())
+                    })
+                });
+                match saved {
+                    Ok((g, _)) => self.status = format!("Gearing saved: {}.", g.words()),
+                    Err(e) => self.error = Some(e),
+                }
+                self.refresh_gearing();
+            }
+        });
+        if let Some(g) = &self.gearing {
+            ui.label(RichText::new(format!("saved: {g}")).weak());
+        }
+        match &self.drivetrain {
+            Some(Err(why)) => {
+                ui.label(
+                    RichText::new(format!("The gear by ratio is not worked out yet: {why}."))
+                        .small()
+                        .weak(),
+                );
+            }
+            // the speed reading taken as it is, said plainly
+            Some(Ok(d)) => {
+                if let Some(c) = d.caution() {
+                    ui.label(RichText::new(format!("Note: {c}.")).small().weak());
+                }
+            }
+            None => {}
+        }
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         card(ui, pal, "Tires and gears", |ui| {
             egui::Grid::new("tires")
@@ -4487,6 +4657,7 @@ impl App {
                                 );
                             }
                         });
+                        self.ratios_row(ui, &vin);
                     }
                 }
                 (Err(e), _) | (_, Err(e)) => {

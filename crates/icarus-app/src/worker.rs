@@ -378,6 +378,8 @@ pub(crate) fn run_with(
     let mut live: Vec<u8> = Vec::new();
     // the values the vehicle offers (as connected), a drive being recorded, and what it tells the driver (ICA-209)
     let mut offered: Vec<u8> = Vec::new();
+    // the connected vehicle's `# calibration:` line (ICA-113), read once as it connects: a recording takes it from here
+    let mut calibration: Option<String> = None;
     let mut recorder: Option<icarus_obd::drive::Recorder> = None;
     let mut notifier = icarus_obd::notify::Notifier::system(false);
     let mut glitches = 0u32;
@@ -552,6 +554,9 @@ pub(crate) fn run_with(
                                 e.remember(&icarus_obd::record::load_in(&p));
                             }
                         }
+                        // ICA-113: the calibrations it runs, kept in its folder; a change since last time is said
+                        let read = icarus_obd::calibration::read_and_keep(&mut e, vin.as_deref());
+                        calibration = read.line;
                         elm = Some(e);
                         lost = false;
                         // the one line a guest session leaves (ICA-172): that it ran, with no VIN
@@ -559,6 +564,9 @@ pub(crate) fn run_with(
                             icarus_obd::audit::guest_session("a connection in the window");
                         }
                         send(Event::Connected(Box::new(info)));
+                        if let Some(c) = read.said {
+                            send(Event::Status(c));
+                        }
                     }
                     Err(m) => send(Event::Failed(m)),
                 }
@@ -568,6 +576,7 @@ pub(crate) fn run_with(
                 bench = None;
                 elm = None;
                 vin = None;
+                calibration = None;
                 connection = None;
                 live.clear();
                 send(Event::Disconnected);
@@ -611,7 +620,14 @@ pub(crate) fn run_with(
                     continue;
                 }
                 notifier.quiet = how.quiet;
-                match start_recording(e, &offered, &profiles, &how, vin.clone()) {
+                match start_recording(
+                    e,
+                    &offered,
+                    &profiles,
+                    &how,
+                    vin.clone(),
+                    calibration.clone(),
+                ) {
                     Ok((r, notes)) => {
                         for n in notes {
                             send(Event::Status(n));
@@ -1005,10 +1021,17 @@ pub(crate) fn run_with(
                                     e.remember(&icarus_obd::record::load_in(&p));
                                 }
                             }
+                            // a new connection: its own read of the calibration (ICA-113)
+                            let read =
+                                icarus_obd::calibration::read_and_keep(&mut e, vin.as_deref());
+                            calibration = read.line;
                             glitches = 0;
                             elm = Some(e);
                             lost = false;
                             send(Event::Connected(Box::new(info)));
+                            if let Some(c) = read.said {
+                                send(Event::Status(c));
+                            }
                         }
                     } else {
                         std::thread::sleep(Duration::from_millis(80));
@@ -1103,6 +1126,7 @@ fn start_recording(
     profiles: &[Profile],
     how: &RecordStart,
     vin: Option<String>,
+    calibration: Option<String>,
 ) -> Result<(icarus_obd::drive::Recorder, Vec<String>), String> {
     use icarus_obd::moddata::{self, Pacer};
     let mut notes = Vec::new();
@@ -1150,6 +1174,8 @@ fn start_recording(
             .and_then(icarus_obd::garage::folder_label),
         // the tank it runs on, from the vehicle's fuel log as each part begins (ICA-211)
         fuel: Some(icarus_obd::fuel::source(vin.clone())),
+        // the tune it runs on (ICA-113): the line the connection's one read gave, not asked again here
+        calibration,
         vin,
     };
     let r = icarus_obd::drive::Recorder::start_pruning(plan, PRUNE_AFTER_S)?;
@@ -1673,6 +1699,7 @@ pub(crate) mod tests {
             &vehicles::builtin(),
             &how,
             Some(vin.into()),
+            None,
         )
         .unwrap();
         assert!(r.follows_fuel_log());
@@ -1683,6 +1710,22 @@ pub(crate) mod tests {
             text.contains("\n# fuel: tank 87 E10; filled 2026-01-01, 20 gal; blend 87 E10"),
             "{text}"
         );
+        // no calibration line was handed over, and none is read here: the connection reads it once (ICA-113)
+        assert!(!text.contains("# calibration:"), "{text}");
+        // the line the connection's read gave is written as it is, a part not read said, the vehicle not asked again
+        let line = "# calibration: 7E8 MADE-UP-CAL (CVN not read); 7E9 (not read)";
+        let (r, _) = start_recording(
+            &mut elm,
+            &offered,
+            &vehicles::builtin(),
+            &how,
+            Some(vin.into()),
+            Some(line.into()),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(r.close().unwrap().remove(0)).unwrap();
+        assert!(text.contains(&format!("\n{line}\n")), "{text}");
+        assert!(!text.contains("ICARUS-SIM"), "{text}");
         drop(home);
     }
 
@@ -1772,6 +1815,70 @@ pub(crate) mod tests {
             s.names
         );
         assert!(opens.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        drop(ctx);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// ICA-113 through the window's worker: connecting to the simulated vehicle leaves its calibration ID and verification
+    /// number in its folder (the test home's state folder, where its record is), and a drive recorded on that connection
+    /// names them at its top.
+    #[test]
+    fn connecting_keeps_the_calibration_and_a_recording_names_it() {
+        let home = crate::TestHome::new("worker-calibration");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let open = |_: &str| -> Result<Elm, String> {
+                Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).map_err(|e| e.to_string())
+            };
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &open,
+                &|| Ok(()),
+            )
+        });
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        let dir = icarus_obd::calibration::folder(icarus_obd::sim::VIN).unwrap();
+        assert!(dir.starts_with(&home.dir), "{dir:?}");
+        let kept = icarus_obd::calibration::load(&dir).unwrap();
+        assert_eq!(kept.seen.len(), 1, "{kept:?}");
+        assert_eq!(
+            icarus_obd::calibration::label(&kept.seen[0].modules),
+            "7E8 ICARUS-SIM-CAL01 (CVN 1CA50F3E); 7E9 ICARUS-SIM-TCM01"
+        );
+        ctx.send(Cmd::Record(Some(RecordStart {
+            gps: None,
+            quiet: true,
+            watch: vec![],
+        })))
+        .unwrap();
+        let seen = until(&erx, "the start", &|e| {
+            matches!(
+                e,
+                Event::Recording(Rec::Started { .. }) | Event::Recording(Rec::Failed(_))
+            )
+        });
+        let Some(Event::Recording(Rec::Started { path, .. })) = seen.last() else {
+            panic!("not started");
+        };
+        let path = path.clone();
+        ctx.send(Cmd::Record(None)).unwrap();
+        until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(
+                "\n# calibration: 7E8 ICARUS-SIM-CAL01 (CVN 1CA50F3E); 7E9 ICARUS-SIM-TCM01\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains(icarus_obd::sim::VIN), "never the VIN");
         drop(ctx);
         worker.join().unwrap();
         drop(home);

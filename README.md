@@ -324,7 +324,8 @@ recording's column headed by its file name and the adapter it names, with each g
 the first recording. A group under the minimum count is marked thin and never summarized, and no difference is given
 beside it. The recordings may hold different columns in a different order; each is found by its name. A recording is a
 path, or a file name in `~/Documents/Icarus/logs` or a vehicle's Logs folder. The Logs page's Compare view shows the same.
-Each recording is shown with the fuel it ran on, worked out from the fuel log (below) as it is now: "87 E10 tank, blend 88 E8".
+Each recording is shown with the fuel it ran on, worked out from the fuel log (below) as it is now: "87 E10 tank, blend 88 E8",
+and with the calibration it names ("calibration MAIN-ID (CVN 0A1B2C3D)").
 
 ```sh
 icarus logs compare --by-fuel [drive-A.csv drive-B.csv...] [--vin VIN] [--min-rows 10]
@@ -335,6 +336,115 @@ the highest octane first, each group's rows added together: the recordings given
 vehicle with a folder): its Logs folder and the shared `~/Documents/Icarus/logs`, a drive whose `# vehicle:` line names
 another vehicle left out, as the maintenance log's before-and-after does. A recording whose blend is not known (recorded with no fuel log, or on the first tank logged, mostly unknown) is
 left out and named.
+
+```sh
+icarus logs compare --by-calibration [drive-A.csv drive-B.csv...] [--vin VIN] [--min-rows 10]
+icarus garage calibrations [VIN]
+```
+
+The same with the drives pooled by the calibration each ran, so a tune (one flashed by another tool too) or a dealer's
+reflash is compared before and after without sorting files: the calibration whose first drive began earliest is the one
+the others are measured against. When Icarus connects (the window, `icarus record`) it reads each module's calibration
+IDs and calibration verification numbers (CVNs: a checksum of the calibration that changes with any edit; OBD-II service
+09), once for that connection, and does two things with them. A recording made on that connection names them in a
+`# calibration:` line at the start of each part file, never the VIN:
+
+```text
+# calibration: 7E8 MAIN-ID (CVN 0A1B2C3D), SUB-ID (CVN 4E5F6071); 7E9 TRANS-ID (CVN 8293A4B5)
+```
+
+Each module by the ID it answers from, its calibration IDs in its own order, each with the CVN at the same place in its
+list (an engine module may give two, a main and a sub calibration); a vehicle that gives none gets no line, never a
+guess. And the vehicle's folder keeps every set its modules have reported in `calibrations.toml`, which
+`icarus garage calibrations` lists:
+
+```toml
+[[calibration]]
+first_seen = "2026-11-29 14:30:05"   # local time, when Icarus first connected to it
+last_seen = "2026-11-30 08:10:41"    # and last
+name = "stock"                       # optional, mine: written by hand
+
+[[calibration.module]]
+module = "7E8"
+ids = ["MAIN-ID", "SUB-ID"]
+cvns = ["0A1B2C3D", "4E5F6071"]
+```
+
+A read can come back in part: an adapter that gives up on a slow answer says the same "no data" as a module with nothing
+to say, so one read may lack a module or the CVNs. Each of the two requests is asked once more when the first try gives
+nothing, and what was read is compared with the folder: a calibration is new only when a value it gives *differs* from
+the set last seen (another ID, another CVN). A read that is only a part of a known set (a module or a number missing,
+nothing different) moves that set's `last_seen` and adds nothing; the recording's line then says what was not read:
+
+```text
+# calibration: 7E8 MAIN-ID (CVN not read), SUB-ID (CVN not read); 7E9 (not read)
+```
+
+and that drive is listed and pooled with the whole set it is a part of (where it could be a part of two sets that differ,
+the same ID under two CVNs, it keeps a group of its own: which one it ran is not known). A whole read after a first
+read in part fills that entry in. A set that differs is added, or found again when the vehicle is back on an earlier one,
+and the window's status line (or `icarus record`) says the calibration changed and what it was, each time: stock, a
+tune, stock again says so twice. Keys of my own are kept when Icarus saves, and a file that does not read is reported
+and left as it is. `logs compare` shows each drive's calibration beside its fuel, and the Logs page lists the recordings
+under the calibration each ran (newest first; the ones recorded before the line existed under "Calibration not
+recorded"). A recording that names no calibration is left out of `--by-calibration` and named.
+
+### Full-throttle stretches
+
+```sh
+icarus logs wot drive.csv [--pedal 90] [--throttle 70] [--margin 0.03]
+```
+
+Each full-throttle stretch of a drive, with the lambda the engine computer aimed for (commanded lambda) beside what each
+bank's front wide-band sensor measured, as lambda and as an AFR (lambda x 14.7), engine speed and road speed (mph first)
+from its start to its end, the pedal and the throttle during it, and the leanest moment against the command. At full
+throttle the engine runs on its tables, richer than 1.00 on purpose; measured lambda above the commanded one there means
+the fuel delivered fell short of what the tables asked for.
+
+- **A stretch** is the rows in a row with the accelerator pedal at 90 % or more, or the throttle position at 70 % or
+  more, for a second or longer (a gap of more than 2 s between rows ends one). Either counts: the engine computer may
+  hold the throttle plate short of wide open with the pedal on the floor, and a pedal sensor need not read 90 % there
+  (the value is a share of the sensor's 5 V). Each stretch says the throttle the engine computer gave and the pedal;
+  a drive with no stretch says the highest of each, so the bar can be set (`--pedal 75`). A recording without a pedal
+  column is looked at by the throttle alone, and says so.
+- **The rules count rows**, so they hold at two rows a second (what I record at) as at ten. The first two rows of a
+  stretch are not judged (the mixture and the sensor are catching up with the pedal). A bank is flagged **LEAN** only
+  when its measured lambda is 0.03 or more above the commanded one in three judged rows in a row (half a second or
+  longer from the first to the last), and the verdict says how many rows and how long; one odd row, or two, never flags
+  a stretch. A bank with fewer than three judged rows says "too few rows to judge" and is never called lean.
+- **Fuel cut** (the rev or speed limiter) is counted apart and never called lean, as the drive summary does for
+  coasting: a row where commanded lambda reads under 0.6 (some engines report a value like 0.48 while the injectors are
+  off) or a sensor reads 1.5 or more. The rows within a second either side of a cut row are not judged either (the
+  sensor is climbing into the cut or coming back out of it), and none of them count in the commanded mean and richest.
+  Rows left out this way do not break a run of lean rows: a bank lean before a limiter cut and after it is one run,
+  and its verdict says how many rows around the cut were left out between them.
+
+The numbers are general ones for a gasoline engine, not this vehicle's own limits. The Logs page lists the same under a
+recording's summary, a lean stretch in red.
+
+### Derived values
+
+```sh
+icarus logs derived drive.csv [--vin VIN]
+icarus obd live --adapter A 0C 0D 0B 33 44 34 06 07 --derived
+```
+
+Values tuning reads that the vehicle does not give by themselves, worked out from the ones it does:
+
+| Value | From |
+| --- | --- |
+| Manifold vacuum, inHg | barometric pressure less manifold pressure (33 and 0B), x 0.2953; barometric pressure, read every few rows in a recording, is carried up to two minutes |
+| AFR (lambda x 14.7) | lambda on gasoline's scale, as a wide-band gauge shows it: commanded (44) and each bank's front sensor (24 or 34, 28 or 38). A scale for lambda, not the fuel's own ratio (E10 is chemically correct near 14.1): every place it is shown names it "AFR (lambda x 14.7)" and says so once |
+| Total fuel trim per bank | short term + long term (06+07, 08+09), in every reading |
+| Gear in use | the transmission's own gear value where a recording holds it; else by ratio: engine speed against road speed corrected for the tires, the axle ratio and the transmission's ratios ("Tires and gears", Gear ratios) |
+
+`logs derived` gives a recording's vacuum, AFR and total trim ranges and the time spent in each gear (for the
+recording's own vehicle, by its `# vehicle:` line, or `--vin`); `obd live --derived` adds a column for each one the values
+asked for give; the Live data page shows them in a card above the values chosen, and the Logs page charts them beside
+the recording's own values. In a recording, manifold pressure is read in turn, not in every row: the vacuum summary says
+how often it came (about one every few seconds), and a short pull may hold no reading. Fuel-cut rows (commanded lambda
+under 0.6, or a sensor at 1.5 or more) and the rows a second either side of them are left out of the AFR ranges and
+counted: that is neither a rich nor a lean mixture.
 
 ### What an A/B question still needs
 
@@ -487,6 +597,48 @@ the stock feel back.
 Saved for a vehicle (the Tools page's Save for this vehicle, or `icarus garage tires VIN P265/65R17 LT285/70R17 --at
 transmission --gear 3.91 --installed 4.88`), its speed is shown corrected beside its own reading: on the Live data page,
 and as a column of its own in `icarus obd live`. The settings are in `~/.config/icarus/tires.toml`, by VIN.
+
+### Gear ratios
+
+```sh
+icarus garage gears [VIN] 3.54 2.06 1.40 1.00 0.71 [--axle 3.91] [--tire 265/70R17] [--revs-per-mile 640]
+icarus garage gears [VIN]         # what is entered, and each gear's engine speed at 60 mph
+icarus garage gears [VIN] off     # forget it
+```
+
+The gear by ratio is worked out only from ratios I enter from the vehicle's service manual, never guessed: each forward
+gear's ratio, first gear first (the Tools page's Transmission ratios field saves them too), kept in `gearing.toml` in the
+vehicle's folder:
+
+```toml
+transmission = [3.54, 2.06, 1.4, 1.0, 0.71]   # first gear first
+axle = 3.91             # left out: the axle ratio saved with the tires (the installed one after a regear)
+tire = "265/70R17"      # left out: the installed tire saved with the tires
+revs_per_mile = 640     # optional: the tire maker's figure, in place of the one worked out from the size
+```
+
+What the ratio can and cannot say. Engine speed over road speed (the vehicle's reading corrected as
+`icarus garage tires` saved it) gives the ratio between the engine and the driveshaft at that moment. With the torque
+converter locked that is the gear's own ratio, and it holds: a gear is named by ratio only where the ratio seen stays
+within 2 % of one gear's (less where two gears sit closer than that) for three rows in a row. Stopped, under 5 mph, in
+neutral, between gears, or with the converter unlocked and the slip moving with the load, no gear is named ("between
+gears or converter slipping", with the ratio seen). But a higher gear whose converter slips *steadily* by about the step
+between two ratios reads exactly as the lower gear locked (sixth 0.59 slipping 22 % is 0.72, fifth's ratio): the ratio
+alone cannot tell the two apart, and every place a gear by ratio is shown says so.
+
+The transmission's own gear value settles it. A recording that holds it (a module value whose name is a gear, whole
+numbers within the gears entered; the recorder reads "gear" every sweep by default) gives the gear in use from that,
+named with the column it came from, and the gear by ratio is shown beside it only as a cross-check, with the rows where
+the two differ counted ("the transmission's in 6, ANOTHER in 6"). Live data and `obd live` read the standard values
+only, so there the gear is by ratio, named once the ratio has held for three readings.
+
+What is missing (no ratios, no axle ratio, no tire) is said with how to enter it. With a tire in `gearing.toml` but no
+tires saved with `icarus garage tires`, the speed reading is used as it is, and `garage gears` and every summary say
+so: on other tires or another axle ratio than it left the factory with, the reading is off and no gear will match. When
+no gear is named at all while moving, the summary says to check the ratios and the tire's revolutions per mile
+(`garage gears` shows each gear's engine speed at 60 mph to hold against the tachometer). Ratios out of order or a
+number no vehicle has are refused, keys of my own are kept when Icarus saves, and a file that does not read is reported
+and left as it is.
 
 ## GPS
 
@@ -879,13 +1031,13 @@ the codes explained with Look up and parts buttons, the freeze frame, the check-
 often its monitors have run, the vehicle's name, the Health check (beside the vehicle's earlier checks), and Save report,
 with a Bench make for an ECU on the bench; **Modules** scans every module for its identity and codes, each code with the
 snapshot records the module kept when it set;
-**Live data** picks values (one by one, or Select all and Clear selections) and draws them as they change, each with what it means; **Trail gauges** shows the trail values the vehicle gives (coolant, oil and intake temperatures, voltage, engine and road speed, load, fuel level, outside air, air pressure) as big readouts in your units, each outlined amber when it wants watching and red when it is time to stop (general bands for a petrol engine: coolant from 230 °F and 245 °F, voltage under 12.0 V and 11.5 V or over 15.0 V and 15.5 V...), with the lowest and highest since they started and road speed corrected for the tires; **Tests** runs actuator tests while a
+**Live data** picks values (one by one, or Select all and Clear selections) and draws them as they change, each with what it means, and above them what they give together (manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, the gear by ratio from the ratios entered on the Tools page, named once the ratio has held for three readings); **Trail gauges** shows the trail values the vehicle gives (coolant, oil and intake temperatures, voltage, engine and road speed, load, fuel level, outside air, air pressure) as big readouts in your units, each outlined amber when it wants watching and red when it is time to stop (general bands for a petrol engine: coolant from 230 °F and 245 °F, voltage under 12.0 V and 11.5 V or over 15.0 V and 15.5 V...), with the lowest and highest since they started and road speed corrected for the tires; **Tests** runs actuator tests while a
 button is held; **Settings** shows each module setting's value and changes it (asks first; undo puts the last change
 back); **Learning** watches another tool and names what it learned; **Bus** shows every ID and message; **Maps** opens a
 definition and an image
 (and a second image or a version to compare: it starts on the first map that changed, changed cells outlined; tables as
-cells, a 2D graph or a 3D surface; versions of the image); **Logs** summarizes a recording (fuel trims by driving
-condition, with fuel cut while coasting and the warm-up counted apart and left out), charts it on one time line, lays a chosen value out over engine speed and load like a tuner's table (each cell
+cells, a 2D graph or a 3D surface; versions of the image); **Logs** lists the recordings under the calibration each ran, summarizes a recording (fuel trims by driving
+condition, with fuel cut while coasting and the warm-up counted apart and left out; its full-throttle stretches with commanded and measured lambda, a lean one in red), charts it on one time line with its derived values (AFR as lambda x 14.7, total trims, manifold vacuum, the gear as the transmission reports it and by ratio), lays a chosen value out over engine speed and load like a tuner's table (each cell
 the mean of its readings), and draws the drive's GPS track coloured by speed when it was recorded with GPS (the shape only:
 no map is fetched). Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]
@@ -959,7 +1111,10 @@ icarus record redecode ~/Documents/Icarus/logs/drive-2026-11-27_183005.csv   # m
 timing, air flow, throttle and mixture every sweep, the rest in turn) and each module's own values (transmission fluid
 temperature, knock correction...) from the vehicle's module-data set, as `icarus obd data` chooses it, one request at a
 time through module data's gates and pacer. Each module request's raw answer is kept in the file beside its decoded
-values, so `icarus record redecode` decodes an old drive again once the set is improved. `--auto` (what the service runs)
+values, so `icarus record redecode` decodes an old drive again once the set is improved. Each part file begins with
+`#` lines in one order: the adapter, the vehicle's garage folder name (never the VIN), the module-data set, the
+calibration the modules reported when it connected (`# calibration:`, "Comparing drives"), when the part began, and the
+tank it runs on. `--auto` (what the service runs)
 waits for the adapter (`--adapter`, `ICARUS_ADAPTER`, else the one the window connected to last), starts once the engine
 runs, and ends the drive once the engine has been off, or the adapter gone, for `--off-after` seconds (120); an engine
 started again within that time goes into a part file of the same drive. The adapter is held by one program at a time:
