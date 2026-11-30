@@ -13,12 +13,12 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Codes | every module (UDS, KWP2000), meanings, where to start, parts and look-up links, freeze frame, a UDS module's own snapshot records beside its codes (ICA-176), readiness (since the clear and this drive cycle, PID 41), the OBD standard the vehicle meets (PID 1C) and the monitors' in-use counters (09 08 / 0B; ICA-173), a "codes recently cleared?" verdict (ICA-174), a misfire summary (ICA-175), reports, clearing (report first), Mode 06 test results (CAN); a health check (`obd health`, the Vehicle page's card; ICA-214): failed codes, monitors, misfire counts and total fuel trims per bank (warm, closed loop; a cruise only when steady) with the signed gap between banks, each beside the vehicle's own earlier checks (`Logs/health-history.jsonl`, one JSON line a check; none for a blank VIN), drift said in words (5 points or more), reads only |
 | Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (knock feedback, gear, lock-up, shift lever and sport mode by default, matched as whole words, one request a module and name; `--watch NAME` or the window's Settings) every sweep, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
 | Bidirectional | actuator tests, fenced (hold-to-run, conditions, airbag ban, key modules fenced by address) |
-| Configuration | tires/gears calculator, speedometer check, battery and charging check |
+| Configuration | tires/gears calculator, speedometer check (at a steady speed, `gps speed`; the reported speed against GPS over a whole recorded drive, `logs speedo`, ICA-116), battery and charging check |
 | Maintenance | each vehicle's maintenance log in its folder (`maintenance.toml`, plain and hand-editable: services by kind with date, odometer and note; intervals per kind in miles and/or months), what is due by miles or months, `icarus garage service` and the Garage page's Maintenance card (ICA-185); the odometer typed in, a vehicle's reading (A6, the module-data set's odometer, a recording's) only offered to confirm, never changed; before and after a service (`garage service compare`, the card's Before and after): the last drives before it pooled against the first after (each row counted once, each drive once: copies and decoded-again files taken once), by when each part began (the recorder's `# began:` line in every part), by ICA-210's comparison under the service's name, a side under the minimum rows said plainly, misfire counts when recorded, over the drives that carry them; another vehicle's drives left out by the recording's `# vehicle:` line (its garage folder's name, never the VIN); worked out beside the window, which never waits on the files (ICA-215) |
 | Tuning | map viewer, tune diff (XDF) |
 | Vehicle info | VIN decoder, make profiles, named vehicles, vehicle folders, NHTSA model/engine (asks first) and recalls; a fuel log per vehicle (`icarus fuel add/list`, the Garage page's Fuel log card; `fuel.toml` in its folder, ICA-211): each fill-up taken to fill the tank, the blend in it estimated by volume from what was left and the gallons added (the tank's size set once, a 2016-2023 Tacoma's 21.1 without it), the leftover from before the first fill-up said, not guessed (or stated on it, `--before "91 E0"`); a fill-up added to the file as it is on disk, the folder locked; a recording names the tank it ran on and its estimated blend in a `# fuel:` line at the start of each part file, and reading it works the tank out again from the log by its `# vehicle:` and `# began:` lines (a fill-up with a date only: no tank for that day's drives, said) |
 | Bus | monitor (OBDLink monitor mode, Linux SocketCAN): ID table with changing bytes, diagnostics in words, tests learned from another tool; a USB adapter's serial link sped up for the watch and put back after (STBR/ATBRD, ICA-213; tested on the simulated adapter only) |
-| Hardware | ELM327/STN over USB, Bluetooth, Wi-Fi; a Linux CAN interface (SocketCAN), off the bus at once when it reports errors or the kernel says the interface is already in trouble (a wrong bit rate), and back on by itself after the key was off (ICA-107, rule 14 below) |
+| Hardware | ELM327/STN over USB, Bluetooth, Wi-Fi; a Linux CAN interface (SocketCAN), off the bus at once when it reports errors or the kernel says the interface is already in trouble (a wrong bit rate), and back on by itself after the key was off (ICA-107, rule 14 below); an adapter's logging rate measured (`obd bench`, ICA-118) |
 | Setup | `icarus doctor` and the window's Check my setup (ICA-216): adapters and who may open them, the serial ports' group, the udev rule, Bluetooth and a paired OBD adapter, rfcomm, who holds an adapter, notices and tones, the installed version, units, the Read-Only list's vehicles by name, where the files are; with `--adapter`, the adapter's ID, chip, device line and serial speed. Each with a verdict and what to do; it changes nothing |
 | Vehicles | 12 makes + generic, addresses from public sources |
 | A friend's vehicle | guest mode (`--guest`, the window's Guest switch; ICA-172): nothing of the vehicle written (no folder, history, record, recording or log; a report shown, or saved where I say), the session read-only, the VIN sent to nobody, fixed lines in the action log with no VIN; it is one process's and the whole session's, not one vehicle's (rule 13 below) |
@@ -349,6 +349,79 @@ is wrong for my drives. The tests are written at two rows a second.
 - **The files** (`calibrations.toml`, `gearing.toml`, in the vehicle's folder) follow the fuel and maintenance logs: read
   and written with the folder locked, written whole or not at all, keys Icarus does not know kept, and a file that does
   not read reported and left as it is, never replaced.
+
+## What a recording says besides its trims (ICA-115, ICA-116)
+
+Two readings of a recorded drive, each in a module of its own under `crates/icarus-obd/src/drivelog/`, each offline (only
+the file is read) and each under the summary (`drivelog::notes`: the Logs page, `icarus mcp`'s `drive_logs`):
+
+- **What limited the vehicle** (`limits.rs`, `icarus logs limits FILE`). The rules it keeps:
+  - *A verdict is "looks like", with its evidence.* One recording shows what happened, not why. Every stretch is said
+    with its time, the vehicle's own speed (mph first), engine speed, the pedal and the throttle, and how many of its
+    readings show each sign; the rules and their numbers follow in a line of their own (`limits::judged_by`).
+  - *Nothing is named without a sign of the engine being held back.* The signs, with the pedal 30 points or more above
+    its rest reading in the same recording: the throttle's rise above its rest reading a third of the pedal's or less;
+    a cut (timing falling 4° or more between two readings with the pedal no further down and engine speed not jumping,
+    or fuel cut by the full-throttle summary's rule: a front sensor at lambda 1.5 or more, or commanded lambda under
+    0.6); and, for the rev limit, engine speed falling 100 rpm or more and coming
+    back. A flat speed or a flat engine speed alone is all the engine had there: a grade held at 5,200 rpm, or a slow
+    pull that ends with a lift at the recording's highest engine speed, is no limit.
+  - *What the signs are taken for.* At the recording's highest engine speed (5,000 rpm or more), flat (under 100 rpm a
+    second), over four readings and a second: the rev limit. At the recording's highest road speed (within 5 mph, so a
+    limiter that hunts is one stretch): the speed limiter, since a limiter caps the speed. The same signs at a lower
+    speed are the throttle held back (traction or stability control, torque management, a fault mode), and the
+    recording does not say which. A rev limit at the recording's highest road speed too says it could as well be the
+    speed limiter.
+  - *Every rule holds whatever the pace of the rows.* Rows are a twentieth of a second apart through a fast adapter and
+    more than a second through a slow one, so each rule asks for a count of readings and a time, and the tests run
+    each case at 0.05, 0.3, 0.5 and 1.2 s a row.
+  - *An empty result is not "none".* It says how long a limit would have had to last to show at that pace
+    (`Found::shows_after`); a shorter touch falls between the rows. A recording without a pedal column says it cannot
+    tell; one without a throttle, timing or lambda column says what could not be judged.
+  - Not told: a diesel's rev limit under 5,000 rpm.
+- **How far the speed the vehicle reports is off, over a whole drive** (`speedo.rs`, `icarus logs speedo FILE`). The
+  speed is PID 0D, what the engine computer shifts and limits by; the dash needle is driven separately and may differ,
+  and every line says so. Reported speed = k x GPS speed a lag earlier, k by least squares through zero over the GPS
+  fixes above 19 mph, the lag tried from -0.5 to 1.5 s in 10 ms steps, the lowest residual kept. A recording repeats a
+  fix in its rows for up to 3 s, so a fix is a row whose GPS cells changed since the row before; the same fixes are
+  used at every lag, and none is read across a gap in the rows. The recorder stamps a row when its sweep begins and
+  takes the GPS cells when it ends, so such a fix is timed halfway between its row and the next, and the lag is said
+  with how far off it may be: half a row either way (25 ms at 20 rows a second, half a second through an adapter that
+  gives a row a second, where the error itself still holds to a few tenths of a point). Fewer than 30 fixes give a
+  message, never a figure; one steady speed gives the error and says no lag could be timed; a vehicle that reports no
+  speed while GPS has it moving is a fault, not an error of 100 %. Positions serve only to tell one fix from the next.
+  To time a fix better than a row, a recording would have to keep the fix's own time; it does not yet.
+
+## An adapter's logging rate (ICA-118)
+
+`crates/icarus-obd/src/adapter_bench.rs`, `icarus obd bench --adapter A [--secs 30]`: what a recording reads every sweep
+(`drive::FAST`, as far as the vehicle offers it, through `j1979::read_many` as the recorder calls it), read for N seconds
+through a link that times every request (`adapter_bench::Timed`), and reported as values and requests a second, the
+mean, 95th-percentile and longest answer time, timeouts, adapter errors, unanswered requests and unreadable answers, the
+adapter and the protocol. Reads only (service 01). The clock is given by the caller: the command gives the computer's,
+the tests one that the stand-in adapter counts forward by its own pace, so no test waits, and none asserts a rate or a
+duration measured by the computer's clock (ICA-226).
+
+**The response-count digit** (`Elm::request_counted`, `Link::request_counted`; `obd bench --digit`). An ELM327 from v1.3
+takes one hex digit after a request (`01 05 1`): how many lines of data to receive before it prompts, in place of the
+wait for more that ends every answer; its data sheet warns that a number smaller than the responses coming causes
+trouble on the bus. It is an experiment, off unless a caller turns it on for a connection (`Elm::count_responses`), and
+only the bench does, so it can be measured with and without on each adapter before anything else uses it. The rules it
+keeps:
+
+- only for a service 01 read (`Elm::request_counted` sends no count with any other service), whose answer's length the
+  standard fixes: the count is the answer's CAN frames (`j1979::frames_for`), each a line with headers on, as Icarus
+  keeps them. A count too large only waits as before;
+- only on CAN, and only when one module alone answered the connection's first request, since with two the count would
+  cut one short;
+- a request that fails with the digit, or whose answer does not add up, is asked again at once without it, so no answer
+  is lost to it; the bench counts that second sending as a request (`Link::take_asked_again`). Three such in a row turn
+  the digit off for the connection, said once;
+- requests to one module (UDS, KWP2000) never carry it: their answers' lengths are not known beforehand, and a
+  "response pending" would be taken for the answer.
+
+Tested on the simulated adapter only (one that knows the digit, a clone that answers it `?`, and `sim:engine`, a
+vehicle whose engine alone answers); whether it helps is for the adapters in hand to say.
 
 ## Known limitations
 

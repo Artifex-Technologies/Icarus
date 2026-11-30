@@ -88,7 +88,7 @@ const SIM_VIN: &str = icarus_obd::sim::VIN;
 #[test]
 fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
     let home = Home::new("session");
-    let reads: [&[&str]; 13] = [
+    let reads: [&[&str]; 14] = [
         &["obd", "info"],
         &["obd", "codes"],
         &["obd", "pids"],
@@ -102,6 +102,8 @@ fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
         &["obd", "settings"],
         &["obd", "data"],
         &["obd", "report", "--scan"],
+        // the adapter's logging rate (ICA-118): it reads standard values and keeps nothing
+        &["obd", "bench", "--secs", "1"],
     ];
     let mut runs = 0;
     for (i, r) in reads.iter().enumerate() {

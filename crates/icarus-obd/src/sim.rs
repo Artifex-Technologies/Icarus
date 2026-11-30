@@ -319,6 +319,10 @@ pub struct SimCar {
     obd_codes: Option<(Vec<u8>, Vec<u8>)>,
     /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.
     no_misfire_tests: bool,
+    /// Only the engine answers OBD-II's broadcasts (`engine_only`); by default the transmission answers some too.
+    engine_only: bool,
+    /// A clone that does not know the response-count digit after a request (`not_counting`) and answers it `?`.
+    no_count: bool,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -632,6 +636,25 @@ impl SimCar {
             since_clear: None,
             obd_codes: None,
             no_misfire_tests: false,
+            engine_only: false,
+            no_count: false,
+        }
+    }
+
+    /// The same vehicle with the engine alone answering OBD-II's broadcasts (7DF), as on a vehicle whose transmission
+    /// is the engine computer's own: one module's answer to every standard value.
+    pub fn engine_only(self) -> SimCar {
+        SimCar {
+            engine_only: true,
+            ..self
+        }
+    }
+
+    /// The same adapter as a clone that does not know the response-count digit (`010C1`, ICA-118) and answers `?`.
+    pub fn not_counting(self) -> SimCar {
+        SimCar {
+            no_count: true,
+            ..self
         }
     }
 
@@ -1448,6 +1471,7 @@ impl SimCar {
         let mut msgs: Vec<(u32, Vec<u8>)> = if self.header == self.functional() {
             self.broadcast(req)
                 .into_iter()
+                .filter(|(h, _)| !self.engine_only || *h == "7E8")
                 .map(|(h, p)| (self.obd_answer_id(h), p))
                 .collect()
         } else {
@@ -2238,15 +2262,19 @@ impl SimCar {
             }
             _ if c.starts_with("ATL") || c.starts_with("ATST") || c.starts_with("ATAT") => ok,
             _ if c.starts_with("AT") || c.starts_with("ST") => vec!["?".into()],
-            _ if !c.is_empty()
-                && c.len().is_multiple_of(2)
-                && c.chars().all(|ch| ch.is_ascii_hexdigit()) =>
+            _ if c.len() >= 2
+                && c.chars().all(|ch| ch.is_ascii_hexdigit())
+                && (c.len().is_multiple_of(2) || !self.no_count) =>
             {
-                let req: Vec<u8> = (0..c.len())
+                // an odd digit after the bytes is the response count (the ELM327 datasheet's "number of responses"):
+                // the adapter prompts after that many lines instead of waiting for more
+                let count = (!c.len().is_multiple_of(2))
+                    .then(|| usize::from_str_radix(&c[c.len() - 1..], 16).unwrap_or(0));
+                let req: Vec<u8> = (0..c.len() - 1)
                     .step_by(2)
                     .map(|i| u8::from_str_radix(&c[i..i + 2], 16).unwrap())
                     .collect();
-                if self.caf && req.len() > if self.cea.is_some() { 6 } else { 7 } {
+                let mut lines = if self.caf && req.len() > if self.cea.is_some() { 6 } else { 7 } {
                     // more than one CAN frame carries: an ELM327 sends single frames only
                     vec!["?".into()]
                 } else if self.caf {
@@ -2257,7 +2285,11 @@ impl SimCar {
                         Some(len @ 1..=7) if req.len() > len => self.answer(&req[1..1 + len]),
                         _ => vec!["NO DATA".into()],
                     }
+                };
+                if let Some(n) = count.filter(|n| *n > 0) {
+                    lines.truncate(n);
                 }
+                lines
             }
             _ => vec!["?".into()],
         };

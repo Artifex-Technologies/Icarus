@@ -209,6 +209,19 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              side has at those conditions and what driving is still missing (\"40 s more
                                              at 60-80 % load, 1,800-2,600 rpm, on 87 E10\"), or done.
                                              icarus logs experiment NAME runs it again; without NAME, the kept ones
+  icarus logs speedo FILE                    how far the speed the vehicle reports (PID 0D; the dash needle may differ)
+                                             is off, over a whole drive recorded with GPS (icarus record --gps):
+                                             reported speed = k x GPS speed a moment earlier, fitted by least squares
+                                             over every GPS fix above 19 mph with the lag tried from -0.5 to 1.5 s; the
+                                             error in percent, the lag (good to half a row) and the spread in mph. Too
+                                             few fixes: a message, no figure
+  icarus logs limits FILE                    what limited the vehicle with the pedal held open, each as what it looks
+                                             like, with its time, speed in mph and the readings that say so: the speed
+                                             limiter (the throttle held back, or cuts, at the recording's highest
+                                             speed), the rev limit (engine speed flat at its highest, bouncing, cut or
+                                             throttled), the throttle held back anywhere else. None found says how long
+                                             one would have had to last to show at the recording's pace. Also in a
+                                             drive's summary
 
 Fuel (a vehicle's fill-ups, in fuel.toml in its folder; nothing is sent to a vehicle):
   icarus fuel add [--vin VIN] --grade 87 --ethanol 10 --gallons G [--odometer MI] [--date \"YYYY-MM-DD HH:MM\"]
@@ -321,6 +334,14 @@ Trouble codes:
                                              (and at a cruise, when driving) and the gap between banks; drift said in
                                              words (a trim moved 5 points or more). Reads only; kept in the vehicle's
                                              folder (Logs/health-history.jsonl)
+  icarus obd bench --adapter A [--secs 30] [--digit]
+                                             how fast this adapter logs: for N seconds it reads what a recording reads
+                                             every sweep, then says the values and requests a second, the mean, the
+                                             95th-percentile and the longest answer time, timeouts and adapter errors,
+                                             the adapter and the protocol. --digit (ELM327/STN) sends the response-count
+                                             digit with the standard reads (010C1), to measure whether it helps; a
+                                             request that fails with it is asked again without, three in a row turn it
+                                             off (sim:engine, a simulated vehicle with one OBD-II module, tries it)
 
   The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
@@ -455,6 +476,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--by-fuel",
             "--by-calibration",
             "--derived",
+            "--digit",
         ]
         .contains(&a[i].as_str())
         {
@@ -1153,7 +1175,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         a.get(1..).unwrap_or(&[]),
         &[
             "adapter", "every", "count", "csv", "make", "out", "value", "seconds", "module",
-            "battery", "set", "year", "find", "note", "gps",
+            "battery", "set", "year", "find", "note", "gps", "secs",
         ],
     )?;
     // a read-only session refuses a write before the adapter is even opened (ICA-192): nothing is sent, not a read
@@ -1219,6 +1241,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         Some("suggest") => data::obd_suggest(&args),
         Some("report") => with(&|e| obd_report(e, &args)),
         Some("health") => with(&obd_health),
+        Some("bench") => obd_bench(&args),
         Some("tests") => with(&obd_tests),
         Some("services") => with(&obd_services),
         Some("service") => obd_service(&args),
@@ -1234,6 +1257,55 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
                 .into(),
         ),
     }
+}
+
+/// `icarus obd bench` (ICA-118): the adapter's logging rate, measured on what a recording reads every sweep. With
+/// `--digit` the standard reads carry the ELM327's response-count digit (an ELM327/STN adapter only), so the same
+/// command run with and without it says whether the digit helps on that adapter.
+fn obd_bench(args: &Args) -> Result<(), String> {
+    use icarus_obd::adapter_bench;
+    let secs = match args.opt("secs").or(args.opt("seconds")) {
+        Some(s) => s
+            .parse::<f64>()
+            .ok()
+            .filter(|s| adapter_bench::SECS_RANGE.contains(s))
+            .ok_or("--secs: 1 to 600")?,
+        None => adapter_bench::SECS,
+    };
+    let start = std::time::Instant::now();
+    let mut clock = || start.elapsed().as_secs_f64();
+    let measure = |link: &mut dyn Link, clock: &mut dyn FnMut() -> f64| {
+        let offered = adapter_bench::offered(link).map_err(e)?;
+        eprintln!("reading for {secs:.0} s...");
+        adapter_bench::run(link, &offered, secs, clock)
+    };
+    if args.opt("digit").is_some() {
+        if matches!(
+            adapter_target(args)?.1,
+            Target::Can(_) | Target::J2534(_) | Target::Slcan { .. }
+        ) {
+            return Err(
+                "--digit is an ELM327 or STN adapter's response-count digit; this kind of link has none".into(),
+            );
+        }
+        let mut elm = connect_elm(args)?;
+        elm.count_responses(true);
+        let r = measure(&mut elm, &mut clock);
+        note_dropped(&mut elm);
+        for l in r?.lines() {
+            println!("{l}");
+        }
+        println!("Response count  {}", elm.counting());
+        return Ok(());
+    }
+    let mut link = connect(args)?;
+    let r = measure(&mut *link, &mut clock);
+    note_dropped(&mut *link);
+    for l in r?.lines() {
+        println!("{l}");
+    }
+    println!("Response count  off (--digit turns it on, on an ELM327/STN adapter)");
+    Ok(())
 }
 
 fn print_module(elm: &mut dyn Link, m: &vehicles::ModuleAddr) -> Result<(), String> {
@@ -3010,7 +3082,9 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs compare --by-calibration [A B...] [--vin VIN] [--min-rows N]   (pooled by the calibration each ran)
        icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]   (full-throttle stretches: commanded and measured lambda)
        icarus logs derived FILE [--vin VIN]   (manifold vacuum, AFR as lambda x 14.7, total trims, the gear in use)
-       icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]";
+       icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]
+       icarus logs speedo FILE   (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
+       icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)";
 
 /// `icarus logs compare`: recorded drives side by side at matching conditions (ICA-210).
 fn cmd_logs(a: &[String]) -> Result<(), String> {
@@ -3037,6 +3111,31 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
     }
     if what == "derived" {
         return tuning::cmd_derived(&args);
+    }
+    // one recording read as columns: how far the vehicle's reported speed is off over the whole drive (ICA-116), what
+    // limited the vehicle (ICA-115)
+    if what == "speedo" || what == "limits" {
+        let [file] = files else {
+            return Err(LOGS_USAGE.into());
+        };
+        let path = fuel::resolve(file, &drivelog::folders())?;
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let s = drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if what == "speedo" {
+            println!("{}", drivelog::speedo::words(&drivelog::speedo::fit(&s)?));
+            return Ok(());
+        }
+        let found = drivelog::limits::find(&s);
+        if let Err(why) = &found {
+            return Err(format!(
+                "what limited the vehicle cannot be told from this recording: {why}"
+            ));
+        }
+        for l in drivelog::limits::lines(&found) {
+            println!("{l}");
+        }
+        return Ok(());
     }
     let by_fuel = args.opt("by-fuel").is_some();
     let by_calibration = args.opt("by-calibration").is_some();

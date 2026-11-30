@@ -8,6 +8,8 @@
 
 pub mod compare;
 pub mod experiment;
+pub mod limits;
+pub mod speedo;
 pub mod wot;
 
 use std::collections::BTreeMap;
@@ -646,6 +648,15 @@ pub fn by_name(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|p| p.file_name().is_some_and(|f| f == name))
 }
 
+/// What a summary says under the fuel trims, from the recording as columns: what limited the vehicle (`limits`, ICA-115)
+/// and, for a recording made with GPS, how far the speed the vehicle reports is off over the whole drive (`speedo`,
+/// ICA-116).
+pub fn notes(s: &Series) -> Vec<String> {
+    let mut v = limits::lines(&limits::find(s));
+    v.extend(speedo::lines(s));
+    v
+}
+
 pub fn summarize_file(path: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let name = path
@@ -653,6 +664,10 @@ pub fn summarize_file(path: &Path) -> Result<String, String> {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut out = words(&name, &summarize(&text)?);
+    let more = series(&text).map(|s| notes(&s)).unwrap_or_default();
+    if !more.is_empty() {
+        out = format!("{out}\n{}\n", more.join("\n"));
+    }
     if let Some(a) = adapter_of(&text) {
         out = format!("{out}\nRecorded through: {a}.");
     }

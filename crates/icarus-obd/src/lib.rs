@@ -7,6 +7,7 @@
 //! values from definition files, with read-only requests only.
 
 pub mod actuator;
+pub mod adapter_bench;
 pub mod asbuilt;
 pub mod audit;
 pub mod benchmake;

@@ -58,7 +58,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "drive_logs",
-            "description": "Recorded drives (icarus obd live --csv): without a file, the list and a summary of the newest; with one, that drive's summary: fuel trims for each bank by driving condition (idle, light, moderate, hard) and the gap between the banks, the rear oxygen sensors, coolant and voltage, and sudden timing drops (at the rev limiter or a shift, or other). Offline: reads files only.",
+            "description": "Recorded drives (icarus obd live --csv): without a file, the list and a summary of the newest; with one, that drive's summary: fuel trims for each bank by driving condition (idle, light, moderate, hard) and the gap between the banks, the rear oxygen sensors, coolant and voltage, sudden timing drops (at the rev limiter or a shift, or other), what limited the vehicle while the pedal was held open (what each stretch looks like: the speed limiter, the rev limit, the throttle held back; with its time, speed in mph, the readings that say so and the rules used; none found says how long one would have had to last to show), and for a drive recorded with GPS how far the speed the vehicle reports (PID 0D) is off over the whole drive (percent, lag, spread). Offline: reads files only.",
             "inputSchema": {"type": "object", "properties": {
                 "file": {"type": "string", "description": "optional: a recording's file name from the list, e.g. drive-2026-11-13_132432.csv"}
             }}

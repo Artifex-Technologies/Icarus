@@ -178,7 +178,7 @@ pub struct Reading {
 pub fn read(elm: &mut dyn Link, n: u8) -> Result<Vec<Reading>, ObdError> {
     let p =
         pid(n).ok_or_else(|| ObdError::Garbled(format!("Icarus does not know PID {n:02X} yet")))?;
-    let answers = elm.request(&[0x01, n])?;
+    let answers = elm.request_counted(&[0x01, n], frames_for(&[n]))?;
     Ok(answers
         .iter()
         .filter(|a| a.data.len() > 2 && a.data[0] == 0x41 && a.data[1] == n)
@@ -239,6 +239,25 @@ pub fn data_len(pid: u8) -> Option<usize> {
     })
 }
 
+/// How many CAN frames one module's answer to a service 01 request for `pids` takes when it has every one of them
+/// (ICA-118, `Link::request_counted`): `41`, then each PID and its data; up to 7 bytes fit one frame, a longer answer is
+/// a first frame of 6 and frames of 7 after it (ISO 15765-2). 0 when a PID's length is not known: no count then.
+pub fn frames_for(pids: &[u8]) -> usize {
+    let Some(bytes) = pids
+        .iter()
+        .try_fold(1usize, |n, p| Some(n + 1 + data_len(*p)?))
+    else {
+        return 0;
+    };
+    if pids.is_empty() {
+        0
+    } else if bytes <= 7 {
+        1
+    } else {
+        1 + (bytes - 6).div_ceil(7)
+    }
+}
+
 /// One module's answer to a service 01 request for several PIDs (`41 <pid> <data> <pid> <data>...`), split by the PIDs'
 /// lengths; None when it does not split exactly (an unknown PID, or bytes left over or missing).
 fn split_answer(d: &[u8]) -> Option<Vec<(u8, &[u8])>> {
@@ -292,7 +311,7 @@ pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading
             one(elm, group[0], &mut out)?;
             continue;
         }
-        let answers = match elm.request(&[&[0x01][..], group].concat()) {
+        let answers = match elm.request_counted(&[&[0x01][..], group].concat(), frames_for(group)) {
             Ok(a) => a,
             Err(ObdError::NoData) => continue,
             Err(e) => return Err(e),

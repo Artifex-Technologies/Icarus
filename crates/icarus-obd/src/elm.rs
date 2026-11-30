@@ -449,7 +449,34 @@ pub struct Elm {
     /// The make named for a bench ECU on this connection (ICA-222, `benchmake::bind`): kept only when its VIN was blank
     /// when it was named, and gone with the connection.
     bench: Option<String>,
+    /// The response-count digit (ICA-118, `count_responses`): off unless turned on.
+    count: Count,
 }
+
+/// The response-count digit's state on one connection (ICA-118). An ELM327 from v1.3 takes one hex digit after a
+/// request's bytes (`01 05 1`): "how many lines of data to receive", after which it prompts at once instead of waiting
+/// out its timeout for more (the ELM327 data sheet, "Talking to the Vehicle" and "Setting Timeouts"; it warns that a
+/// number smaller than the responses coming causes trouble on the bus). With headers on, as Icarus keeps them, a CAN
+/// answer of several frames is a line a frame, so the count Icarus sends is the answer's frames. It sends it only for a
+/// service 01 read, whose answer's length is known beforehand, and only when one module answers
+/// (`Elm::request_counted`), and stops for the connection after `COUNT_MISSES` requests in a row failed with it.
+#[derive(Debug, Default)]
+struct Count {
+    /// Asked for (`Elm::count_responses`).
+    on: bool,
+    /// Exactly one module answered the connection's first request (0100): with two, the count would cut one short.
+    one_module: bool,
+    /// Requests sent with the digit, how many of the last in a row failed with it, and how many were asked again
+    /// without it and not yet taken (`take_asked_again`).
+    sent: usize,
+    misses: u8,
+    asked_again: usize,
+    /// Why it was turned off for this connection, once it was.
+    off: Option<String>,
+}
+
+/// This many requests in a row that fail with the response-count digit turn it off for the connection.
+pub const COUNT_MISSES: u8 = 3;
 
 /// How many sent requests an adapter keeps for `take_sent`.
 const SENT_KEEP: usize = 256;
@@ -488,6 +515,11 @@ impl Elm {
             .map(|s| s.trim_start_matches('A'))
             .and_then(|s| u8::from_str_radix(s, 16).ok());
         elm.protocol = Protocol::from_number(n.ok_or_else(|| ObdError::Garbled(dpn.join(" ")))?);
+        // how many modules answered that first request: the response-count digit is only for one (ICA-118)
+        let senders: std::collections::BTreeSet<String> = parse_broadcast(&first, elm.protocol)
+            .map(|(answers, _)| answers.into_iter().map(|a| a.from).collect())
+            .unwrap_or_default();
+        elm.count.one_module = senders.len() == 1;
         Ok(elm)
     }
 
@@ -546,6 +578,7 @@ impl Elm {
             refused: Default::default(),
             spared: 0,
             bench: None,
+            count: Count::default(),
         };
         let named = |r: &[String]| r.iter().any(|l| l.to_uppercase().contains("ELM"));
         let mut reset = match how {
@@ -615,12 +648,10 @@ impl Elm {
     /// after the Read-Only switch's check (`read_only_check`).
     fn command(&mut self, cmd: &str, timeout: Duration) -> Result<Vec<String>, ObdError> {
         self.drain_left_over()?;
-        // a request (hex bytes, not an AT or ST command) goes onto the bus: kept for take_sent
-        if !cmd.is_empty()
-            && cmd.len().is_multiple_of(2)
-            && cmd.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            let bytes: Vec<u8> = (0..cmd.len())
+        // a request (hex bytes, not an AT or ST command) goes onto the bus: kept for take_sent. An odd digit at its end
+        // is the response count (`request_counted`), which stays in the adapter
+        if cmd.len() >= 2 && cmd.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let bytes: Vec<u8> = (0..cmd.len() - 1)
                 .step_by(2)
                 .filter_map(|i| u8::from_str_radix(&cmd[i..i + 2], 16).ok())
                 .collect();
@@ -691,6 +722,97 @@ impl Elm {
     /// whose message does not add up is left out and named in `dropped` (and once a connection in `take_dropped`'s notes);
     /// the other senders' answers are kept.
     pub fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
+        self.broadcast(data, None)
+    }
+
+    /// Turns the response-count digit on or off for this connection (ICA-118; off when it connects). On, a request
+    /// whose answer's length is known beforehand (`request_counted`) carries the number of lines to wait for, so the
+    /// adapter prompts as soon as they are in. An experiment until it is measured to help on the adapters in hand
+    /// (`icarus obd bench --digit`): nothing turns it on by itself.
+    pub fn count_responses(&mut self, on: bool) {
+        self.count = Count {
+            on,
+            one_module: self.count.one_module,
+            asked_again: self.count.asked_again,
+            ..Count::default()
+        };
+    }
+
+    /// The response-count digit on this connection, in words: whether it goes out, how many requests carried it, and why
+    /// not when it does not.
+    pub fn counting(&self) -> String {
+        let c = &self.count;
+        let sent = format!(
+            "{} request{} carried it",
+            c.sent,
+            if c.sent == 1 { "" } else { "s" }
+        );
+        match (&c.off, c.on) {
+            (_, false) => "off".into(),
+            (Some(why), _) => format!("turned off: {why} ({sent})"),
+            (None, _) if !self.protocol.is_can() => {
+                "asked for, but not sent: only on CAN is an answer's length in frames known beforehand".into()
+            }
+            (None, _) if !c.one_module => {
+                "asked for, but not sent: more than one module answered the first request (0100), and the count \
+                 would cut one of them short"
+                    .into()
+            }
+            (None, _) => format!("on ({sent})"),
+        }
+    }
+
+    /// `request`, for an answer known beforehand to be `frames` CAN frames long from the one module that answers (a
+    /// service 01 read: `j1979::frames_for`). With the response-count digit on (`count_responses`), on CAN, and when
+    /// one module alone answered this connection's first request, the request carries `frames` as the digit, so the
+    /// adapter stops waiting once they are in. A request that fails with the digit is asked again at once without it,
+    /// so no answer is lost to it; `COUNT_MISSES` such in a row turn it off for the connection (said once in
+    /// `take_dropped`'s notes). In every other case this is `request`: any service but 01 among them, since no other
+    /// answer's length is known beforehand (a count on a request that changes the vehicle, or on one a module may
+    /// answer "response pending", is never sent).
+    pub fn request_counted(&mut self, data: &[u8], frames: usize) -> Result<Vec<Answer>, ObdError> {
+        let goes = self.count.on
+            && self.count.off.is_none()
+            && self.count.one_module
+            && self.protocol.is_can()
+            && data.first() == Some(&0x01)
+            && (1..=15).contains(&frames);
+        if !goes {
+            return self.broadcast(data, None);
+        }
+        self.count.sent += 1;
+        match self.broadcast(data, Some(frames as u8)) {
+            Ok(a) => {
+                self.count.misses = 0;
+                Ok(a)
+            }
+            // the link itself is gone, or the request was refused before it was sent: not the digit's doing
+            Err(e @ (ObdError::Io(_) | ObdError::ReadOnly(_))) => Err(e),
+            Err(e) => {
+                self.count.misses += 1;
+                if self.count.misses >= COUNT_MISSES {
+                    let why =
+                        format!("{COUNT_MISSES} requests in a row failed with it (the last: {e})");
+                    self.unseen.push(format!(
+                        "The response-count digit was turned off for this connection: {why}; requests go without it \
+                         from here on"
+                    ));
+                    self.count.off = Some(why);
+                }
+                self.count.asked_again += 1;
+                self.broadcast(data, None)
+            }
+        }
+    }
+
+    /// How many counted requests were asked again without the digit since the last call: each is a second request on
+    /// the bus that `request_counted`'s caller did not make itself (whoever counts requests adds them).
+    pub fn take_asked_again(&mut self) -> usize {
+        std::mem::take(&mut self.count.asked_again)
+    }
+
+    /// `request`, with the response-count digit `count` after the request's bytes when given.
+    fn broadcast(&mut self, data: &[u8], count: Option<u8>) -> Result<Vec<Answer>, ObdError> {
         self.read_only_check(data)?;
         if self.protocol.is_can() && data.len() > 7 {
             return Err(ObdError::Adapter(format!(
@@ -704,8 +826,13 @@ impl Elm {
         self.ext_to(None)?;
         self.point_at_everyone()?;
         self.dropped.clear();
-        let lines = self.request_lines(data)?;
+        let lines = self.request_lines_counted(data, count)?;
         let (answers, dropped) = parse_broadcast(&lines, self.protocol)?;
+        // with the count, a message that does not add up may be one the count cut short: an error, so it is asked
+        // again without (`request_counted`), never a sender quietly left out
+        if let (Some(_), Some((from, why))) = (count, dropped.first()) {
+            return Err(ObdError::Garbled(format!("{from}: {why}")));
+        }
         self.keep_dropped(data, dropped);
         Ok(answers)
     }
@@ -1439,7 +1566,19 @@ impl Elm {
     }
 
     fn request_lines(&mut self, data: &[u8]) -> Result<Vec<String>, ObdError> {
-        let hex: String = data.iter().map(|b| format!("{b:02X}")).collect();
+        self.request_lines_counted(data, None)
+    }
+
+    /// `request_lines`, with the response-count digit (1 to F) after the request's bytes when given.
+    fn request_lines_counted(
+        &mut self,
+        data: &[u8],
+        count: Option<u8>,
+    ) -> Result<Vec<String>, ObdError> {
+        let mut hex: String = data.iter().map(|b| format!("{b:02X}")).collect();
+        if let Some(n) = count.filter(|n| (1..=15).contains(n)) {
+            hex.push_str(&format!("{n:X}"));
+        }
         let lines = self.raw_request(&hex, Duration::from_secs(5))?;
         check_errors(&lines)?;
         Ok(lines)
@@ -2432,5 +2571,188 @@ mod tests {
             log.lock().unwrap()
         );
         assert!(balk.lock().unwrap().is_empty(), "both refusals were met");
+    }
+
+    /// A port that keeps every command sent through it.
+    struct Kept {
+        car: SimCar,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::port::Port for Kept {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            let cmd = String::from_utf8_lossy(data).trim().to_uppercase();
+            if !cmd.is_empty() {
+                self.log.lock().unwrap().push(cmd);
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            self.car.recv(buf, timeout)
+        }
+    }
+
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn kept(car: SimCar) -> (Elm, Log) {
+        let log = Log::default();
+        let elm = Elm::connect(Box::new(Kept {
+            car,
+            log: log.clone(),
+        }))
+        .unwrap();
+        log.lock().unwrap().clear();
+        (elm, log)
+    }
+
+    /// The requests (not the adapter's own commands) in `log`, which is emptied.
+    fn requests(log: &Log) -> Vec<String> {
+        std::mem::take(&mut *log.lock().unwrap())
+            .into_iter()
+            .filter(|c| c.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    }
+
+    /// ICA-118, the response-count digit on the simulated adapter: off unless asked for (the requests are as they always
+    /// were); on, a standard read carries the number of frames its answer takes (one for one value, three for the six
+    /// below), and reads the same values; where two modules answered the connection's first request it never goes out.
+    #[test]
+    fn the_response_count_digit_goes_out_only_where_one_module_answers() {
+        use crate::j1979;
+        let six = [0x0C, 0x0D, 0x04, 0x06, 0x07, 0x0E];
+        // 41, then 0C and two bytes, then five values of one byte each: 14 bytes, a first frame of 6 and two more
+        assert_eq!(j1979::frames_for(&six), 3);
+        assert_eq!(j1979::frames_for(&[0x0C]), 1);
+        assert_eq!(
+            j1979::frames_for(&[0x0C, 0x0D]),
+            1,
+            "41 0C xx xx 0D xx: 6 bytes"
+        );
+        assert_eq!(j1979::frames_for(&[0x0C, 0x0D, 0x04]), 2, "8 bytes");
+        assert_eq!(j1979::frames_for(&[0x78]), 2, "a 9-byte value");
+        assert_eq!(j1979::frames_for(&[]), 0);
+        assert_eq!(
+            j1979::frames_for(&[0x0C, 0xFE]),
+            0,
+            "a length not known: no count"
+        );
+        let read = |e: &mut Elm| -> Vec<(u8, usize)> {
+            j1979::read_many(e, &six)
+                .unwrap()
+                .into_iter()
+                .map(|(p, r)| (p, r.len()))
+                .collect()
+        };
+        let (mut elm, log) = kept(SimCar::new().engine_only());
+        assert_eq!(elm.counting(), "off");
+        let plain = read(&mut elm);
+        assert!(plain.iter().all(|v| v.1 == 1), "{plain:?}");
+        assert_eq!(requests(&log), ["010C0D0406070E"]);
+        elm.count_responses(true);
+        elm.take_sent();
+        assert_eq!(read(&mut elm), plain, "the same values with the digit");
+        assert_eq!(j1979::read(&mut elm, 0x0C).unwrap().len(), 1);
+        assert_eq!(requests(&log), ["010C0D0406070E3", "010C1"]);
+        assert_eq!(elm.counting(), "on (2 requests carried it)");
+        // what went onto the bus is the request: the digit stays in the adapter
+        let sent: Vec<Vec<u8>> = elm.take_sent().into_iter().map(|s| s.2).collect();
+        assert_eq!(sent, [[&[0x01][..], &six].concat(), vec![0x01, 0x0C]]);
+        assert!(elm.take_dropped().is_empty());
+        // off again: as before
+        elm.count_responses(false);
+        read(&mut elm);
+        assert_eq!(requests(&log), ["010C0D0406070E"]);
+        // the engine and the transmission both answered 0100: the count would cut one of them short
+        let (mut elm, log) = kept(SimCar::new());
+        elm.count_responses(true);
+        assert_eq!(j1979::read(&mut elm, 0x0D).unwrap().len(), 2);
+        assert_eq!(requests(&log), ["010D"]);
+        assert!(
+            elm.counting().contains("more than one module answered"),
+            "{}",
+            elm.counting()
+        );
+    }
+
+    /// ICA-118, the digit's fallback: a request that fails with it is asked again at once without it, so its answer is
+    /// not lost; three such in a row turn it off for the connection, which is said once. A clone that answers the digit
+    /// `?`, and a count that cuts a long answer short.
+    #[test]
+    fn the_response_count_digit_falls_back_and_turns_itself_off() {
+        use crate::j1979;
+        let (mut elm, log) = kept(SimCar::new().engine_only().not_counting());
+        elm.count_responses(true);
+        for _ in 0..3 {
+            assert_eq!(j1979::read(&mut elm, 0x0C).unwrap().len(), 1);
+        }
+        assert_eq!(
+            requests(&log),
+            ["010C1", "010C", "010C1", "010C", "010C1", "010C"]
+        );
+        assert!(
+            elm.counting().starts_with(
+                "turned off: 3 requests in a row failed with it (the last: the adapter said: ?)"
+            ),
+            "{}",
+            elm.counting()
+        );
+        assert!(elm.counting().ends_with("(3 requests carried it)"));
+        let notes = elm.take_dropped();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("The response-count digit was turned off for this connection"),
+            "{notes:?}"
+        );
+        assert_eq!(j1979::read(&mut elm, 0x0C).unwrap().len(), 1);
+        assert_eq!(requests(&log), ["010C"], "off: no digit any more");
+        assert!(elm.take_dropped().is_empty(), "said once");
+
+        // a count too small: the adapter prompts after the first frame of three, which does not add up; asked again
+        // without the digit the answer is whole
+        let (mut elm, log) = kept(SimCar::new().engine_only());
+        elm.count_responses(true);
+        let long = [0x01, 0x0C, 0x0D, 0x04, 0x06, 0x07, 0x0E];
+        let whole = |e: &mut Elm| {
+            let a = e.request_counted(&long, 1).unwrap();
+            assert_eq!((a.len(), a[0].data.len()), (1, 14), "{a:?}");
+        };
+        whole(&mut elm);
+        whole(&mut elm);
+        assert_eq!(
+            requests(&log),
+            [
+                "010C0D0406070E1",
+                "010C0D0406070E",
+                "010C0D0406070E1",
+                "010C0D0406070E"
+            ]
+        );
+        // one that works in between: the run of failures starts again
+        elm.request_counted(&[0x01, 0x0C], 1).unwrap();
+        whole(&mut elm);
+        whole(&mut elm);
+        assert!(elm.counting().starts_with("on ("), "{}", elm.counting());
+        whole(&mut elm);
+        assert!(
+            elm.counting()
+                .starts_with("turned off: 3 requests in a row failed with it"),
+            "{}",
+            elm.counting()
+        );
+        requests(&log);
+        whole(&mut elm);
+        assert_eq!(requests(&log), ["010C0D0406070E"]);
+        // nothing a count can do with: asked as ever
+        let (mut elm, log) = kept(SimCar::new().engine_only());
+        elm.count_responses(true);
+        elm.request_counted(&[0x01, 0x0C], 0).unwrap();
+        elm.request_counted(&[0x01, 0x0C], 16).unwrap();
+        assert_eq!(requests(&log), ["010C", "010C"]);
+        // only a service 01 read carries it, whatever the caller says: the VIN (09 02) and the codes (03) go as ever
+        elm.request_counted(&[0x09, 0x02], 3).unwrap();
+        elm.request_counted(&[0x03], 1).unwrap();
+        assert_eq!(requests(&log), ["0902", "03"]);
+        assert_eq!(elm.counting(), "on (0 requests carried it)");
+        assert_eq!(elm.take_asked_again(), 0);
     }
 }

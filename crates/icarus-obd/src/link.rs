@@ -46,6 +46,19 @@ pub enum Bus {
 pub trait Link {
     /// An OBD-II request to every module (CAN: the functional ID 7DF, or 18DB33F1 on 29-bit CAN); each module's answer.
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError>;
+    /// `request`, for an answer known beforehand to be `frames` CAN frames long from the one module that answers (a
+    /// service 01 read, whose values' lengths the standard fixes: `j1979::frames_for`). A link that can end its wait
+    /// once that many are in may (ICA-118: an ELM327's response-count digit, `Elm::request_counted`, off unless asked
+    /// for); every other link waits as `request` does, which is this default.
+    fn request_counted(&mut self, data: &[u8], _frames: usize) -> Result<Vec<Answer>, ObdError> {
+        self.request(data)
+    }
+    /// How many `request_counted` calls the link asked a second time by itself since the last call (an ELM327's
+    /// request that failed with the response-count digit, asked again without it): requests on the bus that the caller
+    /// did not make, for whoever counts them. None on a link that never does.
+    fn take_asked_again(&mut self) -> usize {
+        0
+    }
     /// A request to one module on CAN: sent to `tx`, answered from `rx` (11-bit: usually tx + 8; 29-bit 18DAxxF1: from
     /// 18DAF1xx).
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError>;
@@ -125,6 +138,12 @@ impl<L: Link + ?Sized> Link for Box<L> {
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         (**self).request(data)
     }
+    fn request_counted(&mut self, data: &[u8], frames: usize) -> Result<Vec<Answer>, ObdError> {
+        (**self).request_counted(data, frames)
+    }
+    fn take_asked_again(&mut self) -> usize {
+        (**self).take_asked_again()
+    }
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         (**self).request_to(tx, rx, data)
     }
@@ -172,6 +191,12 @@ impl<L: Link + ?Sized> Link for Box<L> {
 impl Link for Elm {
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         Elm::request(self, data)
+    }
+    fn request_counted(&mut self, data: &[u8], frames: usize) -> Result<Vec<Answer>, ObdError> {
+        Elm::request_counted(self, data, frames)
+    }
+    fn take_asked_again(&mut self) -> usize {
+        Elm::take_asked_again(self)
     }
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         Elm::request_to(self, tx, rx, data)

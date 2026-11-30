@@ -39,6 +39,7 @@ pub trait Port {
 ///   `sim:listen`                   a second simulated adapter on the same simulated bus, for listening (ICA-80)
 ///   `sim:j1939`                    a simulated heavy-duty vehicle on J1939, for watching (ICA-94)
 ///   `sim:drive`                    the simulated car on a short drive: engine off, running, off (ICA-208)
+///   `sim:engine`                   the simulated car with the engine alone answering OBD-II (ICA-118)
 ///   `/dev/ttyUSB0` or `/dev/ttyUSB0@115200`   a USB adapter (38400 baud unless given)
 ///   `bt:AA:BB:CC:DD:EE:FF` or `...#2`         a paired Bluetooth adapter, RFCOMM channel 1 unless given
 ///   `tcp:192.168.0.10:35000`       a Wi-Fi adapter
@@ -59,6 +60,9 @@ pub enum Target {
         j1939: bool,
         /// `sim:drive`: the engine off, then running, then off again (`SimCar::drive`), for `icarus record --auto`.
         drive: bool,
+        /// `sim:engine`: the engine alone answers OBD-II's broadcasts (`SimCar::engine_only`), as on a vehicle with one
+        /// OBD-II module; the response-count digit can be tried on it.
+        engine_only: bool,
     },
     Serial {
         path: String,
@@ -264,13 +268,14 @@ impl Target {
         }
         if matches!(
             s,
-            "sim" | "sim:off" | "sim:listen" | "sim:j1939" | "sim:drive"
+            "sim" | "sim:off" | "sim:listen" | "sim:j1939" | "sim:drive" | "sim:engine"
         ) {
             return Ok(Target::Sim {
                 engine_on: s != "sim:off",
                 listen: s == "sim:listen",
                 j1939: s == "sim:j1939",
                 drive: s == "sim:drive",
+                engine_only: s == "sim:engine",
             });
         }
         if let Some(rest) = s.strip_prefix("slcan:") {
@@ -386,6 +391,9 @@ impl Target {
                 ))
             }
             Target::Sim { j1939: true, .. } => Box::new(crate::sim::SimCar::truck()),
+            Target::Sim {
+                engine_only: true, ..
+            } => Box::new(crate::sim::SimCar::new().engine_only()),
             Target::Sim { drive: true, .. } => Box::new(crate::sim::SimCar::drive()),
             Target::Sim { listen: true, .. } => Box::new(crate::sim::SimCar::listening()),
             Target::Sim { engine_on: true, .. } => Box::new(crate::sim::SimCar::new()),
@@ -1385,6 +1393,7 @@ pub(crate) mod tests {
                 listen: false,
                 j1939: false,
                 drive: false,
+                engine_only: false,
             }
         );
         assert_eq!(
@@ -1394,6 +1403,7 @@ pub(crate) mod tests {
                 listen: false,
                 j1939: false,
                 drive: false,
+                engine_only: false,
             }
         );
         assert_eq!(

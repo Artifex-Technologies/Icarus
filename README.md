@@ -470,6 +470,62 @@ b = "87 E10"
 min_seconds = 60.0
 ```
 
+### What limited the vehicle
+
+```sh
+icarus logs limits drive-A.csv
+```
+
+Each stretch of a recording where the pedal was held open and the engine computer held the engine back, as what it
+looks like, with when it was, the speed in mph and the readings that say so: "at 12:05 for 6.0 s: looks like the vehicle
+speed limiter: 93 mph (150 km/h) as the vehicle reports it, this recording's highest, at 4500 rpm; pedal 85 %, throttle
+20 %, held back in 12 of 12 readings". A verdict is always "looks like": one recording shows what happened, not why.
+The same lines stand under a recording's summary on the Logs page and in `icarus mcp`'s `drive_logs`, with the rules and
+their numbers in a line after them ("Judged by ...").
+
+Nothing is named without a sign of the engine being held back, all with the pedal 30 points or more above its rest
+reading in the same recording: the throttle held back (its rise above its own rest reading a third of the pedal's or
+less), a cut (timing falling 4° or more between two readings with the pedal no further down, or a front wide-band
+sensor at lambda 1.5 or more or commanded lambda under 0.6: fuel cut, as `logs wot` counts it), and, for the rev
+limit, engine speed falling 100 rpm or more and coming back. A flat
+speed or a flat engine speed alone is all the engine had on that grade, and is never named. What the signs are taken for:
+
+- **the rev limit**: at this recording's highest engine speed (5,000 rpm or more), flat, over four readings and a second
+  or more. A pull that passes through on its way to a shift, a slow climb that ends with a lift and a grade held at
+  high engine speed are not it;
+- **the vehicle speed limiter**: at this recording's highest road speed (within 5 mph, so a limiter that hunts is one
+  stretch; 31 mph or more), over two readings and a second or more. A limiter caps the speed, so the same signs at a
+  lower speed are not it;
+- **the throttle held back** anywhere else, over three readings and 2 s or more: traction or stability control, torque
+  management, a fault mode. The recording does not say which.
+
+A recording's rows may be a twentieth of a second apart or more than a second, so every rule asks for a count of
+readings as well as a time, and when nothing is found the line says how long a limit would have had to last to show at
+that recording's pace ("none found lasting 2.4 s or more (a row every 1.20 s; ...; a shorter touch would not show)"):
+a shorter touch falls between the rows, and that is not the same as none. A recording without an accelerator pedal
+column says that it cannot tell; one with a pedal but no throttle, timing or lambda column says the speed limiter
+could not be judged. The speed is the one the vehicle reports (PID 0D), which the dash needle may not match. A diesel's
+rev limit under 5,000 rpm is not named. For recordings of closed-course or otherwise lawful runs.
+
+### The reported speed's error over a whole drive
+
+```sh
+icarus logs speedo drive-A.csv          # a recording made with GPS: icarus record --gps SOURCE
+```
+
+`icarus gps speed` (below) compares while I hold a steady speed. This takes a whole drive recorded with GPS instead,
+speeding up and slowing down included: it fits the speed the vehicle reports (PID 0D: what the engine computer shifts
+and limits by; the dash needle is driven separately and may differ) = k x GPS speed a moment earlier, by least squares
+over every GPS fix above 19 mph, trying each lag from -0.5 to 1.5 s in steps of 10 ms and keeping the one that leaves
+the least. It says the error in percent, what the vehicle reports at a true 65 mph, the factor from the reported speed
+to the real one (what `icarus tires` works out from the sizes and gears), how long the vehicle's reading trails GPS, and
+the spread left after the fit in mph. A recording repeats a GPS fix in its rows until the next one comes, so only a row
+whose fix changed counts, and when that fix came is known only to within a row: the lag is said with how far off it may
+be (half a row: 25 ms at 20 rows a second, half a second through an adapter that gives a row a second), while the error
+itself holds to a few tenths of a point even then. Fewer than 30 fixes above 19 mph give a message and no figure; one
+steady speed gives the error but no lag, and says so. The Logs page and `drive_logs` show the same line for a recording
+with GPS.
+
 ## The fuel log
 
 ```sh
@@ -1037,7 +1093,8 @@ back); **Learning** watches another tool and names what it learned; **Bus** show
 definition and an image
 (and a second image or a version to compare: it starts on the first map that changed, changed cells outlined; tables as
 cells, a 2D graph or a 3D surface; versions of the image); **Logs** lists the recordings under the calibration each ran, summarizes a recording (fuel trims by driving
-condition, with fuel cut while coasting and the warm-up counted apart and left out; its full-throttle stretches with commanded and measured lambda, a lean one in red), charts it on one time line with its derived values (AFR as lambda x 14.7, total trims, manifold vacuum, the gear as the transmission reports it and by ratio), lays a chosen value out over engine speed and load like a tuner's table (each cell
+condition, with fuel cut while coasting and the warm-up counted apart and left out; its full-throttle stretches with commanded and measured lambda, a lean one in red; what limited the vehicle, and how
+far the speed the vehicle reports is off over a drive recorded with GPS: "Comparing drives"), charts it on one time line with its derived values (AFR as lambda x 14.7, total trims, manifold vacuum, the gear as the transmission reports it and by ratio), lays a chosen value out over engine speed and load like a tuner's table (each cell
 the mean of its readings), and draws the drive's GPS track coloured by speed when it was recorded with GPS (the shape only:
 no map is fetched). Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]
@@ -1078,6 +1135,7 @@ icarus obd info  --adapter A    # adapter, protocol, VIN, modules, calibration I
                                 # (since the clear and this drive cycle), the OBD standard, a recent clear, in-use counters
 icarus obd codes --adapter A    # stored, pending and permanent trouble codes per module
 icarus obd health --adapter A   # codes, monitors, misfires and fuel trims beside this vehicle's earlier checks
+icarus obd bench --adapter A    # how fast this adapter logs: values and requests a second, answer times (below)
 icarus obd pids  --adapter A    # the live values each module offers, and what each one means
 icarus obd live  --adapter A 0C 06 07 14 44 --csv run.csv   # watch values (PIDs in hex), optionally into a CSV log
 icarus obd scan  --adapter A --make toyota   # every module (ABS, airbags, cluster...): identity and trouble codes
@@ -1123,6 +1181,29 @@ and after a few the adapter is opened again and the same file goes on. A tone an
 recording starts, stalls (no rows for 10 s), resumes and stops (with its row count); `--quiet` or `ICARUS_QUIET=1` silences
 them for `icarus record`, and the window's Settings for the window. `sim:drive` is a simulated drive (engine off, running,
 then off) for trying it.
+
+### How fast an adapter logs
+
+```sh
+icarus obd bench --adapter bt:AA:BB:CC:DD:EE:FF            # 30 s; --secs N for 1 to 600
+icarus obd bench --adapter /dev/ttyUSB0@115200 --digit     # the same with the response-count digit
+```
+
+For N seconds it reads what a recording reads every sweep (the fast values, as far as the vehicle offers them, by the
+recorder's own call) and nothing else, then prints the adapter and the protocol, the values and the requests a second,
+the mean, the 95th-percentile and the longest answer time, and the timeouts, adapter errors, unanswered requests and
+unreadable answers, with everything again in one line to paste into a log. One command per adapter compares two of them
+on the same vehicle. Reads only (service 01).
+
+`--digit` (an ELM327 or STN adapter only) is an experiment to be measured with this command, off everywhere else: the
+standard reads carry the ELM327's response count, one hex digit after the request (`010C1`) that tells the adapter how
+many lines of answer to wait for, so it prompts as soon as they are in instead of waiting out its timeout (the ELM327
+data sheet, from v1.3; it warns that a number too small causes trouble on the bus). Icarus sends the number of CAN
+frames the answer takes, a line each as it reads them (known from the values' lengths), only with a service 01 read,
+only on CAN and only when one module alone answered the connection's first request (with two, the count would cut one
+short). A request that fails with the digit is asked again at once without it, counted as a request of its own
+("Asked again"), and three such in a row turn it off for the connection, which is said. The last line of the report
+says whether it went out. `--adapter sim:engine` is a simulated vehicle with one OBD-II module, to try it on.
 
 `scan` and `module` work like a dealer tool (Techstream, FORScan): they talk to each module directly in UDS (ISO 14229) or
 the older KWP2000 that many Toyota modules still use, not only to the engine's standard OBD-II side. A guard in the code lets

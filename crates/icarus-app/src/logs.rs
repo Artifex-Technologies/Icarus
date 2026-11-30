@@ -206,6 +206,9 @@ pub struct Logs {
     pub list: Vec<PathBuf>,
     pub chosen: Option<PathBuf>,
     loaded: Option<(Result<Summary, String>, Result<Series, String>)>,
+    /// What the summary says under the fuel trims (`drivelog::notes`: what limited the vehicle, the speedometer's error
+    /// over a drive with GPS), worked out once when the recording is read.
+    notes: Vec<String>,
     /// The time under the pointer, across the charts.
     hover: Option<f64>,
     /// When the chosen file was last changed (as read), and when that was last looked at: a recording still being written
@@ -458,6 +461,10 @@ impl Logs {
                 }
                 Err(e) => (Err(e.clone()), Err(e)),
             });
+            self.notes = match &self.loaded {
+                Some((_, Ok(s))) => drivelog::notes(s),
+                _ => Vec::new(),
+            };
         }
     }
 
@@ -578,6 +585,9 @@ impl Logs {
                     }
                     if let Some((w, gear)) = tuning {
                         tuning_ui(ui, pal, w, gear.as_deref());
+                    }
+                    for line in &self.notes {
+                        ui.label(RichText::new(line).small().color(pal.dim));
                     }
                     ui.add_space(10.0);
                     match series {
