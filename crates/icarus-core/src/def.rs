@@ -52,8 +52,8 @@ pub struct Definition {
     pub image_size: Option<usize>,
     pub elements: Vec<Element>,
     /// What this engine computer family does with a lookup past a table's first or last breakpoint (`Map::at` takes
-    /// it). Neither definition format says, so a parsed definition has the default, hold the end value: an assumption,
-    /// to be set once the family's behavior is known.
+    /// it). Neither definition format says, so a parsed definition has the default, hold the end value. The default is
+    /// an assumption, not something read from the file or known of any family.
     pub ends: Ends,
 }
 
@@ -266,9 +266,18 @@ impl Definition {
         let major = if d.major_stride_bits > 0 {
             d.major_stride_bits
         } else {
-            minor * major_count as i64
+            minor.saturating_mul(major_count as i64)
         };
-        let bits = major_idx as i64 * major + minor_idx as i64 * minor;
+        let Some(bits) = (major_idx as i64)
+            .checked_mul(major)
+            .zip((minor_idx as i64).checked_mul(minor))
+            .and_then(|(a, b)| a.checked_add(b))
+        else {
+            return Err(DefError::Bad(format!(
+                "a {}x{} table is larger than any image",
+                d.rows, d.cols
+            )));
+        };
         if bits % 8 != 0 {
             return Err(DefError::Bad(
                 "cells that do not start on a byte are not supported".into(),
@@ -280,6 +289,10 @@ impl Definition {
     /// All values of `d`, rows x cols, in real units.
     pub fn values(&self, rom: &Rom, d: &Data) -> Result<Vec<Vec<f64>>, DefError> {
         let math = self.math(rom, d)?;
+        // the last cell first: a table said to be larger than the image is an error before room is made for it
+        if d.rows > 0 && d.cols > 0 {
+            rom.read(self.cell_offset(d, d.rows - 1, d.cols - 1)?, d.cell)?;
+        }
         let mut out = Vec::with_capacity(d.rows);
         for r in 0..d.rows {
             let mut row = Vec::with_capacity(d.cols);
@@ -455,6 +468,20 @@ impl Definition {
                 Some((v, d.decimals))
             }
         })
+    }
+
+    /// The unit an axis's breakpoints are in, as the definition gives it: the axis's own, else for a linked axis the
+    /// unit of the element it takes its breakpoints from; empty when the definition gives none.
+    pub fn axis_units<'a>(&'a self, axis: &'a Axis) -> &'a str {
+        match axis {
+            Axis::Index(_) | Axis::Labels(_) => "",
+            Axis::Stored(d) => &d.units,
+            Axis::Link { units, .. } if !units.is_empty() => units,
+            Axis::Link { id, .. } => match self.by_id(*id).map(|e| &e.kind) {
+                Some(Kind::Table(Table { z: d, .. }) | Kind::Constant(d)) => &d.units,
+                _ => "",
+            },
+        }
     }
 
     fn axis_labels(&self, rom: &Rom, axis: &Axis, count: usize) -> Result<Vec<String>, DefError> {
@@ -777,6 +804,35 @@ mod tests {
         assert_eq!(m.at(5000.0, 60.0, def.ends), Some(130.0));
         let c = map(&def, "warm-up curve").unwrap();
         assert_eq!(c.along(30.0, Ends::Clamp), Some(50.0));
+        // the unit of an axis: its own, else the linked element's
+        let axes = |title: &str| {
+            let Kind::Table(t) = &def.element(title).unwrap().kind else {
+                panic!()
+            };
+            (def.axis_units(&t.x), def.axis_units(&t.y))
+        };
+        assert_eq!(axes("fuel map"), ("", "%"));
+        assert_eq!(axes("warm-up curve"), ("%", ""));
+        // a table said to be far larger than the image is refused, and no room is made for it
+        let huge = Definition {
+            elements: vec![el(
+                1,
+                "huge",
+                table(
+                    Axis::Index(usize::MAX / 2),
+                    Axis::Index(usize::MAX / 2),
+                    data(0, usize::MAX / 2, usize::MAX / 2, "X"),
+                ),
+            )],
+            ..Default::default()
+        };
+        let Kind::Table(t) = &huge.elements[0].kind else {
+            panic!()
+        };
+        assert!(huge.values(&rom, &t.z).is_err());
+        let mut tall = t.z.clone();
+        (tall.rows, tall.cols) = (1 << 40, 1);
+        assert!(huge.values(&rom, &tall).is_err());
         assert_eq!(
             map(&def, "by gear").unwrap_err().to_string(),
             "the column axis has positions or labels, not breakpoints in numbers, so nothing can be looked up \

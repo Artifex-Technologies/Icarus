@@ -401,13 +401,19 @@ the file is read) and each under the summary (`drivelog::notes`: the Logs page, 
   `Definition::map` reads a table from an image as a `Map`; an axis of labels serves when every label is a number, and
   an axis with no numbers is an error, never positions passed off as breakpoints.
 - **Past the ends** (`Ends`, carried by `Definition::ends`). Hold the end value or carry the last slope on. Families
-  differ and neither definition format says, so a parsed definition holds the end value: an assumption until a family's
-  behavior is known, and written as one wherever it shows. The place always says a point was past an end, whichever was
-  done about it.
+  differ and neither definition format says, so a parsed definition holds the end value: an assumption, written as one
+  where the field is, and nothing a command shows rests on it (no command looks a value up; the histogram only counts).
+  The place always says a point was past an end, whichever was done about it.
 - **The awkward inputs, each decided once.** On a breakpoint: that breakpoint, with no share of a neighbor. On a
   repeated breakpoint: the later of the two; just before it, the earlier. One breakpoint, or an end whose last two
   repeat: the value is held, since there is no slope. Not a number: no place and no value. A cell that weighs nothing is
-  not read, so one that is not a number does not spoil its neighbors.
+  not read, so one that is not a number does not spoil its neighbors. Breakpoints as far apart as numbers go still give
+  a place; a point carried so far past an end that its share is no number has none. A curve reads the same stored as
+  one row or as one column (`Map::along`).
+- **What a definition says of a table's size is checked against the image first.** A stored axis in an `.xdf` is
+  `indexcount` breakpoints however its rows and columns are written (read as rows x columns, an axis written as N rows
+  took N x N numbers). A table's last cell is read before room is made for the rest, so one said to be larger than the
+  image is an error and not memory.
 - **A drive on a table's axes** (`crates/icarus-obd/src/drivelog/onmap.rs`, `icarus logs histogram`). `bin` counts each
   row of a recording in one cell and sums any values there (`Cell`, as the comparison uses it). A cell is picked by the
   nearest breakpoint (a map's cell holds the value at its breakpoint) or by the band that starts at a breakpoint. Four
@@ -415,11 +421,17 @@ the file is read) and each under the summary (`drivelog::notes`: the Logs page, 
   for an axis, turned away by the caller's rule. A row past an end goes in the edge cell only when asked (`Outside::Edge`)
   and is counted as outside either way. A row without the value counts in its cell and not in that value's mean, and a
   mean is given only where the minimum of readings had it (`Cell::mean_of`).
-- **One rule for what trims leave out.** The drive summary's two exclusions (the engine warming up, fuel cut while
-  coasting) are one pair of functions; the summary and `LeftOut` (what the histogram turns away) both call them, so a
-  row is left out of both or of neither.
+- **One rule for what trims leave out.** The engine warming up and fuel cut while coasting are one pair of functions,
+  and the engine running is one number (`RUNNING_RPM`); the summary and `LeftOut` (what the histogram turns away) both
+  use them, with the pedal's rest reading taken over the same rows, so the same recording gives the same warming-up
+  and fuel-cut counts in both. The histogram also leaves out the readings with the engine at `RUNNING_RPM` or under,
+  which the summary's conditions drop, and counts them.
+- **The histogram's axes are said as the definition shows them**: each breakpoint with the axis's decimals, and the
+  axis's unit beside the recording column's, or that the definition gives none. Nothing is converted.
 - **The Logs page's table** over engine speed and load (`drivelog::grid`) is `bin` with bands every 500 rpm and 10 %:
-  the same cells and means as before, held by a test written against the old code first.
+  the same cells and means as before, held by a test written against the old code first. It is sized by the readings
+  it counts and has 64 bands a side at most (`GRID_BANDS`): a reading past them is left out and the rest is shown, so
+  one absurd number in a recording cannot make a table too large to draw.
 
 ## An adapter's logging rate (ICA-118)
 

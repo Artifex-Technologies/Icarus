@@ -453,13 +453,17 @@ const MAP_DEF: &str = r#"<XDFFORMAT version="1.70">
   <XDFTABLE uniqueid="0x20">
     <title>Fuel map</title>
     <XDFAXIS id="x">
-      <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" />
+      <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" mmedcolcount="3" />
       <indexcount>3</indexcount>
+      <units>rpm</units>
+      <decimalpl>0</decimalpl>
       <MATH equation="X*100"><VAR id="X" /></MATH>
     </XDFAXIS>
     <XDFAXIS id="y">
-      <EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" />
+      <EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" mmedrowcount="2" />
       <indexcount>2</indexcount>
+      <units>%</units>
+      <decimalpl>0</decimalpl>
       <MATH equation="X"><VAR id="X" /></MATH>
     </XDFAXIS>
     <XDFAXIS id="z">
@@ -476,7 +480,9 @@ const MAP_DEF: &str = r#"<XDFFORMAT version="1.70">
 
 /// ICA-120 through the command: a made-up recording counted on a made-up definition's map (columns at 1000, 2000 and
 /// 3000 rpm, rows at 20 and 60 % load, read from a made-up image), a derived value averaged in each cell with the
-/// minimum of readings, the readings past the axes said and left out unless `--clamp` asks for the edge cells.
+/// minimum of readings, the readings past the axes said and left out unless `--clamp` asks for the edge cells (the
+/// reading with the engine stopped stays out of them), each axis with its unit. The axes are written the way some
+/// files write them, the row axis as rows.
 #[test]
 fn a_drive_on_a_tables_own_axes_through_the_command() {
     let home = Home::new("histogram");
@@ -495,7 +501,8 @@ fn a_drive_on_a_tables_own_axes_through_the_command() {
          2,2000,58,-3,1\n\
          3,3000,60,5,1\n\
          4,4000,60,7,1\n\
-         5,,60,7,1\n",
+         5,,60,7,1\n\
+         6,0,0,0,1\n",
     )
     .unwrap();
     let (def, image) = (def.to_str().unwrap(), image.to_str().unwrap());
@@ -515,8 +522,16 @@ fn a_drive_on_a_tables_own_axes_through_the_command() {
     assert!(out.starts_with("# drive.csv on \"Fuel map\"\n"), "{out}");
     assert!(
         out.contains(
-            "6 readings: 4 in the table, 1 past the ends of its axes (left out), 1 with no reading of an axis, 0 \
-             warming up"
+            "Columns: Engine speed [rpm] on 3 breakpoints, 1000 to 3000 rpm. Rows: Engine load [%] on 2 breakpoints, \
+             20 to 60 %. "
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "7 readings: 4 in the table, 1 past the ends of its axes (left out), 1 with no reading of an axis, and 1 \
+             left out as the drive summary leaves them out of its trims: 0 warming up with the engine running (coolant \
+             under 70 °C, 158 °F), 0 in fuel cut while coasting, 1 with the engine at 400 rpm or under"
         ),
         "{out}"
     );

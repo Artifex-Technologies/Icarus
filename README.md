@@ -457,23 +457,21 @@ Where a drive spent its time on one map or curve of a definition, on that table'
 (a definition is a TunerPro `.xdf` or an ASAM `.a2l`, as for `icarus show`). `--x` names the recording's column that goes
 along the table's columns and `--y` the one along its rows: a name, or enough of one to fit a single column. A curve
 has one axis and takes one of them. The recording's column and the table's axis have to be the same quantity in the same
-unit; Icarus does not convert between them, and the first lines give the column's name with its unit beside the axis's
-first and last breakpoint, so a mismatch shows.
+unit; Icarus does not convert between them. The first lines give the column's name with its unit beside the axis's
+first and last breakpoint and the unit the definition gives the axis (or say it gives none), so a mismatch shows.
 
 - **Each reading is counted once**, in the cell whose breakpoints it is nearest to on each axis (exactly halfway goes to
   the later one). The first table is the count in every cell.
 - **`--value`** adds a second table: that column's mean in each cell. Any column of the recording can be named, and the
   derived ones too (`"total fuel trim, bank 1"`, short + long term). A cell is left blank unless `--min-hits` readings
   (10 unless you say) had the value: a cell a drive touched twice says little.
-- **Left out and counted**, each in the line above the tables: readings while the engine warms up (coolant under 158 °F)
-  and in fuel cut while coasting, by the same rules the drive summary uses for its trims; readings with no number for an
-  axis (never counted at 0); and readings past the first or last breakpoint of an axis. `--clamp` counts those last ones
-  in the edge cells instead, which is right for an engine computer that holds the end value past its last breakpoint;
-  they are still said.
-
-A looked-up value is linear between breakpoints on each axis. What an engine computer does past the ends (hold the end
-value, or carry the slope on) differs by family and no definition format says: Icarus holds the end value unless a
-definition is given the other, and that default is an assumption, not something read from any engine computer.
+- **Left out and counted**, each in the line above the tables: readings while the engine warms up (coolant under
+  158 °F), in fuel cut while coasting, and with the engine at 400 rpm or under (key on, cranking, a stall), by the
+  rules the drive summary uses for its trims, so the same recording gives the same warming-up and fuel-cut numbers in
+  both (a reading can be in more than one of the three); readings with no number for an axis (never counted at 0); and
+  readings past the first or last breakpoint of an axis. `--clamp` counts those last ones in the edge cells instead;
+  they are still said. Whether the edge cell is the one an engine computer uses past its last breakpoint depends on the
+  engine computer, and no definition says.
 
 ### What an A/B question still needs
 

@@ -207,10 +207,11 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              many readings fell in each cell (each counted in the cell whose breakpoints
                                              it is nearest to) and, with --value, that column's mean in each cell with
                                              --min-hits readings of it or more; --x and --y name the recording's columns
-                                             along the table's columns and rows; readings warming up or in fuel cut while
-                                             coasting are left out, readings past the ends of the axes are counted and
-                                             left out (--clamp: counted in the edge cells), a reading without an axis
-                                             value is never a cell
+                                             along the table's columns and rows (each said with its unit beside the
+                                             axis's own; nothing is converted); readings warming up, in fuel cut while
+                                             coasting or with the engine at 400 rpm or under are left out and counted,
+                                             readings past the ends of the axes are counted and left out (--clamp:
+                                             counted in the edge cells), a reading without an axis value is never a cell
   icarus logs experiment NAME A B [--min-seconds 60] [--vin VIN]
                                              an A/B question (A and B each a fuel tag, \"91 E0\" or \"87 E10\", matched on
                                              each drive's estimated blend, or recordings separated by commas), kept in

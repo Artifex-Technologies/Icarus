@@ -132,9 +132,17 @@ pub fn cmd_histogram(args: &crate::Args) -> Result<(), String> {
             e.title
         ));
     };
-    let map = def
-        .map(&rom, t)
-        .map_err(|err| format!("\"{}\": {err}", e.title))?;
+    let named = |err: icarus_core::def::DefError| format!("\"{}\": {err}", e.title);
+    let map = def.map(&rom, t).map_err(named)?;
+    let shown = def.table(&rom, t).map_err(named)?;
+    let table = onmap::Table {
+        title: &e.title,
+        map: &map,
+        x: &shown.x,
+        y: &shown.y,
+        x_units: def.axis_units(&t.x),
+        y_units: def.axis_units(&t.y),
+    };
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let s = derived::extended(
         drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -155,7 +163,7 @@ pub fn cmd_histogram(args: &crate::Args) -> Result<(), String> {
             onmap::Outside::Apart
         },
     };
-    print!("{}", onmap::histogram(&name, &s, &e.title, &map, &ask)?);
+    print!("{}", onmap::histogram(&name, &s, &table, &ask)?);
     Ok(())
 }
 

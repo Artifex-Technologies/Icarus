@@ -145,7 +145,9 @@ impl Breakpoints {
     /// A point exactly on a breakpoint is at that breakpoint (`frac` 0 from it, or 1 on the last). Where a breakpoint
     /// repeats (a step), a point on it is at the later of the two, and a point just before it is on the way to the
     /// earlier. An axis of one breakpoint holds its value everywhere, and so does an end whose last two breakpoints
-    /// repeat: there is no slope there to carry on, whatever `ends` asks.
+    /// repeat: there is no slope there to carry on, whatever `ends` asks. Breakpoints as far apart as numbers go are
+    /// worked on at half size, so their distance is still a number; a point carried so far past an end that its
+    /// share is no longer one has no place (None).
     pub fn place(&self, v: f64, ends: Ends) -> Option<Place> {
         if !v.is_finite() {
             return None;
@@ -175,8 +177,10 @@ impl Breakpoints {
             .saturating_sub(1);
         let hi = lo + 1;
         let (a, b) = (key(self.at[lo]), key(self.at[hi]));
-        let along = if b > a {
+        let along = if b > a && (b - a).is_finite() {
             (k - a) / (b - a)
+        } else if b > a {
+            (k / 2.0 - a / 2.0) / (b / 2.0 - a / 2.0)
         } else if k >= b {
             1.0
         } else {
@@ -187,7 +191,7 @@ impl Breakpoints {
             (Side::After, Ends::Clamp) => 1.0,
             _ => along,
         };
-        Some(Place { lo, hi, frac, side })
+        frac.is_finite().then_some(Place { lo, hi, frac, side })
     }
 }
 
@@ -288,9 +292,14 @@ impl Map {
         )
     }
 
-    /// A curve's value at `x` (a map's, along its first row).
-    pub fn along(&self, x: f64, ends: Ends) -> Option<f64> {
-        self.at(x, self.y.at[0], ends)
+    /// A curve's value at `v`, along whichever of its axes has more than one breakpoint (a curve may be stored as one
+    /// row or as one column). On a map with two axes: along its first row.
+    pub fn along(&self, v: f64, ends: Ends) -> Option<f64> {
+        if self.x.len() == 1 && self.y.len() > 1 {
+            self.at(self.x.at[0], v, ends)
+        } else {
+            self.at(v, self.y.at[0], ends)
+        }
     }
 }
 
@@ -468,6 +477,44 @@ mod tests {
         assert_eq!(flat.along(4.0, Ends::Extrapolate), Some(1.0));
         assert_eq!(flat.along(5.0, Ends::Extrapolate), Some(2.0));
         assert_eq!(flat.along(6.0, Ends::Extrapolate), Some(2.0));
+    }
+
+    #[test]
+    fn a_curve_reads_the_same_stored_as_a_row_or_as_a_column() {
+        let across = Map::curve(axis(&[1000.0, 3000.0]), vec![10.0, 30.0]).unwrap();
+        let down = Map::new(
+            axis(&[0.0]),
+            axis(&[1000.0, 3000.0]),
+            vec![vec![10.0], vec![30.0]],
+        )
+        .unwrap();
+        for v in [500.0, 1000.0, 1500.0, 3000.0, 4000.0] {
+            for ends in [Ends::Clamp, Ends::Extrapolate] {
+                assert_eq!(across.along(v, ends), down.along(v, ends), "at {v}");
+            }
+        }
+        assert_eq!(down.along(1500.0, Ends::Clamp), Some(15.0));
+        assert_eq!(down.along(4000.0, Ends::Extrapolate), Some(40.0));
+    }
+
+    #[test]
+    fn breakpoints_as_far_apart_as_numbers_go_still_give_a_place() {
+        let wide = axis(&[-1e308, 1e308]);
+        let p = wide.place(0.0, Ends::Clamp).unwrap();
+        assert_eq!((p.lo, p.hi, p.frac, p.side), (0, 1, 0.5, Side::Within));
+        assert_eq!(wide.place(1e308, Ends::Clamp).unwrap().frac, 1.0);
+        assert_eq!(wide.place(-1e308, Ends::Extrapolate).unwrap().frac, 0.0);
+        assert_eq!(wide.place(5e307, Ends::Clamp).unwrap().frac, 0.75);
+        let c = Map::curve(wide, vec![10.0, 20.0]).unwrap();
+        assert_eq!(c.along(0.0, Ends::Clamp), Some(15.0));
+        // falling, the same
+        let p = axis(&[1e308, -1e308]).place(5e307, Ends::Clamp).unwrap();
+        assert_eq!((p.lo, p.hi, p.frac), (0, 1, 0.25));
+        // carried on past an end until the share is no number: no place, and no value made of infinities
+        let fine = Map::curve(axis(&[0.0, 1e-300]), vec![1.0, 2.0]).unwrap();
+        assert_eq!(fine.x().place(1e300, Ends::Extrapolate), None);
+        assert_eq!(fine.along(1e300, Ends::Extrapolate), None);
+        assert_eq!(fine.along(1e300, Ends::Clamp), Some(2.0));
     }
 
     #[test]

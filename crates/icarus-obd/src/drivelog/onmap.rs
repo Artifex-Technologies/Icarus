@@ -6,7 +6,7 @@
 //! edge cell only when that is asked for, and a cell with fewer readings than the minimum shows its count and no mean.
 //! Offline: only numbers already read are worked on.
 
-use super::{compare, Cell, LeftOut, Series, Value, WARM_C};
+use super::{compare, Cell, LeftOut, Series, Value, RUNNING_RPM, WARM_C};
 use icarus_core::table::{Breakpoints, Ends, Map, Side};
 
 /// Which cell a reading belongs to on one axis.
@@ -156,32 +156,37 @@ pub fn column(s: &Series, name: &str) -> Result<usize, String> {
     }
 }
 
-/// A number as short as it can be said: a breakpoint or a count's label.
-fn short(v: f64) -> String {
-    format!("{v}")
+/// The table a recording is put on: its title, its numbers, and its axes as the definition shows them (each
+/// breakpoint with the axis's decimals, `Definition::table`; the axis's unit, `Definition::axis_units`, empty when the
+/// definition gives none).
+#[derive(Clone, Copy, Debug)]
+pub struct Table<'a> {
+    pub title: &'a str,
+    pub map: &'a Map,
+    pub x: &'a [String],
+    pub y: &'a [String],
+    pub x_units: &'a str,
+    pub y_units: &'a str,
 }
 
 /// One recording on one table's axes, in words and tables (Markdown): how many readings fell in each cell (each counted
 /// in the cell whose breakpoints it is nearest to) and, when a value is asked for, its mean in each cell that
-/// `ask.min_hits` readings or more had it in. The readings the summary leaves out of its trims (warming up, fuel cut
-/// while coasting: `LeftOut`) are left out here, and every reading left out is counted and said. `name` is the
-/// recording's name and `table` the table's title; `map` gives the axes.
-pub fn histogram(
-    name: &str,
-    s: &Series,
-    table: &str,
-    map: &Map,
-    ask: &Ask,
-) -> Result<String, String> {
+/// `ask.min_hits` readings or more had it in. The readings the summary leaves out of its trims (`LeftOut`: warming up,
+/// fuel cut while coasting, the engine not running) are left out here, and every reading left out is counted and said.
+/// The three counts are the summary's own: a reading can be in more than one, and warming up counts the cold readings
+/// with the engine running, so a cold reading with no engine speed in it is in the total only. Each axis is said with
+/// the recording's column (its unit in its name) beside the axis's own unit: nothing is converted between the two.
+pub fn histogram(name: &str, s: &Series, table: &Table, ask: &Ask) -> Result<String, String> {
+    let (title, map) = (table.title, table.map);
     let side = |given: Option<&str>, at: &Breakpoints, which: &str, flag: &str| {
         match given {
         Some(_) if at.len() == 1 => Err(format!(
-            "\"{table}\" has one {which}: there is no axis there to put a column on (leave --{flag} out)"
+            "\"{title}\" has one {which}: there is no axis there to put a column on (leave --{flag} out)"
         )),
         Some(n) => Ok(Some(column(s, n)?)),
         None if at.len() == 1 => Ok(None),
         None => Err(format!(
-            "\"{table}\" has {} {which}s: say which column of the recording goes along them with --{flag} NAME",
+            "\"{title}\" has {} {which}s: say which column of the recording goes along them with --{flag} NAME",
             at.len()
         )),
     }
@@ -210,27 +215,31 @@ pub fn histogram(
         ask.outside,
     );
 
-    let mut o = format!("# {name} on \"{table}\"\n\n");
-    let axis = |col: Option<usize>, at: &Breakpoints, which: &str| {
-        col.map(|c| {
-            let v = at.values();
-            format!(
-                "{which}: {} on {} breakpoints, {} to {}. ",
-                s.names[c],
-                v.len(),
-                short(v[0]),
-                short(v[v.len() - 1])
-            )
-        })
-        .unwrap_or_default()
+    let mut o = format!("# {name} on \"{title}\"\n\n");
+    let axis = |col: Option<usize>, labels: &[String], units: &str, which: &str| {
+        let (Some(c), Some(first), Some(last)) = (col, labels.first(), labels.last()) else {
+            return String::new();
+        };
+        let units = if units.is_empty() {
+            " (the definition gives this axis no unit)".to_string()
+        } else {
+            format!(" {units}")
+        };
+        format!(
+            "{which}: {} on {} breakpoints, {first} to {last}{units}. ",
+            s.names[c],
+            labels.len()
+        )
     };
-    o.push_str(&axis(x, map.x(), "Columns"));
-    o.push_str(&axis(y, map.y(), "Rows"));
+    o.push_str(&axis(x, table.x, table.x_units, "Columns"));
+    o.push_str(&axis(y, table.y, table.y_units, "Rows"));
     o.push_str("Each reading is counted in the cell whose breakpoints it is nearest to.\n\n");
-    let warming = left.warming.iter().filter(|w| **w).count();
+    let count = |v: &[bool]| v.iter().filter(|x| **x).count();
     o.push_str(&format!(
-        "{} readings: {} in the table, {} past the ends of its axes ({}), {} with no reading of an axis, {} warming up \
-         (coolant under {WARM_C:.0} °C, {:.0} °F) and {} in fuel cut while coasting, both left out.\n",
+        "{} readings: {} in the table, {} past the ends of its axes ({}), {} with no reading of an axis, and {} left out \
+         as the drive summary leaves them out of its trims: {} warming up with the engine running (coolant under \
+         {WARM_C:.0} °C, {:.0} °F), {} in fuel cut while coasting, {} with the engine at {RUNNING_RPM:.0} rpm or under (a \
+         reading can be in more than one of the three).\n",
         s.t.len(),
         b.binned,
         b.outside,
@@ -239,32 +248,23 @@ pub fn histogram(
             Outside::Edge => "counted in the edge cells",
         },
         b.missing,
-        warming,
+        b.turned_away,
+        left.warming_running(),
         WARM_C * 1.8 + 32.0,
-        b.turned_away - warming,
+        count(&left.fuel_cut),
+        count(&left.stopped),
     ));
-    let mut grid = |title: &str, cell: &dyn Fn(&Cell) -> String| {
-        o.push_str(&format!("\n## {title}\n\n|  |"));
-        for v in map.x().values() {
-            o.push_str(&format!(
-                " {} |",
-                if x.is_some() {
-                    short(*v)
-                } else {
-                    String::new()
-                }
-            ));
+    let label = |given: bool, labels: &[String], i: usize| {
+        labels.get(i).filter(|_| given).cloned().unwrap_or_default()
+    };
+    let mut grid = |heading: &str, cell: &dyn Fn(&Cell) -> String| {
+        o.push_str(&format!("\n## {heading}\n\n|  |"));
+        for i in 0..map.x().len() {
+            o.push_str(&format!(" {} |", label(x.is_some(), table.x, i)));
         }
         o.push_str(&format!("\n|---|{}\n", "---:|".repeat(map.x().len())));
-        for (row, v) in b.cells.iter().zip(map.y().values()) {
-            o.push_str(&format!(
-                "| {} |",
-                if y.is_some() {
-                    short(*v)
-                } else {
-                    String::new()
-                }
-            ));
+        for (i, row) in b.cells.iter().enumerate() {
+            o.push_str(&format!("| {} |", label(y.is_some(), table.y, i)));
             for c in row {
                 o.push_str(&format!(" {} |", cell(c)));
             }
@@ -343,11 +343,14 @@ mod tests {
     <XDFAXIS id="x">
       <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" />
       <indexcount>3</indexcount>
+      <units>rpm</units>
+      <decimalpl>0</decimalpl>
       <MATH equation="X*100"><VAR id="X" /></MATH>
     </XDFAXIS>
     <XDFAXIS id="y">
       <EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" />
       <indexcount>2</indexcount>
+      <decimalpl>1</decimalpl>
       <MATH equation="X"><VAR id="X" /></MATH>
     </XDFAXIS>
     <XDFAXIS id="z">
@@ -357,8 +360,29 @@ mod tests {
   </XDFTABLE>
 </XDFFORMAT>"#;
 
-    /// The made-up definition's map from a made-up image: columns at 1000, 2000 and 3000 rpm, rows at 20 and 60 %.
-    fn fuel_map() -> Map {
+    /// The made-up definition's map from a made-up image: columns at 1000, 2000 and 3000 rpm, rows at 20 and 60 %
+    /// (the definition gives the rows no unit), with the axes as the definition shows them.
+    struct Made {
+        map: Map,
+        x: Vec<String>,
+        y: Vec<String>,
+        units: (String, String),
+    }
+
+    impl Made {
+        fn table(&self) -> Table<'_> {
+            Table {
+                title: "Fuel map",
+                map: &self.map,
+                x: &self.x,
+                y: &self.y,
+                x_units: &self.units.0,
+                y_units: &self.units.1,
+            }
+        }
+    }
+
+    fn made() -> Made {
         let def = icarus_core::def::parse_any(DEF.as_bytes())
             .unwrap()
             .definition;
@@ -366,10 +390,24 @@ mod tests {
         image[0x00..0x03].copy_from_slice(&[10, 20, 30]);
         image[0x08..0x0A].copy_from_slice(&[20, 60]);
         image[0x10..0x16].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let rom = Rom::new(image);
         let Kind::Table(t) = &def.element("Fuel map").unwrap().kind else {
             panic!()
         };
-        def.map(&Rom::new(image), t).unwrap()
+        let shown = def.table(&rom, t).unwrap();
+        Made {
+            map: def.map(&rom, t).unwrap(),
+            x: shown.x,
+            y: shown.y,
+            units: (
+                def.axis_units(&t.x).to_string(),
+                def.axis_units(&t.y).to_string(),
+            ),
+        }
+    }
+
+    fn fuel_map() -> Map {
+        made().map
     }
 
     #[test]
@@ -489,16 +527,21 @@ mod tests {
 
     #[test]
     fn the_histogram_in_words_leaves_out_what_the_summary_leaves_out() {
-        // made up: a warm cruise, a cold start, a coast in fuel cut
+        // made up: a cold start, a warm cruise, a coast in fuel cut, a cold coast in fuel cut, the engine stopped warm
+        // and stopped cold, a reading past the axes
         let log = "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Vehicle speed [km/h]\",\"Coolant temperature [°C]\",\"Short-term fuel trim, bank 1 [%]\",\"Long-term fuel trim, bank 1 [%]\",\"O2 sensor bank 1 sensor 2 [V]\"\n\
                    0,1000,20,0,40,9,0,0.7\n\
                    1,1000,20,30,90,2,1,0.7\n\
                    2,1100,22,30,90,4,1,0.7\n\
                    3,2900,58,80,90,-2,1,0.7\n\
                    4,2000,20,60,90,0,1,0.05\n\
-                   5,5000,60,90,90,3,1,0.7\n";
+                   5,2000,20,60,50,0,1,0.05\n\
+                   6,0,0,0,90,0,1,0.7\n\
+                   7,300,20,0,30,0,1,0.7\n\
+                   8,5000,60,90,90,3,1,0.7\n";
         let s = super::super::series(log).unwrap();
-        let map = fuel_map();
+        let made = made();
+        let table = made.table();
         let ask = Ask {
             x: Some("engine speed"),
             y: Some("Engine load [%]"),
@@ -506,24 +549,31 @@ mod tests {
             min_hits: 2,
             outside: Outside::Apart,
         };
+        let out = histogram("drive.csv", &s, &table, &ask).unwrap();
         assert_eq!(
-            histogram("drive.csv", &s, "Fuel map", &map, &ask).unwrap(),
+            out,
             "# drive.csv on \"Fuel map\"\n\n\
-             Columns: Engine speed [rpm] on 3 breakpoints, 1000 to 3000. Rows: Engine load [%] on 2 breakpoints, 20 to 60. \
+             Columns: Engine speed [rpm] on 3 breakpoints, 1000 to 3000 rpm. Rows: Engine load [%] on 2 breakpoints, \
+             20.0 to 60.0 (the definition gives this axis no unit). \
              Each reading is counted in the cell whose breakpoints it is nearest to.\n\n\
-             6 readings: 3 in the table, 1 past the ends of its axes (left out), 0 with no reading of an axis, 1 warming \
-             up (coolant under 70 °C, 158 °F) and 1 in fuel cut while coasting, both left out.\n\n\
+             9 readings: 3 in the table, 1 past the ends of its axes (left out), 0 with no reading of an axis, and 5 \
+             left out as the drive summary leaves them out of its trims: 2 warming up with the engine running (coolant \
+             under 70 °C, 158 °F), 2 in fuel cut while coasting, 2 with the engine at 400 rpm or under (a reading can \
+             be in more than one of the three).\n\n\
              ## Readings in each cell\n\n\
-             |  | 1000 | 2000 | 3000 |\n|---|---:|---:|---:|\n| 20 | 2 | 0 | 0 |\n| 60 | 0 | 0 | 1 |\n\n\
+             |  | 1000 | 2000 | 3000 |\n|---|---:|---:|---:|\n| 20.0 | 2 | 0 | 0 |\n| 60.0 | 0 | 0 | 1 |\n\n\
              ## Short-term fuel trim, bank 1 [%]: the mean in each cell (2 readings of it or more)\n\n\
-             |  | 1000 | 2000 | 3000 |\n|---|---:|---:|---:|\n| 20 | 3.00 |  |  |\n| 60 |  |  |  |\n"
+             |  | 1000 | 2000 | 3000 |\n|---|---:|---:|---:|\n| 20.0 | 3.00 |  |  |\n| 60.0 |  |  |  |\n"
         );
-        // asked to hold the ends: the reading at 5000 rpm is in the edge cell, and still said
+        // the same recording's summary gives the same two numbers
+        let summary = super::super::summarize(log).unwrap();
+        assert_eq!((summary.warming, summary.fuel_cut), (2, 2));
+        // asked to hold the ends: the reading at 5000 rpm is in the edge cell, and still said; the stopped engine's
+        // readings (0 rpm is past the first breakpoint) are in no cell
         let edge = histogram(
             "drive.csv",
             &s,
-            "Fuel map",
-            &map,
+            &table,
             &Ask {
                 value: None,
                 outside: Outside::Edge,
@@ -537,10 +587,13 @@ mod tests {
             ),
             "{edge}"
         );
-        assert!(edge.contains("| 60 | 0 | 0 | 2 |"), "{edge}");
+        assert!(
+            edge.contains("| 20.0 | 2 | 0 | 0 |\n| 60.0 | 0 | 0 | 2 |"),
+            "{edge}"
+        );
         assert!(!edge.contains("the mean"), "{edge}");
         // what cannot be done says why
-        let err = |ask: Ask| histogram("drive.csv", &s, "Fuel map", &map, &ask).unwrap_err();
+        let err = |ask: Ask| histogram("drive.csv", &s, &table, &ask).unwrap_err();
         assert_eq!(
             err(Ask { y: None, ..ask }),
             "\"Fuel map\" has 2 rows: say which column of the recording goes along them with --y NAME"
@@ -558,16 +611,25 @@ mod tests {
             ..ask
         })
         .starts_with("the recording has no column named \"boost\"; it has: Engine speed [rpm]; "));
-        let curve = Map::curve(axis(&[1000.0, 3000.0]), vec![1.0, 2.0]).unwrap();
+        // a curve, its breakpoints shown with the definition's decimals, never as the numbers happen to print
+        let curve = Map::curve(axis(&[1000.0 * 0.1 * 3.0, 3000.0]), vec![1.0, 2.0]).unwrap();
+        let labels = ["300.0".to_string(), "3000.0".to_string()];
+        let idle = Table {
+            title: "Idle curve",
+            map: &curve,
+            x: &labels,
+            y: &[],
+            x_units: "rpm",
+            y_units: "",
+        };
         assert_eq!(
-            histogram("drive.csv", &s, "Idle curve", &curve, &ask).unwrap_err(),
+            histogram("drive.csv", &s, &idle, &ask).unwrap_err(),
             "\"Idle curve\" has one row: there is no axis there to put a column on (leave --y out)"
         );
         let along = histogram(
             "drive.csv",
             &s,
-            "Idle curve",
-            &curve,
+            &idle,
             &Ask {
                 y: None,
                 value: None,
@@ -576,7 +638,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            along.contains("|  | 1000 | 3000 |\n|---|---:|---:|\n|  | 2 | 1 |\n"),
+            along.contains(
+                "Columns: Engine speed [rpm] on 2 breakpoints, 300.0 to 3000.0 rpm. Each reading"
+            ),
+            "{along}"
+        );
+        assert!(
+            along.contains("|  | 300.0 | 3000.0 |\n|---|---:|---:|\n|  | 2 | 1 |\n"),
             "{along}"
         );
         assert_eq!(Ask::default().min_hits, compare::MIN_ROWS);

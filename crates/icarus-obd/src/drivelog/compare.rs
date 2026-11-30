@@ -192,7 +192,7 @@ fn one(name: &str, text: &str) -> Result<(Recording, Cells, Cells), String> {
     let by_air = match r.maf {
         Some(m) => cells(
             s,
-            &[(m, Cut::Edges(AIR_FLOW))],
+            &[(m, Cut(AIR_FLOW))],
             |i| base(i) && (bank1(i).is_some() || bank2(i).is_some()),
             &[&bank1, &bank2],
         ),
@@ -201,7 +201,7 @@ fn one(name: &str, text: &str) -> Result<(Recording, Cells, Cells), String> {
     let by_speed = match (r.rpm, r.load) {
         (Some(rp), Some(l)) => cells(
             s,
-            &[(rp, Cut::Edges(RPM)), (l, Cut::Edges(LOAD))],
+            &[(rp, Cut(RPM)), (l, Cut(LOAD))],
             |i| base(i) && advance(i).is_some(),
             &[&advance],
         ),
@@ -249,8 +249,8 @@ pub fn time_by_speed_load(name: &str, text: &str) -> Result<(Time, Vec<&'static 
             continue;
         }
         let (Some(a), Some(b)) = (
-            at(s, Some(rp), i).and_then(|v| Cut::Edges(RPM).band(v)),
-            at(s, Some(l), i).and_then(|v| Cut::Edges(LOAD).band(v)),
+            at(s, Some(rp), i).and_then(|v| Cut(RPM).band(v)),
+            at(s, Some(l), i).and_then(|v| Cut(LOAD).band(v)),
         ) else {
             continue;
         };
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn a_band_holds_its_lower_edge_only() {
-        let c = Cut::Edges(LOAD);
+        let c = Cut(LOAD);
         assert_eq!(c.band(60.0), Some(2), "60.0 % is in 60-80");
         assert_eq!(c.band(79.99), Some(2));
         assert_eq!(
@@ -809,8 +809,8 @@ mod tests {
         );
         assert_eq!(c.band(100.0), Some(3));
         assert_eq!((c.band(19.9), c.band(f64::NAN)), (None, None));
-        assert_eq!(Cut::Step(500.0).band(1499.0), Some(2));
-        assert_eq!(Cut::Step(500.0).band(-1.0), None);
+        assert_eq!(c.band(100.99), Some(3));
+        assert_eq!((c.band(101.0), c.band(-1.0)), (None, None));
     }
 
     #[test]

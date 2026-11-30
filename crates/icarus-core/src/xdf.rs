@@ -268,10 +268,11 @@ fn embedded(
 }
 
 fn axis(n: Node, d: Defaults) -> Result<Axis, DefError> {
-    let count = text_of(n, "indexcount")
+    let said = text_of(n, "indexcount")
         .parse::<usize>()
-        .unwrap_or(1)
-        .max(1);
+        .ok()
+        .filter(|c| *c > 0);
+    let count = said.unwrap_or(1);
     if let Some(link) = child(n, "embedinfo").and_then(|e| attr_num(e, "linkobjid")) {
         let (math, vars) = math(n, d)?;
         return Ok(Axis::Link {
@@ -282,7 +283,13 @@ fn axis(n: Node, d: Defaults) -> Result<Axis, DefError> {
         });
     }
     if child(n, "EMBEDDEDDATA").is_some_and(|e| e.attribute("mmedaddress").is_some()) {
-        return Ok(Axis::Stored(embedded(n, d, 1, count)?));
+        let mut stored = embedded(n, d, 1, count)?;
+        // an axis is one line of `indexcount` breakpoints, whether the file writes them as a row or as a column: read
+        // as rows x columns, an axis written as N rows would take N x N numbers, the extra ones whatever bytes follow
+        if said.is_some() {
+            (stored.rows, stored.cols) = (1, count);
+        }
+        return Ok(Axis::Stored(stored));
     }
     let mut labels: Vec<(i64, String)> = n
         .children()
@@ -453,6 +460,62 @@ mod tests {
             panic!()
         };
         assert!(def.flag(&rom, f).unwrap());
+    }
+
+    /// A stored axis is `indexcount` breakpoints, however the file writes its rows and columns (made up: a 2 x 3 map
+    /// whose row axis is written as 2 rows and whose column axis is written as 3 columns, and the same map with the
+    /// row axis as the image's last two bytes).
+    #[test]
+    fn a_stored_axis_is_as_many_breakpoints_as_it_says() {
+        let def = |rows_at: u32| {
+            format!(
+                r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" /></XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>Map</title>
+    <XDFAXIS id="x">
+      <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" mmedcolcount="3" />
+      <indexcount>3</indexcount>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y">
+      <EMBEDDEDDATA mmedaddress="0x{rows_at:X}" mmedelementsizebits="8" mmedrowcount="2" />
+      <indexcount>2</indexcount>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="3" />
+      <decimalpl>0</decimalpl>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>"#
+            )
+        };
+        let mut img = vec![0u8; 0x20];
+        img[0x00..0x03].copy_from_slice(&[10, 20, 30]);
+        img[0x04..0x08].copy_from_slice(&[40, 80, 7, 3]);
+        img[0x08..0x0E].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        img[0x1E..0x20].copy_from_slice(&[50, 90]);
+        let rom = Rom::new(img);
+        for (rows_at, rows) in [(0x04, ["40", "80"]), (0x1E, ["50", "90"])] {
+            let p = parse(&def(rows_at)).unwrap();
+            let Kind::Table(t) = &p.definition.element("Map").unwrap().kind else {
+                panic!()
+            };
+            let Axis::Stored(y) = &t.y else { panic!() };
+            assert_eq!((y.rows, y.cols), (1, 2));
+            let v = p.definition.table(&rom, t).unwrap();
+            assert_eq!(v.x, ["10", "20", "30"]);
+            assert_eq!(v.y, rows, "two breakpoints, not the bytes after them");
+            assert_eq!(v.z, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+            let m = p.definition.map(&rom, t).unwrap();
+            // halfway along the first two columns and halfway down the rows: (1.5 + 4.5) / 2
+            let halfway = (m.y().values()[0] + m.y().values()[1]) / 2.0;
+            assert_eq!(m.at(15.0, halfway, Default::default()), Some(3.0));
+        }
     }
 
     #[test]

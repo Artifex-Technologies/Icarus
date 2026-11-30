@@ -151,25 +151,18 @@ pub struct Grid {
 pub const RPM_STEP: f64 = 500.0;
 pub const LOAD_STEP: f64 = 10.0;
 
-/// How one side of a table is cut: even steps from 0 (a tuner's columns), or bands between edges. Either way a band holds
-/// its lower edge and not its upper, so a reading on an edge (engine load comes in steps of 0.4 %, and 60.0 % is one of
-/// them) is counted once.
+/// How one side of a table is cut: bands between edges. A band holds its lower edge and not its upper, so a reading on
+/// an edge (engine load comes in steps of 0.4 %, and 60.0 % is one of them) is counted once.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Cut<'a> {
-    Step(f64),
-    Edges(&'a [f64]),
-}
+pub struct Cut<'a>(pub &'a [f64]);
 
 impl Cut<'_> {
-    /// The band `v` falls in, from 0; None outside the edges, below 0 for steps, or not a number.
+    /// The band `v` falls in, from 0; None outside the edges, or not a number.
     pub fn band(&self, v: f64) -> Option<usize> {
         if !v.is_finite() {
             return None;
         }
-        match *self {
-            Cut::Step(w) => (v >= 0.0 && w > 0.0).then(|| (v / w) as usize),
-            Cut::Edges(e) => e.windows(2).position(|w| v >= w[0] && v < w[1]),
-        }
+        self.0.windows(2).position(|w| v >= w[0] && v < w[1])
     }
 }
 
@@ -262,28 +255,37 @@ pub fn cells(
     acc
 }
 
-/// Breakpoints every `step` from 0, the last one past every reading of column `c`: bands as wide as `step` that
-/// together hold whatever the recording reached.
-fn steps(s: &Series, c: usize, step: f64) -> Option<Breakpoints> {
-    let top = s.cols[c]
-        .iter()
-        .flatten()
-        .filter(|v| v.is_finite())
-        .fold(0.0, |a: f64, v| a.max(*v));
+/// The most bands the table over engine speed and load has on a side (to 32,000 rpm and 640 % load). A reading past
+/// them (a line of a recording that did not survive whole) is left out and the table shows the rest: one absurd number
+/// never makes a table too large to draw.
+pub const GRID_BANDS: usize = 64;
+
+/// Breakpoints every `step` from 0 until one is past `top`, `GRID_BANDS` bands at most.
+fn steps(top: f64, step: f64) -> Option<Breakpoints> {
     let mut at = vec![0.0];
-    while at[at.len() - 1] <= top {
+    while at.len() <= GRID_BANDS && at[at.len() - 1] <= top {
         at.push(at.len() as f64 * step);
     }
     Breakpoints::new(at).ok()
 }
 
 /// `value` (a column) over engine speed and engine load; None when the recording lacks either or has no reading of it.
-/// One use of `onmap::bin`: each breakpoint the start of a band, the table cut off after the last band a reading fell in.
+/// One use of `onmap::bin`: each breakpoint the start of a band, as many bands as the readings counted reach
+/// (`GRID_BANDS` at most), the table cut off after the last band a reading fell in.
 pub fn grid(s: &Series, value: usize) -> Option<Grid> {
     let (r, l) = (s.find(&["engine speed"])?, s.find(&["engine load"])?);
     let col = s.cols.get(value)?;
     let v = |i: usize| col[i];
-    let (rpm, load) = (steps(s, r, RPM_STEP)?, steps(s, l, LOAD_STEP)?);
+    let has = |c: usize, i: usize| s.cols[c][i].is_some_and(f64::is_finite);
+    let keep = |i: usize| has(value, i) && has(r, i) && has(l, i);
+    // how far the readings that will be counted reach: a number in a row that is left out sizes nothing
+    let top = |c: usize| {
+        (0..s.t.len())
+            .filter(|i| keep(*i))
+            .filter_map(|i| s.cols[c][i])
+            .fold(0.0, f64::max)
+    };
+    let (rpm, load) = (steps(top(r), RPM_STEP)?, steps(top(l), LOAD_STEP)?);
     let band = |col, at| {
         Some(On {
             col,
@@ -295,15 +297,17 @@ pub fn grid(s: &Series, value: usize) -> Option<Grid> {
         s,
         band(r, &rpm),
         band(l, &load),
-        |i| col[i].is_some_and(f64::is_finite),
+        keep,
         &[&v],
         Outside::Apart,
     );
-    let used = |row: &Vec<Cell>| row.iter().rposition(|c| c.rows > 0);
-    let rows = binned.cells.iter().rposition(|row| used(row).is_some())? + 1;
-    let cols = binned.cells.iter().filter_map(used).max()? + 1;
+    // the last breakpoint ends the last band and starts none
+    let bands = |row: &[Cell]| row[..row.len() - 1].iter().rposition(|c| c.rows > 0);
+    let within = &binned.cells[..binned.cells.len() - 1];
+    let rows = within.iter().rposition(|row| bands(row).is_some())? + 1;
+    let cols = within.iter().filter_map(|row| bands(row)).max()? + 1;
     let (mut min, mut max) = (f64::MAX, f64::MIN);
-    let cells = binned.cells[..rows]
+    let cells = within[..rows]
         .iter()
         .map(|row| {
             row[..cols]
@@ -463,13 +467,21 @@ fn still_warming(c: &Cols, get: impl Fn(Option<usize>) -> Option<f64>) -> bool {
     get(c.coolant).is_some_and(|t| t < WARM_C)
 }
 
+/// The engine running: over this engine speed (rpm). At or under it (the key on, cranking, a stall) the trims are not
+/// fuelling at work.
+pub const RUNNING_RPM: f64 = 400.0;
+
 /// The readings of a recording the summary leaves out of its trims, row by row, for anything else that averages trims
-/// (a value binned on a map's axes, `onmap`): the engine warming up, and fuel cut while coasting. The same two rules
-/// the summary uses, so a row is left out of both or of neither.
+/// (a value binned on a map's axes, `onmap`): the engine warming up, fuel cut while coasting, and the engine not
+/// running. The summary's own rules, called from both. A row can be in more than one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LeftOut {
     pub warming: Vec<bool>,
     pub fuel_cut: Vec<bool>,
+    /// Engine speed read, and at `RUNNING_RPM` or under.
+    pub stopped: Vec<bool>,
+    /// Engine speed read, and over `RUNNING_RPM`. A row without an engine speed reading is neither stopped nor running.
+    pub running: Vec<bool>,
 }
 
 impl LeftOut {
@@ -477,24 +489,30 @@ impl LeftOut {
         let c = cols(&s.names);
         let at = |i: usize, col: Option<usize>| s.cols.get(col?)?.get(i).copied().flatten();
         let rows = 0..s.t.len();
+        // the pedal's rest reading over every row, as the summary takes it (both read the rows that have a time)
         let pedal_rest = rows
             .clone()
             .filter_map(|i| at(i, c.pedal))
             .fold(f64::MAX, f64::min);
+        let each = |rule: &dyn Fn(usize) -> bool| rows.clone().map(rule).collect::<Vec<bool>>();
         LeftOut {
-            warming: rows
-                .clone()
-                .map(|i| still_warming(&c, |col| at(i, col)))
-                .collect(),
-            fuel_cut: rows
-                .map(|i| coasting_cut(&c, pedal_rest, |col| at(i, col)))
-                .collect(),
+            warming: each(&|i| still_warming(&c, |col| at(i, col))),
+            fuel_cut: each(&|i| coasting_cut(&c, pedal_rest, |col| at(i, col))),
+            stopped: each(&|i| at(i, c.rpm).is_some_and(|r| r <= RUNNING_RPM)),
+            running: each(&|i| at(i, c.rpm).is_some_and(|r| r > RUNNING_RPM)),
         }
     }
 
-    /// Whether row `i` is neither warming up nor in fuel cut.
+    /// Whether row `i` is none of the three: warming up, in fuel cut, the engine not running.
     pub fn keeps(&self, i: usize) -> bool {
-        !self.warming[i] && !self.fuel_cut[i]
+        !self.warming[i] && !self.fuel_cut[i] && !self.stopped[i]
+    }
+
+    /// How many rows are warming up with the engine running: the summary's `warming`.
+    pub fn warming_running(&self) -> usize {
+        (0..self.warming.len())
+            .filter(|i| self.warming[*i] && self.running[*i])
+            .count()
     }
 }
 
@@ -547,8 +565,10 @@ pub fn summarize(text: &str) -> Result<Summary, String> {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
         };
+    // the pedal's rest reading: over the rows that have a time, the rows a recording read as columns has (`LeftOut`)
     let pedal_rest = rows
         .iter()
+        .filter(|r| r[0].is_some())
         .filter_map(|r| get(r, c.pedal))
         .fold(f64::MAX, f64::min);
     let fuel_cut = |r: &Vec<Option<f64>>| coasting_cut(&c, pedal_rest, |i| get(r, i));
@@ -556,11 +576,13 @@ pub fn summarize(text: &str) -> Result<Summary, String> {
     let warming = |r: &Vec<Option<f64>>| still_warming(&c, |i| get(r, i));
     s.warming = rows
         .iter()
-        .filter(|r| warming(r) && get(r, c.rpm).is_some_and(|x| x > 400.0))
+        .filter(|r| warming(r) && get(r, c.rpm).is_some_and(|x| x > RUNNING_RPM))
         .count();
     type Cond = fn(f64, f64, f64, f64) -> bool;
     let conds: [(&'static str, Cond); 4] = [
-        ("idle", |rpm, kmh, _maf, _thr| kmh < 1.6 && rpm > 400.0),
+        ("idle", |rpm, kmh, _maf, _thr| {
+            kmh < 1.6 && rpm > RUNNING_RPM
+        }),
         ("cruise / light", |_r, kmh, maf, thr| {
             kmh >= 1.6 && maf < 15.0 && thr < 50.0
         }),
@@ -827,14 +849,24 @@ mod tests {
                    6,3200,60,5\n\
                    7,,60,9\n\
                    8,3499,69.6,7\n\
-                   9,2000,100,8\n";
+                   9,2000,100,8\n\
+                   10,-100,20,50\n\
+                   11,1000,-0.4,50\n\
+                   12,499.99999999999994,9.999999999999998,3\n\
+                   13,500.00000000000006,10.000000000000002,6\n\
+                   14,2999.9999999999995,59.99999999999999,-1\n\
+                   15,3000,60,3\n\
+                   16,-0,0,5\n";
         let s = series(log).unwrap();
         let g = grid(&s, s.find(&["short-term fuel trim"]).unwrap()).unwrap();
+        // the old code's band was (v / step) cut to a whole number, and nothing under 0: the float neighbors of 500 rpm
+        // and 10 % fall either side of the edge, -0 is 0, and the two rows with a negative reading are in no cell
         let mut cells = vec![vec![None; 7]; 11];
-        cells[0][0] = Some((1.0, 1));
-        cells[1][1] = Some((3.0, 2));
+        cells[0][0] = Some((3.0, 3));
+        cells[1][1] = Some((4.0, 3));
         cells[2][2] = Some((-4.0, 2));
-        cells[6][6] = Some((6.0, 2));
+        cells[5][5] = Some((-1.0, 1));
+        cells[6][6] = Some((5.0, 3));
         cells[10][4] = Some((8.0, 1));
         assert_eq!(
             g,
@@ -846,6 +878,26 @@ mod tests {
                 max: 8.0,
             }
         );
+        // an absurd number in one row (a line that did not survive whole): that row is left out, the table is the
+        // same, and it is never sized by the number; in a row that is left out anyway it sizes nothing either
+        for absurd in ["1e15", "1e300", "inf"] {
+            let with =
+                format!("{log}17,{absurd},20,9\n18,1000,{absurd},9\n19,{absurd},{absurd},\n");
+            let s = series(&with).unwrap();
+            let again = grid(&s, s.find(&["short-term fuel trim"]).unwrap()).unwrap();
+            assert_eq!(again, g, "{absurd}");
+        }
+        // readings up to the last band and past it: 64 bands a side at most
+        let far =
+            "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Timing advance [° before TDC]\"\n\
+                   0,31999,639,10\n1,32000,640,20\n2,1e15,50,30\n3,700,1e300,40\n";
+        let g = grid(&series(far).unwrap(), 2).unwrap();
+        assert_eq!((g.rpm.len(), g.load.len()), (GRID_BANDS, GRID_BANDS));
+        assert_eq!(g.cells[63][63], Some((10.0, 1)));
+        assert_eq!(g.cells.iter().flatten().flatten().count(), 1);
+        assert_eq!((g.rpm[63], g.load[63]), (31500.0, 630.0));
+        let only = "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Timing advance [° before TDC]\"\n0,1e300,20,10\n";
+        assert!(grid(&series(only).unwrap(), 2).is_none());
         // a value the recording never read: no table, as before
         let none = "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Timing advance [° before TDC]\"\n0,700,20,\n";
         let s = series(none).unwrap();
@@ -998,20 +1050,46 @@ mod tests {
             (0..5).map(|i| left.keeps(i)).collect::<Vec<_>>(),
             [true, false, false, true, true]
         );
+        assert_eq!(left.stopped, [false; 5]);
+        assert_eq!(left.running, [true; 5]);
         let warm = format!(
             "{HEAD}\n\
              0,900,0,40,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
              1,900,0,69,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
              2,800,0,70,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
-             3,800,0,,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n"
+             3,800,0,,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
+             4,0,0,20,0.0,2.0,0.0,2.0,0,0.0,15,0,0.7,0.7,12.2\n\
+             5,400,0,90,0.0,2.0,0.0,2.0,0,0.0,15,0,0.7,0.7,12.2\n\
+             6,,0,30,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n"
         );
         let left = LeftOut::of(&series(&warm).unwrap());
         assert_eq!(
             left.warming,
-            [true, true, false, false],
+            [true, true, false, false, true, false, true],
             "under 70 °C; a row without coolant is not called cold"
         );
+        assert_eq!(
+            left.stopped,
+            [false, false, false, false, true, true, false],
+            "at 400 rpm or under; a row without engine speed is not called stopped"
+        );
+        assert_eq!(
+            (0..7).map(|i| left.keeps(i)).collect::<Vec<_>>(),
+            [false, false, true, true, false, false, false]
+        );
+        // the summary counts as warming up the cold rows with the engine running: the same number here
         assert_eq!(summarize(&warm).unwrap().warming, 2);
+        assert_eq!(left.warming_running(), 2);
+        // the pedal's rest reading is taken over the same rows by both: a line with no time is in neither
+        let pedal = format!(
+            "{HEAD},\"Accelerator pedal position D [%]\"\n\
+             0,1400,58,90,0.0,-8.0,0.0,-4.0,22,3.0,12,10,0.05,0.04,13.9,15.7\n\
+             1,1300,56,90,0.0,-8.0,0.0,-4.0,22,3.0,12,10,0.02,0.02,13.9,19.0\n\
+             ,1300,56,90,1.0,-8.0,1.0,-4.0,22,3.0,12,10,0.7,0.7,13.9,2.0\n"
+        );
+        let left = LeftOut::of(&series(&pedal).unwrap());
+        assert_eq!(left.fuel_cut, [true, false]);
+        assert_eq!(summarize(&pedal).unwrap().fuel_cut, 1);
         // a recording with none of the columns leaves nothing out
         let bare = series("time_s,\"Engine speed [rpm]\"\n0,700\n1,800\n").unwrap();
         assert!((0..2).all(|i| LeftOut::of(&bare).keeps(i)));
