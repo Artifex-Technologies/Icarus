@@ -2333,12 +2333,16 @@ mod tests {
         }
     }
 
+    /// The paced vehicle's pace: an AT command and a request to the vehicle.
+    const PACED_AT: Duration = Duration::from_millis(15);
+    const PACED_REQ: Duration = Duration::from_millis(53);
+
     fn paced(car: SimCar, mute_on: Option<&'static str>) -> (Elm, Arc<Mutex<Vec<String>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let port = Paced {
             car,
-            at: Duration::from_millis(15),
-            req: Duration::from_millis(53),
+            at: PACED_AT,
+            req: PACED_REQ,
             log: log.clone(),
             mute_on,
             muted: false,
@@ -2346,16 +2350,37 @@ mod tests {
         (Elm::connect(Box::new(port)).unwrap(), log)
     }
 
-    /// A recording of `secs` on the paced vehicle `car` watching `watch` (None: the defaults): its rows a second, the
-    /// file's series, what it said when it started and the notes of its sweeps.
-    fn paced_drive(
-        tag: &str,
-        car: SimCar,
-        watch: Option<&[&str]>,
-        secs: f64,
-    ) -> (f64, drivelog::Series, Vec<String>, Vec<String>) {
+    /// What the paced vehicle's commands from `log` took in its own time: `PACED_AT` for each AT or ST command, `PACED_REQ`
+    /// for each request. Counted, not measured: it does not depend on how busy the computer is (ICA-226).
+    fn paced_time(log: &[String]) -> f64 {
+        log.iter()
+            .map(|c| {
+                if c.starts_with("AT") || c.starts_with("ST") {
+                    PACED_AT.as_secs_f64()
+                } else {
+                    PACED_REQ.as_secs_f64()
+                }
+            })
+            .sum()
+    }
+
+    /// A recording of `secs` on the paced vehicle `car` watching `watch` (None: the defaults).
+    struct PacedDrive {
+        /// Rows a second by the clock, once settled (after the first 2 s).
+        rate: f64,
+        /// Rows a second in the paced vehicle's own time (`paced_time` of the commands sent for those rows): what a
+        /// comparison of two recordings uses, since the clock's rate moves with the computer's load (ICA-226).
+        own_rate: f64,
+        series: drivelog::Series,
+        /// What it said when it started.
+        said: Vec<String>,
+        /// The notes of its sweeps.
+        notes: Vec<String>,
+    }
+
+    fn paced_drive(tag: &str, car: SimCar, watch: Option<&[&str]>, secs: f64) -> PacedDrive {
         let dir = scratch(tag);
-        let (mut elm, _) = paced(car, None);
+        let (mut elm, log) = paced(car, None);
         let mut p = plan(&mut elm, &dir, true);
         if let Some(w) = watch {
             p.modules = p.modules.map(|m| m.watching(w));
@@ -2365,34 +2390,58 @@ mod tests {
         let said = r.watch_lines();
         let mut notes = Vec::new();
         let t0 = Instant::now();
+        // settled: after the first 2 s (one answer pending, one refusal asked twice, at the start)
+        let (mut from, mut rows) = (None, 0usize);
         while t0.elapsed().as_secs_f64() < secs {
-            let s = r.sweep(&mut elm, &[], t0.elapsed().as_secs_f64()).unwrap();
+            let t = t0.elapsed().as_secs_f64();
+            if t >= 2.0 && from.is_none() {
+                from = Some(log.lock().unwrap().len());
+            }
+            let s = r.sweep(&mut elm, &[], t).unwrap();
+            if from.is_some() && s.row {
+                rows += 1;
+            }
             notes.extend(s.notes.into_iter().chain(s.rate));
         }
+        let own = paced_time(&log.lock().unwrap()[from.unwrap_or(0)..]);
         let paths = r.close().unwrap();
         let s = drivelog::series(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        // the rows a second once settled: after the first 2 s (one answer pending, one refusal asked twice, at the start)
         let late: Vec<f64> = s.t.iter().copied().filter(|t| *t >= 2.0).collect();
         let rate = match (late.first(), late.last()) {
             (Some(a), Some(b)) if b > a => (late.len() - 1) as f64 / (b - a),
             _ => 0.0,
         };
-        (rate, s, said, notes)
+        PacedDrive {
+            rate,
+            own_rate: if own > 0.0 { rows as f64 / own } else { 0.0 },
+            series: s,
+            said,
+            notes,
+        }
     }
 
     /// ICA-218's done on the simulated vehicle: the watched module values (by default the gear and lock-up, in the
     /// transmission's request) are read in every sweep while the others rotate, which is said at the start, and the rows
     /// a second (said too) stay at `RATE_KEPT` or more of a recording that watches nothing (as before ICA-218). The first
-    /// build kept 0.39 here.
+    /// build kept 0.39 here. The two rates are compared in the paced vehicle's own time (its commands counted at their
+    /// pace), not by the clock: the clock's ratio sat at 0.56 and fell under the floor on a busy computer (ICA-226).
     #[test]
     fn watched_module_values_come_every_sweep_and_the_rest_in_turn() {
-        let (before, old, said_before, _) = paced_drive("unwatched", SimCar::new(), Some(&[]), 6.0);
+        let unwatched = paced_drive("unwatched", SimCar::new(), Some(&[]), 6.0);
+        let (before, old) = (unwatched.own_rate, &unwatched.series);
         assert!(
-            said_before[0].contains("nothing watched"),
-            "{said_before:?}"
+            unwatched.said[0].contains("nothing watched"),
+            "{:?}",
+            unwatched.said
         );
-        let (rate, s, said, notes) = paced_drive("watched", SimCar::new(), None, 6.0);
+        let watched = paced_drive("watched", SimCar::new(), None, 6.0);
+        let (rate, s, said, notes) = (
+            watched.own_rate,
+            &watched.series,
+            &watched.said,
+            &watched.notes,
+        );
         assert!(
             said[0].contains("every sweep")
                 && said[0].contains("gear, torque converter lock-up (701 22 1F11)")
@@ -2421,10 +2470,10 @@ mod tests {
             .unwrap();
         let old_atf = old.cols[a_old].iter().filter(|v| v.is_some()).count();
         assert!(old_atf < old.t.len(), "{old_atf} of {}", old.t.len());
-        // the rate kept, and said
+        // the rate kept (in the paced vehicle's own time), and said
         assert!(
-            rate >= RATE_KEPT * before,
-            "{rate:.2} rows a second watching, {before:.2} before"
+            before > 0.0 && rate >= RATE_KEPT * before,
+            "{rate:.2} rows a second watching, {before:.2} before, in the paced vehicle's own time"
         );
         let line = notes
             .iter()
@@ -2434,17 +2483,25 @@ mod tests {
             line.contains("rows a second") && line.contains("the watched module values every"),
             "{line}"
         );
-        eprintln!("ICA-218 on the paced simulated vehicle: {before:.2} rows a second before, {rate:.2} watching ({line})");
+        eprintln!(
+            "ICA-218 on the paced simulated vehicle, in its own time: {before:.2} rows a second before, {rate:.2} watching \
+             ({:.2}); by the clock {:.2} and {:.2} ({line})",
+            rate / before,
+            unwatched.rate,
+            watched.rate
+        );
     }
 
     /// Review of ICA-218: a module busy for good (7F 22 21 to every read) does not hold the sweep up: its slowdown is
     /// never waited out, so the standard values keep their pace (no gap of several seconds between rows).
     #[test]
     fn a_busy_module_does_not_hold_the_standard_values_up() {
-        let (rate, s, _, _) = paced_drive("busy", SimCar::new().busy_module(0x701), None, 5.0);
+        let d = paced_drive("busy", SimCar::new().busy_module(0x701), None, 5.0);
+        let (rate, s) = (d.rate, &d.series);
         let gap = s.t.windows(2).map(|w| w[1] - w[0]).fold(0.0f64, f64::max);
-        // one busy read (four sends, 300 ms apart) can still be in a sweep; waiting out the slowdown (up to 2 s) is not
-        assert!(gap < 2.0, "a gap of {gap:.2} s between rows");
+        // one busy read (four sends, 300 ms apart: about 1.5 s) can still be in a sweep; waiting out the slowdown (up to
+        // 2 s more, so 3.5 s) is not. By the clock, with room for a busy computer (ICA-226).
+        assert!(gap < 2.5, "a gap of {gap:.2} s between rows");
         assert!(rate >= 1.5, "{rate:.2} rows a second");
         let atf = s
             .find(&["transmission fluid temperature (701 22 1f11)"])
