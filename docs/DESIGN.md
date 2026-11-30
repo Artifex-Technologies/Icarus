@@ -392,6 +392,35 @@ the file is read) and each under the summary (`drivelog::notes`: the Logs page, 
   speed while GPS has it moving is a fault, not an error of 100 %. Positions serve only to tell one fix from the next.
   To time a fix better than a row, a recording would have to keep the fix's own time; it does not yet.
 
+## A table looked up, and a drive on its axes (ICA-120)
+
+- **The lookup** (`crates/icarus-core/src/table.rs`). `Breakpoints` is an axis checked once: one breakpoint or more,
+  all numbers, rising or falling, repeats allowed (a step). `Breakpoints::place` gives where an operating point sits:
+  the two breakpoints it is between, how far along, and whether it was past an end. `Map` (a curve is a map of one row)
+  gives the four cells in use with their weights (`in_use`) and the value, linear on each axis (`at`).
+  `Definition::map` reads a table from an image as a `Map`; an axis of labels serves when every label is a number, and
+  an axis with no numbers is an error, never positions passed off as breakpoints.
+- **Past the ends** (`Ends`, carried by `Definition::ends`). Hold the end value or carry the last slope on. Families
+  differ and neither definition format says, so a parsed definition holds the end value: an assumption until a family's
+  behavior is known, and written as one wherever it shows. The place always says a point was past an end, whichever was
+  done about it.
+- **The awkward inputs, each decided once.** On a breakpoint: that breakpoint, with no share of a neighbor. On a
+  repeated breakpoint: the later of the two; just before it, the earlier. One breakpoint, or an end whose last two
+  repeat: the value is held, since there is no slope. Not a number: no place and no value. A cell that weighs nothing is
+  not read, so one that is not a number does not spoil its neighbors.
+- **A drive on a table's axes** (`crates/icarus-obd/src/drivelog/onmap.rs`, `icarus logs histogram`). `bin` counts each
+  row of a recording in one cell and sums any values there (`Cell`, as the comparison uses it). A cell is picked by the
+  nearest breakpoint (a map's cell holds the value at its breakpoint) or by the band that starts at a breakpoint. Four
+  counts come back beside the cells and nothing is dropped without one: binned, past an end of an axis, without a number
+  for an axis, turned away by the caller's rule. A row past an end goes in the edge cell only when asked (`Outside::Edge`)
+  and is counted as outside either way. A row without the value counts in its cell and not in that value's mean, and a
+  mean is given only where the minimum of readings had it (`Cell::mean_of`).
+- **One rule for what trims leave out.** The drive summary's two exclusions (the engine warming up, fuel cut while
+  coasting) are one pair of functions; the summary and `LeftOut` (what the histogram turns away) both call them, so a
+  row is left out of both or of neither.
+- **The Logs page's table** over engine speed and load (`drivelog::grid`) is `bin` with bands every 500 rpm and 10 %:
+  the same cells and means as before, held by a test written against the old code first.
+
 ## An adapter's logging rate (ICA-118)
 
 `crates/icarus-obd/src/adapter_bench.rs`, `icarus obd bench --adapter A [--secs 30]`: what a recording reads every sweep

@@ -442,6 +442,141 @@ fn drives_by_calibration_through_the_command() {
 /// ICA-119 live: `icarus obd live --derived` on the simulated vehicle adds the derived columns the values asked for
 /// give, each AFR named as lambda x 14.7 with what that is said once, and no gear column for a vehicle with no ratios
 /// entered.
+/// A definition written for this test in the layout XDF files use: "Fuel map", 2 x 3, its columns engine speed
+/// breakpoints and its rows load breakpoints, both stored in the image; and a single value.
+const MAP_DEF: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER>
+    <deftitle>Made up</deftitle>
+    <BASEOFFSET offset="0" subtract="0" />
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" />
+  </XDFHEADER>
+  <XDFTABLE uniqueid="0x20">
+    <title>Fuel map</title>
+    <XDFAXIS id="x">
+      <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" />
+      <indexcount>3</indexcount>
+      <MATH equation="X*100"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y">
+      <EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" />
+      <indexcount>2</indexcount>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="3" />
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x30">
+    <title>Rev limit</title>
+    <EMBEDDEDDATA mmedaddress="0x18" mmedelementsizebits="8" />
+    <MATH equation="X*100"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
+</XDFFORMAT>"#;
+
+/// ICA-120 through the command: a made-up recording counted on a made-up definition's map (columns at 1000, 2000 and
+/// 3000 rpm, rows at 20 and 60 % load, read from a made-up image), a derived value averaged in each cell with the
+/// minimum of readings, the readings past the axes said and left out unless `--clamp` asks for the edge cells.
+#[test]
+fn a_drive_on_a_tables_own_axes_through_the_command() {
+    let home = Home::new("histogram");
+    let def = home.path().join("made-up.xdf");
+    let image = home.path().join("made-up.img");
+    std::fs::write(&def, MAP_DEF).unwrap();
+    let mut bytes = vec![0u8; 0x20];
+    bytes[0x00..0x03].copy_from_slice(&[10, 20, 30]);
+    bytes[0x08..0x0A].copy_from_slice(&[20, 60]);
+    std::fs::write(&image, bytes).unwrap();
+    std::fs::write(
+        home.logs().join("drive.csv"),
+        "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Short-term fuel trim, bank 1 [%]\",\"Long-term fuel trim, bank 1 [%]\"\n\
+         0,1000,20,2,1\n\
+         1,1200,25,4,1\n\
+         2,2000,58,-3,1\n\
+         3,3000,60,5,1\n\
+         4,4000,60,7,1\n\
+         5,,60,7,1\n",
+    )
+    .unwrap();
+    let (def, image) = (def.to_str().unwrap(), image.to_str().unwrap());
+    let base = ["logs", "histogram", "drive.csv", image, def, "Fuel map"];
+    let run = |more: &[&str]| home.run(&[&base[..], more].concat());
+    let (ok, out, err) = run(&[
+        "--x",
+        "engine speed",
+        "--y",
+        "engine load",
+        "--value",
+        "total fuel trim, bank 1",
+        "--min-hits",
+        "2",
+    ]);
+    assert!(ok, "{out}{err}");
+    assert!(out.starts_with("# drive.csv on \"Fuel map\"\n"), "{out}");
+    assert!(
+        out.contains(
+            "6 readings: 4 in the table, 1 past the ends of its axes (left out), 1 with no reading of an axis, 0 \
+             warming up"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("|  | 1000 | 2000 | 3000 |\n|---|---:|---:|---:|\n| 20 | 2 | 0 | 0 |\n| 60 | 0 | 1 | 1 |\n"),
+        "{out}"
+    );
+    // short + long term: (3 + 5) / 2 in the one cell with two readings; one reading is under the minimum
+    assert!(
+        out.contains(
+            "## Total fuel trim, bank 1 [%]: the mean in each cell (2 readings of it or more)\n\n\
+             |  | 1000 | 2000 | 3000 |\n|---|---:|---:|---:|\n| 20 | 4.00 |  |  |\n| 60 |  |  |  |\n"
+        ),
+        "{out}"
+    );
+    let (ok, out, err) = run(&["--x", "engine speed", "--y", "engine load", "--clamp"]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        out.contains("5 in the table, 1 past the ends of its axes (counted in the edge cells)"),
+        "{out}"
+    );
+    assert!(out.contains("| 60 | 0 | 1 | 2 |"), "{out}");
+    assert!(!out.contains("the mean"), "{out}");
+    // what cannot be done says why, and prints no table
+    let fails = |more: &[&str], why: &str| {
+        let (ok, out, err) = run(more);
+        assert!(!ok && out.is_empty(), "{more:?}: {out}");
+        assert!(err.contains(why), "{more:?}: {err}");
+    };
+    fails(
+        &["--x", "engine speed"],
+        "\"Fuel map\" has 2 rows: say which column of the recording goes along them with --y NAME",
+    );
+    fails(
+        &["--x", "engine speed", "--y", "boost"],
+        "the recording has no column named \"boost\"",
+    );
+    fails(
+        &[
+            "--x",
+            "engine speed",
+            "--y",
+            "engine load",
+            "--min-hits",
+            "0",
+        ],
+        "--min-hits needs a whole number of readings, 1 or more",
+    );
+    let (ok, _, err) = home.run(&["logs", "histogram", "drive.csv", image, def, "Rev limit"]);
+    assert!(
+        !ok && err.contains("a histogram needs a map or a curve"),
+        "{err}"
+    );
+    let (ok, _, err) = home.run(&["logs", "histogram", "drive.csv"]);
+    assert!(
+        !ok && err.contains("usage: icarus logs histogram FILE"),
+        "{err}"
+    );
+}
+
 #[test]
 fn live_values_get_their_derived_columns() {
     let home = Home::new("live");

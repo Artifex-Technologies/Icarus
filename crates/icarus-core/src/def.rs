@@ -4,6 +4,7 @@
 
 use crate::expr::{Expr, ExprError};
 use crate::rom::{Cell, Rom, RomError};
+use crate::table::{Breakpoints, Ends, Map, TableError};
 use std::fmt;
 use std::path::Path;
 
@@ -50,6 +51,10 @@ pub struct Definition {
     /// The image size the definition was written for, when it says.
     pub image_size: Option<usize>,
     pub elements: Vec<Element>,
+    /// What this engine computer family does with a lookup past a table's first or last breakpoint (`Map::at` takes
+    /// it). Neither definition format says, so a parsed definition has the default, hold the end value: an assumption,
+    /// to be set once the family's behavior is known.
+    pub ends: Ends,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +173,12 @@ impl std::error::Error for DefError {}
 impl From<RomError> for DefError {
     fn from(e: RomError) -> Self {
         DefError::Rom(e)
+    }
+}
+
+impl From<TableError> for DefError {
+    fn from(e: TableError) -> Self {
+        DefError::Bad(e.to_string())
     }
 }
 
@@ -415,16 +426,12 @@ impl Definition {
         Ok(math.eval(rom.read(at, d.cell)?))
     }
 
-    fn axis_labels(&self, rom: &Rom, axis: &Axis, count: usize) -> Result<Vec<String>, DefError> {
-        let nums = |v: Vec<f64>, decimals: u8| {
-            v.into_iter()
-                .map(|n| fmt_num(n, decimals))
-                .collect::<Vec<_>>()
-        };
-        let labels = match axis {
-            Axis::Index(_) => (0..count).map(|i| i.to_string()).collect(),
-            Axis::Labels(l) => l.clone(),
-            Axis::Stored(d) => nums(self.values(rom, d)?.concat(), d.decimals),
+    /// An axis's breakpoints in real units and the decimals they are shown with; None for an axis that has none
+    /// (positions only, or labels written in the definition).
+    fn axis_numbers(&self, rom: &Rom, axis: &Axis) -> Result<Option<(Vec<f64>, u8)>, DefError> {
+        Ok(match axis {
+            Axis::Index(_) | Axis::Labels(_) => None,
+            Axis::Stored(d) => Some((self.values(rom, d)?.concat(), d.decimals)),
             Axis::Link { id, math, vars, .. } => {
                 let e = self.by_id(*id).ok_or_else(|| {
                     DefError::Missing(format!(
@@ -445,10 +452,17 @@ impl Definition {
                     .into_iter()
                     .map(|n| math.eval(n))
                     .collect();
-                nums(v, d.decimals)
+                Some((v, d.decimals))
             }
-        };
-        Ok(labels)
+        })
+    }
+
+    fn axis_labels(&self, rom: &Rom, axis: &Axis, count: usize) -> Result<Vec<String>, DefError> {
+        Ok(match (self.axis_numbers(rom, axis)?, axis) {
+            (Some((v, decimals)), _) => v.into_iter().map(|n| fmt_num(n, decimals)).collect(),
+            (None, Axis::Labels(l)) => l.clone(),
+            (None, _) => (0..count).map(|i| i.to_string()).collect(),
+        })
     }
 
     /// A table's axes and values.
@@ -458,6 +472,36 @@ impl Definition {
             y: self.axis_labels(rom, &t.y, t.z.rows)?,
             z: self.values(rom, &t.z)?,
         })
+    }
+
+    /// A table as numbers to look up in (`table::Map`): each axis's breakpoints and the values, in real units as `rom`
+    /// has them. Labels written in the definition serve as breakpoints when every one is a number. An axis of one
+    /// position needs none (a curve's other side). An axis of several positions with no numbers, breakpoints that are
+    /// out of order, and axes that do not fit the values are errors that say which.
+    pub fn map(&self, rom: &Rom, t: &Table) -> Result<Map, DefError> {
+        let side = |axis: &Axis, count: usize, name: &str| -> Result<Breakpoints, DefError> {
+            let numbers = match (self.axis_numbers(rom, axis)?, axis) {
+                (Some((v, _)), _) => Some(v),
+                (None, Axis::Labels(l)) => l.iter().map(|s| s.trim().parse::<f64>().ok()).collect(),
+                (None, _) => None,
+            };
+            let points = match numbers {
+                Some(v) => Breakpoints::new(v),
+                None if count == 1 => Breakpoints::new(vec![0.0]),
+                None => {
+                    return Err(DefError::Bad(format!(
+                        "the {name} axis has positions or labels, not breakpoints in numbers, so nothing can be \
+                         looked up along it"
+                    )))
+                }
+            };
+            points.map_err(|e| DefError::Bad(format!("the {name} axis: {e}")))
+        };
+        let (x, y) = (
+            side(&t.x, t.z.cols, "column")?,
+            side(&t.y, t.z.rows, "row")?,
+        );
+        Ok(Map::new(x, y, self.values(rom, &t.z)?)?)
     }
 
     /// Whether a flag is set.
@@ -652,6 +696,95 @@ mod tests {
                 .map(|e| e.title.as_str())
                 .collect::<Vec<_>>(),
             vec!["rpm axis", "spark map"]
+        );
+    }
+
+    /// ICA-120: a table read as numbers to look up in. The image and the definition are made up: load breakpoints
+    /// stored at 0x10 (20, 60 %), rpm breakpoints as labels (1000, 3000), a 2x2 map at 0x20, and a curve over the load
+    /// breakpoints at 0x30.
+    #[test]
+    fn a_table_is_looked_up_on_its_own_axes() {
+        let mut img = vec![0u8; 0x40];
+        img[0x10..0x12].copy_from_slice(&[20, 60]);
+        img[0x20..0x24].copy_from_slice(&[10, 20, 30, 80]);
+        img[0x30..0x32].copy_from_slice(&[40, 80]);
+        let load = || Axis::Link {
+            id: 1,
+            math: Expr::identity(),
+            vars: vec![],
+            units: "%".into(),
+        };
+        let table = |x: Axis, y: Axis, z: Data| Kind::Table(Table { x, y, z });
+        let mut def = Definition {
+            base_offset: 0x10,
+            elements: vec![
+                el(
+                    1,
+                    "load axis",
+                    table(Axis::Index(1), Axis::Index(2), data(0x00, 2, 1, "X")),
+                ),
+                el(
+                    2,
+                    "fuel map",
+                    table(
+                        Axis::Labels(vec!["1000".into(), " 3000".into()]),
+                        load(),
+                        data(0x10, 2, 2, "X"),
+                    ),
+                ),
+                el(
+                    3,
+                    "warm-up curve",
+                    table(load(), Axis::Index(1), data(0x20, 1, 2, "X")),
+                ),
+                el(
+                    4,
+                    "by gear",
+                    table(
+                        Axis::Labels(vec!["first".into(), "second".into()]),
+                        load(),
+                        data(0x10, 2, 2, "X"),
+                    ),
+                ),
+                el(
+                    5,
+                    "short axis",
+                    table(Axis::Index(1), load(), data(0x10, 1, 1, "X")),
+                ),
+            ],
+            ..Default::default()
+        };
+        let rom = Rom::new(img);
+        let map = |def: &Definition, title: &str| {
+            let Kind::Table(t) = &def.element(title).unwrap().kind else {
+                panic!()
+            };
+            def.map(&rom, t)
+        };
+        let m = map(&def, "fuel map").unwrap();
+        assert_eq!(m.x().values(), &[1000.0, 3000.0]);
+        assert_eq!(m.y().values(), &[20.0, 60.0]);
+        assert_eq!(
+            def.ends,
+            Ends::Clamp,
+            "a parsed definition holds the end value"
+        );
+        // a quarter along the columns, halfway down the rows (worked out in `table`'s own test)
+        assert_eq!(m.at(1500.0, 40.0, def.ends), Some(27.5));
+        assert_eq!(m.at(5000.0, 60.0, def.ends), Some(80.0));
+        // a family known to carry the slope on: 30 to 80 over 2000 rpm, another 2000 past the end
+        def.ends = Ends::Extrapolate;
+        assert_eq!(m.at(5000.0, 60.0, def.ends), Some(130.0));
+        let c = map(&def, "warm-up curve").unwrap();
+        assert_eq!(c.along(30.0, Ends::Clamp), Some(50.0));
+        assert_eq!(
+            map(&def, "by gear").unwrap_err().to_string(),
+            "the column axis has positions or labels, not breakpoints in numbers, so nothing can be looked up \
+             along it"
+        );
+        assert_eq!(
+            map(&def, "short axis").unwrap_err().to_string(),
+            "the axes are for 2 rows of 1 values; there are 1 rows of 1"
         );
     }
 

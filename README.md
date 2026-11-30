@@ -446,6 +446,35 @@ how often it came (about one every few seconds), and a short pull may hold no re
 under 0.6, or a sensor at 1.5 or more) and the rows a second either side of them are left out of the AFR ranges and
 counted: that is neither a rich nor a lean mixture.
 
+### A drive on a table's own axes
+
+```sh
+icarus logs histogram drive.csv IMAGE.bin FILE.xdf "Volumetric efficiency (fuel)" --x "engine speed" --y "engine load" \
+    [--value "total fuel trim, bank 1"] [--min-hits 10] [--clamp]
+```
+
+Where a drive spent its time on one map or curve of a definition, on that table's own breakpoints as the image has them
+(a definition is a TunerPro `.xdf` or an ASAM `.a2l`, as for `icarus show`). `--x` names the recording's column that goes
+along the table's columns and `--y` the one along its rows: a name, or enough of one to fit a single column. A curve
+has one axis and takes one of them. The recording's column and the table's axis have to be the same quantity in the same
+unit; Icarus does not convert between them, and the first lines give the column's name with its unit beside the axis's
+first and last breakpoint, so a mismatch shows.
+
+- **Each reading is counted once**, in the cell whose breakpoints it is nearest to on each axis (exactly halfway goes to
+  the later one). The first table is the count in every cell.
+- **`--value`** adds a second table: that column's mean in each cell. Any column of the recording can be named, and the
+  derived ones too (`"total fuel trim, bank 1"`, short + long term). A cell is left blank unless `--min-hits` readings
+  (10 unless you say) had the value: a cell a drive touched twice says little.
+- **Left out and counted**, each in the line above the tables: readings while the engine warms up (coolant under 158 °F)
+  and in fuel cut while coasting, by the same rules the drive summary uses for its trims; readings with no number for an
+  axis (never counted at 0); and readings past the first or last breakpoint of an axis. `--clamp` counts those last ones
+  in the edge cells instead, which is right for an engine computer that holds the end value past its last breakpoint;
+  they are still said.
+
+A looked-up value is linear between breakpoints on each axis. What an engine computer does past the ends (hold the end
+value, or carry the slope on) differs by family and no definition format says: Icarus holds the end value unless a
+definition is given the other, and that default is an assumption, not something read from any engine computer.
+
 ### What an A/B question still needs
 
 ```sh
@@ -1326,7 +1355,7 @@ Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`.
 
 | Crate | What |
 | --- | --- |
-| `crates/icarus-core` | ROM images (original + edited, diff), definitions (tables, values, switches), formulas, the TunerPro `.xdf` and ASAM `.a2l` readers; module-data definitions, their decoder, the OBDb importer and the capture importers (Bluetooth logs, bus logs); ISO-TP |
+| `crates/icarus-core` | ROM images (original + edited, diff), definitions (tables, values, switches), formulas, table lookups (linear between breakpoints, the cell in use), the TunerPro `.xdf` and ASAM `.a2l` readers; module-data definitions, their decoder, the OBDb importer and the capture importers (Bluetooth logs, bus logs); ISO-TP |
 | `crates/icarus-obd` | adapters (USB, Bluetooth, Wi-Fi, simulated), the ELM327/STN language, Linux CAN interfaces with Icarus's own ISO-TP, the standard OBD-II services |
 | `crates/icarus` | the `icarus` command |
 | `crates/icarus-app` | the window (egui, Yggdrasil's look from yggdrasil-ui); a worker thread owns the adapter |

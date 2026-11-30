@@ -9,9 +9,12 @@
 pub mod compare;
 pub mod experiment;
 pub mod limits;
+pub mod onmap;
 pub mod speedo;
 pub mod wot;
 
+use icarus_core::table::Breakpoints;
+use onmap::{On, Outside, Pick};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -191,6 +194,30 @@ impl Cell {
         self.sums.get(k).map_or(0, |s| s.1)
     }
 
+    /// The mean of value `k`, only where `min_hits` rows or more had it: a cell a drive barely touched says little.
+    pub fn mean_of(&self, k: usize, min_hits: usize) -> Option<f64> {
+        self.mean(k).filter(|_| self.count(k) >= min_hits)
+    }
+
+    /// An empty cell for this many values.
+    fn of(values: usize) -> Cell {
+        Cell {
+            rows: 0,
+            sums: vec![(0.0, 0); values],
+        }
+    }
+
+    /// Counts row `i` in the cell: one more row, and each of `values` the row has added to its sum.
+    fn take(&mut self, i: usize, values: &[Value]) {
+        self.rows += 1;
+        for (k, v) in values.iter().enumerate() {
+            if let Some(x) = v(i).filter(|x| x.is_finite()) {
+                self.sums[k].0 += x;
+                self.sums[k].1 += 1;
+            }
+        }
+    }
+
     /// Adds another cell's rows and sums to this one (the same cell of several recordings, pooled).
     pub fn add(&mut self, other: &Cell) {
         self.rows += other.rows;
@@ -228,47 +255,71 @@ pub fn cells(
         else {
             continue;
         };
-        let cell = acc.entry(key).or_insert_with(|| Cell {
-            rows: 0,
-            sums: vec![(0.0, 0); values.len()],
-        });
-        cell.rows += 1;
-        for (k, v) in values.iter().enumerate() {
-            if let Some(x) = v(i).filter(|x| x.is_finite()) {
-                cell.sums[k].0 += x;
-                cell.sums[k].1 += 1;
-            }
-        }
+        acc.entry(key)
+            .or_insert_with(|| Cell::of(values.len()))
+            .take(i, values);
     }
     acc
 }
 
+/// Breakpoints every `step` from 0, the last one past every reading of column `c`: bands as wide as `step` that
+/// together hold whatever the recording reached.
+fn steps(s: &Series, c: usize, step: f64) -> Option<Breakpoints> {
+    let top = s.cols[c]
+        .iter()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .fold(0.0, |a: f64, v| a.max(*v));
+    let mut at = vec![0.0];
+    while at[at.len() - 1] <= top {
+        at.push(at.len() as f64 * step);
+    }
+    Breakpoints::new(at).ok()
+}
+
 /// `value` (a column) over engine speed and engine load; None when the recording lacks either or has no reading of it.
+/// One use of `onmap::bin`: each breakpoint the start of a band, the table cut off after the last band a reading fell in.
 pub fn grid(s: &Series, value: usize) -> Option<Grid> {
     let (r, l) = (s.find(&["engine speed"])?, s.find(&["engine load"])?);
     let col = s.cols.get(value)?;
     let v = |i: usize| col[i];
-    let acc = cells(
+    let (rpm, load) = (steps(s, r, RPM_STEP)?, steps(s, l, LOAD_STEP)?);
+    let band = |col, at| {
+        Some(On {
+            col,
+            at,
+            pick: Pick::From,
+        })
+    };
+    let binned = onmap::bin(
         s,
-        &[(l, Cut::Step(LOAD_STEP)), (r, Cut::Step(RPM_STEP))],
+        band(r, &rpm),
+        band(l, &load),
         |i| col[i].is_some_and(f64::is_finite),
         &[&v],
+        Outside::Apart,
     );
-    let (rows, cols) = (
-        acc.keys().map(|k| k[0]).max()? + 1,
-        acc.keys().map(|k| k[1]).max()? + 1,
-    );
-    let mut cells = vec![vec![None; cols]; rows];
+    let used = |row: &Vec<Cell>| row.iter().rposition(|c| c.rows > 0);
+    let rows = binned.cells.iter().rposition(|row| used(row).is_some())? + 1;
+    let cols = binned.cells.iter().filter_map(used).max()? + 1;
     let (mut min, mut max) = (f64::MAX, f64::MIN);
-    for (k, cell) in acc {
-        let m = cell.mean(0)?;
-        min = min.min(m);
-        max = max.max(m);
-        cells[k[0]][k[1]] = Some((m, cell.rows));
-    }
+    let cells = binned.cells[..rows]
+        .iter()
+        .map(|row| {
+            row[..cols]
+                .iter()
+                .map(|cell| {
+                    let m = cell.mean(0)?;
+                    min = min.min(m);
+                    max = max.max(m);
+                    Some((m, cell.rows))
+                })
+                .collect()
+        })
+        .collect();
     Some(Grid {
-        rpm: (0..cols).map(|c| c as f64 * RPM_STEP).collect(),
-        load: (0..rows).map(|r| r as f64 * LOAD_STEP).collect(),
+        rpm: rpm.values()[..cols].to_vec(),
+        load: load.values()[..rows].to_vec(),
         cells,
         min,
         max,
@@ -392,6 +443,61 @@ pub fn csv_row(t: f64, values: &[Option<f64>]) -> String {
     format!("{t:.2},{}", v.join(","))
 }
 
+/// Fuel cut while coasting, for one reading (`get` gives a column's value in it): moving, the short-term trims at 0 (no
+/// correction while no fuel goes in), the rear oxygen sensors near 0 V (only air passes), and the pedal at rest
+/// (`pedal_rest`, its lowest reading in the log, which is not 0 on every vehicle). A log without a rear sensor or a
+/// short-term trim marks none.
+fn coasting_cut(c: &Cols, pedal_rest: f64, get: impl Fn(Option<usize>) -> Option<f64>) -> bool {
+    let near0 = |i: Option<usize>| get(i).map(|x| x.abs() < 0.05);
+    let lean = |i: Option<usize>| get(i).map(|x| x < 0.15);
+    get(c.speed).is_some_and(|k| k >= 1.6)
+        && near0(c.stft1) == Some(true)
+        && near0(c.stft2) != Some(false)
+        && lean(c.o2_1) == Some(true)
+        && lean(c.o2_2) != Some(false)
+        && get(c.pedal).is_none_or(|p| p <= pedal_rest + 3.0)
+}
+
+/// The engine still warming up in one reading: coolant under `WARM_C`.
+fn still_warming(c: &Cols, get: impl Fn(Option<usize>) -> Option<f64>) -> bool {
+    get(c.coolant).is_some_and(|t| t < WARM_C)
+}
+
+/// The readings of a recording the summary leaves out of its trims, row by row, for anything else that averages trims
+/// (a value binned on a map's axes, `onmap`): the engine warming up, and fuel cut while coasting. The same two rules
+/// the summary uses, so a row is left out of both or of neither.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LeftOut {
+    pub warming: Vec<bool>,
+    pub fuel_cut: Vec<bool>,
+}
+
+impl LeftOut {
+    pub fn of(s: &Series) -> LeftOut {
+        let c = cols(&s.names);
+        let at = |i: usize, col: Option<usize>| s.cols.get(col?)?.get(i).copied().flatten();
+        let rows = 0..s.t.len();
+        let pedal_rest = rows
+            .clone()
+            .filter_map(|i| at(i, c.pedal))
+            .fold(f64::MAX, f64::min);
+        LeftOut {
+            warming: rows
+                .clone()
+                .map(|i| still_warming(&c, |col| at(i, col)))
+                .collect(),
+            fuel_cut: rows
+                .map(|i| coasting_cut(&c, pedal_rest, |col| at(i, col)))
+                .collect(),
+        }
+    }
+
+    /// Whether row `i` is neither warming up nor in fuel cut.
+    pub fn keeps(&self, i: usize) -> bool {
+        !self.warming[i] && !self.fuel_cut[i]
+    }
+}
+
 pub fn summarize(text: &str) -> Result<Summary, String> {
     let mut lines = data_lines(text);
     let header = split(lines.next().ok_or("the file is empty")?);
@@ -441,25 +547,13 @@ pub fn summarize(text: &str) -> Result<Summary, String> {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
         };
-    // fuel cut while coasting: moving, the short-term trims at 0 (no correction while no fuel goes in), the rear oxygen
-    // sensors near 0 V (only air passes), and the pedal at rest (its lowest reading in this log, which is not 0 on every
-    // vehicle); a log without a rear sensor or a short-term trim marks none
     let pedal_rest = rows
         .iter()
         .filter_map(|r| get(r, c.pedal))
         .fold(f64::MAX, f64::min);
-    let fuel_cut = |r: &Vec<Option<f64>>| {
-        let near0 = |i: Option<usize>| get(r, i).map(|x| x.abs() < 0.05);
-        let lean = |i: Option<usize>| get(r, i).map(|x| x < 0.15);
-        get(r, c.speed).is_some_and(|k| k >= 1.6)
-            && near0(c.stft1) == Some(true)
-            && near0(c.stft2) != Some(false)
-            && lean(c.o2_1) == Some(true)
-            && lean(c.o2_2) != Some(false)
-            && get(r, c.pedal).is_none_or(|p| p <= pedal_rest + 3.0)
-    };
+    let fuel_cut = |r: &Vec<Option<f64>>| coasting_cut(&c, pedal_rest, |i| get(r, i));
     s.fuel_cut = rows.iter().filter(|r| fuel_cut(r)).count();
-    let warming = |r: &Vec<Option<f64>>| get(r, c.coolant).is_some_and(|t| t < WARM_C);
+    let warming = |r: &Vec<Option<f64>>| still_warming(&c, |i| get(r, i));
     s.warming = rows
         .iter()
         .filter(|r| warming(r) && get(r, c.rpm).is_some_and(|x| x > 400.0))
@@ -718,6 +812,46 @@ mod tests {
         assert!(track(&series("time_s,\"x\"\n0,1\n").unwrap()).is_none());
     }
 
+    /// ICA-120: the Logs page's table over engine speed and load, cell for cell, as it was before it became one use of
+    /// the general binning (`onmap`). The numbers are made up: readings on a band's lower edge (500 rpm, 10 %; 1000 rpm,
+    /// 20 %), just under the next (999 rpm, 19.6 %), at 0, a row without the value and a row without engine speed.
+    #[test]
+    fn the_table_over_rpm_and_load_is_cell_for_cell_what_it_was() {
+        let log = "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Short-term fuel trim, bank 1 [%]\"\n\
+                   0,500,10,2\n\
+                   1,999,19.6,4\n\
+                   2,1000,20,-6\n\
+                   3,1499,29.6,-2\n\
+                   4,1200,20,\n\
+                   5,0,0,1\n\
+                   6,3200,60,5\n\
+                   7,,60,9\n\
+                   8,3499,69.6,7\n\
+                   9,2000,100,8\n";
+        let s = series(log).unwrap();
+        let g = grid(&s, s.find(&["short-term fuel trim"]).unwrap()).unwrap();
+        let mut cells = vec![vec![None; 7]; 11];
+        cells[0][0] = Some((1.0, 1));
+        cells[1][1] = Some((3.0, 2));
+        cells[2][2] = Some((-4.0, 2));
+        cells[6][6] = Some((6.0, 2));
+        cells[10][4] = Some((8.0, 1));
+        assert_eq!(
+            g,
+            Grid {
+                rpm: vec![0.0, 500.0, 1000.0, 1500.0, 2000.0, 2500.0, 3000.0],
+                load: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0],
+                cells,
+                min: -4.0,
+                max: 8.0,
+            }
+        );
+        // a value the recording never read: no table, as before
+        let none = "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Timing advance [° before TDC]\"\n0,700,20,\n";
+        let s = series(none).unwrap();
+        assert!(grid(&s, 2).is_none());
+    }
+
     #[test]
     fn the_adapter_line_is_kept_and_skipped() {
         let log = format!(
@@ -835,6 +969,52 @@ mod tests {
         // the same readings with the pedal pressed are not fuel cut (a lean moment under way is not coasting)
         let pressed = log.replace(",15.7,0.48", ",40.0,0.48");
         assert_eq!(summarize(&pressed).unwrap().fuel_cut, 0);
+    }
+
+    /// ICA-120: what a table of trims leaves out is what the summary leaves out, row for row (made-up logs: one that coasts
+    /// in fuel cut, and one that warms up).
+    #[test]
+    fn the_rows_left_out_are_the_ones_the_summary_leaves_out() {
+        let cut = format!(
+            "{HEAD},\"Accelerator pedal position D [%]\"\n\
+             0,1500,60,90,1.0,-8.0,0.5,-4.0,20,8.0,15,30,0.75,0.72,13.9,15.7\n\
+             1,1400,58,90,0.0,-8.0,0.0,-4.0,22,3.0,12,10,0.05,0.04,13.9,15.7\n\
+             2,1300,56,90,0.0,-8.0,0.0,-4.0,22,3.0,12,10,0.02,0.02,13.9,15.7\n\
+             3,1500,55,90,0.0,-8.0,0.0,-4.0,22,8.0,15,30,0.05,0.05,13.9,40.0\n\
+             4,700,0,90,0.0,-8.0,0.0,-4.0,15,3.0,12,10,0.05,0.05,13.9,15.7\n"
+        );
+        let left = LeftOut::of(&series(&cut).unwrap());
+        assert_eq!(
+            left.fuel_cut,
+            [false, true, true, false, false],
+            "coasting with the pedal at rest; not with the pedal down, not standing still"
+        );
+        assert_eq!(left.warming, [false; 5]);
+        assert_eq!(
+            left.fuel_cut.iter().filter(|c| **c).count(),
+            summarize(&cut).unwrap().fuel_cut
+        );
+        assert_eq!(
+            (0..5).map(|i| left.keeps(i)).collect::<Vec<_>>(),
+            [true, false, false, true, true]
+        );
+        let warm = format!(
+            "{HEAD}\n\
+             0,900,0,40,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
+             1,900,0,69,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
+             2,800,0,70,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n\
+             3,800,0,,1.0,2.0,1.0,2.0,15,3.0,15,16,0.7,0.7,13.6\n"
+        );
+        let left = LeftOut::of(&series(&warm).unwrap());
+        assert_eq!(
+            left.warming,
+            [true, true, false, false],
+            "under 70 °C; a row without coolant is not called cold"
+        );
+        assert_eq!(summarize(&warm).unwrap().warming, 2);
+        // a recording with none of the columns leaves nothing out
+        let bare = series("time_s,\"Engine speed [rpm]\"\n0,700\n1,800\n").unwrap();
+        assert!((0..2).all(|i| LeftOut::of(&bare).keeps(i)));
     }
 
     #[test]

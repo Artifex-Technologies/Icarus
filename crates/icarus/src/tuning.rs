@@ -1,17 +1,23 @@
 //! The tuning side of `icarus logs` and `icarus garage`: a drive's full-throttle stretches with commanded and measured
 //! lambda (`logs wot`, ICA-114), its derived values (`logs derived`, ICA-119: manifold vacuum, AFR as lambda x 14.7,
-//! total trims, the gear in use), drives pooled by the calibration that ran them (`logs compare --by-calibration`, ICA-113),
+//! total trims, the gear in use), a drive on a table's own axes (`logs histogram`, ICA-120), drives pooled by the
+//! calibration that ran them (`logs compare --by-calibration`, ICA-113),
 //! and what the garage keeps for them: a vehicle's gear ratios (`garage gears`, its `gearing.toml`) and the calibrations
 //! its modules have reported (`garage calibrations`, its `calibrations.toml`). Only files are read and written; nothing
 //! is sent to a vehicle.
 
 use crate::parse_args;
-use icarus_obd::drivelog::{self, compare, wot};
+use icarus_obd::drivelog::{self, compare, onmap, wot};
 use icarus_obd::{calibration, derived};
 
 pub const WOT_USAGE: &str =
     "usage: icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]   (a recording's path, or its file name in the logs folders)";
 pub const DERIVED_USAGE: &str = "usage: icarus logs derived FILE [--vin VIN]";
+pub const HISTOGRAM_USAGE: &str = "usage: icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits 10] [--clamp]
+   FILE: a recording's path, or its file name in the logs folders. TABLE: a map or a curve of the definition, by its title.
+   --x, --y: the recording's column that goes along the table's columns and along its rows (\"engine speed\"; enough of the name to fit one column).
+   --value: the column to average in each cell (\"total fuel trim, bank 1\"); left out, the readings are only counted.
+   --min-hits: the fewest readings a cell's average is given for. --clamp: count the readings past the ends of the axes in the edge cells.";
 const GEARS_USAGE: &str = "usage: icarus garage gears [VIN] FIRST SECOND... [--axle 3.91] [--tire 265/70R17] [--revs-per-mile 640]   (each forward gear's ratio, first gear first, from the service manual)
        icarus garage gears [VIN]        what is entered
        icarus garage gears [VIN] off    forget it";
@@ -97,6 +103,59 @@ pub fn cmd_derived(args: &crate::Args) -> Result<(), String> {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     print!("{}", derived::words(&name, &s, drivetrain.as_ref()));
+    Ok(())
+}
+
+/// `icarus logs histogram FILE IMAGE DEF TABLE`: the recording's readings counted on the table's own axes, as the
+/// image has them, and a value averaged in each cell. The derived values (total trims and the rest) can be named too.
+pub fn cmd_histogram(args: &crate::Args) -> Result<(), String> {
+    let [_, file, image, defp, title] = args.pos.as_slice() else {
+        return Err(HISTOGRAM_USAGE.into());
+    };
+    let path = crate::fuel::resolve(file, &drivelog::folders())?;
+    let min_hits = args
+        .opt("min-hits")
+        .map(|v| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or("--min-hits needs a whole number of readings, 1 or more")
+        })
+        .transpose()?
+        .unwrap_or(compare::MIN_ROWS);
+    let def = crate::load_def(defp)?;
+    let rom = icarus_core::rom::Rom::new(crate::load_image(image, Some(&def))?);
+    let e = def.element(title).map_err(|e| e.to_string())?;
+    let icarus_core::def::Kind::Table(t) = &e.kind else {
+        return Err(format!(
+            "\"{}\" is a single value or a switch: a histogram needs a map or a curve",
+            e.title
+        ));
+    };
+    let map = def
+        .map(&rom, t)
+        .map_err(|err| format!("\"{}\": {err}", e.title))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let s = derived::extended(
+        drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?,
+        None,
+    );
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ask = onmap::Ask {
+        x: args.opt("x"),
+        y: args.opt("y"),
+        value: args.opt("value"),
+        min_hits,
+        outside: if args.opt("clamp").is_some() {
+            onmap::Outside::Edge
+        } else {
+            onmap::Outside::Apart
+        },
+    };
+    print!("{}", onmap::histogram(&name, &s, &e.title, &map, &ask)?);
     Ok(())
 }
 

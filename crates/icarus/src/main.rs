@@ -202,6 +202,15 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              recording holds its gear value, the gear by ratio (engine speed, corrected
                                              road speed and the ratios entered with garage gears; never guessed) as a
                                              cross-check, or alone when it does not
+  icarus logs histogram FILE IMAGE.bin DEF TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits 10] [--clamp]
+                                             a recording on a map's or a curve's own axes, as the image has them: how
+                                             many readings fell in each cell (each counted in the cell whose breakpoints
+                                             it is nearest to) and, with --value, that column's mean in each cell with
+                                             --min-hits readings of it or more; --x and --y name the recording's columns
+                                             along the table's columns and rows; readings warming up or in fuel cut while
+                                             coasting are left out, readings past the ends of the axes are counted and
+                                             left out (--clamp: counted in the edge cells), a reading without an axis
+                                             value is never a cell
   icarus logs experiment NAME A B [--min-seconds 60] [--vin VIN]
                                              an A/B question (A and B each a fuel tag, \"91 E0\" or \"87 E10\", matched on
                                              each drive's estimated blend, or recordings separated by commas), kept in
@@ -477,6 +486,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--by-calibration",
             "--derived",
             "--digit",
+            "--clamp",
         ]
         .contains(&a[i].as_str())
         {
@@ -3082,6 +3092,7 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs compare --by-calibration [A B...] [--vin VIN] [--min-rows N]   (pooled by the calibration each ran)
        icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]   (full-throttle stretches: commanded and measured lambda)
        icarus logs derived FILE [--vin VIN]   (manifold vacuum, AFR as lambda x 14.7, total trims, the gear in use)
+       icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits N] [--clamp]   (a recording on a table's own axes)
        icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]
        icarus logs speedo FILE   (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
        icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)";
@@ -3098,6 +3109,10 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
             "throttle",
             "pedal",
             "margin",
+            "x",
+            "y",
+            "value",
+            "min-hits",
         ],
     )?;
     let Some((what, files)) = args.pos.split_first() else {
@@ -3111,6 +3126,9 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
     }
     if what == "derived" {
         return tuning::cmd_derived(&args);
+    }
+    if what == "histogram" {
+        return tuning::cmd_histogram(&args);
     }
     // one recording read as columns: how far the vehicle's reported speed is off over the whole drive (ICA-116), what
     // limited the vehicle (ICA-115)
