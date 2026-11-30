@@ -903,7 +903,8 @@ impl Drop for Destination {
 
 /// A link whose requests and answers are kept on a tape (`--record FILE`): every request that went out, to every
 /// module or to one, with what came back or that nothing did. A request the link refused before sending (the Read-Only
-/// switch, a request it cannot send) and an adapter's own trouble are not part of the vehicle's conversation and are
+/// switch, a request it cannot send), one it answered from the vehicle's record without sending (`Link::spared`: a read
+/// the vehicle refused for good before) and an adapter's own trouble are not part of the vehicle's conversation and are
 /// left out, as are requests on Ford's medium-speed CAN (a capture names one bus).
 pub struct Recorder {
     link: Box<dyn Link>,
@@ -993,13 +994,20 @@ impl Link for Recorder {
         self.link.take_asked_again()
     }
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
+        let spared = self.link.spared();
         let r = self.link.request_to(tx, rx, data);
-        self.keep(Some((tx, rx)), data, &r);
+        // a read the vehicle's record spared was answered from memory: nothing went out, so nothing goes on the tape
+        if self.link.spared() == spared {
+            self.keep(Some((tx, rx)), data, &r);
+        }
         r
     }
     fn probe(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
+        let spared = self.link.spared();
         let r = self.link.probe(tx, rx, data);
-        self.keep(Some((tx, rx)), data, &r);
+        if self.link.spared() == spared {
+            self.keep(Some((tx, rx)), data, &r);
+        }
         r
     }
     fn protocol(&self) -> Protocol {
@@ -1038,6 +1046,9 @@ impl Link for Recorder {
     }
     fn remember(&mut self, record: &crate::record::Record) {
         self.link.remember(record)
+    }
+    fn spared(&self) -> usize {
+        self.link.spared()
     }
     fn bench_make(&self) -> Option<String> {
         self.link.bench_make()
@@ -1397,6 +1408,35 @@ OK
         l.set_ext(None).unwrap();
         keep(l.request_to(0x750, 0x758, &[0x22, 0x20, 0x21]));
         out
+    }
+
+    /// A tape holds only what went out. On a second connection the vehicle's record spares the reads the module
+    /// refused for good (ICA-71): the refusal comes back from memory and nothing is sent, so the recording of that
+    /// session does not hold those reads as if they had been asked.
+    #[test]
+    fn a_read_the_record_spares_is_not_on_the_tape() {
+        let read = |remembered: Option<&crate::record::Record>| {
+            let tape = Tape::new();
+            let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+            if let Some(record) = remembered {
+                elm.remember(record);
+            }
+            let mut recorder = Recorder::new(Box::new(elm), tape.clone()).unwrap();
+            let identity = uds::module_identity_notes(&mut recorder, 0x7E0, 0x7E8).unwrap();
+            (identity, recorder.take_outcomes(), recorder.spared(), tape)
+        };
+        let (first, outcomes, spared, tape) = read(None);
+        assert_eq!(spared, 0);
+        assert_eq!(tape.len(), outcomes.len(), "every request sent, once");
+        let mut record = crate::record::Record::default();
+        record.add(&outcomes, "sim", "CAN", 1);
+        let (second, sent, spared, again) = read(Some(&record));
+        assert_eq!(second, first, "the same identity either way");
+        assert!(spared > 0, "the record spared the reads refused for good");
+        assert_eq!(again.len(), sent.len(), "only the requests sent");
+        assert_eq!(again.len() + spared, tape.len());
+        assert!(tape.text().contains(">22F189\n"), "{}", tape.text());
+        assert!(!again.text().contains(">22F189\n"), "{}", again.text());
     }
 
     /// ICA-127: a session recorded on the simulated vehicle plays back to the same answers, request for request (a

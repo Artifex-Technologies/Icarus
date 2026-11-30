@@ -19,6 +19,11 @@ pub struct Profile {
     pub wmi: Vec<String>,
     #[serde(default)]
     pub notes: String,
+    /// The make's modules keep bit maps of their KWP2000 local identifiers at `21 00`, `21 20`, `21 40`... (as I
+    /// understand Toyota's do; `discover::local_map`): discovery walks those maps only on a make whose profile says so,
+    /// since four bytes at local identifier 00 mean something else elsewhere. A user file can turn it on for a make.
+    #[serde(default)]
+    pub local_id_maps: bool,
     #[serde(default, rename = "module")]
     pub modules: Vec<ModuleAddr>,
     /// Ranges of module request IDs (`[[range]]` entries), asked like modules.
@@ -495,6 +500,7 @@ fn merge(base: &mut Profile, user: Profile) {
     if !user.notes.is_empty() {
         base.notes = user.notes;
     }
+    base.local_id_maps |= user.local_id_maps;
     for w in user.wmi {
         if !base.wmi.contains(&w) {
             base.wmi.push(w);

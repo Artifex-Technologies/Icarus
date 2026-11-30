@@ -26,7 +26,8 @@
 //!    immobilizer, smart-key and certification modules (`fence`: by their file's kind or name, or an address any vehicle
 //!    profile or another set's file gives one of those kinds; 29-bit IDs too): identity only, as the airbag module;
 //!    one request ID is one module: a second module file on the same ID gets no data requests;
-//!    a sweep (reads of identifiers no file lists: the as-built block, discovery later) passes `Gates::sweep` besides
+//!    a sweep (reads of identifiers no file lists: the as-built block, discovery's reads in `discover`) passes
+//!    `Gates::sweep` besides
 //!    (ICA-100): chassis and driver-assist modules (ABS and stability control, brakes, steering, radar, cameras, cruise,
 //!    lane and parking assistance; by their kind, their name, or the vehicle profile's name for their address) get
 //!    identity only, unless their own module file lists identifiers of the sweep, which are then the only ones read. A
@@ -286,13 +287,27 @@ pub enum Caution {
 }
 
 /// What a sweep may read on one module (ICA-100): a sweep reads identifiers no module-data file lists (the as-built
-/// block's DE00-DEFF, and discovery's, ICA-126), so it passes `Gates::sweep` first.
+/// block's DE00-DEFF, and discovery's identification block and local identifiers, `discover`, ICA-125), so it passes
+/// `Gates::sweep` first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sweep {
     /// Every identifier the sweep asks.
     Whole,
     /// These only, the ones the module's own file lists: a chassis or driver-assist module.
     Listed(Vec<u16>),
+}
+
+impl Sweep {
+    /// What both this and `other` allow: where the gates of two makes hold for one vehicle (the VIN's and one named by
+    /// hand), the sweep is what neither keeps off.
+    pub fn stricter(self, other: Sweep) -> Sweep {
+        match (self, other) {
+            (Sweep::Whole, x) | (x, Sweep::Whole) => x,
+            (Sweep::Listed(a), Sweep::Listed(b)) => {
+                Sweep::Listed(a.into_iter().filter(|id| b.contains(id)).collect())
+            }
+        }
+    }
 }
 
 /// Airbag and occupant modules: identity only. By its kind, its name, or its address on the airbag list
@@ -471,9 +486,11 @@ impl Gates {
         listed.sort_unstable();
         listed.dedup();
         if listed.is_empty() {
+            // a local identifier (21) is one byte, a data identifier (22) two
+            let digits = if service == 0x21 { 2 } else { 4 };
             return Err(format!(
                 "{what}: chassis and driver-assist modules get identity only unless their own module-data file lists the \
-                 identifiers to read, and none of {service:02X} {:04X}-{:04X} is listed for this one",
+                 identifiers to read, and none of {service:02X} {:0digits$X}-{:0digits$X} is listed for this one",
                 range.start(),
                 range.end()
             ));
@@ -717,7 +734,7 @@ pub fn reachable(m: &ModuleDef) -> Result<(), &'static str> {
 
 /// Takes every refused request out of `modules` (the module stays, for its identity), returning (what, why) for each.
 /// One request ID is one module: a second module on the same request ID (another answer ID) gets no data requests, since
-/// a vehicle's state and the pacer know a module by its request ID.
+/// a vehicle's state knows a module by its request ID.
 pub fn gate(modules: &mut [ModuleDef], gates: &Gates) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // a request ID one file calls the airbag module's is the airbag module's in every file, and the same for a key module
@@ -1132,11 +1149,37 @@ pub struct Scope {
     pub retry: bool,
 }
 
-/// (module request ID, service, identifier).
+/// (module request ID, service, identifier): a request as a vehicle's state (`State`, `module-data.toml`) keeps it.
 pub type Key = (u32, u8, u16);
 
 pub fn key(m: &ModuleDef, r: &RequestDef) -> Key {
     (m.module.tx, r.service, r.ident)
+}
+
+/// A module as the pacer tells modules apart: its request ID and, behind a gateway, its address byte. The modules behind
+/// one gateway share its request ID, and what one of them did (silence, a slowdown, a refusal kept for the session) is
+/// not another's.
+pub type Place = (u32, Option<u8>);
+
+/// A request as the pacer keys it: the module, the service, the identifier.
+pub type Paced = (Place, u8, u16);
+
+/// The pacer's key for request `r` of module `m`.
+pub fn paced(m: &ModuleDef, r: &RequestDef) -> Paced {
+    ((m.module.tx, m.module.ext), r.service, r.ident)
+}
+
+/// "7C0", "750.2A", "18DA30F1": a module in the pacer's words.
+fn place_label(p: Place) -> String {
+    let id = if p.0 > 0x7FF {
+        format!("{:08X}", p.0)
+    } else {
+        format!("{:03X}", p.0)
+    };
+    match p.1 {
+        Some(a) => format!("{id}.{a:02X}"),
+        None => id,
+    }
 }
 
 /// Whether the source marks `r` unverified for this year (with the year unknown: when it marks any year).
@@ -1173,11 +1216,11 @@ pub fn fetch_request(
     scope: &Scope,
 ) -> Result<Vec<u8>, Outcome> {
     may_send(gates, m, r, scope)?;
-    let k = key(m, r);
+    let k = paced(m, r);
     pacer.before(k, r.every)?;
     // `reachable` and the gates hold both to 11 bits
     let (tx, rx) = (m.module.tx, m.module.rx());
-    let nap = pacer.sleep;
+    let nap = pacer.nap();
     let ext = m.module.ext;
     let ask = |link: &mut dyn Link| match uds::at(link, ext, |l| {
         uds::read_data_with(l, tx, rx, r.service, r.ident, &mut |d| nap(d))
@@ -1335,14 +1378,14 @@ pub struct Pacer {
     stop: fn() -> Option<String>,
     gap: Duration,
     last: Option<Instant>,
-    asked: HashMap<Key, Instant>,
+    asked: HashMap<Paced, Instant>,
     /// A busy module's own gap, and the clean answers since it was last raised.
-    slow: HashMap<u32, (Duration, u32)>,
-    last_module: HashMap<u32, Instant>,
-    silent: HashMap<u32, u32>,
-    failed: HashMap<Key, u32>,
-    dropped: HashMap<Key, String>,
-    gone: HashMap<u32, String>,
+    slow: HashMap<Place, (Duration, u32)>,
+    last_module: HashMap<Place, Instant>,
+    silent: HashMap<Place, u32>,
+    failed: HashMap<Paced, u32>,
+    dropped: HashMap<Paced, String>,
+    gone: HashMap<Place, String>,
     /// Requests sent so far.
     pub sent: u64,
 }
@@ -1402,7 +1445,7 @@ impl Pacer {
     /// How long `before` would wait now before asking `k` (the least gap, and a busy module's own slowdown), without
     /// waiting or counting anything: a recording asks first, and leaves a slowed module for a later sweep rather than
     /// hold its standard values up (ICA-218).
-    pub fn would_wait(&self, k: Key) -> Duration {
+    pub fn would_wait(&self, k: Paced) -> Duration {
         let now = (self.now)();
         let mut until = self.last.map(|l| l + self.gap);
         if let (Some((slow, _)), Some(t)) = (self.slow.get(&k.0), self.last_module.get(&k.0)) {
@@ -1414,8 +1457,28 @@ impl Pacer {
             .map_or(Duration::ZERO, |u| u - now)
     }
 
+    /// Why the module at `place` is asked nothing more this session, if it stopped answering (`after`: three reads in
+    /// a row).
+    pub(crate) fn gone(&self, place: Place) -> Option<&str> {
+        self.gone.get(&place).map(String::as_str)
+    }
+
+    /// Counts the gap from now when this pacer has sent nothing yet: whoever sends through a pacer made a moment ago
+    /// (a command that has just read a module's identity by other means) calls this first, so its first request waits
+    /// the gap as every later one does.
+    pub(crate) fn begin(&mut self) {
+        if self.last.is_none() {
+            self.last = Some((self.now)());
+        }
+    }
+
+    /// The pacer's own wait, for whoever sends through it (`uds::read_data_with` between the sends of one request).
+    pub(crate) fn nap(&self) -> fn(Duration) {
+        self.sleep
+    }
+
     /// Before a request: waits out the gap, or says why it must not go now.
-    fn before(&mut self, k: Key, every: Option<f64>) -> Result<(), Outcome> {
+    pub(crate) fn before(&mut self, k: Paced, every: Option<f64>) -> Result<(), Outcome> {
         if let Some(why) = (self.stop)() {
             return Err(Outcome::Skipped(why));
         }
@@ -1450,7 +1513,7 @@ impl Pacer {
 
     /// Before the same request is asked once more within one read (to confirm a refusal): the gap, and a busy module's
     /// own, waited from the end of the answer; it counts as a request sent.
-    fn again(&mut self, k: Key) {
+    pub(crate) fn again(&mut self, k: Paced) {
         let mut wait = self.gap;
         if let Some((slow, _)) = self.slow.get(&k.0) {
             wait = wait.max(*slow);
@@ -1464,7 +1527,7 @@ impl Pacer {
 
     /// After an answer: a busy module is slowed; a refused request, one that failed `MAX_FAILED` times in a row, or a silent
     /// module dropped for the session. The gap to the next request starts now.
-    fn after(&mut self, k: Key, o: &Outcome) {
+    pub(crate) fn after(&mut self, k: Paced, o: &Outcome) {
         let at = (self.now)();
         self.last = Some(at);
         self.last_module.insert(k.0, at);
@@ -1510,7 +1573,7 @@ impl Pacer {
                 if *n >= 3 {
                     self.gone.insert(
                         k.0,
-                        format!("{:03X} stopped answering (ignition off?)", k.0),
+                        format!("{} stopped answering (ignition off?)", place_label(k.0)),
                     );
                 }
             }
@@ -2469,28 +2532,28 @@ mod tests {
     #[test]
     fn pacing_with_a_fake_clock() {
         let mut p = pacer();
-        let k = (0x700, 0x22, 0x1F01);
+        let k = ((0x700, None), 0x22, 0x1F01);
         let start = fake_now();
         p.before(k, Some(1.0)).unwrap();
         p.after(k, &Outcome::Values(vec![]));
         // another request right away waits out the gap
-        p.before((0x700, 0x22, 0x1F02), None).unwrap();
+        p.before(((0x700, None), 0x22, 0x1F02), None).unwrap();
         assert_eq!(fake_now() - start, MIN_GAP);
         // the first is not due again until its `every` has passed
         assert_eq!(p.before(k, Some(1.0)), Err(Outcome::NotDue));
         advance(Duration::from_secs(1));
         assert!(p.before(k, Some(1.0)).is_ok());
         // an `every` shorter than 0.25 s is held to 0.25 s
-        let fast = (0x700, 0x22, 0x1F09);
+        let fast = ((0x700, None), 0x22, 0x1F09);
         p.before(fast, Some(0.01)).unwrap();
         advance(Duration::from_millis(100));
         assert_eq!(p.before(fast, Some(0.01)), Err(Outcome::NotDue));
         // busy: the module's gap doubles, up to 2 s
-        let busy = (0x701, 0x22, 0x1F11);
+        let busy = ((0x701, None), 0x22, 0x1F11);
         for _ in 0..8 {
             p.after(busy, &Outcome::Refused(0x21));
         }
-        assert_eq!(p.slow[&0x701].0, MAX_SLOW);
+        assert_eq!(p.slow[&(0x701, None)].0, MAX_SLOW);
         advance(Duration::from_secs(5));
         p.before(busy, None).unwrap();
         let t0 = fake_now();
@@ -2500,22 +2563,22 @@ mod tests {
             p.after(busy, &Outcome::Values(vec![]));
         }
         assert_eq!(
-            p.slow[&0x701].0,
+            p.slow[&(0x701, None)].0,
             MAX_SLOW / 2,
             "halved after 10 clean answers"
         );
         // refused as not there: dropped for the session
-        let gone = (0x700, 0x22, 0x1F03);
+        let gone = ((0x700, None), 0x22, 0x1F03);
         p.after(gone, &Outcome::Refused(0x31));
         assert!(
             matches!(p.before(gone, None), Err(Outcome::Skipped(w)) if w.contains("refused this session"))
         );
         // three silent answers: the module is dropped
         for _ in 0..3 {
-            p.after((0x7C4, 0x22, 1), &Outcome::Silent);
+            p.after(((0x7C4, None), 0x22, 1), &Outcome::Silent);
         }
         assert!(
-            matches!(p.before((0x7C4, 0x22, 2), None), Err(Outcome::Skipped(w)) if w.contains("stopped answering"))
+            matches!(p.before(((0x7C4, None), 0x22, 2), None), Err(Outcome::Skipped(w)) if w.contains("stopped answering"))
         );
         // the gap can be raised, never lowered
         assert_eq!(pacer().with_gap(Duration::from_millis(10)).gap(), MIN_GAP);
@@ -2530,6 +2593,74 @@ mod tests {
         let mut s = Pacer::new(fake_now, fake_sleep, stop);
         assert!(matches!(s.before(k, None), Err(Outcome::Skipped(w)) if w.contains("recording")));
         assert_eq!(s.sent, 0);
+    }
+
+    /// The modules behind one gateway share its request ID and are told apart by their address bytes: one that is not
+    /// there (three reads unanswered), one that is busy and one that refuses an identifier leave the others as they
+    /// were. Read through the simulated gateway, the tire pressure module's value is read though the main body module
+    /// refused the same identifier for the session.
+    #[test]
+    fn the_modules_behind_one_gateway_are_paced_apart() {
+        let mut p = pacer();
+        let (body, tires, absent) = (
+            (0x750, Some(0x40)),
+            (0x750, Some(0x2A)),
+            (0x750, Some(0x99)),
+        );
+        for _ in 0..3 {
+            p.after((absent, 0x22, 0x2021), &Outcome::Silent);
+        }
+        assert!(
+            matches!(p.before((absent, 0x22, 0x2021), None), Err(Outcome::Skipped(w)) if w == "750.99 stopped answering (ignition off?)")
+        );
+        p.after((body, 0x22, 0x2021), &Outcome::Refused(0x31));
+        p.after((body, 0x22, 0x2022), &Outcome::Refused(0x21));
+        assert!(
+            matches!(p.before((body, 0x22, 0x2021), None), Err(Outcome::Skipped(w)) if w.contains("refused this session"))
+        );
+        assert!(
+            p.would_wait((body, 0x22, 0x2022)) > p.gap(),
+            "the busy one is slowed"
+        );
+        advance(Duration::from_secs(1));
+        assert_eq!(p.would_wait((tires, 0x22, 0x2021)), Duration::ZERO);
+        assert!(p.before((tires, 0x22, 0x2021), None).is_ok());
+        // a module in front of the gateway with the same number as an address byte is another module again
+        assert!(p.before(((0x750, None), 0x22, 0x2021), None).is_ok());
+        // through the gateway: the same identifier asked of both, with one pacer
+        let file = |name: &str, ext: u8| {
+            md::parse_module(
+                &format!(
+                    "format = 1\n[module]\nname = \"{name}\"\ntx = 0x750\nrx = 0x758\next = 0x{ext:02X}\n\
+                     tester = 0x{ext:02X}\nkind = \"body\"\n[[request]]\nservice = 0x22\nident = 0x2021\n\
+                     [[request.value]]\nid = \"X\"\nname = \"x\"\nbyte = 0\nbits = 8\n"
+                ),
+                "t",
+            )
+            .unwrap()
+        };
+        let (body, tires) = (file("main body", 0x40), file("tire pressure", 0x2A));
+        let profiles = crate::vehicles::builtin();
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut p = pacer();
+        let mut read = |m: &ModuleDef| {
+            let gates = Gates::new(&profiles, std::slice::from_ref(m), "toyota");
+            read_request(
+                &mut elm,
+                &mut p,
+                &gates,
+                m,
+                &m.requests[0],
+                &Scope::default(),
+            )
+        };
+        assert_eq!(
+            read(&body),
+            Outcome::Refused(0x31),
+            "the main body module has no 22 2021"
+        );
+        assert!(matches!(read(&body), Outcome::Skipped(w) if w.contains("refused this session")));
+        assert!(matches!(read(&tires), Outcome::Values(v) if v.len() == 1));
     }
 
     /// A link that answers from a script: each request takes the next window. It notes where each went, and never takes a
@@ -3042,7 +3173,8 @@ mod tests {
             from: "7A8".into(),
             data: d.to_vec(),
         };
-        let k = key(&m, r);
+        // the pacer's key, and the one the vehicle's state keeps
+        let (k, kept) = (paced(&m, r), key(&m, r));
         // a late "out of range" from an earlier request, then the module's own answer when asked again
         let mut l = Script(
             vec![
@@ -3065,7 +3197,7 @@ mod tests {
         );
         assert_eq!(p.sent, 2);
         let mut state = State::default();
-        state.record(k, &o, "2026-11-14");
+        state.record(kept, &o, "2026-11-14");
         assert!(state.refused_keys().is_empty(), "not kept as refused");
         advance(Duration::from_secs(1));
         assert!(p.before(k, None).is_ok(), "nor dropped for the session");
@@ -3073,7 +3205,7 @@ mod tests {
         let mut l = Script(vec![vec![a(&[0x7F, 0x22, 0x31])], vec![]], 0);
         let o = read_request(&mut l, &mut pacer(), &gates, &m, r, &Scope::default());
         assert_eq!(o, Outcome::Silent);
-        assert!(!State::default().record(k, &o, "2026-11-14"));
+        assert!(!State::default().record(kept, &o, "2026-11-14"));
         // refused twice: believed, dropped for the session and kept for the vehicle
         let mut l = Script(
             vec![vec![a(&[0x7F, 0x22, 0x31])], vec![a(&[0x7F, 0x22, 0x31])]],
@@ -3087,8 +3219,8 @@ mod tests {
             matches!(p.before(k, None), Err(Outcome::Skipped(w)) if w.contains("refused this session"))
         );
         let mut state = State::default();
-        assert!(state.record(k, &o, "2026-11-14"));
-        assert!(state.refused_keys().contains(&k));
+        assert!(state.record(kept, &o, "2026-11-14"));
+        assert!(state.refused_keys().contains(&kept));
         // a refusal that may change ("conditions not correct") is not asked again within the read
         let mut l = Script(
             vec![
@@ -3142,7 +3274,7 @@ mod tests {
     #[test]
     fn failures_and_refusals_that_cannot_change_are_dropped_for_the_session() {
         let mut p = pacer();
-        let k = (0x700, 0x22, 0x1F01);
+        let k = ((0x700, None), 0x22, 0x1F01);
         // two failures, then an answer: counting starts again
         for _ in 0..2 {
             p.after(k, &Outcome::Failed("garbled".into()));
@@ -3158,7 +3290,7 @@ mod tests {
             matches!(p.before(k, None), Err(Outcome::Skipped(w)) if w.contains("failed 3 times in a row") && w.contains("garbled"))
         );
         for (c, word) in [(0x33, "security"), (0x7F, "session"), (0x7E, "session")] {
-            let k = (0x701, 0x22, c as u16);
+            let k = ((0x701, None), 0x22, c as u16);
             p.after(k, &Outcome::Refused(c));
             assert!(
                 matches!(p.before(k, None), Err(Outcome::Skipped(w)) if w.contains("refused this session") && w.contains(word)),
@@ -3166,7 +3298,7 @@ mod tests {
             );
         }
         // "conditions not correct" may change (the engine stopped): asked again
-        let k = (0x701, 0x22, 0x22);
+        let k = ((0x701, None), 0x22, 0x22);
         p.after(k, &Outcome::Refused(0x22));
         assert!(p.before(k, None).is_ok());
     }

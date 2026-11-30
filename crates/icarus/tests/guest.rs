@@ -88,13 +88,15 @@ const SIM_VIN: &str = icarus_obd::sim::VIN;
 #[test]
 fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
     let home = Home::new("session");
-    let reads: [&[&str]; 14] = [
+    let reads: [&[&str]; 15] = [
         &["obd", "info"],
         &["obd", "codes"],
         &["obd", "pids"],
         &["obd", "live", "0C", "0D", "--count", "2", "--every", "100"],
         &["obd", "scan"],
         &["obd", "module", "7E0"],
+        // the discovery reads (ICA-125): what a module has is shown, and nothing of it kept
+        &["obd", "module", "7E0", "--discover"],
         &["obd", "asbuilt", "7C0"],
         &["obd", "selftests"],
         &["obd", "health"],
@@ -133,6 +135,9 @@ fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
                 );
             }
             "asbuilt" => assert!(said.contains("not saved (guest session)"), "{said}"),
+            "module" if r.contains(&"--discover") => {
+                assert!(said.contains("listed: 03 05 25 A7 C2"), "{said}")
+            }
             "health" => assert!(said.contains("guest session"), "not kept, said: {said}"),
             _ => {}
         }

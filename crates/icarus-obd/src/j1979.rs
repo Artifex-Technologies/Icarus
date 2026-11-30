@@ -414,6 +414,57 @@ pub fn bitmap(base: u8, b: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The service 09 info types each module offers (ICA-125): info type 00, a bit map of info types 01 to 20 numbered as
+/// service 01's PID maps are (`bitmap`). Asked of every module at once, as Icarus asks all of service 09. Only 00 is
+/// asked: a module whose map lists 20 (a further map) has that said, not followed.
+pub fn info_types(elm: &mut dyn Link) -> Result<PerModule<Vec<u8>>, ObdError> {
+    match elm.request(&[0x09, 0x00]) {
+        Ok(a) => Ok(parse_info_types(&a)),
+        Err(ObdError::NoData) => Ok(vec![]),
+        Err(e) => Err(e),
+    }
+}
+
+/// The info types in service 09 answers to info type 00: `49 00` and four bytes of bit map. On the buses before CAN a
+/// service 09 answer carries a message number in front of its data (`text_items` reads the VIN that way), so an answer
+/// of five bytes is taken as that number and the map. That older form is from memory of SAE J1979, not from its text,
+/// and has been tried on no vehicle; an answer of any other length is left out.
+pub fn parse_info_types(answers: &[Answer]) -> PerModule<Vec<u8>> {
+    answers
+        .iter()
+        .filter(|a| a.data.len() >= 2 && a.data[..2] == [0x49, 0x00])
+        .filter_map(|a| {
+            let map = match a.data.len() {
+                6 => &a.data[2..],
+                7 => &a.data[3..],
+                _ => return None,
+            };
+            Some((a.from.clone(), a.module(), bitmap(0x00, map)))
+        })
+        .collect()
+}
+
+/// What a service 09 info type holds, for the ones Icarus reads (02, 04, 06, 08, 0A, 0B) and the message counts the
+/// buses before CAN have beside them (the odd numbers under 0A). The numbers are SAE J1979's as I know them, from
+/// memory and not from the standard's text; any other info type is shown by its number.
+pub fn info_type_name(n: u8) -> Option<&'static str> {
+    Some(match n {
+        0x01 => "message count for the VIN",
+        0x02 => "VIN",
+        0x03 => "message count for the calibration IDs",
+        0x04 => "calibration IDs",
+        0x05 => "message count for the CVNs",
+        0x06 => "calibration verification numbers (CVN)",
+        0x07 => "message count for the in-use counters",
+        0x08 => "in-use performance counters",
+        0x09 => "message count for the module name",
+        0x0A => "module name",
+        0x0B => "in-use performance counters (diesel)",
+        0x20 => "a further map of info types (not asked)",
+        _ => return None,
+    })
+}
+
 /// A trouble code from its two bytes: P (powertrain), C (chassis), B (body), U (network), then four hex digits. P0xxx codes are
 /// the same on every vehicle; P1xxx are the maker's own.
 pub fn dtc(a: u8, b: u8) -> String {
@@ -1517,5 +1568,40 @@ mod tests {
             data: [&[0x49, 0x04, 0x01][..], b"CAL-ONE\0\0\0\0\0\0\0\0\0"].concat(),
         }];
         assert_eq!(text_items(&can, 0x04, 16)[0].2, vec!["CAL-ONE".to_string()]);
+    }
+
+    /// ICA-125: info type 00's bit map lists the info types a module offers, numbered as the PID maps are; an answer
+    /// with a message number in front of the map reads the same, and one of any other length is left out.
+    #[test]
+    fn the_info_types_a_bit_map_lists() {
+        let answer = |from: &str, data: &[u8]| Answer {
+            from: from.into(),
+            data: data.to_vec(),
+        };
+        let got = parse_info_types(&[
+            answer("7E8", &[0x49, 0x00, 0x55, 0x40, 0x00, 0x00]),
+            answer("7E9", &[0x49, 0x00, 0x01, 0x10, 0x40, 0x00, 0x01]),
+            answer("7EA", &[0x49, 0x00, 0x55, 0x40, 0x00]),
+            answer("7EB", &[0x49, 0x02, 0x55, 0x40, 0x00, 0x00]),
+            answer("7EC", &[0x7F, 0x09, 0x12]),
+        ]);
+        let listed: Vec<(&str, &[u8])> = got.iter().map(|m| (m.0.as_str(), &m.2[..])).collect();
+        assert_eq!(
+            listed,
+            [
+                ("7E8", &[0x02, 0x04, 0x06, 0x08, 0x0A][..]),
+                ("7E9", &[0x04, 0x0A, 0x20][..])
+            ]
+        );
+        assert_eq!(got[0].1, "engine (ECM/PCM)");
+        assert_eq!(info_type_name(0x02), Some("VIN"));
+        assert_eq!(info_type_name(0x0A), Some("module name"));
+        assert!(info_type_name(0x20).unwrap().contains("not asked"));
+        assert_eq!(info_type_name(0x0C), None);
+        // against the simulated vehicle
+        let mut elm = crate::elm::Elm::connect(Box::new(crate::sim::SimCar::new())).unwrap();
+        let sim = info_types(&mut elm).unwrap();
+        assert_eq!(sim.len(), 2);
+        assert_eq!(sim[1].2, [0x04, 0x0A]);
     }
 }

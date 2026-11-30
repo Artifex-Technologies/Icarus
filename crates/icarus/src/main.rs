@@ -85,10 +85,27 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
   icarus obd asbuilt ID[/ANSWER] --adapter A [--set SET]
                                              one module's as-built configuration block (22 DE00 on, read only), saved
                                              in the vehicle's folder: the backup before any configuration change;
-                                             never an airbag module ([--make NAME] when the VIN does not say it); a
+                                             never an airbag module ([--make NAME] when the VIN does not say it; beside
+                                             a VIN that says another make, both makes' gates hold); a
                                              chassis or driver-assist module (ABS, steering, radar, camera...) only
                                              by the identifiers its file in the vehicle's module-data set lists
-  icarus obd module ID[/ANSWER] --adapter A  one module (request ID in hex: 7B0, 713/77D, 18DA30F1): identity and codes
+  icarus obd module ID[.ADDRESS][/ANSWER] --adapter A [--discover [--set SET] [--make NAME]]
+                                             one module (request ID in hex: 7B0, 713/77D, 18DA30F1; 750.40 is the
+                                             module behind the gateway at 750 with address byte 40): identity and codes.
+                                             --discover also asks what it has, with reads only (paced, 336 more
+                                             requests at most): every code it can set (19 0A), its identification block
+                                             (22 F180 to F1FF without the VIN's, the serial number's and the repair
+                                             shop's identifiers; a VIN in another value is masked) and, on a make whose
+                                             profile says its modules keep them (Toyota's), its local identifiers by
+                                             their bit maps (21 00, 20, 40...) with up to 16 neighbors the maps leave
+                                             out. Only a module Icarus knows: one the make's profile names or the
+                                             vehicle's module-data set gives a kind. A module at an address nothing
+                                             names, one known or calling itself an airbag, occupant, immobilizer,
+                                             smart-key or certification module, and one of unknown kind where it could
+                                             be the airbag module get identity and codes only, with the reason; a
+                                             chassis or driver-assist module has the block and the local identifiers
+                                             read only by what its file in the set lists. --make names the make where
+                                             the VIN does not; beside a VIN that says another, both makes' gates hold
   icarus obd data [MODULE...] --adapter A [--set SET] [--year YYYY] [--find TEXT] [--every MS --count N] [--csv FILE]
                   [--all-years] [--all] [--refused]
                                              each module's own values (a dealer tool's data list: transmission fluid
@@ -647,6 +664,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--derived",
             "--digit",
             "--clamp",
+            "--discover",
         ]
         .contains(&a[i].as_str())
         {
@@ -1383,6 +1401,16 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             benchmake::profile_id(&profiles(), m)?;
         }
     }
+    // a command that reads more of one module than its identity and codes goes by a make and a module-data set: one
+    // named by hand is checked before the adapter is opened, so a mistyped name is said before anything is read
+    let gated_read = match a.first().map(String::as_str) {
+        Some("asbuilt") => true,
+        Some("module") => args.opt("discover").is_some(),
+        _ => false,
+    };
+    if gated_read {
+        named_make_and_set(&args)?;
+    }
     // connected, run, and the senders any broadcast left out noted however it ended
     let module_reads = matches!(
         a.first().map(String::as_str),
@@ -1482,11 +1510,6 @@ fn obd_bench(args: &Args) -> Result<(), String> {
         println!("{l}");
     }
     println!("Response count  off (--digit turns it on, on an ELM327/STN adapter)");
-    Ok(())
-}
-
-fn print_module(elm: &mut dyn Link, m: &vehicles::ModuleAddr) -> Result<(), String> {
-    show_module(&uds::read_module(elm, m).map_err(e)?);
     Ok(())
 }
 
@@ -1646,22 +1669,10 @@ fn obd_asbuilt(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             (t, t + 8)
         }
     };
-    let vin = j1979::vin(elm).map_err(e)?;
-    // the make decides the gates (an airbag module, or a module of unknown kind where the make names none, is not swept)
-    let all = profiles();
-    let make = match args.opt("make") {
-        Some(m) => Some(vehicles::find(&all, m)?.id.clone()),
-        None => vin
-            .as_deref()
-            .and_then(|v| vehicles::for_vin(&all, v))
-            .map(|p| p.id.clone()),
-    };
-    // and the module-data set chosen for the vehicle as `obd data` chooses it: a chassis or driver-assist module is read
-    // only by the identifiers its file there lists (ICA-100)
-    let set = asbuilt_set(args, &all, vin.as_deref(), make.as_deref())?;
-    // the key modules' fence as it stands: the profiles' and the module-data sets' (a key module only a set names too)
-    let fence = icarus_obd::fence::current();
-    let b = icarus_obd::asbuilt::read(elm, tx, rx, &all, make.as_deref(), set.as_ref(), &fence)?;
+    let g = gated(elm, args)?;
+    let vin = g.vin.clone();
+    let b =
+        icarus_obd::asbuilt::read_under(elm, tx, rx, &g.all, &g.makes(), g.set.as_ref(), &g.fence)?;
     for (did, bytes) in &b {
         let hex: Vec<String> = bytes.iter().map(|x| format!("{x:02X}")).collect();
         println!("{did:04X}  {}", hex.join(" "));
@@ -1682,6 +1693,89 @@ fn obd_asbuilt(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         p.display()
     );
     Ok(())
+}
+
+/// What module data's gates go by on the vehicle on a link, for a command that reads more of one module than its identity
+/// and codes (`obd asbuilt`, `obd module --discover`).
+struct Gated {
+    vin: Option<String>,
+    all: Vec<vehicles::Profile>,
+    /// The vehicle's make: the VIN's, else the one named with `--make`.
+    make: Option<String>,
+    /// The make named with `--make` when the VIN says another: its gates hold as well.
+    also: Option<String>,
+    set: Option<icarus_obd::moddata::Loaded>,
+    fence: icarus_obd::fence::Fence,
+}
+
+impl Gated {
+    /// The makes whose gates hold: the vehicle's, and the one named by hand when it is another.
+    fn makes(&self) -> Vec<Option<&str>> {
+        match &self.also {
+            Some(a) => vec![self.make.as_deref(), Some(a.as_str())],
+            None => vec![self.make.as_deref()],
+        }
+    }
+}
+
+/// `--make NAME` and `--set SET` name a vehicle profile and a module-data set that are there, checked before the adapter
+/// is opened.
+fn named_make_and_set(args: &Args) -> Result<(), String> {
+    let all = vehicles::load(vehicles::user_dir().as_deref()).0;
+    if let Some(m) = args.opt("make") {
+        vehicles::find(&all, m)?;
+    }
+    if let Some(wanted) = args.opt("set") {
+        let sets =
+            icarus_obd::moddata::load_all(icarus_obd::moddata::user_dir().as_deref(), &all).0;
+        if !sets.iter().any(|s| s.set.name == wanted) {
+            return Err(format!(
+                "no module-data set named {wanted:?} (icarus data lists them)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The gates' view of the vehicle on `elm` (`Gated`): one VIN read. The VIN's make decides the gates (an airbag module,
+/// or a module of unknown kind where the make names none, is not swept); `--make NAME` says it where the VIN does not.
+/// Where the VIN says one make and `--make` names another, neither replaces the other: the gates of both hold, so a
+/// name given by hand can add a refusal and never lift one, and that is said.
+fn gated(elm: &mut dyn Link, args: &Args) -> Result<Gated, String> {
+    let vin = j1979::vin(elm).map_err(e)?;
+    let all = profiles();
+    let from_vin = vin
+        .as_deref()
+        .and_then(|v| vehicles::for_vin(&all, v))
+        .map(|p| p.id.clone());
+    let named = match args.opt("make") {
+        Some(m) => Some(vehicles::find(&all, m)?.id.clone()),
+        None => None,
+    };
+    let (make, also) = match (from_vin, named) {
+        (Some(v), Some(n)) if v != n => {
+            eprintln!(
+                "note: the VIN says this is a {v} and --make names {n}: the gates of both makes hold, and what either \
+                 keeps off a module is not read"
+            );
+            (Some(v), Some(n))
+        }
+        (Some(v), _) => (Some(v), None),
+        (None, n) => (n, None),
+    };
+    // and the module-data set chosen for the vehicle as `obd data` chooses it: a chassis or driver-assist module is read
+    // only by the identifiers its file there lists (ICA-100)
+    let set = asbuilt_set(args, &all, vin.as_deref(), make.as_deref())?;
+    // the key modules' fence as it stands: the profiles' and the module-data sets' (a key module only a set names too)
+    let fence = icarus_obd::fence::current();
+    Ok(Gated {
+        vin,
+        all,
+        make,
+        also,
+        set,
+        fence,
+    })
 }
 
 /// The module-data set `obd asbuilt` goes by, as used on this vehicle: `--set`, else the one the vehicle's state names, else
@@ -1728,18 +1822,27 @@ fn asbuilt_set(
 fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let [id] = args.pos.as_slice() else {
         return Err(
-            "usage: icarus obd module ID[/ANSWER_ID] --adapter A (hex, e.g. 7B0, 713/77D or 18DA30F1)".into(),
+            "usage: icarus obd module ID[.ADDRESS][/ANSWER_ID] [--discover] --adapter A (hex, e.g. 7B0, 713/77D, 750.40 or \
+             18DA30F1)"
+                .into(),
         );
     };
     let (t, r) = id
         .split_once('/')
         .map_or((id.as_str(), None), |(a, b)| (a, Some(b)));
+    // a module behind a gateway, by its address byte, as module data writes one: 750.40
+    let (t, x) = t.split_once('.').map_or((t, None), |(a, b)| (a, Some(b)));
     let hex = |s: &str| {
         u32::from_str_radix(s.trim_start_matches("0x"), 16)
             .map_err(|_| format!("{s} is not a module ID in hex"))
     };
     let tx = hex(t)?;
     let rx = r.map(hex).transpose()?;
+    let ext = x
+        .map(|b| {
+            u8::from_str_radix(b, 16).map_err(|_| format!("{b} is not an address byte in hex"))
+        })
+        .transpose()?;
     if let Some(why) = vehicles::request_id_refused(tx, &profiles()) {
         return Err(format!(
             "{why} (module request IDs are 700-7F7, or 18DAxxF1 on 29-bit CAN)"
@@ -1749,15 +1852,79 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         tx,
         rx,
         name: "module".into(),
-        ext: None,
+        ext,
         bus: None,
         kind: String::new(),
         checked: false,
     };
-    if !uds::present(elm, tx, m.rx()).map_err(e)? {
-        return Err(format!("nothing answered at {tx:03X}"));
+    if !uds::at_module(elm, &m, |l| uds::present(l, tx, m.rx())).map_err(e)? {
+        return Err(format!("nothing answered at {id}"));
     }
-    print_module(elm, &m)
+    let read = uds::read_module(elm, &m).map_err(e)?;
+    show_module(&read);
+    if args.opt("discover").is_some() {
+        discover_module(elm, args, &read)?;
+    }
+    Ok(())
+}
+
+/// `icarus obd module ID --discover` (ICA-125): what the module just read (`read`: its identity and codes) has besides,
+/// by discovery's reads (`icarus_obd::discover`): every code it can set (19 0A), its identification block (22
+/// F180-F1FF) and, on a make that keeps them, its local identifiers by their bit maps (21 00, 20...). Reads only,
+/// through discovery's allow-list, module data's gates and the pacer. A module that is not known, that the gates keep
+/// to identity only, or that called itself an airbag or key module in the identity just read is sent nothing more, and
+/// the reason is shown. Ctrl+C ends it between two reads with what was read shown.
+///
+/// The identification block asks again the identifiers the identity read has just asked (F187 and its like): the two
+/// reads are kept apart, and those few requests are the price.
+fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Result<(), String> {
+    use icarus_obd::discover;
+    let g = gated(elm, args)?;
+    let vehicle = discover::Vehicle {
+        profiles: &g.all,
+        make: g.make.as_deref(),
+        also: g.also.as_deref(),
+        set: g.set.as_ref(),
+        fence: &g.fence,
+        vin: g.vin.as_deref(),
+    };
+    // what the module said of itself, but for the VIN: the name checks read it
+    let says: Vec<&str> = read
+        .identity
+        .iter()
+        .filter(|(what, _)| *what != "VIN")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let m = &read.addr;
+    let show = |what: &str, lines: Vec<String>| {
+        for (i, line) in lines.iter().enumerate() {
+            println!("     {:<17} {line}", if i == 0 { what } else { "" });
+        }
+    };
+    icarus_obd::actuator::catch_interrupt_once();
+    let mut pacer = icarus_obd::moddata::Pacer::real();
+    let found = match discover::module(elm, &mut pacer, &vehicle, m, &says) {
+        Ok(found) => found,
+        Err(why) => {
+            show("discovery", vec![why]);
+            return Ok(());
+        }
+    };
+    show(
+        "codes it can set",
+        found.codes.map_or_else(|why| vec![why], |c| c.lines()),
+    );
+    show(
+        "ID block",
+        found
+            .identification
+            .map_or_else(|why| vec![why], |b| b.lines()),
+    );
+    show(
+        "local identifiers",
+        found.local.map_or_else(|why| vec![why], |l| l.lines()),
+    );
+    Ok(())
 }
 
 fn cmd_vin(a: &[String]) -> Result<(), String> {
@@ -1867,6 +2034,12 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
     let cals = j1979::calibration_ids(elm).map_err(e)?;
     let cvns = j1979::cvns(elm).map_err(e)?;
     let sup = j1979::supported(elm).map_err(e)?;
+    // the service 09 info types each module offers (09 00, ICA-125): one read, through discovery's allow-list
+    let info = icarus_obd::discover::info_types(elm, &mut icarus_obd::moddata::Pacer::real())
+        .unwrap_or_else(|why| {
+            eprintln!("note: the modules' info types (09 00) were not read: {why}");
+            Vec::new()
+        });
     println!("\nModules:");
     for (from, module, _) in &sup {
         let name = names
@@ -1887,6 +2060,16 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
         }
         if let Some(c) = cvns.iter().find(|c| &c.0 == from) {
             println!("        verification number (CVN): {}", c.1.join(", "));
+        }
+        if let Some(i) = info.iter().find(|i| &i.0 == from) {
+            let types: Vec<String> =
+                i.2.iter()
+                    .map(|n| match j1979::info_type_name(*n) {
+                        Some(name) => format!("{n:02X} {name}"),
+                        None => format!("{n:02X}"),
+                    })
+                    .collect();
+            println!("        info types (service 09): {}", types.join(", "));
         }
     }
     for line in monitor_info(elm)? {

@@ -230,6 +230,17 @@ fn vin_runs(data: &[u8]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Masks every run of 17 or more VIN characters in `data` (each byte becomes `*`, 2A), as `mask_vins` masks them in a
+/// capture: a value read from a module that holds a VIN, whatever identifier it was read by. More is masked than need
+/// be rather than less (a part number of 17 capitals and digits goes too). True when something was masked.
+pub fn mask_vin_runs(data: &mut [u8]) -> bool {
+    let runs = vin_runs(data);
+    for (start, len) in &runs {
+        data[*start..start + len].fill(b'*');
+    }
+    !runs.is_empty()
+}
+
 /// Where a byte of an exchange is: the request (None) or a reply (Some(index)), and the byte's position there.
 type At = (Option<usize>, usize);
 
@@ -1315,6 +1326,20 @@ pub fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value that holds a VIN-shaped run (17 or more capitals and digits, without I, O and Q) has that run masked
+    /// and the rest left; a shorter run, and one with a letter a VIN cannot hold, stay as they are.
+    #[test]
+    fn a_vin_shaped_run_in_a_value_is_masked() {
+        let mut value = *b"\x01VN:5TFSMULATED000001;\x00";
+        assert!(mask_vin_runs(&mut value));
+        assert_eq!(&value, b"\x01VN:*****************;\x00");
+        for kept in [&b"5TFSMULATED00000"[..], b"5TFICARUSSIM00001", b""] {
+            let mut same = kept.to_vec();
+            assert!(!mask_vin_runs(&mut same));
+            assert_eq!(same, kept);
+        }
+    }
 
     fn ex(tx: u32, req: &[u8], replies: &[(u32, &[u8])]) -> Exchange {
         Exchange {

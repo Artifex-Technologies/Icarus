@@ -1167,7 +1167,9 @@ icarus obd bench --adapter A    # how fast this adapter logs: values and request
 icarus obd pids  --adapter A    # the live values each module offers, and what each one means
 icarus obd live  --adapter A 0C 06 07 14 44 --csv run.csv   # watch values (PIDs in hex), optionally into a CSV log
 icarus obd scan  --adapter A --make toyota   # every module (ABS, airbags, cluster...): identity and trouble codes
-icarus obd module 7B0 --adapter A            # one module, by its request ID
+icarus obd module 7B0 --adapter A            # one module, by its request ID (750.40: behind the gateway at 750)
+icarus obd module 7C0 --discover --adapter A # and what it has: the codes it can set, its identification block, its
+                                             # local identifiers (reads only, of a module Icarus knows; below)
 icarus obd asbuilt 726 --adapter A           # a module's as-built configuration block, saved in the vehicle's folder
 ```
 
@@ -1279,6 +1281,48 @@ A UDS code whose status has none of the failure bits (failing now, failed this c
 codes were cleared, warning light) is counted, not listed: many modules (my Tacoma's engine and transmission among them)
 answer `19 02 FF` with every code they can set, marked only "not tested", and such a module shows "no trouble codes (N it
 can set, none failed)". A module whose status bits include none of the failure bits has every code it lists shown.
+
+**What a module has.** `icarus obd module ID --discover` asks one module three more things, with reads only:
+
+- every trouble code it can set (UDS `19 0A`), with the status bits it supports;
+- its identification block, `22 F180` to `22 F1FF` one identifier at a time: what answers is shown with its value,
+  what is there but locked is shown as "exists, locked", and the rest is counted as not there. Four identifiers are
+  never asked: the VIN's (`F190`), the module's serial number's (`F18C`), and the two that hold a repair shop's code or
+  a tester's serial number (`F198`, `F19A`). What the other identifiers hold is each maker's to say, so a value can
+  still tell my vehicle from another: a VIN in a value is shown masked (and is masked in a `--record` session), and
+  everything else is on my screen, and on that session's file, as it was read, to look through before sharing;
+- on a make whose profile says its modules keep them (`local_id_maps = true`: Toyota's), its local identifiers by
+  their bit maps: `21 00` lists identifiers 01 to 1F and says whether a map at `20` follows, and so on up to `E0`.
+  Icarus asks `21 00` and then each map the one before lists, never a map that none lists, then up to 16 neighbors of
+  the listed identifiers (the one just before and the one just after each), since a module can answer an identifier
+  its maps leave out. The numbering is as I understand Toyota's maps, the one OBD-II's PID maps use: I have opened no
+  document of Toyota's for it and Icarus has not tried it on a vehicle, so each map's own bytes are shown beside what
+  was made of them.
+
+`icarus obd info` shows which service 09 info types each module offers (`09 00`) under the module.
+
+These reads have an allow-list of their own that holds nothing else: no session change, no security access, no
+write, no output test, no routine, no memory read. A locked identifier stays locked. They are paced like module data
+(50 ms or more after each answer), and a refusal is asked once more before it is believed, as module data does. A
+module that leaves three reads in a row unanswered, is still busy after four tries, or refuses three reads in a row
+the same way is left alone, and the three reads together send one module 336 requests at most.
+
+Only a module Icarus knows is asked: one the make's profile names (the built-in one, or my file for the make in
+`~/.config/icarus/vehicles/`), or one whose file in the vehicle's module-data set gives it a `kind`. A module at an
+address nothing names could be an immobilizer or a smart-key module that no list knows of, so on every make it gets
+its identity and codes as before and nothing more, and the command says how to name it. So does a module Icarus knows
+as an airbag, occupant, immobilizer, smart-key or certification module, one that calls itself any of those in the
+identity just read from it, and one of unknown kind where it could be the airbag module. That is as far as Icarus
+can tell: a module a profile names wrongly is asked as what the profile says it is. A chassis or driver-assist module
+(ABS, steering, radar, camera...) gets the code list only, unless its file in the set lists identifiers to read
+(`--set SET` as for `obd asbuilt`). `--make NAME` names the make where the VIN does not; beside a VIN that says
+another make it lifts nothing, since the gates of both makes then hold, for `obd asbuilt` as well. `ID` is a request
+ID, or `750.40` for the module behind the gateway at 750 with address byte 40; a module on 29-bit CAN gets its
+identity and codes and none of these reads. Ctrl+C ends it between two reads with what was read shown. What each
+request did (an answer's length, or the refusal) goes into the vehicle's record as for any module read, so a second
+run does not ask again what the module said it does not have (`--fresh` asks everything); nothing is kept for a
+guest's vehicle, and the simulated vehicle and a replayed capture are no vehicle's. Tested on the simulated vehicle
+only.
 
 **Vehicles.** Icarus is for any make: what it knows about each one (where its modules answer, its quirks) is a small TOML
 file in `crates/icarus-obd/vehicles/`, picked by the VIN. Built in: Toyota/Lexus, Subaru, Ford/Lincoln, GM, Stellantis,

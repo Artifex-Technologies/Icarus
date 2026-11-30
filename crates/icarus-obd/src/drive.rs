@@ -451,7 +451,7 @@ impl Modules {
         // a busy module's slowdown (up to `moddata::MAX_SLOW`) is not waited out here, only the least gap is; and a module
         // that answered busy is left alone for a while (`BUSY_REST`): one busy read costs the sweep its retries
         let tx = m.module.tx;
-        if self.pacer.would_wait(moddata::key(m, r)) > self.pacer.gap()
+        if self.pacer.would_wait(moddata::paced(m, r)) > self.pacer.gap()
             || self.resting.get(&tx).is_some_and(|r| Instant::now() < r.0)
         {
             return None;

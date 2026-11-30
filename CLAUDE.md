@@ -71,4 +71,10 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   exception, my choice (2026-11-27): OBDex's CC0 trouble-code texts stay bundled (crates/icarus-obd/data/obdex). Any other
   bundled data needs my decision the same way.
 - `crates/icarus-obd/src/uds.rs` lets only reading services out; each write lives in its own module behind its allow-list.
+- `crates/icarus-obd/src/discover.rs` (ICA-125) asks a module what it has (`09 00`, `19 0A`, `22 F180-F1FF`, the `21` bit
+  maps of a make that keeps them) through a default-deny allow-list of its own (`discover::allowed`, the link
+  `Allowed`, which also holds a call to the one module it was vetted for): reads only, paced, and only of a module that
+  is known (the make's profile names its address, or the vehicle's module-data set gives it a kind) and outside the
+  kinds kept to identity (`Vehicle::kept_to_identity`). A read added there must be one `lock::changes_vehicle` already
+  counts as a read.
 - Interfaces and tuners with Windows-only software, and how Icarus reaches them: [docs/INTERFACES.md](docs/INTERFACES.md).

@@ -5,7 +5,8 @@
 //! vehicle's identity); writes live in their own modules, each with its own allow-list and safeguards: `actuator` (output
 //! tests), `clear` (clearing codes), `settings` (module settings) and `service` (routines), and `fence` keeps all of them, and
 //! the bus learner, away from the immobilizer, smart-key and certification modules. `moddata` reads each module's own live
-//! values from definition files, with read-only requests only.
+//! values from definition files, with read-only requests only, and `discover` asks a module what it has (the codes it
+//! can set, its identification block, its local identifiers) through an allow-list of its own that holds reads only.
 
 pub mod actuator;
 pub mod adapter_bench;
@@ -20,6 +21,7 @@ pub mod clear;
 pub mod cleared;
 pub mod derived;
 pub mod devices;
+pub mod discover;
 pub mod doctor;
 pub mod drive;
 pub mod drivelog;

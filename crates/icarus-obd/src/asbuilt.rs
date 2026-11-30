@@ -97,7 +97,42 @@ pub fn read(
     set: Option<&Loaded>,
     fence: &crate::fence::Fence,
 ) -> Result<Block, String> {
-    match plan(profiles, make, tx, rx, set, fence) {
+    read_under(link, tx, rx, profiles, &[make], set, fence)
+}
+
+/// `plan` under the gates of every make in `makes`: where the VIN says one make and another is named by hand, both
+/// hold. Refused when either refuses (the reason says which make's gates), and where one keeps the sweep to the listed
+/// identifiers, to those.
+pub fn plan_under(
+    profiles: &[Profile],
+    makes: &[Option<&str>],
+    tx: u32,
+    rx: u32,
+    set: Option<&Loaded>,
+    fence: &crate::fence::Fence,
+) -> Result<Sweep, String> {
+    let mut out = Sweep::Whole;
+    for make in makes {
+        let one = plan(profiles, *make, tx, rx, set, fence).map_err(|why| match make {
+            Some(m) if makes.len() > 1 => format!("by the {m} profile's gates: {why}"),
+            _ => why,
+        })?;
+        out = out.stricter(one);
+    }
+    Ok(out)
+}
+
+/// `read` under the gates of every make in `makes` (`plan_under`).
+pub fn read_under(
+    link: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+    profiles: &[Profile],
+    makes: &[Option<&str>],
+    set: Option<&Loaded>,
+    fence: &crate::fence::Fence,
+) -> Result<Block, String> {
+    match plan_under(profiles, makes, tx, rx, set, fence) {
         Err(why) => Err(format!(
             "{tx:03X}'s as-built block is not read ({why}); nothing was sent to it"
         )),
@@ -477,6 +512,68 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("answering from 7B8, not 7B9"), "{e}");
         assert!(requests(&sent).is_empty());
+    }
+
+    /// A make named by hand beside a VIN that says another lifts nothing: the gates of both hold. Ford's profile alone
+    /// would have the Toyota's ABS at 7B0 swept whole (it names nothing there, and it names its own airbag module);
+    /// under both, the Toyota profile keeps 7B0 a chassis module and nothing is sent. GM's caution holds on a GM
+    /// whatever is named beside it.
+    #[test]
+    fn a_second_make_adds_its_gates_and_lifts_none() {
+        let profiles = crate::vehicles::builtin();
+        let fence = crate::fence::Fence::default();
+        assert_eq!(
+            plan(&profiles, Some("ford"), 0x7B0, 0x7B8, None, &fence),
+            Ok(Sweep::Whole),
+            "what Ford's gates alone would allow"
+        );
+        let both = [Some("toyota"), Some("ford")];
+        let why = plan_under(&profiles, &both, 0x7B0, 0x7B8, None, &fence).unwrap_err();
+        assert!(
+            why.starts_with("by the toyota profile's gates:")
+                && why.contains("chassis and driver-assist"),
+            "{why}"
+        );
+        let (mut elm, sent) = recorded(SimCar::new().with_block(0x7B0, 0x1F));
+        let e = read_under(&mut elm, 0x7B0, 0x7B8, &profiles, &both, None, &fence).unwrap_err();
+        assert!(e.contains("nothing was sent"), "{e}");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "nothing reached the adapter"
+        );
+        let why = plan_under(
+            &profiles,
+            &[Some("gm"), Some("toyota")],
+            0x241,
+            0x641,
+            None,
+            &fence,
+        )
+        .unwrap_err();
+        assert!(
+            why.starts_with("by the gm profile's gates:")
+                && why.contains("could be the airbag module"),
+            "{why}"
+        );
+        // what both let through is read as before, and one make alone is said without naming it
+        assert_eq!(
+            plan_under(&profiles, &both, 0x7C0, 0x7C8, None, &fence),
+            Ok(Sweep::Whole)
+        );
+        let why = plan_under(&profiles, &[Some("toyota")], 0x7B0, 0x7B8, None, &fence).unwrap_err();
+        assert!(
+            why.starts_with("a brake or stability control module"),
+            "{why}"
+        );
+        // two lists: what both hold
+        assert_eq!(
+            Sweep::Listed(vec![1, 2, 3]).stricter(Sweep::Listed(vec![2, 3, 4])),
+            Sweep::Listed(vec![2, 3])
+        );
+        assert_eq!(
+            Sweep::Whole.stricter(Sweep::Listed(vec![7])),
+            Sweep::Listed(vec![7])
+        );
     }
 
     #[test]

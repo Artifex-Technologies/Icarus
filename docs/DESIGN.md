@@ -43,6 +43,7 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Many makes, not one vehicle: a TOML profile per make (module addresses, quirks), picked by the VIN; user files add or correct | done: 12 makes + generic; addresses from public sources, each `checked = false` until seen on a vehicle |
 | Code descriptions, where to start, parts usually involved, look-up and parts links, freeze frame, saved reports | done 2026-11-07 (standard codes in Icarus's words; maker codes per profile `[codes]`) |
 | A module's own freeze frames (UDS snapshot records) | done 2026-11-29 (ICA-176), tested on the simulated vehicle: `19 03` lists the records, `19 04 <code> FF` reads each shown code's (eight codes a module at most); a record is split only by a length the vehicle's module-data set really has, which is a `22` definition's sample answer for that identifier; a definition without one (every imported set's) gives only the least bytes its values need, so that identifier's values are decoded and the rest of the answer stays raw unless it uses exactly what is left; from the first identifier no definition has, the rest stays raw as well, later records too, each time with the reason; beside the code in a report with `--scan` and on the Modules page. Reads only (`crates/icarus-obd/src/snapshot.rs`; service 19 was already on `uds.rs`'s read-only list), behind module data's gates: no request to an airbag or occupant module, a key module (the fence), or a module of unknown kind where it could be the airbag module (the make's profile names none, the make is not known, 29-bit CAN). Not offered through `icarus mcp`. KWP2000's freeze-frame service (12) waits until I have seen it in my own captures |
+| What a module has: the codes it can set, its identification block, its local identifiers | done 2026-11-30 (ICA-125), tested on the simulated vehicle: `obd module ID --discover` (`19 0A`, `22 F180-F1FF`, and on a make that keeps them the `21` bit maps of local identifiers with a few neighbors) and the info types in `obd info` (`09 00`). Reads only, through an allow-list of their own, and only of a module that is known (the make's profile names it, or the vehicle's module-data set gives it a kind) and outside the kinds kept to identity ("Discovery reads" below). Not offered through `icarus mcp` |
 | Clear codes | done 2026-11-07: asks first, engine off, a report saved before; OBD-II 04, UDS/KWP 14 per module; logged. Since 2026-11-28 (ICA-200): where the vehicle's profile names no airbag module (or its make is not known), a module of unknown kind (one the sweep found, or the profile does not name) is not cleared, from the window or `obd clear --module`: it could be the airbag module |
 | Actuator tests (run the fan, open the throttle, cycle the ABS pump, click a relay) | done 2026-11-07: the engine (actuator.rs: allow-list, airbag ban, conditions, 30 s cap, hold-to-run, control returned on every path, log), `[[test]]` profile entries, five on the simulated vehicle. |
 | Learn module data from another tool: a phone's Bluetooth log of an app and its adapter (pcap, PacketLogger), or a bus log (`icarus bus watch --raw`, candump) | done 2026-11-19, tested on small files written for the tests (`icarus import btlog`/`buslog`, docs/CAPTURES.md): a timed transcript and a set of every identifier a module answered on a data read (21, 22; identity reads 1A, 22 F190 and 22 F18C listed, not imported), unnamed and unverified; only the OBD conversation kept, VINs masked (in requests and answers), module serial numbers always |
@@ -506,7 +507,7 @@ vehicle whose engine alone answers); whether it helps is for the adapters in han
    of the recording. Nothing sleeps.
 
 `--record FILE` (`replay::Recorder`, a `Link` around the link the command opened) keeps every request that went out
-and what came back, and writes it when the command ends as an adapter transcript (`capture::elm::transcript`). What
+and what came back (a read the vehicle's record spared was answered from memory and is not on it, `Link::spared`), and writes it when the command ends as an adapter transcript (`capture::elm::transcript`). What
 would lose a session is settled before the adapter opens (`replay::Destination::reserve`): only `icarus obd` and
 `icarus record` take it; the folder must be there and writable, which is proved by making the file the session is
 written into (its name not guessable, made only if absent, mode 0600); the file must not be there, or `--record-replace`
@@ -523,8 +524,103 @@ recording through `drivelog::series`: a column is taken when it is one of the si
 time gone by on a clock the caller gives (the computer's from `Target::open`, a counted one in the tests), an empty
 cell or one that is not a number holding the last value, and encoded back to bytes by `j1979::Pid::encode`.
 
+## Discovery reads (ICA-125)
+
+`crates/icarus-obd/src/discover.rs`: four cheap reads that say what a module has, once it is known what the module
+is. `icarus obd module ID --discover` makes the three that go to one module, and `icarus obd info` shows the fourth.
+
+| Read | To | What it gives |
+| --- | --- | --- |
+| `09 00` | every OBD-II module at once, as all of service 09 | the info types each module offers (`j1979::info_types`) |
+| `19 0A` | one UDS module | every code it can set, and the status bits it supports (`uds::supported_dtcs`) |
+| `22 F180` to `22 F1FF` | one module, one identifier a request | its identification block, without the VIN's identifier (F190), its serial number's (F18C) and the repair shop's two (F198, F19A) |
+| `21 00`, then each map the one before lists, to `21 E0` | one module of a make that keeps such maps | bit maps of its local identifiers, then up to 16 neighbors the maps leave out |
+
+The rules it keeps:
+
+1. **An allow-list of its own, default-deny, and the only way out** (`discover::allowed`). Every request of the
+   module goes through one link (`Allowed`) that passes on only what the list names, and only to the destination the
+   call was vetted for (the same request ID, answer ID and address byte, or every module), so a request that is not
+   on the list, or one to another module, cannot be sent from there, whichever function asks. The list is the table
+   above byte for byte: `09 00` and nothing else of service 09; `19 0A` and no other sub-function of 19; `21` with one
+   byte; `22` with one identifier from F180 to F1FF but F18C, F190, F198 and F19A. Each is a request
+   `lock::changes_vehicle` already counts as a read, and the list asks that and `uds::check_read_only` again, so it
+   can grow by reads only. No session change, security access, write, output control, routine, memory read, transfer
+   or tester present is on it.
+2. **Only a module that is known, and outside the kinds kept to identity** (`Vehicle::kept_to_identity`, asked before
+   anything is sent, with no list of modules of its own). Known means the make's profile (built in, or my file for
+   the make) names the address, or the module's file in the vehicle's module-data set gives it a kind. The fence has
+   no maker's addresses built in and module data's caution about unknown modules holds only where a make's profile
+   names no airbag module, so without this an immobilizer at an address nothing names would have been read like any
+   module: an unnamed address is sent nothing by these reads on any make, and the reason says how to name it. Kept
+   to identity besides: an airbag or occupant module, an immobilizer, smart-key or certification module (module
+   data's gates and the fence, a 29-bit airbag address and a key module's answer ID included), a module that calls
+   itself any of those in the identity values just read from it (`actuator::airbag_name`, `fence::Kind::of`), and a
+   module of unknown kind where module data's caution holds. A request ID that a profile or the fence has a module
+   behind by an address byte is refused without one: such a request is heard by every module behind the gateway.
+   These rules know a module by what my files and the module itself say: one a profile names wrongly is asked as
+   what the profile says.
+3. **The gates of two makes when two are named** (`Vehicle::also`, `asbuilt::plan_under`). `--make` names the make
+   where the VIN gives none. Beside a VIN that gives one it replaces nothing: both makes' gates hold, the stricter
+   wins, and the command says so, for `obd module --discover` and `obd asbuilt` alike. A name typed by hand can add a
+   refusal and never lift one.
+4. **Per read**, module data's gates again (`Vehicle::plan`): a chassis or driver-assist module gets `19 0A` (one
+   request, as its code read is) and has its identification block and local identifiers read only by what its own
+   module-data file lists (`Gates::sweep`, ICA-100). The request ID must be one module's. A module is reached as
+   module data reaches one: 11-bit CAN on the main bus, behind a gateway by its address byte; a 29-bit ID, K-line
+   and a second bus are refused with that reason.
+5. **Paced and bounded** by the caller's `moddata::Pacer`: its least gap after every answer (the first request that
+   long after whatever the caller read just before, `Pacer::begin`), a busy module slowed, nothing more once reading
+   must stop or the module left three reads in a row unanswered. One read is one request, and a second when the
+   module refuses in a way that would be kept: as in module data, a refusal names no identifier and could be a late
+   answer to the read before, so it is believed only when it comes again. The few more that `uds` sends by itself (a
+   module still working on its answer, a late answer) come out of a spare of 16 a call, counted where the requests
+   leave. One module is sent at most 8 requests for its codes, 264 for its identification block (124 identifiers),
+   64 for its local identifiers (8 maps and 16 neighbors): 336 by `discover::module`.
+6. **A refusal is a result.** Not there (11, 12, 31), there but locked (33, with no security access after it, which
+   the list could not send), refused for now (the rest). A read ends early with what it has when the module is
+   still busy after four tries (the reads of that module that would follow are then not started), when it refuses
+   the service itself, or when it refuses three reads in a row the same way for now.
+7. **No map is guessed, and the neighbors are few and explained.** A map is asked only when the map before lists it
+   (`21 00` starts the walk), so eight at most. Beyond the maps only the neighbors of what they list are asked
+   (`discover::neighbors`): the identifier just before and just after each listed one, where no map lists it and it
+   is not a map's own identifier; the first 16. The maps are a module's own account and need not be a whole one, and
+   makers number related values in runs, so a run's edge and a gap of one are where an unlisted identifier is
+   likeliest.
+8. **The maps are walked only where the make keeps them** (`local_id_maps = true` in the make's profile; the Toyota
+   profile has it). Elsewhere four bytes at local identifier 00 mean something else, so the local identifiers are not
+   read and the reason says so. The numbering is as I understand Toyota's maps (I have opened no document of
+   Toyota's for it, and Icarus has not checked it on a vehicle): the one OBD-II's PID maps use, the top bit of the
+   first byte the identifier after the map's own, the lowest bit of the fourth byte the next map
+   (`discover::local_map` works a made-up example by hand). Each map's own bytes are shown beside what was made of
+   them. The service 09 info types, `19 0A`'s layout and what F198 and F19A hold are SAE J1979's and ISO 14229-1's as
+   I know them, from memory and not from the standards' texts; each doc comment says so.
+9. **What names the vehicle.** The four identifiers left out of the block are the ones the standard gives to the VIN,
+   the module's serial number and the repair shop. The rest of the block is the maker's and the supplier's to fill,
+   and a value there can still identify the vehicle. A VIN in a value (the vehicle's own, or any run of 17 or more
+   VIN characters, `capture::mask_vin_runs`: the rule a `--record` session masks by) is masked in the result;
+   anything else is shown to me as read.
+10. **Nothing is kept by these reads themselves.** Results go back to the caller. What each request did reaches the
+    vehicle's record as any module read's does (an answer's length, a refusal's code), under that record's rules: not
+    for a guest's vehicle, a replayed capture or a blank VIN.
+
+Two things under these reads were put right with them. A `--record` session held the reads the vehicle's record
+spares (ICA-71: a refusal answered from memory, nothing sent) as if they had been asked; a link now says how many it
+spared (`Link::spared`) and the recorder leaves those out. And the pacer knew a module by its request ID alone, so
+the modules behind one gateway shared each other's silence, slowdown and refusals; it now tells them apart by the
+address byte too (`moddata::Paced`), for module data and for these reads.
+
+The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
+module can set, more identification values at the cluster (one holding the VIN, one behind security access), and at
+the engine a chain of bit maps from 00 to C0, each listed by the one before, an identifier that answers though no
+map lists it and one that is locked.
+
 ## Known limitations
 
+- The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
+  no module data). The identification block asks again the few identifiers the identity read has just asked.
+- A module-data set still has one module behind each gateway ID: the vehicle's `module-data.toml` keeps what each
+  request did by request ID, service and identifier, without the address byte.
 - Everything is tested against the simulated vehicle and adapter (`sim`), and a replay only on captures written for
   the tests; nothing has been tried on a real vehicle yet, and
   each make's module addresses are marked "not yet checked".

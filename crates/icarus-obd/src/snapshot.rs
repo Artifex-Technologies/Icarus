@@ -281,7 +281,7 @@ impl ModuleSnapshots {
 }
 
 /// The module at `m` as module data's gates judge one: its address, and the name and kind the profile gives it.
-fn head(m: &ModuleAddr) -> ModuleHead {
+pub(crate) fn head(m: &ModuleAddr) -> ModuleHead {
     ModuleHead {
         name: m.name.clone(),
         tx: m.tx,
@@ -299,7 +299,7 @@ fn head(m: &ModuleAddr) -> ModuleHead {
 }
 
 /// The vehicle's module-data file for the module at `m`, when its set has one.
-fn file<'s>(set: Option<&'s Loaded>, m: &ModuleAddr) -> Option<&'s ModuleDef> {
+pub(crate) fn file<'s>(set: Option<&'s Loaded>, m: &ModuleAddr) -> Option<&'s ModuleDef> {
     set?.modules
         .iter()
         .find(|d| d.module.tx == m.tx && d.module.ext == m.ext)

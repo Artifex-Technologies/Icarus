@@ -145,13 +145,15 @@ fn every_write_is_refused_before_the_adapter_opens() {
 fn every_read_still_works_with_the_floor_on() {
     let home = Home::new("reads");
     let report = home.path().join("report.md").display().to_string();
-    let reads: [&[&str]; 14] = [
+    let reads: [&[&str]; 15] = [
         &["obd", "info"],
         &["obd", "codes"],
         &["obd", "pids"],
         &["obd", "live", "0C", "0D", "--count", "2", "--every", "100"],
         &["obd", "scan"],
         &["obd", "module", "7E0"],
+        // the discovery reads (ICA-125) are reads: the air conditioning's, which are few
+        &["obd", "module", "7C4", "--discover"],
         &["obd", "asbuilt", "7C0"],
         &["obd", "selftests"],
         &["obd", "charging", "--seconds", "1"],

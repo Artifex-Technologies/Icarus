@@ -501,7 +501,7 @@ const UDS_SERVICES: &[UdsService] = &[
     UdsService {
         sid: 0x19,
         min_len: 2,
-        subs: &[0x02, 0x03, 0x04],
+        subs: &[0x02, 0x03, 0x04, 0x0A],
         extended_only: false,
     },
     UdsService {
@@ -527,7 +527,7 @@ const UDS_SERVICES: &[UdsService] = &[
 /// The services one module has beside `UDS_SERVICES`, or has its own way: OBD-II's 01 at the engine, a local identifier
 /// (21) and output control (2F) at 7E0, writing identifiers (2E, extended session only) at the cluster; and the main body
 /// module behind the gateway (`NO_SNAPSHOTS`) reads its codes (19 02) but keeps no snapshot records, so it has neither
-/// 19 03 nor 19 04 (ICA-176).
+/// 19 03 nor 19 04 (ICA-176), and it does not list the codes it can set either (no 19 0A, ICA-125).
 fn module_takes(tx: u32, engine: u32, sid: u8) -> Option<UdsService> {
     let (min_len, extended_only, subs): (usize, bool, &'static [u8]) = match sid {
         0x01 if tx == engine => (2, false, &[]),
@@ -546,8 +546,52 @@ fn module_takes(tx: u32, engine: u32, sid: u8) -> Option<UdsService> {
 }
 
 /// The simulated module that keeps no snapshot records: the main body module behind Toyota's gateway (750, address 40).
-/// It refuses `19 03` and `19 04` with "sub-function not supported" (12), as a module without them does.
+/// It refuses `19 03`, `19 04` and `19 0A` with "sub-function not supported" (12), as a module without them does.
 pub const NO_SNAPSHOTS: u32 = 0x7540;
+
+/// The service 09 info types the simulated engine answers (`SimCar::broadcast`): what its answer to info type 00 lists
+/// (ICA-125).
+const ENGINE_INFO: &[u8] = &[0x02, 0x04, 0x06, 0x08, 0x0A];
+/// The simulated transmission's, likewise.
+const TCM_INFO: &[u8] = &[0x04, 0x0A];
+
+/// Two codes every simulated UDS module can set beside its own (`19 0A`, ICA-125; made up): U0100 and U0121, not tested.
+const ALSO_SETTABLE: &[u8] = &[0xC1, 0x00, 0x00, 0x50, 0xC1, 0x21, 0x00, 0x50];
+
+/// The local identifiers the simulated engine at 7E0 lists in its Toyota-style bit maps (`21 00`, `21 20`...; ICA-125).
+/// Made up, as everything `local_id` answers is: no vehicle's identifiers or bytes.
+const LOCAL_LISTED: &[u8] = &[0x03, 0x05, 0x25, 0xA7, 0xC2];
+
+/// The simulated engine's answer to `21 <id>` at 7E0 (what follows `61 <id>`), or the code it refuses with (ICA-125).
+///
+/// The bit maps are four bytes numbered as OBD-II's PID maps are: the top bit of the first byte is the identifier after
+/// the map's own, the lowest bit of the last byte the next map, 20 further on. 00, 20, 40, 60, 80, A0 and C0 form a
+/// chain, each listing the `LOCAL_LISTED` identifiers in its range and, while a listed one lies further on, the next
+/// map. C0 lists no next map, and E0 is not there.
+///
+/// Besides the listed identifiers, 04 answers though no map lists it, and 26 is there but kept behind security access
+/// (33).
+fn local_id(id: u8) -> Result<Vec<u8>, u8> {
+    let chain_end = LOCAL_LISTED.iter().copied().max().unwrap_or(0);
+    match id {
+        base if base % 0x20 == 0 && (base == 0 || base < chain_end) => {
+            let mut listed = LOCAL_LISTED.to_vec();
+            if chain_end as u16 > base as u16 + 0x20 {
+                listed.push(base + 0x20);
+            }
+            Ok(SimCar::bitmap(&listed, base).to_vec())
+        }
+        0x03 => Ok(vec![0x12, 0x34]),
+        0x04 => Ok(vec![0x0A, 0x0B, 0x0C]),
+        0x05 => Ok(vec![0x00]),
+        0x25 => Ok(vec![0x01, 0x02, 0x03]),
+        0x26 => Err(0x33),
+        // idle speed control 30 % (x2), a status byte
+        0xA7 => Ok(vec![60, 0x80]),
+        0xC2 => Ok(vec![0x7F]),
+        _ => Err(0x31),
+    }
+}
 
 /// The simulated modules' snapshot records (UDS freeze frames, ICA-176; made up): what `19 04 <code> FF` gives after the
 /// code and its status, for the module at `tx`. Each record is its number, how many identifiers it holds, then each
@@ -608,10 +652,10 @@ fn iso_refusal(svc: Option<&UdsService>, req: &[u8], extended: bool) -> Option<u
     }
     let length_right = match (svc.sid, req.len()) {
         (0x10 | 0x11 | 0x3E, n) => n == 2,
-        // 19 02 and its status mask; 19 03 alone; 19 04, the code's three bytes and the record number
+        // 19 02 and its status mask; 19 03 and 19 0A alone; 19 04, the code's three bytes and the record number
         (0x19, n) => {
             n == match req[1] {
-                0x03 => 2,
+                0x03 | 0x0A => 2,
                 0x04 => 6,
                 _ => 3,
             }
@@ -1733,10 +1777,12 @@ impl SimCar {
             .iter()
             .find(|c| c.0 == tx)
             .map(|c| c.1.clone());
+        // what it can set stays what it was after a clear; what it has stored does not
+        let can_set: &[u8] = given.as_deref().unwrap_or(codes);
         let codes: &[u8] = if self.cleared.contains(&tx) {
             &[]
         } else {
-            given.as_deref().unwrap_or(codes)
+            can_set
         };
         if uds {
             let &sid = req.first()?;
@@ -1904,6 +1950,34 @@ impl SimCar {
             ([0x13, ..], false) if tx == 0x7C4 => {
                 Some([&[0x53, (codes.len() / 2) as u8][..], codes].concat())
             }
+            // every code the module can set (19 0A, ICA-125; made up): the status bits it supports, then its own codes,
+            // cleared or not, and the two every simulated module can set (`ALSO_SETTABLE`), each with its status now in
+            // those bits (not tested, once cleared)
+            ([0x19, 0x0A], true) => {
+                if tx == 0x7C0 && self.meter_busy {
+                    self.meter_busy = false;
+                    return refuse(0x78);
+                }
+                let available = if self.no_status_bits.contains(&tx) {
+                    0x00
+                } else {
+                    self.availability
+                        .iter()
+                        .find(|a| a.0 == tx)
+                        .map_or(0xFF, |a| a.1)
+                };
+                let cleared = self.cleared.contains(&tx);
+                let mut out = vec![0x59, 0x0A, available];
+                for c in can_set
+                    .chunks(4)
+                    .filter(|c| c.len() == 4)
+                    .chain(ALSO_SETTABLE.chunks(4))
+                {
+                    let status = if cleared { 0x50 } else { c[3] };
+                    out.extend_from_slice(&[c[0], c[1], c[2], status & available]);
+                }
+                Some(out)
+            }
             ([0x19, 0x02, mask], true) => {
                 if tx == 0x7C0 && self.meter_busy {
                     self.meter_busy = false;
@@ -2010,10 +2084,11 @@ impl SimCar {
                 // a data answer at the airbag module, which the module-data gates must never let a request reach
                 Some(vec![0x62, 0x1F, 0x21, 0x00])
             }
-            ([0x21, 0xA7], true) if tx == 0x7E0 => {
-                // a KWP2000-style local identifier on the OBD-II address: idle speed control 30 % (x2), a status byte
-                Some(vec![0x61, 0xA7, 60, 0x80])
-            }
+            // KWP2000-style local identifiers on the OBD-II address, with Toyota-style bit maps of them (`local_id`)
+            ([0x21, id], true) if tx == 0x7E0 => match local_id(*id) {
+                Ok(d) => Some([&[0x61, *id][..], &d].concat()),
+                Err(code) => refuse(code),
+            },
             ([0x21, ..], true) => refuse(0x31),
             ([0x22, 0xF1, 0x87], true) => Some([&[0x62, 0xF1, 0x87][..], part].concat()),
             // the tire pressure module behind the gateway: each tire's position (1-4), then pressures in 0.1 psi steps
@@ -2034,6 +2109,13 @@ impl SimCar {
             ([0x22, 0xDE, n], _) if self.blocks.iter().any(|b| b.0 == tx && *n <= b.1) => {
                 Some(vec![0x62, 0xDE, *n, 0xB0, *n])
             }
+            // more of the cluster's identification block (F180-F1FF; ICA-125, made up): a version it gives, a maker's
+            // identifier that holds the vehicle's VIN, and an identifier it has but keeps behind security access
+            ([0x22, 0xF1, 0x95], true) if tx == 0x7C0 => Some(vec![0x62, 0xF1, 0x95, 0x02, 0x07]),
+            ([0x22, 0xF1, 0xA0], true) if tx == 0x7C0 => {
+                Some([&[0x62, 0xF1, 0xA0][..], self.vin.as_bytes()].concat())
+            }
+            ([0x22, 0xF1, 0xA2], true) if tx == 0x7C0 => refuse(0x33),
             ([0x22, ..], true) => refuse(0x31),
             _ => refuse(0x11),
         }
@@ -2128,6 +2210,12 @@ impl SimCar {
                 },
             )),
             [0x0A] => msgs.push(("7E8", vec![0x4A, 0x00])),
+            // the info types each answers below, as a bit map numbered like the PID maps (ICA-125)
+            [0x09, 0x00] => {
+                for (id, info) in [("7E8", ENGINE_INFO), ("7E9", TCM_INFO)] {
+                    msgs.push((id, [&[0x49, 0x00][..], &Self::bitmap(info, 0)].concat()));
+                }
+            }
             [0x09, 0x02] => {
                 self.next_vin();
                 msgs.push((
@@ -2827,7 +2915,7 @@ mod tests {
             (&[0x11, 0x01], &[0x7F, 0x11, 0x22]),
             (&[0x11, 0x81], &[0x7F, 0x11, 0x22]),
             (&[0x19, 0x02], &[0x7F, 0x19, 0x13]),
-            (&[0x19, 0x0A], &[0x7F, 0x19, 0x12]),
+            (&[0x19, 0x06], &[0x7F, 0x19, 0x12]),
             (&[0x22, 0xF1], &[0x7F, 0x22, 0x13]),
             (&[0x22, 0xF1, 0x87, 0x00], &[0x7F, 0x22, 0x13]),
             (&[0x14, 0xFF, 0xFF], &[0x7F, 0x14, 0x13]),
@@ -3044,6 +3132,117 @@ mod tests {
             .collect();
         assert_eq!(shown, [("P0171", 0x09), ("P0420", 0x04), ("P0301", 0x01)]);
         assert_eq!(read.not_failed, 1);
+    }
+
+    /// ICA-125: the simulated vehicle answers the discovery reads. `09 00` lists exactly the info types each module
+    /// answers; `19 0A` gives the status bits a module supports and every code it can set, cleared or not; the engine
+    /// at 7E0 keeps Toyota-style maps of its local identifiers, each listed by the one before, and identifiers no map
+    /// lists; the cluster keeps its VIN in a maker's identifier and one identification value behind security access.
+    /// All of it made up.
+    #[test]
+    fn the_simulated_vehicle_answers_the_discovery_reads() {
+        let mut car = SimCar::engine_off();
+        assert_eq!(
+            car.broadcast(&[0x09, 0x00]),
+            [
+                ("7E8", vec![0x49, 0x00, 0x55, 0x40, 0x00, 0x00]),
+                ("7E9", vec![0x49, 0x00, 0x10, 0x40, 0x00, 0x00])
+            ]
+        );
+        for info in 0x01..=0x20u8 {
+            let from: Vec<&str> = car.broadcast(&[0x09, info]).iter().map(|a| a.0).collect();
+            assert_eq!(
+                (from.contains(&"7E8"), from.contains(&"7E9")),
+                (ENGINE_INFO.contains(&info), TCM_INFO.contains(&info)),
+                "info type {info:02X}"
+            );
+        }
+        // 19 0A: the engine's own code and the two every module can set; the same after a clear, not tested
+        let can_set = |status: u8| {
+            vec![
+                0x59, 0x0A, 0xFF, 0x01, 0x71, 0x00, status, 0xC1, 0x00, 0x00, 0x50, 0xC1, 0x21,
+                0x00, 0x50,
+            ]
+        };
+        assert_eq!(car.module(0x7E0, &[0x19, 0x0A]), Some(can_set(0x09)));
+        assert_eq!(
+            car.module(0x7E0, &[0x14, 0xFF, 0xFF, 0xFF]),
+            Some(vec![0x54])
+        );
+        assert_eq!(
+            car.module(0x7E0, &[0x19, 0x02, 0xFF]),
+            Some(vec![0x59, 0x02, 0xFF])
+        );
+        assert_eq!(car.module(0x7E0, &[0x19, 0x0A]), Some(can_set(0x50)));
+        // refused in ISO's order: a parameter it does not take (13); a module without the sub-function (12, before
+        // the length); a KWP2000 module without the service (11)
+        for (tx, req, code) in [
+            (0x7E0, &[0x19, 0x0A, 0xFF][..], 0x13),
+            (NO_SNAPSHOTS, &[0x19, 0x0A], 0x12),
+            (NO_SNAPSHOTS, &[0x19, 0x0A, 0xFF], 0x12),
+            (0x7B0, &[0x19, 0x0A], 0x11),
+        ] {
+            assert_eq!(
+                car.module(tx, req),
+                Some(vec![0x7F, 0x19, code]),
+                "{tx:X} {req:02X?}"
+            );
+        }
+        // a module that supports no status bits says so, and gives no status
+        let mut plain = SimCar::new().with_no_status_bits(0x7E0);
+        assert_eq!(
+            plain.module(0x7E0, &[0x19, 0x0A]).unwrap()[..7],
+            [0x59, 0x0A, 0x00, 0x01, 0x71, 0x00, 0x00]
+        );
+        // the engine's maps: a chain from 00 to C0, each listing the next
+        for (base, map) in [
+            (0x00, [0x28, 0x00, 0x00, 0x01]),
+            (0x20, [0x08, 0x00, 0x00, 0x01]),
+            (0x40, [0x00, 0x00, 0x00, 0x01]),
+            (0x60, [0x00, 0x00, 0x00, 0x01]),
+            (0x80, [0x00, 0x00, 0x00, 0x01]),
+            (0xA0, [0x02, 0x00, 0x00, 0x01]),
+            (0xC0, [0x40, 0x00, 0x00, 0x00]),
+        ] {
+            assert_eq!(
+                car.module(0x7E0, &[0x21, base]),
+                Some([&[0x61, base][..], &map].concat()),
+                "the map at {base:02X}"
+            );
+        }
+        for (id, want) in [
+            (0xE0, vec![0x7F, 0x21, 0x31]),
+            (0x03, vec![0x61, 0x03, 0x12, 0x34]),
+            (0x04, vec![0x61, 0x04, 0x0A, 0x0B, 0x0C]),
+            (0x26, vec![0x7F, 0x21, 0x33]),
+            (0xA7, vec![0x61, 0xA7, 60, 0x80]),
+            (0xC2, vec![0x61, 0xC2, 0x7F]),
+            (0x06, vec![0x7F, 0x21, 0x31]),
+        ] {
+            assert_eq!(car.module(0x7E0, &[0x21, id]), Some(want), "21 {id:02X}");
+        }
+        assert_eq!(
+            car.module(0x7C0, &[0x21, 0x00]),
+            Some(vec![0x7F, 0x21, 0x11]),
+            "the cluster has no service 21"
+        );
+        // the cluster's identification block
+        assert_eq!(
+            car.module(0x7C0, &[0x22, 0xF1, 0x95]),
+            Some(vec![0x62, 0xF1, 0x95, 0x02, 0x07])
+        );
+        assert_eq!(
+            car.module(0x7C0, &[0x22, 0xF1, 0xA0]),
+            Some([&[0x62, 0xF1, 0xA0][..], VIN.as_bytes()].concat())
+        );
+        assert_eq!(
+            car.module(0x7C0, &[0x22, 0xF1, 0xA2]),
+            Some(vec![0x7F, 0x22, 0x33])
+        );
+        assert_eq!(
+            car.module(0x7E0, &[0x22, 0xF1, 0x95]),
+            Some(vec![0x7F, 0x22, 0x31])
+        );
     }
 
     #[test]

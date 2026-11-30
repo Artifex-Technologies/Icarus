@@ -146,6 +146,12 @@ pub trait Link {
     }
     /// Learns from the vehicle's record (ICA-71): reads it refused for good are not asked again. Links that cannot ignore it.
     fn remember(&mut self, _record: &crate::record::Record) {}
+    /// How many requests this link has answered from what it remembers (`remember`) instead of sending them: the
+    /// refusal the vehicle gave before comes back and nothing goes onto the bus. Whoever keeps what went out (a
+    /// session's recording) leaves those out. None on a link that sends everything it is asked.
+    fn spared(&self) -> usize {
+        0
+    }
     /// The make named for a bench ECU on this connection (ICA-222: `benchmake::bind` keeps it only when the VIN was blank
     /// then); it goes with the connection. None on a link that keeps none.
     fn bench_make(&self) -> Option<String> {
@@ -207,6 +213,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     }
     fn remember(&mut self, record: &crate::record::Record) {
         (**self).remember(record)
+    }
+    fn spared(&self) -> usize {
+        (**self).spared()
     }
     fn bench_make(&self) -> Option<String> {
         (**self).bench_make()
@@ -272,6 +281,9 @@ impl Link for Elm {
     }
     fn remember(&mut self, record: &crate::record::Record) {
         Elm::remember(self, record)
+    }
+    fn spared(&self) -> usize {
+        self.spared
     }
     fn bench_make(&self) -> Option<String> {
         Elm::bench_make(self)

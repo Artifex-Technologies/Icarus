@@ -268,20 +268,57 @@ pub fn parse_uds_dtcs(d: &[u8]) -> Option<Vec<ModuleDtc>> {
     if d.len() < 3 || d[0] != 0x59 || d[1] != 0x02 {
         return None;
     }
-    Some(
-        d[3..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|c| c[..3] != [0, 0, 0])
-            .map(|c| ModuleDtc {
-                code: dtc(c[0], c[1]),
-                failure_type: Some(c[2]),
-                status: c[3],
-                states: uds_states(c[3]),
-            })
-            .collect(),
-    )
+    Some(dtc_records(&d[3..]))
+}
+
+/// The codes in a UDS code list, four bytes each (the code's three and its status), as `19 02` and `19 0A` give them.
+fn dtc_records(records: &[u8]) -> Vec<ModuleDtc> {
+    records
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|c| c[..3] != [0, 0, 0])
+        .map(|c| ModuleDtc {
+            code: dtc(c[0], c[1]),
+            failure_type: Some(c[2]),
+            status: c[3],
+            states: uds_states(c[3]),
+        })
+        .collect()
+}
+
+/// What follows `59 0A` in a UDS `19 0A` answer (`supported_dtcs`'s data): the status bits the module supports,
+/// then every code it can set with its status now, four bytes each as in `19 02`'s answer. None without the first
+/// byte. The layout is ISO 14229-1's reportSupportedDTC as I know it, from memory and not from the standard's text.
+pub fn parse_supported_dtcs(data: &[u8]) -> Option<(u8, Vec<ModuleDtc>)> {
+    let (availability, records) = data.split_first()?;
+    Some((*availability, dtc_records(records)))
+}
+
+/// Every code a module can set (UDS `19 0A`, ISO 14229-1's reportSupportedDTC; ICA-125): `Data` is what follows
+/// `59 0A` (`parse_supported_dtcs` reads it). A read: service 19 is on the read-only list, the request has no
+/// parameter, and nothing else is sent. A module still working on its answer or busy is asked again as `read_data`
+/// asks (`WINDOW_SENDS` sends at most, waiting with `nap`); an answer that is neither `59 0A` nor a refusal of 19
+/// counts as none.
+pub fn supported_dtcs(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+    nap: &mut dyn FnMut(Duration),
+) -> Result<DataAnswer, ObdError> {
+    let window = ask_window_with(elm, tx, rx, &[0x19, 0x0A], nap)?;
+    if let Some(a) = window
+        .iter()
+        .find(|a| a.data.len() >= 2 && a.data[..2] == [0x59, 0x0A])
+    {
+        return Ok(DataAnswer::Data(a.data[2..].to_vec()));
+    }
+    Ok(window
+        .iter()
+        .rev()
+        .filter_map(|a| a.refusal())
+        .find(|(s, _)| *s == 0x19)
+        .map_or(DataAnswer::Silent, |(_, code)| DataAnswer::Refused(code)))
 }
 
 /// ISO 14230 `13` answer: `53 <count>` and the codes, two bytes each, or three with a status byte (both are in use).
@@ -564,7 +601,7 @@ pub const IDENTITY: &[(u16, &str)] = &[
 ];
 
 /// Text when the value is printable, hex otherwise.
-fn shown(b: &[u8]) -> String {
+pub(crate) fn shown(b: &[u8]) -> String {
     let t: String = b
         .iter()
         .filter(|c| **c != 0 && **c != 0xFF)
@@ -1034,6 +1071,60 @@ mod tests {
             assert!(e.contains("read-only") && e.contains(why), "{e}");
         }
         assert!(check_read_only(&[]).is_err());
+    }
+
+    /// ICA-125: `19 0A` against the simulated modules. What follows `59 0A` is the status bits the module supports and
+    /// every code it can set; a module still working on its answer is asked again after the wait it is given; a module
+    /// without the sub-function or the service refuses, and one that is not there is silent.
+    #[test]
+    fn the_codes_a_module_can_set_are_read_with_19_0a() {
+        let (availability, codes) =
+            parse_supported_dtcs(&[0x7F, 0x01, 0x71, 0x00, 0x09, 0xC1, 0x00, 0x00, 0x50, 0xAA])
+                .unwrap();
+        assert_eq!(availability, 0x7F);
+        let listed: Vec<(&str, Option<u8>, u8)> = codes
+            .iter()
+            .map(|c| (c.code.as_str(), c.failure_type, c.status))
+            .collect();
+        assert_eq!(
+            listed,
+            [("P0171", Some(0x00), 0x09), ("U0100", Some(0x00), 0x50)],
+            "a byte left over is no code"
+        );
+        assert_eq!(parse_supported_dtcs(&[0xFF]), Some((0xFF, Vec::new())));
+        assert_eq!(parse_supported_dtcs(&[]), None);
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut naps = Vec::new();
+        let engine = supported_dtcs(&mut elm, 0x7E0, 0x7E8, &mut |d| naps.push(d)).unwrap();
+        let DataAnswer::Data(d) = engine else {
+            panic!("{engine:?}")
+        };
+        assert_eq!(parse_supported_dtcs(&d).unwrap().1.len(), 3);
+        assert!(naps.is_empty());
+        // the cluster's first code request is answered "response pending"
+        elm.take_sent();
+        let cluster = supported_dtcs(&mut elm, 0x7C0, 0x7C8, &mut |d| naps.push(d)).unwrap();
+        assert!(matches!(cluster, DataAnswer::Data(_)), "{cluster:?}");
+        assert_eq!(naps, [PENDING_WAIT]);
+        assert_eq!(elm.take_sent().len(), 2);
+        let quiet = &mut |_: Duration| {};
+        assert_eq!(
+            supported_dtcs(&mut elm, 0x7B0, 0x7B8, quiet).unwrap(),
+            DataAnswer::Refused(0x11),
+            "a KWP2000 module"
+        );
+        assert_eq!(
+            at(&mut elm, Some(0x40), |l| supported_dtcs(
+                l, 0x750, 0x758, quiet
+            ))
+            .unwrap(),
+            DataAnswer::Refused(0x12),
+            "a UDS module without the sub-function"
+        );
+        assert_eq!(
+            supported_dtcs(&mut elm, 0x7A0, 0x7A8, quiet).unwrap(),
+            DataAnswer::Silent
+        );
     }
 
     #[test]
