@@ -1,7 +1,9 @@
 //! Recording a drive: one recorder for the window's Record drive and for `icarus record` (ICA-208), so both write the same
 //! files the same way.
 //!
-//! A recording is a CSV in ~/Documents/Icarus/logs (drivelog reads it): a `# adapter:` line, a `# vehicle:` line naming the
+//! A recording is a CSV in ~/Documents/Icarus/logs (drivelog reads it): a `# adapter:` line, a `# stand-in:` line when
+//! no vehicle was behind the adapter (the simulated vehicle, a capture played back: `Link::stand_in`; such a recording
+//! is never counted as a vehicle's drive, `drivelog::made_on_stand_in`), a `# vehicle:` line naming the
 //! vehicle's garage folder when it has a name (never the VIN), a `# module data:` line when module values are in it, a
 //! `# calibration:` line when the vehicle gave its calibration IDs and verification numbers at connect (`calibration::line`,
 //! ICA-113), a `# began:` line (local time, in every part), a `# fuel:` line when the vehicle has a fuel log (the tank it
@@ -645,6 +647,9 @@ pub struct Plan {
     pub offered: Vec<u8>,
     /// The adapter as it names itself (`Link::adapter`), for the file's first line.
     pub adapter: String,
+    /// What the link reaches in place of a vehicle, when it reaches none (`Link::stand_in`), for the file's
+    /// `# stand-in:` line: a drive of the simulated vehicle or of a replayed capture is no vehicle's drive.
+    pub stand_in: Option<crate::link::StandIn>,
     /// The vehicle's module data in the rotation, when a set was chosen for it.
     pub modules: Option<Modules>,
     /// A GPS receiver followed, its columns after the values (only in the file).
@@ -771,6 +776,7 @@ impl Recorder {
             .map(|d| format!("{} [{}]", d.name, d.unit))
             .collect();
         let mut head = vec![drivelog::adapter_line(&plan.adapter)];
+        head.extend(plan.stand_in.map(drivelog::stand_in_line));
         if let Some(v) = plan
             .vehicle
             .as_deref()
@@ -1546,7 +1552,7 @@ pub fn remembered_adapter() -> Option<String> {
         .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     let t = std::fs::read_to_string(base.join("icarus/adapter")).ok()?;
     let a = t.lines().next()?.trim().to_string();
-    (!a.is_empty() && a != "sim").then_some(a)
+    (!a.is_empty() && !crate::port::stands_in(&a)).then_some(a)
 }
 
 /// Where the window keeps the module values a recording watches (ICA-218): `$XDG_CONFIG_HOME/icarus/record-watch`, else
@@ -1666,6 +1672,8 @@ mod tests {
         Plan {
             offered: offered(link),
             adapter: link.adapter(),
+            // these tests stand the simulated vehicle in for a real one, with a garage folder of its own
+            stand_in: None,
             modules: modules.then(sim_modules),
             gps: None,
             gps_optional: false,
@@ -2775,5 +2783,57 @@ mod tests {
             (vec![0x0C, 0x06, 0x34], vec![0x05, 0x2F]),
             "engine speed first, the rest in turn"
         );
+    }
+
+    /// ICA-127 review: a recording made with no vehicle behind the adapter says so in its second line, in every part:
+    /// on the simulated vehicle and on a replayed capture, as the link itself says (`Link::stand_in`); a link to a
+    /// vehicle writes no such line. Readers know such a file as nobody's drive.
+    #[test]
+    fn a_recording_on_a_stand_in_says_so_in_its_header() {
+        let dir = scratch("standin");
+        let record = |link: &mut dyn Link, sub: &str| -> Vec<String> {
+            let p = Plan {
+                stand_in: link.stand_in(),
+                vehicle: None,
+                ..plan(link, &dir.join(sub), false)
+            };
+            let mut r = Recorder::start(p).unwrap();
+            r.sweep(link, &[], 0.0).unwrap();
+            let paths = r.close().unwrap();
+            let text = std::fs::read_to_string(&paths[0]).unwrap();
+            drivelog::hashes(&text)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        let mut sim = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let on_sim = record(&mut sim, "sim");
+        assert!(on_sim[0].starts_with("# adapter: "));
+        assert_eq!(
+            on_sim[1],
+            "# stand-in: the simulated vehicle (no vehicle: this is not a drive of any vehicle of mine)"
+        );
+        assert!(on_sim[2].starts_with("# began: "), "{on_sim:?}");
+        assert!(drivelog::made_on_stand_in(&on_sim));
+        let capture = ">ATH1\nOK\n>0100\n7E8 06 41 00 08 18 00 00\n>010C\n7E8 04 41 0C 1F 40\n";
+        let car = crate::replay::ReplayCar::new(crate::replay::read(capture.as_bytes()).unwrap());
+        let mut replay = Elm::listen(Box::new(car), 6).unwrap();
+        let on_replay = record(&mut replay, "replay");
+        assert_eq!(
+            on_replay[1],
+            "# stand-in: a replayed capture (no vehicle: this is not a drive of any vehicle of mine)"
+        );
+        assert!(drivelog::made_on_stand_in(&on_replay));
+        // a link to a vehicle (stood in for here, as these tests do): no such line
+        let real = {
+            let p = plan(&mut sim, &dir.join("real"), false);
+            let mut r = Recorder::start(p).unwrap();
+            r.sweep(&mut sim, &[], 0.0).unwrap();
+            std::fs::read_to_string(&r.close().unwrap()[0]).unwrap()
+        };
+        assert!(
+            !real.contains("# stand-in:") && !drivelog::made_on_stand_in(&drivelog::hashes(&real))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

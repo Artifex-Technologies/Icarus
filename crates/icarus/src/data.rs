@@ -1279,6 +1279,12 @@ fn open_set(args: &Args) -> Result<Opened, String> {
             );
             State::default()
         }
+        None if vin.is_some_and(icarus_obd::replay::vin_is_masked) => {
+            eprintln!(
+                "note: a replayed capture's VIN is masked, so what each request does is kept for this run only"
+            );
+            State::default()
+        }
         None => {
             eprintln!(
                 "note: the VIN could not be read, so what each request does is kept for this run only (never shared with \

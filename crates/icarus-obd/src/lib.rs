@@ -1,4 +1,5 @@
-//! Icarus's link to a vehicle. `port` reaches the adapter (USB, Bluetooth, Wi-Fi or the simulated car), `elm` speaks an
+//! Icarus's link to a vehicle. `port` reaches the adapter (USB, Bluetooth, Wi-Fi, the simulated car or a capture played
+//! back, `replay`), `elm` speaks an
 //! ELM327/STN adapter's language, `passthru` a J2534 device's and `canlink` ISO-TP over a Linux CAN interface; each is a
 //! `link::Link`, and the services above it (`j1979` the standard OBD-II services, `uds` the modules') ask through that. Most of this crate only reads (values, codes, the
 //! vehicle's identity); writes live in their own modules, each with its own allow-list and safeguards: `actuator` (output
@@ -52,6 +53,7 @@ pub mod port;
 pub mod power_guard;
 pub mod prune;
 pub mod record;
+pub mod replay;
 pub mod report;
 pub mod roles;
 pub mod service;

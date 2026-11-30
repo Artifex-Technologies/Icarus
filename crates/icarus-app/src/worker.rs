@@ -938,6 +938,9 @@ pub(crate) fn run_with(
                 if learning {
                     let vehicle = match vin.as_deref() {
                         Some(v) if v == icarus_obd::sim::VIN => "the simulated vehicle".to_string(),
+                        Some(v) if icarus_obd::replay::vin_is_masked(v) => {
+                            "a replayed capture".to_string()
+                        }
                         Some(v) => garage::get(v)
                             .map(|d| d.name())
                             .or_else(|| vehicles::for_vin(&profiles, v).map(|p| p.name.clone()))
@@ -1161,6 +1164,7 @@ fn start_recording(
     let plan = icarus_obd::drive::Plan {
         offered: offered.to_vec(),
         adapter: icarus_obd::link::Link::adapter(e),
+        stand_in: icarus_obd::link::Link::stand_in(e),
         modules,
         gps: how.gps.clone(),
         // asked for by hand: a GPS that does not open stops the recording before it starts, and says why
@@ -2983,5 +2987,48 @@ pub(crate) mod tests {
         assert_eq!(icarus_obd::settings::battery_advice_at(11.9), None);
         drop(ctx);
         worker.join().unwrap();
+    }
+
+    /// ICA-127: the window connects to a capture played back (`replay:FILE`) as to any adapter, and shows what the
+    /// capture holds: the adapter named as a replay, the module's light and codes, the live values it offers, the VIN
+    /// masked (so no make and no vehicle), and a live value read in recorded order. Nothing of it is kept as a
+    /// vehicle's, and the file is not the adapter to start with next time. The capture is written by hand, made up.
+    #[test]
+    fn the_window_connects_to_a_replayed_capture_and_keeps_nothing_of_it() {
+        let home = crate::TestHome::new("replay");
+        let file = home.dir.join("capture.txt");
+        std::fs::write(
+            &file,
+            "# made up for the test\n>ATH1\nOK\n\
+             >0902\n7E8 10 14 49 02 01 31 4D 38\n7E8 21 47 44 4D 39 41 58 4B\n7E8 22 50 30 34 32 37 38 38\n\
+             >0100\n7E8 06 41 00 08 18 00 00\n\
+             >0101\n7E8 06 41 01 82 07 65 00\n\
+             >0103\n7E8 04 41 03 02 00\n\
+             >010C\n7E8 04 41 0C 1F 40\n>010C\n7E8 04 41 0C 2E E0\n",
+        )
+        .unwrap();
+        let spec = format!("replay:{}", file.display());
+        let (mut elm, info) = connect(&open, &spec, &vehicles::builtin(), None).unwrap();
+        assert_eq!(info.adapter, icarus_obd::replay::ADAPTER);
+        assert_eq!(info.vin.as_deref(), Some("*****************"));
+        assert!(info.wired && info.voltage.is_none());
+        assert!(info.profile.is_none() && info.vin_info.is_none() && info.vehicle.is_none());
+        assert_eq!(info.live, [0x05, 0x0C, 0x0D]);
+        assert_eq!(info.monitors.len(), 1);
+        assert!(info.monitors[0].1.mil && info.monitors[0].1.codes == 2);
+        assert!(info.tests.is_empty() && info.settings.is_empty());
+        let rpm: Vec<f64> = (0..3)
+            .map(|_| j1979::read(&mut elm, 0x0C).unwrap()[0].value)
+            .collect();
+        assert_eq!(rpm, [2000.0, 3000.0, 2000.0]);
+        // nothing of it in the home: no vehicle folder, no record, and it is not remembered as the adapter
+        crate::autoconn::remember(&spec);
+        assert_eq!(crate::autoconn::remembered(), None);
+        assert_eq!(
+            crate::autoconn::choose(Some(spec.clone()), None, Vec::new),
+            (spec, false)
+        );
+        assert!(!home.dir.join("Documents/Icarus/Vehicles").exists());
+        assert!(!home.dir.join("state/icarus/sim").exists());
     }
 }

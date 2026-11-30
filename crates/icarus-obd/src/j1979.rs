@@ -23,6 +23,30 @@ impl Pid {
     pub fn decode(&self, b: &[u8]) -> Option<f64> {
         (self.decode)(b)
     }
+
+    /// The data bytes that read nearest to `value`, as long as `like` (an answer of this PID's length, one or two
+    /// bytes): what a simulated module answers to give that value (`SimCar::replaying`). Found by trying the bytes,
+    /// so it follows `decode` whatever its formula; a byte the value does not depend on (an oxygen sensor's trim byte
+    /// after its voltage) stays as `like` has it. None for a value that is not a number, or a longer answer.
+    pub fn encode(&self, value: f64, like: &[u8]) -> Option<Vec<u8>> {
+        if !value.is_finite() {
+            return None;
+        }
+        let nearest = |tries: &mut dyn Iterator<Item = Vec<u8>>| {
+            tries
+                .filter_map(|b| self.decode(&b).map(|v| ((v - value).abs(), b)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, b)| b)
+        };
+        match like {
+            [_] => nearest(&mut (0..=u8::MAX).map(|a| vec![a])),
+            [first, second] if self.decode(&[*first, 0]) == self.decode(&[*first, 0xFF]) => {
+                nearest(&mut (0..=u8::MAX).map(|a| vec![a, *second]))
+            }
+            [_, _] => nearest(&mut (0..=u16::MAX).map(|v| v.to_be_bytes().to_vec())),
+            _ => None,
+        }
+    }
 }
 
 fn a(b: &[u8]) -> Option<f64> {
@@ -963,9 +987,18 @@ fn text_items(answers: &[Answer], pid: u8, item_len: usize) -> PerModule<Vec<Str
         .collect()
 }
 
-/// The vehicle identification number (service 09 PID 02).
+/// The vehicle identification number (service 09 PID 02). A capture played back gives the masked VIN
+/// (`replay::MASKED_VIN`) whatever its file holds, the request made all the same: a replay is known by its link, so
+/// nothing kept by VIN is kept for one even when the capture has no VIN in it.
 pub fn vin(elm: &mut dyn Link) -> Result<Option<String>, ObdError> {
-    let answers = match elm.request(&[0x09, 0x02]) {
+    let asked = elm.request(&[0x09, 0x02]);
+    if elm.stand_in() == Some(crate::link::StandIn::Replay) {
+        return match asked {
+            Ok(_) | Err(ObdError::NoData) => Ok(Some(crate::replay::MASKED_VIN.into())),
+            Err(e) => Err(e),
+        };
+    }
+    let answers = match asked {
         Ok(a) => a,
         Err(ObdError::NoData) => return Ok(None),
         Err(e) => return Err(e),
@@ -1024,6 +1057,35 @@ pub fn cvns(elm: &mut dyn Link) -> Result<Vec<(String, Vec<String>)>, ObdError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ICA-127: `Pid::encode` gives the bytes that read back as the value, for every live value with a one- or
+    /// two-byte answer (the nearest the bytes can say), keeps a byte the value does not depend on, and has no answer
+    /// for what is not a number.
+    #[test]
+    fn a_value_is_encoded_as_the_bytes_that_read_back_as_it() {
+        let rpm = super::pid(0x0C).unwrap();
+        assert_eq!(rpm.encode(2000.0, &[0, 0]), Some(vec![0x1F, 0x40]));
+        assert_eq!(rpm.encode(3000.25, &[0, 0]), Some(vec![0x2E, 0xE1]));
+        assert_eq!(rpm.encode(1e9, &[0, 0]), Some(vec![0xFF, 0xFF]));
+        assert_eq!(rpm.encode(-5.0, &[0, 0]), Some(vec![0, 0]));
+        assert_eq!(rpm.encode(f64::NAN, &[0, 0]), None);
+        assert_eq!(rpm.encode(2000.0, &[0, 0, 0]), None);
+        assert_eq!(super::pid(0x05).unwrap().encode(-40.0, &[9]), Some(vec![0]));
+        // an oxygen sensor's voltage is its first byte; the trim byte after it stays
+        assert_eq!(
+            super::pid(0x14).unwrap().encode(0.45, &[0, 0x86]),
+            Some(vec![90, 0x86])
+        );
+        for p in super::PIDS {
+            for like in [&[0x40][..], &[0x40, 0x40][..]] {
+                let Some(want) = p.decode(like) else {
+                    continue;
+                };
+                let bytes = p.encode(want, like).unwrap();
+                assert_eq!(p.decode(&bytes), Some(want), "{:02X} {}", p.pid, p.name);
+            }
+        }
+    }
 
     #[test]
     fn standard_formulas() {

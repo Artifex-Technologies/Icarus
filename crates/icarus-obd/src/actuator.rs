@@ -429,6 +429,19 @@ pub fn catch_interrupt() {
     }
 }
 
+/// Ctrl+C marks the process interrupted the first time, and ends it as usual the second: for a command that should
+/// get to finish what it holds (a session recording to write) but must still stop for certain if it does not look.
+pub fn catch_interrupt_once() {
+    // SAFETY: the handler only stores to an atomic flag; SA_RESETHAND puts the default action back after it ran once
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = on_interrupt as *const () as libc::sighandler_t;
+        act.sa_flags = libc::SA_RESETHAND;
+        libc::sigemptyset(&mut act.sa_mask);
+        libc::sigaction(libc::SIGINT, &act, std::ptr::null_mut());
+    }
+}
+
 /// The same for SIGTERM (what `systemctl stop` and a shutdown send): a recording closes its file before the program ends.
 pub fn catch_terminate() {
     unsafe {

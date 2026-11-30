@@ -330,6 +330,36 @@ pub fn grid(s: &Series, value: usize) -> Option<Grid> {
     })
 }
 
+/// A recording's `# stand-in:` line: what the adapter reached in place of a vehicle (`drive::Plan::stand_in`).
+pub fn stand_in_line(what: crate::link::StandIn) -> String {
+    format!(
+        "# stand-in: {} (no vehicle: this is not a drive of any vehicle of mine)",
+        what.words()
+    )
+}
+
+/// Whether a recording, by the `#` lines at its top, was made with no vehicle behind the adapter: it says so itself
+/// (`# stand-in:`), or it is an older recording of the simulated vehicle, known by what only the simulation has: its
+/// module-data set (`# module data: set sim`) or its calibration IDs (`# calibration:` naming `ICARUS-SIM-`). Such a
+/// recording is nobody's drive: whoever gathers a vehicle's recordings leaves it out. (A recording of the simulated
+/// vehicle from before it wrote either line cannot be told from one made through a real ELM327 v1.5.)
+pub fn made_on_stand_in<S: AsRef<str>>(hashes: &[S]) -> bool {
+    hashes.iter().map(AsRef::as_ref).any(|l| {
+        l.starts_with("# stand-in:")
+            || l.strip_prefix("# module data: set ").is_some_and(|rest| {
+                rest.split(|c: char| c == ';' || c == ',' || c.is_whitespace())
+                    .next()
+                    == Some(crate::moddata::SIM_SET)
+            })
+            || (l.starts_with("# calibration:") && l.contains("ICARUS-SIM-"))
+    })
+}
+
+/// The `#` lines at the top of a recording's text.
+pub fn hashes(text: &str) -> Vec<&str> {
+    text.lines().take_while(|l| l.starts_with('#')).collect()
+}
+
 /// A drive's GPS track (recorded with GPS), as points in metres east and north of the track's south-west corner (an
 /// equirectangular projection: fine over a drive's distances), each with the GPS speed there.
 pub fn track(s: &Series) -> Option<Vec<(f64, f64, Option<f64>)>> {

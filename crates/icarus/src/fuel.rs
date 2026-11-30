@@ -194,13 +194,22 @@ fn read(p: &Path) -> Result<(String, String), String> {
 
 /// The recordings a scan reads: the vehicle's (`maintenance::recordings_for`: its own Logs and the shared folder, another
 /// vehicle's left out by its `# vehicle:` line, one copy of each drive), and what that says; with no vehicle folders at all,
-/// every recording in the logs folders, one copy of each drive.
+/// every recording in the logs folders that a vehicle made (`drivelog::made_on_stand_in` ones left out), one copy of
+/// each drive.
 fn scan_paths(vin: Option<&str>) -> Result<(Vec<PathBuf>, Option<String>), String> {
     let dirs = drivelog::folders();
     match vehicle(vin) {
         Ok((_, dir)) => Ok(vehicle_recordings(&dir, &dirs)),
         Err(_) if vin.is_none() && garage::vehicles().is_empty() => {
-            Ok((maintenance::one_copy_each(&drivelog::list(&dirs)), None))
+            // a drive of the simulated vehicle or of a replayed capture is nobody's: left out here too
+            let real: Vec<PathBuf> = drivelog::list(&dirs)
+                .into_iter()
+                .filter(|p| {
+                    !std::fs::read_to_string(p)
+                        .is_ok_and(|t| drivelog::made_on_stand_in(&drivelog::hashes(&t)))
+                })
+                .collect();
+            Ok((maintenance::one_copy_each(&real), None))
         }
         Err(e) => Err(e),
     }

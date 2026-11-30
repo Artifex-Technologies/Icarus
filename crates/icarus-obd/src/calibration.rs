@@ -749,14 +749,18 @@ pub fn folder(vin: &str) -> Result<PathBuf, String> {
 }
 
 /// Keeps what a connection read in the vehicle's folder (`keep_in`, now). Nothing is kept, and nothing is an error,
-/// for a vehicle that gave none or whose VIN did not read (a folder is by VIN), and in a guest session.
+/// for a vehicle that gave none or whose VIN did not read (a folder is by VIN), for a replayed capture (its VIN is
+/// masked) or a VIN that names no vehicle (`garage::storable`), and in a guest session.
 pub fn keep(vin: Option<&str>, read: &Reading) -> Result<Option<Kept>, String> {
     // a guest session keeps nothing (ICA-172), and says nothing of it: this runs at every connect, where a refusal
     // would only be noise, as for the code history
     if crate::guest::on() {
         return Ok(None);
     }
-    let Some(vin) = vin.map(str::trim).filter(|v| !v.is_empty()) else {
+    let Some(vin) = vin
+        .map(str::trim)
+        .filter(|v| *v == crate::sim::VIN || crate::garage::storable(v))
+    else {
         return Ok(None);
     };
     if label(&read.modules).is_empty() {

@@ -913,11 +913,15 @@ pub struct Recordings {
     pub unmarked: Vec<PathBuf>,
     /// How many were left out as another vehicle's (their `# vehicle:` line names another vehicle's folder).
     pub others: usize,
+    /// How many were left out as no vehicle's: recorded on the simulated vehicle or a replayed capture
+    /// (`drivelog::made_on_stand_in`).
+    pub stand_ins: usize,
     pub note: Option<String>,
 }
 
 /// The recordings that may be this vehicle's: its folder's Logs, and the shared folder `shared` (~/Documents/Icarus/logs,
-/// where the recorder writes). A recording whose `# vehicle:` line names another vehicle's folder in `lib` is left out; one
+/// where the recorder writes). A recording made on the simulated vehicle or a replayed capture is left out wherever it
+/// lies (it is no vehicle's drive). A recording whose `# vehicle:` line names another vehicle's folder in `lib` is left out; one
 /// with no such line (recorded before the line was written) is counted, and when other vehicles are in the garage the note
 /// says so. One copy of each drive (`one_copy_each`, this vehicle's own folder first), newest first.
 pub fn recordings_for(lib: &Path, dir: &Path, shared: &Path) -> Recordings {
@@ -936,6 +940,10 @@ pub fn recordings_for(lib: &Path, dir: &Path, shared: &Path) -> Recordings {
         .chain(common.iter().map(|p| (p, true)))
     {
         let hashes = head_and_tail(p, 0).map(|h| h.0).unwrap_or_default();
+        if drivelog::made_on_stand_in(&hashes) {
+            recs.stand_ins += 1;
+            continue;
+        }
         match vehicle_of(&hashes) {
             Some(v) if other_folders.contains(&v) => {
                 recs.others += 1;
@@ -2229,5 +2237,129 @@ mod tests {
         let d = due(&log, day("2026-06-01"), Some(u32::MAX));
         assert_eq!(d[0].at_miles, Some(u32::MAX as u64 + 4990));
         assert_eq!(d[0].miles_left, Some(4990));
+    }
+
+    /// ICA-127 review: a drive recorded with no vehicle behind the adapter is nobody's drive. In the shared folder,
+    /// beside one real-looking recording: one made on the simulated vehicle and one on a replayed capture (each says
+    /// so in its `# stand-in:` line), and two older ones of the simulated vehicle, known by its module-data set and
+    /// by its calibration IDs; one more lies in the vehicle's own Logs folder. Only the real one is counted, the
+    /// odometer offered is its own though the others are newer and read higher, and no stand-in is tied to the
+    /// vehicle's fuel log or its gearing. Every value is made up.
+    #[test]
+    fn a_drive_recorded_on_a_stand_in_is_no_vehicles_drive() {
+        let home = scratch("standins");
+        let lib = home.join("Vehicles");
+        let shared = home.join("logs");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mine = crate::garage::ensure_in(&lib, "1M8GDM9AXKP042788", Some("Old Blue")).unwrap();
+        let odo = |km: f64| {
+            format!(
+                "time_s,\"Engine speed [rpm]\",\"Odometer [km]\"\n0,700,{km:.1}\n1,700,{km:.1}\n"
+            )
+        };
+        let sim = drivelog::stand_in_line(crate::link::StandIn::Sim);
+        let replay = drivelog::stand_in_line(crate::link::StandIn::Replay);
+        let files = [
+            ("drive-2026-11-20_080000.csv", "# adapter: made-up adapter".to_string(), 135_000.0),
+            ("drive-2026-11-21_080000.csv", format!("# adapter: ELM327 v1.5\n{sim}"), 900_001.0),
+            (
+                "drive-2026-11-22_080000.csv",
+                format!("# adapter: ELM327 v1.5 (Icarus replay)\n{replay}"),
+                900_002.0,
+            ),
+            (
+                "drive-2026-11-23_080000.csv",
+                "# adapter: ELM327 v1.5\n# module data: set sim, model year 2025; each request's answer is kept"
+                    .to_string(),
+                900_003.0,
+            ),
+            (
+                "drive-2026-11-24_080000.csv",
+                "# adapter: ELM327 v1.5\n# calibration: 7E8 ICARUS-SIM-CAL01 (CVN 1CA50F3E); 7E9 ICARUS-SIM-TCM01"
+                    .to_string(),
+                900_004.0,
+            ),
+        ];
+        let later = |p: &Path, secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        for (i, (name, head, km)) in files.iter().enumerate() {
+            let p = shared.join(name);
+            std::fs::write(
+                &p,
+                format!("{head}\n# began: 2026-11-2{i} 08:00:00\n{}", odo(*km)),
+            )
+            .unwrap();
+            // each stand-in newer than the real drive
+            later(&p, 60 * i as u64);
+        }
+        // one more in the vehicle's own Logs folder (copied there by hand): still nobody's
+        let own = mine.join("Logs/drive-2026-11-25_080000.csv");
+        std::fs::write(
+            &own,
+            format!("# adapter: ELM327 v1.5\n{sim}\n{}", odo(900_005.0)),
+        )
+        .unwrap();
+        later(&own, 600);
+        for (name, head, _) in &files[1..] {
+            let hashes: Vec<&str> = head.lines().collect();
+            assert!(drivelog::made_on_stand_in(&hashes), "{name}");
+        }
+        assert!(!drivelog::made_on_stand_in(&[
+            "# adapter: ELM327 v1.5",
+            "# vehicle: Old Blue"
+        ]));
+        assert!(!drivelog::made_on_stand_in(&[
+            "# module data: set simple-truck; each request's answer is kept",
+            "# calibration: 7E8 MADE-UP-CAL",
+        ]));
+        let recs = recordings_for(&lib, &mine, &shared);
+        let names: Vec<String> = recs.paths.iter().map(|p| file_name(p)).collect();
+        assert_eq!(names, ["drive-2026-11-20_080000.csv"]);
+        assert_eq!((recs.stand_ins, recs.others), (5, 0));
+        let o = offer_from(&recs).unwrap();
+        assert_eq!(o.miles, miles_of(135_000.0, "km").unwrap());
+        assert!(o.from.contains("drive-2026-11-20_080000.csv"), "{}", o.from);
+        // the fuel log and the gearing: a stand-in's drive is tied to no vehicle, in the shared folder or in the
+        // vehicle's own Logs, with a vehicle line or without
+        let mut log = crate::fuel::FuelLog::default();
+        log.add(crate::fuel::FillUp {
+            date: "2026-11-01 09:00".into(),
+            grade: 87.0,
+            ethanol: 10.0,
+            gallons: 15.0,
+            odometer: None,
+            note: String::new(),
+            before: None,
+        })
+        .unwrap();
+        log.save(&mine).unwrap();
+        let real = std::fs::read_to_string(shared.join(files[0].0)).unwrap();
+        let real = format!("# vehicle: Old Blue\n{real}");
+        assert!(crate::fuel::line_at_read(&lib, None, &real).is_some());
+        for text in [
+            format!(
+                "{sim}\n# vehicle: Old Blue\n# began: 2026-11-21 08:00:00\n{}",
+                odo(1.0)
+            ),
+            format!(
+                "{replay}\n# vehicle: Old Blue\n# began: 2026-11-21 08:00:00\n{}",
+                odo(1.0)
+            ),
+        ] {
+            assert_eq!(crate::fuel::line_at_read(&lib, None, &text), None);
+            assert_eq!(crate::fuel::line_at_read(&lib, Some(&own), &text), None);
+            assert_eq!(crate::derived::vehicle_dir(&lib, Some(&own), &text), None);
+        }
+        assert_eq!(
+            crate::derived::vehicle_dir(&lib, None, &real),
+            Some(mine.clone())
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -417,13 +417,18 @@ impl GearHold {
 }
 
 /// The folder of the vehicle a recording was made on, in `lib`: by its `# vehicle:` line (the folder's name, never a
-/// VIN), else the vehicle folder whose Logs it sits in.
-fn vehicle_dir(lib: &Path, path: Option<&Path>, text: &str) -> Option<PathBuf> {
+/// VIN), else the vehicle folder whose Logs it sits in. None for a recording made with no vehicle behind the adapter
+/// (`drivelog::made_on_stand_in`).
+pub(crate) fn vehicle_dir(lib: &Path, path: Option<&Path>, text: &str) -> Option<PathBuf> {
     let hashes: Vec<String> = text
         .lines()
         .take_while(|l| l.starts_with('#'))
         .map(str::to_string)
         .collect();
+    // a drive of the simulated vehicle or of a replayed capture is no vehicle's, wherever its file lies
+    if crate::drivelog::made_on_stand_in(&hashes) {
+        return None;
+    }
     match crate::maintenance::vehicle_of(&hashes) {
         Some(label) if !label.is_empty() && !label.contains('/') && !label.contains("..") => {
             Some(lib.join(label))

@@ -595,7 +595,7 @@ pub fn selftest_values(t: &crate::mode06::TestResult) -> String {
 }
 
 /// In the vehicle's own folder (`~/Documents/Icarus/Vehicles/<vehicle>/Reports/report-2026-11-07-19-40.md`), or
-/// `~/Documents/Icarus/reports` when the vehicle gave no VIN (or is the simulation).
+/// `~/Documents/Icarus/reports` when the vehicle gave no VIN (or is the simulation, or a replayed capture).
 pub fn default_path(d: &Diagnosis) -> PathBuf {
     let home = crate::env("HOME").map(PathBuf::from).unwrap_or_default();
     let stamp: String = d
@@ -603,7 +603,7 @@ pub fn default_path(d: &Diagnosis) -> PathBuf {
         .chars()
         .map(|c| if c == ' ' || c == ':' { '-' } else { c })
         .collect();
-    if let Some(v) = d.vin.as_deref().filter(|v| *v != crate::sim::VIN) {
+    if let Some(v) = d.vin.as_deref().filter(|v| !garage::no_vehicle(v)) {
         let names = garage::load();
         return garage::folder_in(&garage::library(), v, names.get(v).map(String::as_str))
             .join("Reports")
@@ -637,7 +637,8 @@ pub fn save(d: &Diagnosis, path: Option<PathBuf>) -> std::io::Result<PathBuf> {
         crate::guest::writes_io("a report")?;
     }
     if let Some(v) = d.vin.as_deref() {
-        let _ = garage::ensure(v); // the vehicle's folder, with its Reports folder (not for the simulation)
+        // the vehicle's folder, with its Reports folder (not for the simulation or a replayed capture)
+        let _ = garage::ensure(v);
     }
     let p = path.unwrap_or_else(|| free_path(d));
     if let Some(dir) = p.parent() {

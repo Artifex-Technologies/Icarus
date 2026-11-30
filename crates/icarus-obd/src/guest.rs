@@ -443,6 +443,7 @@ mod tests {
         let plan = crate::drive::Plan {
             offered,
             adapter: "sim".into(),
+            stand_in: None,
             modules: None,
             gps: None,
             gps_optional: false,

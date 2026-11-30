@@ -208,6 +208,7 @@ impl Driver for Cli {
         Ok(Plan {
             offered,
             adapter: link.adapter(),
+            stand_in: link.stand_in(),
             modules,
             gps: self.gps.clone(),
             // by itself, a GPS left unplugged does not hold the drive up: recorded without positions, said

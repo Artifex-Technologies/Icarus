@@ -96,6 +96,10 @@ pub trait PassThru {
     fn wired(&self) -> bool {
         false
     }
+    /// What the device reaches in place of a vehicle, when it reaches none (`Link::stand_in`).
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        None
+    }
 }
 
 /// How long a module has to start answering (ISO 15765-3's P2) and, after it said "response pending" (7F xx 78), how much
@@ -266,6 +270,10 @@ impl<D: PassThru> Link for PassThruLink<D> {
     fn wired(&self) -> bool {
         self.dev.wired()
     }
+
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        self.dev.stand_in()
+    }
 }
 
 /// The simulated car behind a simulated J2534 device: the same modules and answers as `SimCar` behind its simulated ELM327,
@@ -374,6 +382,10 @@ impl PassThru for SimPassThru {
     /// The simulation reaches no vehicle, so it counts as wired, as `Target::wired` says of `sim:j2534`.
     fn wired(&self) -> bool {
         true
+    }
+
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        Some(crate::link::StandIn::Sim)
     }
 }
 

@@ -172,6 +172,10 @@ pub fn read_only() -> BTreeSet<String> {
 pub fn set_in(file: &Path, vin: &str, on: bool) -> Result<(), String> {
     // a guest session keeps no VIN, and is read-only whatever the list says (ICA-172)
     crate::guest::writes("the Read-Only list")?;
+    // a VIN that names no vehicle (a replay's masked one, a blank one) is not put on the list; one is always taken off
+    if on {
+        crate::garage::unsavable(vin)?;
+    }
     let mut all = list_in(file);
     if on {
         all.insert(normal(vin));

@@ -27,10 +27,10 @@ pub fn remembered() -> Option<String> {
     icarus_obd::drive::remembered_adapter()
 }
 
-/// Keeps `spec` as the adapter to use next time (never the simulated vehicle).
+/// Keeps `spec` as the adapter to use next time (never the simulated vehicle or a replayed file).
 pub fn remember(spec: &str) {
     let spec = spec.trim();
-    if spec.is_empty() || spec == "sim" || spec.contains('\n') {
+    if spec.is_empty() || icarus_obd::port::stands_in(spec) || spec.contains('\n') {
         return;
     }
     // a guest session (ICA-172) may be on a friend's adapter: not the one to start with next time
@@ -82,7 +82,7 @@ pub fn choose(
     paired: impl FnOnce() -> Vec<String>,
 ) -> (String, bool) {
     if let Some(n) = named.filter(|n| !n.trim().is_empty()) {
-        let real = n.trim() != "sim";
+        let real = !icarus_obd::port::stands_in(&n);
         return (n, real);
     }
     if let Some(r) = remembered {

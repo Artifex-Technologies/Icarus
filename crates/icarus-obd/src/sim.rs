@@ -18,6 +18,76 @@ pub const VIN: &str = "5TFICARUSSIM00001";
 /// Whether a simulated engine runs now (`SimCar::with_engine`).
 pub type Engine = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// The seconds a replayed drive has run (`SimCar::replaying`): the time since the adapter was opened for
+/// `sim:replay=FILE`, a count of its own in a test.
+pub type Clock = std::sync::Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// The most that is read of a drive recording to replay.
+pub const MAX_DRIVE_BYTES: u64 = 64 << 20;
+
+/// A recorded drive the simulated engine answers from (`sim:replay=FILE`): the recording's columns that are OBD-II
+/// values the simulated engine offers, each row holding the last value read by then.
+struct DriveReplay {
+    /// Each row's seconds since the first, never going back.
+    t: Vec<f64>,
+    /// (PID, its value at each row; None until the recording first has one).
+    values: Vec<(u8, Vec<Option<f64>>)>,
+    clock: Clock,
+}
+
+impl DriveReplay {
+    /// From a recording's text (`drivelog::series`): a column is taken when its name is one of the simulated
+    /// engine's values as a recording names it (`"Engine speed [rpm]"`); module values, GPS and every other column are
+    /// left alone. An empty cell, or one that is not a number, holds the value before it.
+    fn new(text: &str, clock: Clock) -> Result<DriveReplay, String> {
+        let s = crate::drivelog::series(text)?;
+        let start = s.t.iter().copied().find(|t| t.is_finite()).unwrap_or(0.0);
+        let mut last = 0.0f64;
+        let t =
+            s.t.iter()
+                .map(|t| {
+                    if t.is_finite() {
+                        last = last.max(t - start);
+                    }
+                    last
+                })
+                .collect();
+        let mut values = Vec::new();
+        for pid in ENGINE_PIDS.iter().filter_map(|p| crate::j1979::pid(*p)) {
+            let name = format!("{} [{}]", pid.name, pid.unit);
+            let Some(col) = s.names.iter().position(|n| *n == name) else {
+                continue;
+            };
+            let mut held = None;
+            let rows = s.cols[col]
+                .iter()
+                .map(|v| {
+                    held = v.filter(|x| x.is_finite()).or(held);
+                    held
+                })
+                .collect();
+            values.push((pid.pid, rows));
+        }
+        if values.is_empty() {
+            return Err(
+                "none of its columns is a live value the simulated engine answers (a drive recording names them \
+                 as \"Engine speed [rpm]\", \"Vehicle speed [km/h]\")"
+                    .into(),
+            );
+        }
+        Ok(DriveReplay { t, values, clock })
+    }
+
+    /// The recording's value of `pid` now: the row whose time the clock has reached, the last row once the drive is
+    /// over. None for a value the recording does not have (yet).
+    fn value(&self, pid: u8) -> Option<f64> {
+        let rows = &self.values.iter().find(|v| v.0 == pid)?.1;
+        let now = (self.clock)();
+        let row = self.t.partition_point(|t| *t <= now).max(1) - 1;
+        rows.get(row).copied().flatten()
+    }
+}
+
 /// `sim:drive`'s engine: off until this many seconds after the program's first `sim:drive` adapter, running until the
 /// second, then off.
 pub const DRIVE: [f64; 2] = [6.0, 36.0];
@@ -323,6 +393,8 @@ pub struct SimCar {
     engine_only: bool,
     /// A clone that does not know the response-count digit after a request (`not_counting`) and answers it `?`.
     no_count: bool,
+    /// A recorded drive the engine's live values come from (`replaying`); every other value is the simulation's own.
+    replay: Option<DriveReplay>,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -638,7 +710,40 @@ impl SimCar {
             no_misfire_tests: false,
             engine_only: false,
             no_count: false,
+            replay: None,
         }
+    }
+
+    /// The same vehicle answering its OBD-II live values from a drive recording (`sim:replay=FILE`, ICA-127): `text`
+    /// is the recording (Icarus's own CSV, `drive.rs`), and `clock` says how many seconds of it have gone by. Each
+    /// value the recording has is answered from the row of that time, holding the last one read; everything the
+    /// recording does not have (the VIN, codes, the modules, a value with no column) stays the simulation's own.
+    pub fn replaying(self, text: &str, clock: Clock) -> Result<SimCar, String> {
+        Ok(SimCar {
+            replay: Some(DriveReplay::new(text, clock)?),
+            ..self
+        })
+    }
+
+    /// `replaying` the recording in the file at `path` (the file named, and no other), in the time since now.
+    pub fn replaying_file(path: &std::path::Path) -> Result<SimCar, String> {
+        let bytes = crate::replay::file_bytes(path, MAX_DRIVE_BYTES)?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| "not a drive recording (not text)".to_string())?;
+        let start = std::time::Instant::now();
+        SimCar::new()
+            .replaying(
+                &text,
+                std::sync::Arc::new(move || start.elapsed().as_secs_f64()),
+            )
+            .map_err(|why| format!("not a drive recording to replay: {why}"))
+    }
+
+    /// A replayed drive's value of `pid` as the engine answers it (the bytes that read nearest to it), when the
+    /// recording has one now.
+    fn replayed(&self, pid: u8, like: &[u8]) -> Option<Vec<u8>> {
+        let value = self.replay.as_ref()?.value(pid)?;
+        crate::j1979::pid(pid)?.encode(value, like)
     }
 
     /// The same vehicle with the engine alone answering OBD-II's broadcasts (7DF), as on a vehicle whose transmission
@@ -1372,7 +1477,13 @@ impl SimCar {
         }
     }
 
+    /// The engine's answer to a live value: a replayed drive's where it has one (`replaying`), else the simulation's.
     fn engine_pid(&self, pid: u8) -> Option<Vec<u8>> {
+        let own = self.own_engine_pid(pid)?;
+        Some(self.replayed(pid, &own).unwrap_or(own))
+    }
+
+    fn own_engine_pid(&self, pid: u8) -> Option<Vec<u8>> {
         let t = self.tick as f64;
         let rpm = self.engine_rpm();
         let r = (rpm * 4.0) as u16;
@@ -1928,6 +2039,11 @@ impl SimCar {
         }
     }
 
+    /// The transmission's vehicle speed (its one live value): standing still, or a replayed drive's speed.
+    fn tcm_speed(&self) -> u8 {
+        self.replayed(0x0D, &[0]).map_or(0, |b| b[0])
+    }
+
     /// Answers to OBD's broadcast (7DF), from every module that has one.
     fn broadcast(&mut self, req: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
         let mut msgs: Vec<(&'static str, Vec<u8>)> = Vec::new();
@@ -1950,7 +2066,7 @@ impl SimCar {
                 let tcm: Vec<u8> = pids
                     .iter()
                     .filter(|p| TCM_PIDS.contains(p))
-                    .flat_map(|p| [*p, 0])
+                    .flat_map(|p| [*p, self.tcm_speed()])
                     .collect();
                 if !tcm.is_empty() {
                     msgs.push(("7E9", [&[0x41][..], &tcm].concat()));
@@ -1964,7 +2080,7 @@ impl SimCar {
                     let d = if *pid == 0x00 {
                         Self::bitmap(TCM_PIDS, 0).to_vec()
                     } else {
-                        vec![0]
+                        vec![self.tcm_speed()]
                     };
                     msgs.push(("7E9", [&[0x41, *pid][..], &d].concat()));
                 }
@@ -2445,6 +2561,144 @@ impl Port for SimCar {
     /// The simulation reaches no vehicle, so it counts as wired, as `Target::wired` says of `sim`.
     fn wired(&self) -> bool {
         true
+    }
+
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        Some(crate::link::StandIn::Sim)
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use crate::elm::Elm;
+    use crate::j1979;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// A drive recording written for these tests, as `icarus record` writes one (`#` lines, `time_s`, a column a
+    /// value): made-up values. The second row has no speed and a coolant temperature that is not a number; the module
+    /// value and its raw answer are no OBD-II values.
+    const DRIVE: &str = "\
+# adapter: made up for the tests
+# began: 2026-01-01 10:00:00
+time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\",\"Coolant temperature [\u{b0}C]\",\"Made-up module value [x]\",\"700 22 1F01 answer [hex]\"
+10.00,1500.00,40.00,80.00,7,621F0101
+11.00,2500.00,,NaN,7,621F0102
+12.00,,90.00,85.00,7,621F0103
+13.50,3000.25,120.00,,7,
+";
+
+    /// The simulated vehicle on the recording, with the seconds of it gone by counted by the test.
+    fn drive(text: &str) -> (Elm, Arc<AtomicU64>) {
+        let tenths = Arc::new(AtomicU64::new(0));
+        let clock = tenths.clone();
+        let car = SimCar::new()
+            .replaying(
+                text,
+                Arc::new(move || clock.load(Ordering::SeqCst) as f64 / 10.0),
+            )
+            .unwrap();
+        (Elm::connect(Box::new(car)).unwrap(), tenths)
+    }
+
+    fn value(elm: &mut Elm, pid: u8) -> f64 {
+        j1979::read(elm, pid)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.from == "7E8")
+            .unwrap()
+            .value
+    }
+
+    /// ICA-127: `sim:replay=FILE`: engine speed and vehicle speed come from the recording's rows in order, by the
+    /// time gone by (counted from the recording's first row, by a clock the test counts); an empty cell or one that is
+    /// not a number holds the value before it; after the last row the last values stay; the transmission gives the
+    /// same speed; and a value the recording has no column for is the simulation's own.
+    #[test]
+    fn a_replayed_drive_answers_rpm_and_speed_in_row_order_holding_the_last_value() {
+        let (mut elm, tenths) = drive(DRIVE);
+        let mut rows = Vec::new();
+        for at in [0, 5, 10, 15, 20, 34, 35, 9000] {
+            tenths.store(at, Ordering::SeqCst);
+            rows.push((
+                value(&mut elm, 0x0C),
+                value(&mut elm, 0x0D),
+                value(&mut elm, 0x05),
+            ));
+        }
+        assert_eq!(
+            rows,
+            [
+                (1500.0, 40.0, 80.0),
+                (1500.0, 40.0, 80.0),
+                (2500.0, 40.0, 80.0),
+                (2500.0, 40.0, 80.0),
+                (2500.0, 90.0, 85.0),
+                (2500.0, 90.0, 85.0),
+                (3000.25, 120.0, 85.0),
+                (3000.25, 120.0, 85.0),
+            ]
+        );
+        let speeds: Vec<(String, f64)> = j1979::read(&mut elm, 0x0D)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.from, r.value))
+            .collect();
+        assert_eq!(
+            speeds,
+            [("7E8".to_string(), 120.0), ("7E9".to_string(), 120.0)]
+        );
+        // no column for the manifold pressure: the simulation's own 31 kPa; and the VIN and the rest are the simulation's
+        assert_eq!(value(&mut elm, 0x0B), 31.0);
+        assert_eq!(j1979::vin(&mut elm).unwrap().as_deref(), Some(VIN));
+        // several values in one request, as a recording asks them
+        let many = elm.request(&[0x01, 0x0C, 0x0D, 0x05]).unwrap();
+        assert_eq!(many[0].data, [0x41, 0x0C, 0x2E, 0xE1, 0x0D, 120, 0x05, 125]);
+    }
+
+    /// ICA-127: a recording whose first rows have no value for a column leaves the simulation's own value there until
+    /// the recording has one; a file with no column the simulated engine answers, or with no readings, is refused in
+    /// words, and so is a file that is not one (a folder, a missing file, bytes that are not text).
+    #[test]
+    fn a_recording_with_nothing_to_replay_is_refused_in_words() {
+        let late = "time_s,\"Vehicle speed [km/h]\"\n0,\n5,33\n";
+        let (mut elm, tenths) = drive(late);
+        assert_eq!(value(&mut elm, 0x0D), 0.0);
+        tenths.store(50, Ordering::SeqCst);
+        assert_eq!(value(&mut elm, 0x0D), 33.0);
+        let refused = |text: &str| {
+            SimCar::new()
+                .replaying(text, Arc::new(|| 0.0))
+                .err()
+                .unwrap()
+        };
+        assert!(
+            refused("time_s,\"Made-up module value [x]\"\n0,1\n").contains("none of its columns")
+        );
+        assert!(refused("time_s,\"Engine speed [rpm]\"\n").contains("no readings"));
+        assert!(refused("").contains("empty"));
+        assert!(refused(">ATZ\nELM327\n").contains("no readings"));
+        let dir = std::env::temp_dir().join(format!("icarus-sim-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(SimCar::replaying_file(&dir)
+            .err()
+            .unwrap()
+            .contains("not a file"));
+        assert!(SimCar::replaying_file(&dir.join("missing.csv")).is_err());
+        let binary = dir.join("binary.csv");
+        std::fs::write(&binary, [0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        assert!(SimCar::replaying_file(&binary)
+            .err()
+            .unwrap()
+            .contains("not a drive recording"));
+        let good = dir.join("drive.csv");
+        std::fs::write(&good, DRIVE).unwrap();
+        let mut elm = Elm::connect(Box::new(SimCar::replaying_file(&good).unwrap())).unwrap();
+        // the first row, whatever the wall clock says by now: the next row is ten seconds of the recording away
+        assert_eq!(value(&mut elm, 0x0D), 40.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

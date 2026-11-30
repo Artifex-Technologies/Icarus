@@ -1366,6 +1366,11 @@ fn files(tree: &dyn SystemTree) -> Check {
             &state.join("sim"),
             String::new(),
         ),
+        at(
+            "replayed captures' records",
+            &state.join("replay"),
+            String::new(),
+        ),
     ];
     Check::new(
         "files",

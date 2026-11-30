@@ -17,6 +17,10 @@ pub trait Port {
     fn wired(&self) -> bool {
         false
     }
+    /// What answers on this port in place of a vehicle, when no vehicle is behind it (`Link::stand_in`).
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        None
+    }
     /// The speed this computer's side of a serial line runs at (baud), when this port is a serial line whose speed can be
     /// changed (`open_serial`); None for anything else (a Bluetooth socket, TCP, a stand-in). The adapter is asked to
     /// change its own (`Elm::monitor_ids`) only when the port has a speed and is `wired` too: `/dev/rfcomm0` or a pty
@@ -40,6 +44,8 @@ pub trait Port {
 ///   `sim:j1939`                    a simulated heavy-duty vehicle on J1939, for watching (ICA-94)
 ///   `sim:drive`                    the simulated car on a short drive: engine off, running, off (ICA-208)
 ///   `sim:engine`                   the simulated car with the engine alone answering OBD-II (ICA-118)
+///   `sim:replay=FILE`              the simulated car answering its live values from a recorded drive (ICA-127)
+///   `replay:FILE`                  a capture played back: a real vehicle's recorded answers, no vehicle (ICA-127)
 ///   `/dev/ttyUSB0` or `/dev/ttyUSB0@115200`   a USB adapter (38400 baud unless given)
 ///   `bt:AA:BB:CC:DD:EE:FF` or `...#2`         a paired Bluetooth adapter, RFCOMM channel 1 unless given
 ///   `tcp:192.168.0.10:35000`       a Wi-Fi adapter
@@ -84,6 +90,19 @@ pub enum Target {
     },
     /// A J2534 device, reached through Icarus's own driver for it (`passthru::open_link`), not as an ELM327.
     J2534(J2534Device),
+    /// `replay:FILE`: the capture in that file played back (`replay::ReplayCar`). The file is the one named: nothing
+    /// looks for one.
+    Replay(std::path::PathBuf),
+    /// `sim:replay=FILE`: the simulated vehicle answering its OBD-II live values from the drive recording in that file
+    /// (`SimCar::replaying`), everything else as `sim`.
+    SimReplay(std::path::PathBuf),
+}
+
+/// Whether `spec`, an adapter as written, is a stand-in for one (`sim`, `replay:FILE`, `sim:replay=FILE`): never the
+/// adapter to remember for next time, or to connect to again by itself.
+pub fn stands_in(spec: &str) -> bool {
+    let s = spec.trim();
+    s == "sim" || s.starts_with("replay:") || s.starts_with("sim:replay=")
 }
 
 /// The J2534 devices Icarus has a driver for.
@@ -216,7 +235,7 @@ impl Target {
     /// - a CAN interface must be a CAN adapter sysfs puts on a USB bus (gs_usb): an slcan interface over Bluetooth is not,
     ///   even named `can0`, and neither is a vcan interface, whose frames a bridge can carry anywhere;
     /// - the OpenPort found by its USB IDs (`openport`) is judged by the serial port it was found with;
-    /// - Bluetooth and TCP never; the simulation always.
+    /// - Bluetooth and TCP never; the simulation and a replayed file always (neither reaches a vehicle).
     ///
     /// A path is judged by where it leads now. A connection kept open is judged by its own port instead (`Port::wired`,
     /// `Elm::wired`), so a symlink moved after connecting does not change the answer.
@@ -227,7 +246,10 @@ impl Target {
     /// `wired`, reading `pc` (a computer a test makes up) instead of this one.
     pub fn wired_on(&self, pc: &dyn Computer) -> bool {
         match self {
-            Target::Sim { .. } | Target::J2534(J2534Device::Sim) => true,
+            Target::Sim { .. }
+            | Target::J2534(J2534Device::Sim)
+            | Target::Replay(_)
+            | Target::SimReplay(_) => true,
             Target::Serial { path, .. }
             | Target::Slcan { path, .. }
             | Target::J2534(J2534Device::OpenPort(Some(path)) | J2534Device::Mongoose(path)) => {
@@ -265,6 +287,23 @@ impl Target {
                 );
             }
             return Ok(Target::J2534(J2534Device::OpenPort(Some(path.to_string()))));
+        }
+        for (prefix, what, target) in [
+            (
+                "replay:",
+                "a capture",
+                Target::Replay as fn(std::path::PathBuf) -> Target,
+            ),
+            ("sim:replay=", "a drive recording", Target::SimReplay),
+        ] {
+            if let Some(file) = s.strip_prefix(prefix) {
+                if file.is_empty() {
+                    return Err(format!(
+                        "{prefix} needs the file to play back ({what}), e.g. {prefix}/path/to/file"
+                    ));
+                }
+                return Ok(target(file.into()));
+            }
         }
         if matches!(
             s,
@@ -363,7 +402,7 @@ impl Target {
                 baud,
             });
         }
-        Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport or mongoose:/dev/ttyACM0"))
+        Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport, mongoose:/dev/ttyACM0 or replay:FILE"))
     }
 
     /// The byte stream to an ELM327/STN adapter. A CAN interface is not one: it is reached frame by frame
@@ -398,6 +437,12 @@ impl Target {
             Target::Sim { listen: true, .. } => Box::new(crate::sim::SimCar::listening()),
             Target::Sim { engine_on: true, .. } => Box::new(crate::sim::SimCar::new()),
             Target::Sim { engine_on: false, .. } => Box::new(crate::sim::SimCar::engine_off()),
+            Target::Replay(file) => {
+                Box::new(crate::replay::ReplayCar::open(file).map_err(io::Error::other)?)
+            }
+            Target::SimReplay(file) => {
+                Box::new(crate::sim::SimCar::replaying_file(file).map_err(io::Error::other)?)
+            }
             Target::Serial { path, baud } => Box::new(open_serial(path, *baud)?),
             Target::Bluetooth { addr, channel } => Box::new(open_rfcomm(*addr, *channel)?),
             Target::Tcp(hostport) => {
@@ -1382,6 +1427,49 @@ pub(crate) mod tests {
         );
         let e = Target::parse("openport").unwrap().open().err().unwrap();
         assert!(e.to_string().contains("own driver"), "{e}");
+    }
+
+    /// ICA-127: `replay:FILE` and `sim:replay=FILE` name the one file to play back, whatever its path looks like; both
+    /// count as wired (a file reaches no vehicle), neither is an adapter to remember or to connect to by itself, and a
+    /// file that is not there is said when it is opened, not looked for anywhere else.
+    #[test]
+    fn replayed_files_from_the_command_line() {
+        assert_eq!(
+            Target::parse("replay:/tmp/a capture.txt").unwrap(),
+            Target::Replay("/tmp/a capture.txt".into())
+        );
+        assert_eq!(
+            Target::parse("replay:tcp:odd-name").unwrap(),
+            Target::Replay("tcp:odd-name".into())
+        );
+        assert_eq!(
+            Target::parse("sim:replay=drive.csv").unwrap(),
+            Target::SimReplay("drive.csv".into())
+        );
+        assert!(Target::parse("replay:")
+            .unwrap_err()
+            .contains("needs the file"));
+        assert!(Target::parse("sim:replay=")
+            .unwrap_err()
+            .contains("needs the file"));
+        assert!(Target::parse("sim:replay").is_err() && Target::parse("replay").is_err());
+        for spec in ["replay:/nowhere/x.txt", "sim:replay=/nowhere/x.csv"] {
+            let t = Target::parse(spec).unwrap();
+            assert!(t.wired());
+            let why = t.open().err().unwrap().to_string();
+            assert!(
+                why.contains("No such file") && !why.contains("/nowhere"),
+                "{why}"
+            );
+            assert!(crate::elm::connect_target(&t).is_err());
+            assert!(stands_in(spec));
+        }
+        assert!(stands_in("sim") && stands_in(" replay:x "));
+        assert!(
+            !stands_in("sim:drive")
+                && !stands_in("/dev/ttyUSB0")
+                && !stands_in("bt:AA:BB:CC:DD:EE:FF")
+        );
     }
 
     #[test]

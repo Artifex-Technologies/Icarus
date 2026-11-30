@@ -657,7 +657,8 @@ the same file in two folders once, and a drive decoded again (`icarus record red
 original. A side with fewer rows at matching conditions than the minimum is said plainly, and a service with no time
 leaves its own day's drives out, said too. It reads the vehicle's own Logs folder and `~/Documents/Icarus/logs`: a
 recording's `# vehicle:` line (the name of the vehicle's garage folder, never the VIN; written for a named vehicle) leaves
-another vehicle's drives out, and when older recordings without the line are counted while other vehicles are in the
+another vehicle's drives out, a `# stand-in:` line (written when the drive was recorded on the simulated vehicle or a
+replayed capture) leaves it out of every vehicle's, and when older recordings without the line are counted while other vehicles are in the
 garage, it says so (an odometer offered from one says so too). KIND is the latest service of that kind; DATE the
 services that day.
 
@@ -1303,9 +1304,90 @@ The adapter `A` is one of:
 | `openport` (or `openport:/dev/ttyACM0`) | a Tactrix OpenPort 2.0 J2534 cable, through Icarus's own driver for it (docs/INTERFACES.md) |
 | `mongoose:/dev/ttyACM0` | a Drewtech Mongoose Pro J2534 cable on that port, through Icarus's own driver (11-bit CAN; docs/INTERFACES.md) |
 | `sim:j2534` | the simulated vehicle behind a simulated J2534 device |
+| `replay:FILE` | no vehicle: a capture played back, a real vehicle's recorded answers (see Playing a capture back) |
+| `sim:replay=FILE` | the simulated vehicle answering its live values from a drive recording |
 
 `ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
 `--guest` makes it a guest session (read-only, and nothing of the vehicle kept).
+
+### Playing a capture back
+
+Everything Icarus decodes was first tried on the simulated vehicle, whose answers I made up. `replay:FILE` puts a real
+vehicle's own answers under the same commands and the same window, with no vehicle there:
+
+```sh
+icarus obd report --adapter /dev/ttyUSB0 --record session.txt   # on the vehicle: the session, written when it ends
+icarus obd report --adapter replay:session.txt                  # anywhere, later: the same report from the file
+icarus obd scan --make toyota --adapter replay:scan.txt         # what depends on the make needs it named
+icarus obd data --set obdlink --make toyota --adapter replay:obdlink.pklg   # a phone app's capture, replayed
+icarus-app --connect --adapter replay:session.txt               # the window on it
+```
+
+- **The file** is any capture Icarus reads: a phone's Bluetooth log, a bus log (`icarus bus watch --raw`, `candump`),
+  or an adapter transcript in text, which is what `--record FILE` writes and is easy to write by hand
+  ([docs/CAPTURES.md](docs/CAPTURES.md)). It is the file I name and no other: nothing looks for one, there is no
+  default. A regular file only, at most 256 MiB of a Bluetooth log and 32 MiB of text, and at most a million
+  requests; a file that is none of these forms, or is longer, is refused with the reason.
+- **What it answers.** A request is matched by the module it goes to and its bytes, and answered as that module
+  answered in the capture, in recorded order, starting over when the recording runs out: long answers, "response
+  pending" and refusals as they were. Anything the capture does not hold is no answer (`NO DATA`). Nothing waits to
+  imitate the vehicle's timing.
+- **No VIN and no serial number.** Both are masked as the file loads, whatever it held, so neither is ever shown. The
+  VIN a replay gives is always seventeen asterisks, whether or not the capture had one, which Icarus takes for a blank
+  VIN: the vehicle is not known from it. A module-data set is named with `--set`, and the make with `--make` where a
+  command takes one.
+- **A replay is not a vehicle.** The link itself says it is a replay, and nothing about it is kept as a fact about a
+  vehicle: no vehicle folder, no record of what its modules answered, no code, health or calibration history, no fuel
+  line, no name, tires or Read-Only entry under its VIN, and the file is not remembered as the adapter to start with.
+  A report is saved where reports without a vehicle go, and it names its adapter `ELM327 v1.5 (Icarus replay)`. A drive
+  recorded on one (or on the simulated vehicle) carries a `# stand-in:` line under its `# adapter:` line, and no
+  vehicle's maintenance, odometer, fuel or gearing ever counts it; older recordings of the simulated vehicle are known
+  by its calibration IDs or its module-data set and left out the same way.
+- **Nothing is written to it.** The Read-Only switch, the allow-lists, guest mode and every check before a write hold
+  as on any adapter. Beyond them, a request that would change a vehicle is never answered as done, even when the
+  capture holds another tool's write and the module's "done": only a recorded refusal comes back, so Icarus never says
+  a change happened. A replay has no battery to measure, which by itself refuses a clear.
+
+What a replay does not do:
+
+- It answers only what the capture holds, byte for byte. A capture of another tool answers what that tool asked: its
+  module-data reads match Icarus's one for one, but several standard values asked in one request (as the live view and
+  a recording ask them) are not put together from answers to each asked alone, nor the other way around.
+- A session recorded by Icarus replays the same command only as far as that command asks the same things. Where it
+  goes by the vehicle's make (`obd scan`, the tests, settings and services lists), the replay has no VIN to tell the
+  make from: name it with `--make`, or the command asks for less and finds less.
+- A command needs the capture to hold what it requires, as it would need a vehicle to answer: `obd info` ends with an
+  error on a capture that lacks the readiness read (`01 01`).
+- CAN only. Requests on K-line and J1850 in a capture are left out, and of a capture with both 11-bit and 29-bit
+  requests only the width of its first one is replayed.
+- A request longer than one CAN frame (over 7 bytes, 6 behind a gateway) can be in a recording made on a link that
+  sends them (an OBDLink, a CAN interface), but the replayed adapter is a plain ELM327 that sends single frames, so
+  Icarus does not ask it again on a replay.
+- Extended addressing is replayed Toyota's way (the answer under the request's address byte). BMW's, where the
+  answer carries the tester's address, is not faithful.
+
+`--record FILE` goes on a command that asks a vehicle's modules (`icarus obd ...`, `icarus record`) on a CAN link; any
+other command refuses it before it starts. It writes every request and its answers when the command ends, and Ctrl+C
+ends the command and still writes it (a second Ctrl+C ends the program). Before the adapter is opened it makes sure the
+file can be written: its folder must be there and mine to write in, the file must not be there already unless
+`--record-replace` says so (and a file that appears while the session runs is not replaced either), and it must not be
+inside a git repository's working tree. Nothing is written in a guest session. It keeps at most 200,000 requests and
+says so on the screen when a session ran longer.
+
+A recording is private until I have looked through it. It is written readable by me alone, and it leaves out what the
+adapter said of itself (its serial number, the battery's voltage). What is masked is only what Icarus knows to be
+identity: the VIN where it is asked for by its own identifier (`09 02`, `22 F190`, `1A 90`, and written with
+`2E F190` or `3B 90`), any run of 17 or more characters a VIN may hold, and a module's serial number by its own
+identifier (`22 F18C`, `1A 89`, `2E F18C`). Everything else a module said is there as it said it: an odometer, an
+as-built block, a maker's own serial or part-number identifier, a VIN cut across two identifiers. The commands that
+speak to the adapter itself (`bus watch`, `learn`, `obd bench --digit`) are not recorded.
+
+`sim:replay=FILE` is the other way around: the simulated vehicle, with its own VIN, codes and modules, answering its
+OBD-II live values from a drive recording (the CSV `icarus record` and `obd live --csv` write). Each column that is a
+value the simulated engine offers (`"Engine speed [rpm]"`, `"Vehicle speed [km/h]"` and so on) is answered from the row
+of the time gone by since connecting, an empty cell holding the value before it and the last row staying once the
+drive is over; every other column is left alone, and every other value is the simulation's own. It shows a real drive
+moving through the gauges, the charts and a new recording.
 
 Through a CAN interface Icarus speaks ISO 15765-2 (ISO-TP) itself over raw frames, with no ELM327 in between and no kernel
 `can-isotp` module: OBD-II's broadcast on `7DF` (or `18DB33F1`; it tries 11-bit CAN, then 29-bit), each module at its own

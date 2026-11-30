@@ -358,8 +358,9 @@ impl State {
         Some((id, rest))
     }
 
-    /// The messages in an answer's lines, for a request with service `sid`; and whether any line could not be read.
-    fn replies(&mut self, lines: &[String], sid: u8) -> (Vec<Reply>, bool) {
+    /// The messages in an answer's lines, for a request with service `sid`; how many "response pending" came with them
+    /// (left out of the messages); and whether any line could not be read.
+    fn replies(&mut self, lines: &[String], sid: u8) -> (Vec<Reply>, usize, bool) {
         let mut out = Vec::new();
         let mut unreadable = false;
         let framed = self.headers || !self.caf;
@@ -457,11 +458,13 @@ impl State {
             }
         }
         if out.is_empty() && lines.is_empty() {
-            return (out, false);
+            return (out, 0, false);
         }
         // "response pending" says the answer is still to come
+        let all = out.len();
         out.retain(|r| !(r.data.len() >= 3 && r.data[0] == 0x7F && r.data[2] == 0x78));
-        (out, unreadable)
+        let pending = all - out.len();
+        (out, pending, unreadable)
     }
 
     /// A line of hex bytes, with or without spaces.
@@ -551,6 +554,67 @@ fn stpx(command: &str) -> Option<(Option<String>, Vec<u8>)> {
     Some((header, data?))
 }
 
+/// A conversation written down as text, the way a terminal shows it: a line beginning with the adapter's prompt `>`
+/// holds the command typed there (`>ATSH 7E0`, `>22 F1 90`), and the lines after it, up to the next prompt, are what the
+/// adapter answered. A line beginning with `#` is a note, and blank lines are skipped. `icarus --record` writes this
+/// form, and one is easily written by hand. None when the text is not one (its first line that is not blank or a note
+/// does not begin with the prompt); an error for one with more commands than `MAX_TRANSCRIPT_COMMANDS`, which is
+/// refused whole rather than read into memory.
+pub fn transcript(text: &str) -> Option<Result<Conversation, String>> {
+    let lines = || {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    };
+    if !lines().next()?.starts_with('>') {
+        return None;
+    }
+    let commands = lines().filter(|l| l.starts_with('>')).count();
+    if commands > MAX_TRANSCRIPT_COMMANDS {
+        return Some(Err(format!(
+            "a transcript of {commands} commands is more than Icarus reads ({MAX_TRANSCRIPT_COMMANDS})"
+        )));
+    }
+    let mut chunks = Vec::new();
+    let mut said = 0usize;
+    // the adapter's answer to the command before, its lines run together and ended by its prompt
+    let mut answer: Vec<u8> = Vec::new();
+    for l in lines() {
+        match l.strip_prefix('>') {
+            Some(command) => {
+                if said > 0 {
+                    answer.push(b'>');
+                    chunks.push(side(said, true, std::mem::take(&mut answer)));
+                }
+                said += 1;
+                let typed = format!("{}\r", command.trim()).into_bytes();
+                chunks.push(side(said, false, typed));
+            }
+            None => {
+                answer.extend_from_slice(l.as_bytes());
+                answer.push(b'\r');
+            }
+        }
+    }
+    answer.push(b'>');
+    chunks.push(side(said, true, answer));
+    Some(Ok(conversation(&chunks)))
+}
+
+/// The most commands (lines at the prompt) read from one transcript: several times what a recorded session holds
+/// (`icarus --record` keeps 200,000 requests), and few enough that reading one stays within a few hundred megabytes.
+pub const MAX_TRANSCRIPT_COMMANDS: usize = 1_000_000;
+
+/// What one side said in a transcript: a transcript holds no times, so each command counts as a second.
+fn side(said: usize, adapter: bool, bytes: Vec<u8>) -> Chunk {
+    Chunk {
+        at: said as f64,
+        clock: None,
+        adapter,
+        bytes,
+    }
+}
+
 /// The exchanges in a conversation, in order.
 pub fn conversation(chunks: &[Chunk]) -> Conversation {
     let mut st = State::default();
@@ -601,7 +665,7 @@ pub fn conversation(chunks: &[Chunk]) -> Conversation {
             }
         }
         let sid = request.first().copied().unwrap_or(0);
-        let (replies, garbled) = st.replies(&lines, sid);
+        let (replies, pending, garbled) = st.replies(&lines, sid);
         let problem = lines
             .iter()
             .find(|l| WORDS.iter().any(|w| l.starts_with(w)))
@@ -615,6 +679,7 @@ pub fn conversation(chunks: &[Chunk]) -> Conversation {
         if continuation {
             if let Some(last) = out.exchanges.last_mut() {
                 last.replies.extend(replies);
+                last.pending += pending;
             }
             continue;
         }
@@ -628,6 +693,7 @@ pub fn conversation(chunks: &[Chunk]) -> Conversation {
             request,
             replies,
             problem,
+            pending,
             masked: false,
             serial_masked: false,
             // ATSP's protocol, when the capture set one (under automatic protocol it is not known)
@@ -990,5 +1056,88 @@ mod tests {
         ]);
         assert_eq!(c.unreadable, 1);
         assert_eq!(c.exchanges.len(), 2);
+    }
+
+    /// A transcript that is one, read whole.
+    fn whole(text: &str) -> Conversation {
+        transcript(text).unwrap().unwrap()
+    }
+
+    /// ICA-127: a conversation written down as text reads as the same conversation: notes and blank lines skipped, the
+    /// adapter's settings followed, a long answer put together, "response pending" counted and left out of the
+    /// answers, no answer kept as the adapter's words. Every value is made up.
+    #[test]
+    fn a_transcript_in_text_reads_as_a_conversation() {
+        let c = whole(
+            "# made up for the test\n\n>ATZ\nELM327 v1.5\n>ATH1\nOK\n>ATSH 7E0\nOK\n>ATCRA 7E8\nOK\n\
+             >22 12 34\n7E8 10 0A 62 12 34 01 02 03\n7E8 21 04 05 06 07\n\
+             >221235\n7E8 03 7F 22 78\n7E8 03 7F 22 78\n7E8 04 62 12 35 2A\n\
+             >22 12 36\nNO DATA\n\
+             >ATCEA 40\nOK\n>21 01\n7E8 40 03 61 01 09\n>hello\n?\n",
+        );
+        assert_eq!((c.adapter_commands, c.unreadable), (5, 1));
+        let e = &c.exchanges;
+        assert_eq!(e.len(), 4);
+        assert!(e
+            .iter()
+            .all(|x| (x.tx, x.rx, x.ids) == (Some(0x7E0), Some(0x7E8), Ids::Can11)));
+        assert_eq!(
+            e[0].replies,
+            vec![Reply {
+                from: Some(0x7E8),
+                data: vec![0x62, 0x12, 0x34, 1, 2, 3, 4, 5, 6, 7]
+            }]
+        );
+        assert_eq!((e[0].pending, e[1].pending), (0, 2));
+        assert_eq!(e[1].replies[0].data, vec![0x62, 0x12, 0x35, 0x2A]);
+        assert!(e[2].replies.is_empty());
+        assert_eq!(e[2].problem.as_deref(), Some("NO DATA"));
+        assert_eq!(
+            (e[3].ext, &e[3].replies[0].data),
+            (Some(0x40), &vec![0x61, 0x01, 0x09])
+        );
+        // the times only keep the order
+        assert!(e.windows(2).all(|w| w[0].at < w[1].at));
+    }
+
+    /// ICA-127: what does not begin at the adapter's prompt is not a transcript (a bus log, a recording, nothing),
+    /// and a transcript cut off in the middle of an answer still reads, with what it has.
+    #[test]
+    fn only_text_that_begins_at_the_prompt_is_a_transcript() {
+        assert!(transcript("").is_none());
+        assert!(transcript("# only a note\n\n").is_none());
+        assert!(transcript("  1.000  7E0  03 22 12 34 00 00 00 00\n").is_none());
+        assert!(transcript("time_s,\"Engine speed [rpm]\"\n0,700\n").is_none());
+        let cut = whole(">ATH1\nOK\n>ATSH7E0\nOK\n>221234\n7E8 10 0A 62 12 34 01 02 03\n7E8 2");
+        assert_eq!(cut.exchanges.len(), 1);
+        assert!(cut.exchanges[0].replies.is_empty());
+        let alone = whole(">");
+        assert!(alone.exchanges.is_empty());
+    }
+
+    /// A transcript with characters of several bytes (in a command, in an answer, in a header) is read without a
+    /// panic: what is not the adapter's plain text is dropped, and the lines that then do not read are counted. A
+    /// transcript of more commands than is read is refused in words, before anything is built from it.
+    #[test]
+    fn a_transcript_with_other_characters_or_too_many_commands_never_panics() {
+        let c = whole(
+            ">ATH1\nOK\n>ATSH 7E0\nOK\n>22 12 34\n7E\u{e9}8 05 62 12 34 0B B8\n7E8 05 62 12 \u{20ac}34 0B B8\n\
+             >22 \u{e9}\u{e9} 35\n7E8 04 62 12 35 2A\n>\u{1f697}\n\u{1f697}\n>ATSH\u{e9}7E1\nOK\n\
+             >ATS0\nOK\n>221236\n7E\u{e9}80462123601\n",
+        );
+        assert_eq!(
+            c.exchanges.len(),
+            4,
+            "the command of no plain text repeats the one before, as an empty one does"
+        );
+        assert_eq!(c.exchanges[0].request, vec![0x22, 0x12, 0x34]);
+        assert!(c
+            .exchanges
+            .iter()
+            .all(|e| e.tx == Some(0x7E0) || e.tx == Some(0x7E1)));
+        let many = ">\n".repeat(MAX_TRANSCRIPT_COMMANDS + 1);
+        let why = transcript(&many).unwrap().unwrap_err();
+        assert!(why.contains("more than Icarus reads"), "{why}");
+        assert!(transcript(&">\n".repeat(1000)).unwrap().is_ok());
     }
 }

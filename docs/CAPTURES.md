@@ -17,7 +17,8 @@ icarus import buslog drive.log --make toyota --transcript drive.csv      # a bus
 icarus data obdlink --sample                                             # the identifiers and their sample answers
 ```
 
-`btlog` and `buslog` read either kind of file (the format is told by its first bytes). `--name SET` names the set (else
+`btlog` and `buslog` read any kind of capture (the format is told by its first bytes), an adapter transcript in text
+included. `--name SET` names the set (else
 it is named after the file), `--dry-run` writes no set (the transcript is still written when asked for), `--replace`
 replaces a set of that name, `--transcript -` prints the CSV on stdout (and everything else on stderr, so the CSV can be
 redirected on its own). Captures up to 256 MiB are read. Without `--make`, the make comes from a VIN in the capture
@@ -161,8 +162,44 @@ after the gates gets no file in the set (it is listed with the reasons).
   gateway with the request's address byte first: two modules behind 750 are told apart), within five seconds and among
   the last 64 requests still waiting (a log without times waits by count).
 
+- **An adapter transcript in text**: the conversation as a terminal shows it. A line beginning with the adapter's
+  prompt `>` holds the command typed there, and the lines after it, up to the next prompt, are the adapter's answer; a
+  line beginning with `#` is a note, and blank lines are skipped. It is read by the same code as the adapter's language
+  above, so `ATSH`, `ATCRA`, `ATCEA`, `ATH1` and the rest say where each request went. `icarus --record FILE` writes
+  this form, and one is easily written by hand:
+
+  ```text
+  # a made-up module
+  >ATH1
+  OK
+  >ATSH 7E0
+  OK
+  >22 12 34
+  7E8 05 62 12 34 0B B8
+  ```
+
+## Playing a capture back
+
+`--adapter replay:FILE` answers Icarus's requests from a capture in any of these forms (README, "Playing a capture
+back"): each request by the module it went to and its bytes, in recorded order, starting over at the end, `NO DATA`
+for what the capture does not hold. The privacy rules above hold with no way around them: the VIN and the modules'
+serial numbers are masked as the file loads (there is no `--keep-vin` for a replay), adapter commands are followed and
+never shown, and of a Bluetooth log only the adapter's conversation is read. "Response pending" (`7F xx 78`) is counted
+with each request as it is read, and said again that many times before the answer. Text is read up to 32 MiB (a
+Bluetooth log up to 256 MiB), a transcript up to a million commands, and a replay holds up to a million requests.
+
+A session recorded with `--record FILE` is masked by the same rules, which cover the VIN and the serial numbers listed
+under "What is kept" and nothing else: whatever else a module said (an odometer, an as-built block, a maker's own
+serial identifier) is in the file. I treat one as private until I have read it.
+
 ## Known limitations
 
+- A replay answers only requests the capture holds, byte for byte: several standard values asked in one request are
+  not put together from answers to each asked alone, nor the other way around. Requests on K-line and J1850 are not
+  replayed, and of a capture with both 11-bit and 29-bit requests only the width of its first one is. A request longer
+  than one CAN frame is not asked of a replay, and BMW-style extended addressing is not replayed faithfully.
+- A replayed answer that did not name its sender (a capture made with headers off) is given the ID the adapter listened
+  to, else the module's usual answer ID, and for a request to every module the engine computer's (7E8, 18DAF110).
 - Not yet tried on a real phone's log or a real bus log: the formats are read as their public descriptions give them, and
   tested on small files written for the tests.
 - Bus logs: BMW's and GM's modules (requests on 6F1 with the module's address, and on 240-24F) are kept in the set with

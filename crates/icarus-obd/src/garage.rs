@@ -177,6 +177,10 @@ pub fn details(vin: &str) -> Details {
 /// Saves a vehicle's details in `file` (all empty: forgotten), the text fields trimmed.
 pub fn set_details_in(file: &Path, vin: &str, d: &Details) -> Result<(), String> {
     crate::guest::writes("a vehicle's details")?;
+    // forgetting an entry is always allowed; saving one needs a VIN that names a vehicle
+    if *d != Details::default() {
+        unsavable(vin)?;
+    }
     let tidy = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let d = Details {
         nickname: tidy(&d.nickname),
@@ -249,25 +253,50 @@ fn vin_in(dir: &Path) -> Option<String> {
 }
 
 /// Where a vehicle's folder is (or would be) in `lib`: its name, else its VIN; a name another vehicle's folder already
-/// has gets the end of the VIN added.
+/// has gets the end of the VIN added. The VIN goes into the path only as letters and digits (`vin_text`), so whatever
+/// is handed in for one, the folder is inside `lib`.
 pub fn folder_in(lib: &Path, vin: &str, name: Option<&str>) -> PathBuf {
+    let safe = vin_text(vin);
     let base = name
         .map(folder_name)
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| vin.to_string());
+        .unwrap_or_else(|| safe.clone());
     let p = lib.join(&base);
     match vin_in(&p) {
-        Some(v) if v != vin => {
-            lib.join(format!("{base} ({})", &vin[vin.len().saturating_sub(6)..]))
-        }
+        Some(v) if v != vin => lib.join(format!(
+            "{base} ({})",
+            &safe[safe.len().saturating_sub(6)..]
+        )),
         _ => p,
     }
 }
 
-/// Makes a vehicle's folder with its subfolders and its `vehicle.toml` (VIN and name).
+/// A VIN as it may stand in a path: its letters and digits, anything else an underscore, at most 17 characters, and
+/// never empty (so it is never `.` or `..`, and never leads out of the folder it is joined to).
+fn vin_text(vin: &str) -> String {
+    let t: String = vin
+        .trim()
+        .chars()
+        .take(17)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if t.is_empty() {
+        "_".into()
+    } else {
+        t
+    }
+}
+
+/// Makes a vehicle's folder with its subfolders and its `vehicle.toml` (VIN and name). Not for a VIN that cannot
+/// name a vehicle (`storable`): the VIN is the folder's name where the vehicle has no other.
 pub fn ensure_in(lib: &Path, vin: &str, name: Option<&str>) -> std::io::Result<PathBuf> {
     // a guest's vehicle gets no folder (ICA-172); nor is another's made or renamed meanwhile
     crate::guest::writes_io("a vehicle's folder")?;
+    if !storable(vin) {
+        return Err(std::io::Error::other(
+            "a blank VIN, or one that is not 17 letters and digits, names no vehicle folder",
+        ));
+    }
     let dir = folder_in(lib, vin, name);
     for f in FOLDERS {
         std::fs::create_dir_all(dir.join(f))?;
@@ -287,18 +316,54 @@ pub fn ensure_in(lib: &Path, vin: &str, name: Option<&str>) -> std::io::Result<P
     Ok(dir)
 }
 
+/// Whether `vin` can name a vehicle in the garage: seventeen characters, each a letter or a digit, and not one
+/// character repeated (`benchmake::blank`: a bench ECU's zeros or F's, a replay's asterisks). Anything else names no
+/// vehicle: a filler VIN would give every blank ECU one folder, and a VIN is used as a folder's name and a key in my
+/// files, so what a module sends in its place (`../`, a dot, a slash) must never get that far.
+pub fn storable(vin: &str) -> bool {
+    let v = vin.trim();
+    v.len() == 17 && v.bytes().all(|b| b.is_ascii_alphanumeric()) && !crate::benchmake::blank(v)
+}
+
+/// Whether `vin` is no vehicle's: the simulated vehicle's, or one that cannot name a vehicle (`storable`: a replayed
+/// capture's masked VIN, a blank one, one that is not a VIN at all). None has a garage folder, and nothing is kept
+/// for any as a fact about a vehicle.
+pub fn no_vehicle(vin: &str) -> bool {
+    vin == crate::sim::VIN || !storable(vin)
+}
+
+/// Why nothing is saved under `vin` in my settings (a name, details, tires, the Read-Only switch), when it cannot
+/// name a vehicle.
+pub fn unsavable(vin: &str) -> Result<(), String> {
+    if storable(vin) {
+        Ok(())
+    } else if crate::replay::vin_is_masked(vin) {
+        Err("this is a replayed capture (its VIN is masked), not a vehicle: nothing is saved for it".into())
+    } else {
+        Err(
+            "this VIN is blank or not a VIN (17 letters and digits), so nothing is saved under it"
+                .into(),
+        )
+    }
+}
+
 /// Where a vehicle's own records go (setting changes, learning sessions): its folder's `Logs`, made if needed. The
-/// simulated vehicle, or one whose VIN could not be read, uses `~/.local/state/icarus/sim` instead.
+/// simulated vehicle, or one whose VIN could not be read or names no vehicle (blank, not a VIN: `storable`), uses
+/// `~/.local/state/icarus/sim` instead, and a replayed capture `~/.local/state/icarus/replay`, apart from both.
 pub fn logs_dir(vin: Option<&str>) -> Result<PathBuf, String> {
     // not the simulated vehicle's in the state folder either (ICA-172)
     crate::guest::writes("a vehicle's Logs folder")?;
+    let state = |name: &str| {
+        crate::audit::path()
+            .and_then(|p| p.parent().map(|d| d.join(name)))
+            .ok_or("no state folder")
+    };
     let dir = match vin {
-        Some(v) if v != crate::sim::VIN => ensure(v)
+        Some(v) if crate::replay::vin_is_masked(v) => state("replay")?,
+        Some(v) if !no_vehicle(v) => ensure(v)
             .map_err(|x| format!("the vehicle's folder could not be made: {x}"))?
             .join("Logs"),
-        _ => crate::audit::path()
-            .and_then(|p| p.parent().map(|d| d.join("sim")))
-            .ok_or("no state folder")?,
+        _ => state("sim")?,
     };
     std::fs::create_dir_all(&dir).map_err(|x| format!("{}: {x}", dir.display()))?;
     Ok(dir)
@@ -306,9 +371,9 @@ pub fn logs_dir(vin: Option<&str>) -> Result<PathBuf, String> {
 
 /// The name of this vehicle's folder in `lib` when the vehicle has a name of its own (`name`), for a recording's
 /// `# vehicle:` line: "2017 Toyota Tacoma 3.5L V6". None for an unnamed vehicle, whose folder is its VIN (a recording does
-/// not carry the VIN), and for the simulated vehicle.
+/// not carry the VIN), and for the simulated vehicle or a replayed capture.
 pub fn folder_label_in(lib: &Path, vin: &str, name: Option<&str>) -> Option<String> {
-    if vin == crate::sim::VIN {
+    if no_vehicle(vin) {
         return None;
     }
     name.map(folder_name).filter(|n| !n.is_empty())?;
@@ -319,16 +384,22 @@ pub fn folder_label_in(lib: &Path, vin: &str, name: Option<&str>) -> Option<Stri
 
 /// `folder_label_in` for the garage on this computer.
 pub fn folder_label(vin: &str) -> Option<String> {
-    if vin == crate::sim::VIN {
+    if no_vehicle(vin) {
         return None;
     }
     folder_label_in(&library(), vin, load().get(vin).map(String::as_str))
 }
 
-/// This vehicle's folder, made if needed (the simulated vehicle has none).
+/// This vehicle's folder, made if needed (the simulated vehicle has none, and neither has a replayed capture: its
+/// VIN is masked, and what it answers is not a vehicle of mine; nor a blank VIN or one that is not a VIN, `storable`).
 pub fn ensure(vin: &str) -> std::io::Result<PathBuf> {
     if vin == crate::sim::VIN {
         return Err(std::io::Error::other("the simulated vehicle has no folder"));
+    }
+    if crate::replay::vin_is_masked(vin) {
+        return Err(std::io::Error::other(
+            "a replayed capture has no folder (its VIN is masked)",
+        ));
     }
     let names = load();
     ensure_in(&library(), vin, names.get(vin).map(String::as_str))
@@ -427,6 +498,9 @@ pub fn get(vin: &str) -> Option<Described> {
 
 pub fn set(vin: &str, name: &str) -> Result<(), String> {
     crate::guest::writes("a vehicle's name")?;
+    if !name.trim().is_empty() {
+        unsavable(vin)?;
+    }
     let p = path().ok_or("no config folder")?;
     let mut all = load();
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -508,6 +582,9 @@ pub fn tires(vin: &str) -> Option<TireSetting> {
 /// Saves (Some) or forgets (None) a vehicle's tire setting in `file`; the sizes must parse.
 pub fn set_tires_in(file: &Path, vin: &str, t: Option<TireSetting>) -> Result<(), String> {
     crate::guest::writes("a vehicle's tires")?;
+    if t.is_some() {
+        unsavable(vin)?;
+    }
     let mut all = tires_in(file);
     match t {
         Some(t) => {
@@ -581,7 +658,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let f = dir.join("details.toml");
         assert_eq!(
-            details_in(&f, "vin1"),
+            details_in(&f, "1m8gdm9axkp042788"),
             Details::default(),
             "nothing saved yet"
         );
@@ -592,8 +669,8 @@ mod tests {
             transmission: "6-speed automatic".into(),
             miles: Some(84_200),
         };
-        set_details_in(&f, "vin1", &all).unwrap();
-        let back = details_in(&f, "VIN1");
+        set_details_in(&f, "1m8gdm9axkp042788", &all).unwrap();
+        let back = details_in(&f, "1M8GDM9AXKP042788");
         assert_eq!(
             (back.nickname.as_str(), back.sub_model.as_str(), back.miles),
             ("Old Blue", "TRD Off-Road", Some(84_200))
@@ -601,17 +678,19 @@ mod tests {
         // another vehicle beside it, then this one emptied: forgotten, the other kept
         set_details_in(
             &f,
-            "VIN2",
+            "1M8GDM9AXKP042789",
             &Details {
                 nickname: "Grandma's".into(),
                 ..Details::default()
             },
         )
         .unwrap();
-        set_details_in(&f, "VIN1", &Details::default()).unwrap();
-        assert_eq!(details_in(&f, "VIN1"), Details::default());
-        assert_eq!(details_in(&f, "VIN2").nickname, "Grandma's");
-        assert!(!std::fs::read_to_string(&f).unwrap().contains("VIN1"));
+        set_details_in(&f, "1M8GDM9AXKP042788", &Details::default()).unwrap();
+        assert_eq!(details_in(&f, "1M8GDM9AXKP042788"), Details::default());
+        assert_eq!(details_in(&f, "1M8GDM9AXKP042789").nickname, "Grandma's");
+        assert!(!std::fs::read_to_string(&f)
+            .unwrap()
+            .contains("1M8GDM9AXKP042788"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -735,5 +814,111 @@ mod tests {
             std::fs::set_permissions(f, p).unwrap();
         }
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    /// A VIN that names no vehicle gets no folder and no entry (ICA-127 review): a blank one (a bench ECU's zeros
+    /// or F's, a replay's asterisks), one too short, and whatever a module might send in a VIN's place, a path
+    /// included. The folder such a "VIN" would be given is inside the library whatever it holds; what needs a Logs
+    /// folder goes to Icarus's state folder; and an entry there before can still be taken out.
+    #[test]
+    fn a_vin_that_names_no_vehicle_gets_no_folder_and_no_entry() {
+        let home = std::env::temp_dir().join(format!("icarus-garage-novin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let lib = home.join("Vehicles");
+        std::fs::create_dir_all(&lib).unwrap();
+        assert!(storable("1M8GDM9AXKP042788") && storable(" 1m8gdm9axkp042788 "));
+        assert!(storable(crate::sim::VIN) && no_vehicle(crate::sim::VIN));
+        let hostile = [
+            "00000000000000000",
+            "FFFFFFFFFFFFFFFFF",
+            "*****************",
+            "../../../../etc/x",
+            "..",
+            ".",
+            "",
+            "/absolute/path/xx",
+            "1M8GDM9AXKP04278",
+            "1M8GDM9AXKP0427888",
+            "1M8GDM9AXKP04278/",
+            "1M8GDM9A.KP042788",
+            "1M8GDM9AXKP04278\u{e9}",
+            "1M8GDM9A KP042788",
+        ];
+        for vin in hostile {
+            assert!(!storable(vin) && no_vehicle(vin), "{vin:?}");
+            assert!(ensure_in(&lib, vin, None).is_err(), "{vin:?}");
+            assert!(ensure_in(&lib, vin, Some("A name")).is_err(), "{vin:?}");
+            assert!(ensure(vin).is_err(), "{vin:?}");
+            // where it would be: one folder deep in the library, never above or beside it
+            for name in [None, Some("../x"), Some("..")] {
+                let at = folder_in(&lib, vin, name);
+                assert_eq!(
+                    at.parent(),
+                    Some(lib.as_path()),
+                    "{vin:?} {name:?}: {}",
+                    at.display()
+                );
+                assert!(
+                    at.components()
+                        .all(|c| !matches!(c, std::path::Component::ParentDir)),
+                    "{}",
+                    at.display()
+                );
+            }
+            let logs = logs_dir(Some(vin)).unwrap();
+            assert!(logs.starts_with(crate::test_home()), "{}", logs.display());
+            assert!(
+                logs.ends_with("icarus/sim") || logs.ends_with("icarus/replay"),
+                "{vin:?}: {}",
+                logs.display()
+            );
+            let details = home.join("details.toml");
+            let named = Details {
+                nickname: "Old Blue".into(),
+                ..Default::default()
+            };
+            assert!(set_details_in(&details, vin, &named).is_err(), "{vin:?}");
+            assert!(set_details_in(&details, vin, &Details::default()).is_ok());
+            let tires = home.join("tires.toml");
+            let t = TireSetting {
+                stock: "265/70R17".into(),
+                installed: "285/70R17".into(),
+                at_transmission: false,
+                stock_ratio: None,
+                installed_ratio: None,
+            };
+            assert!(set_tires_in(&tires, vin, Some(t)).is_err(), "{vin:?}");
+            assert!(set_tires_in(&tires, vin, None).is_ok());
+            assert!(set(vin, "2017 Made-up Truck").is_err(), "{vin:?}");
+            let list = home.join("read-only.toml");
+            assert!(crate::lock::set_in(&list, vin, true).is_err(), "{vin:?}");
+            assert!(crate::lock::set_in(&list, vin, false).is_ok());
+            // and the stores by VIN keep nothing, without an error to show at every connect
+            let outcome = crate::record::Outcome {
+                tx: 0x7E0,
+                ext: None,
+                request: vec![0x22, 0x12, 0x34],
+                got: crate::record::Got::Data(5),
+            };
+            assert_eq!(crate::record::merge(vin, &[outcome], "x", "CAN"), Ok(()));
+            assert!(crate::record::path(vin).is_err());
+            assert_eq!(
+                crate::history::record(Some(vin), &[("stored".into(), vec![])]),
+                Ok(())
+            );
+            assert_eq!(crate::moddata::state_path(Some(vin)), Ok(None));
+            assert_eq!(crate::fuel::line_for(Some(vin)), None);
+        }
+        assert_eq!(
+            std::fs::read_dir(&lib).unwrap().count(),
+            0,
+            "no folder was made"
+        );
+        assert!(!library().join("00000000000000000").exists());
+        assert!(!library().join("FFFFFFFFFFFFFFFFF").exists());
+        // a real one still gets its folder
+        let dir = ensure_in(&lib, "1M8GDM9AXKP042788", None).unwrap();
+        assert_eq!(dir, lib.join("1M8GDM9AXKP042788"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

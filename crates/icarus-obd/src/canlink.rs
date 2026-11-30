@@ -1798,6 +1798,7 @@ mod tests {
                 Ok(Plan {
                     offered,
                     adapter: link.adapter(),
+                    stand_in: link.stand_in(),
                     modules: None,
                     gps: None,
                     gps_optional: true,

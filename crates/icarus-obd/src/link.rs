@@ -43,6 +43,25 @@ pub enum Bus {
     MsCan,
 }
 
+/// What stands where a vehicle would be, on a link that reaches none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandIn {
+    /// Icarus's simulated vehicle, in any of its forms (`sim`, `sim:off`, `sim:replay=FILE`, `sim:j2534`...).
+    Sim,
+    /// A capture played back (`replay:FILE`).
+    Replay,
+}
+
+impl StandIn {
+    /// In words, as a drive recording's `# stand-in:` line has it.
+    pub fn words(self) -> &'static str {
+        match self {
+            StandIn::Sim => "the simulated vehicle",
+            StandIn::Replay => "a replayed capture",
+        }
+    }
+}
+
 pub trait Link {
     /// An OBD-II request to every module (CAN: the functional ID 7DF, or 18DB33F1 on 29-bit CAN); each module's answer.
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError>;
@@ -84,6 +103,12 @@ pub trait Link {
     /// does not change the answer (ICA-206). Not unless the link can tell.
     fn wired(&self) -> bool {
         false
+    }
+    /// What this link reaches in place of a vehicle, when it reaches none (the simulated vehicle, a capture played
+    /// back): asked of the link itself, as `wired` is, so nothing about it depends on what it happens to answer.
+    /// Whatever is kept about a vehicle is not kept for one (`j1979::vin`, a drive recording's header).
+    fn stand_in(&self) -> Option<StandIn> {
+        None
     }
     /// Sets the extended address byte for the `request_to` calls that follow (a module behind a gateway), or None for
     /// normal addressing. A link that cannot address modules that way refuses Some.
@@ -162,6 +187,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     fn wired(&self) -> bool {
         (**self).wired()
     }
+    fn stand_in(&self) -> Option<StandIn> {
+        (**self).stand_in()
+    }
     fn set_ext(&mut self, ext: Option<u8>) -> Result<(), ObdError> {
         (**self).set_ext(ext)
     }
@@ -226,6 +254,9 @@ impl Link for Elm {
     }
     fn wired(&self) -> bool {
         Elm::wired(self)
+    }
+    fn stand_in(&self) -> Option<StandIn> {
+        Elm::stand_in(self)
     }
     fn reach(&self) -> Reach {
         Elm::reach(self)

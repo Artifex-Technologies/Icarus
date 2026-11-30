@@ -159,9 +159,17 @@ impl Record {
 }
 
 /// Where `vin`'s record is kept: its garage folder (made when missing), or the state folder for the simulated vehicle.
+/// A replayed capture has none (what one capture answered says nothing about the next one played), and neither has a
+/// VIN that names no vehicle (`garage::storable`: every blank bench ECU would share it).
 pub fn path(vin: &str) -> Result<PathBuf, String> {
     // it makes the folder: not for a guest's vehicle, nor the simulated one's in the state folder (ICA-172)
     crate::guest::writes("the vehicle's record")?;
+    if crate::replay::vin_is_masked(vin) {
+        return Err("a replayed capture has no record (its VIN is masked)".into());
+    }
+    if vin != crate::sim::VIN && !crate::garage::storable(vin) {
+        return Err("a blank VIN, or one that is not a VIN, has no record".into());
+    }
     let dir = if vin == crate::sim::VIN {
         crate::audit::path()
             .and_then(|p| p.parent().map(|d| d.join("sim")))
@@ -204,8 +212,9 @@ pub fn merge_in(
 
 /// Adds `outcomes` to `vin`'s record.
 pub fn merge(vin: &str, outcomes: &[Outcome], adapter: &str, protocol: &str) -> Result<(), String> {
-    // what a guest's modules answered is not kept (ICA-172): nothing to say every few seconds
-    if crate::guest::on() {
+    // what a guest's modules answered is not kept (ICA-172): nothing to say every few seconds; nor a replayed capture's,
+    // nor those of a VIN that names no vehicle
+    if crate::guest::on() || (vin != crate::sim::VIN && !crate::garage::storable(vin)) {
         return Ok(());
     }
     let now = std::time::SystemTime::now()

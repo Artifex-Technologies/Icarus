@@ -542,6 +542,10 @@ pub fn line_at_read(lib: &Path, path: Option<&Path>, text: &str) -> Option<Strin
         .take_while(|l| l.starts_with('#'))
         .map(str::to_string)
         .collect();
+    // a drive of the simulated vehicle or of a replayed capture ran on no vehicle's tank
+    if crate::drivelog::made_on_stand_in(&hashes) {
+        return None;
+    }
     let dir = match crate::maintenance::vehicle_of(&hashes) {
         Some(label) if !label.is_empty() && !label.contains('/') && !label.contains("..") => {
             lib.join(label)
@@ -597,10 +601,10 @@ pub fn with_line_at_read(lib: &Path, path: Option<&Path>, text: String) -> Strin
 }
 
 /// The `# fuel:` line for a drive starting now on the vehicle with this VIN (its folder's log); None for the simulated
-/// vehicle, an unknown VIN or a vehicle with no fuel log.
+/// vehicle, a replayed capture, an unknown VIN or a vehicle with no fuel log.
 pub fn line_for(vin: Option<&str>) -> Option<String> {
     let vin = vin?.trim().to_uppercase();
-    if vin == crate::sim::VIN || vin.is_empty() {
+    if crate::garage::no_vehicle(&vin) || vin.is_empty() {
         return None;
     }
     let dir = folder(&vin);

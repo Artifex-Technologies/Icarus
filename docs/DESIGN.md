@@ -464,9 +464,69 @@ keeps:
 Tested on the simulated adapter only (one that knows the digit, a clone that answers it `?`, and `sim:engine`, a
 vehicle whose engine alone answers); whether it helps is for the adapters in hand to say.
 
+## A capture played back (ICA-127)
+
+`crates/icarus-obd/src/replay.rs`. `--adapter replay:FILE` stands a capture where the adapter is: `ReplayCar` is a
+`port::Port` that speaks an ELM327's language, as the simulated vehicle does, so the link above it is the ordinary
+`Elm` and nothing above the port knows the difference. That is the point of it, and it sets the rules:
+
+1. **Every safeguard is the adapter's own.** The Read-Only switch's check under every request (`Elm::read_only_check`),
+   the allow-lists, the key-module fence, module data's gates and guest mode run unchanged, because the same code
+   runs. A replay adds one refusal of its own beneath them and lifts none: a request `lock::changes_vehicle` names is
+   answered only with a refusal the capture holds (7F, and never "response pending"), otherwise `NO DATA`. A capture
+   of a dealer tool holds that tool's writes and the modules' "done"; said again, they would have Icarus report a
+   change that happened to nothing.
+2. **A replay is not a vehicle, and the link says so.** `Link::stand_in` (from `Port::stand_in`) is `Replay` for a
+   replayed capture and `Sim` for the simulated vehicle, asked of the open link as `wired` is. `j1979::vin` gives a
+   replayed link's VIN as seventeen asterisks (`replay::MASKED_VIN`) whether or not the capture holds one, so the
+   stores, which are keyed by VIN, need no second way in: a VIN that cannot name a vehicle (`garage::storable`: 17
+   letters and digits, not one character repeated) gets no garage folder (`garage::ensure`, `ensure_in`), no record
+   of what the modules answered (one capture's refusals must not be spared the next one played), no calibration, code
+   or health history, no fuel line, no module-data state beyond the run, and no entry in my settings (`garage::set`,
+   `set_details`, `set_tires`, `lock::set`); a report goes where reports without a vehicle go, and what needs a Logs
+   folder gets `~/.local/state/icarus/replay`, apart from the simulated vehicle's. The same rule keeps a bench ECU's
+   filler VIN (all zeros, all F's) and anything a module sends in a VIN's place out of the garage: the VIN is a
+   folder's name, so only letters and digits ever reach a path (`garage::folder_in`). The file is never the adapter
+   remembered or connected to by itself (`port::stands_in`). The vehicle is not known from a masked VIN, so the make
+   and the set are named by hand, as for a bench ECU.
+3. **A drive recorded on a stand-in is nobody's drive.** The recorder writes `# stand-in:` under `# adapter:` when
+   the link is one (`drive::Plan::stand_in`), and whoever gathers a vehicle's recordings leaves such a file out
+   wherever it lies (`drivelog::made_on_stand_in`: `maintenance::recordings_for` and so the service comparison, the
+   odometer offers and the pooled fuel comparison; `fuel::line_at_read`; `derived::vehicle_dir`). Recordings of the
+   simulated vehicle from before the line are known by its calibration IDs (`ICARUS-SIM-`) or its module-data set
+   (`sim`); one with neither cannot be told from a drive through a real ELM327 v1.5.
+4. **The file is the one named.** No search, no default; a regular file, at most 256 MiB read (`replay::file_bytes`),
+   text at most 32 MiB and a million requests at most (text is read into many times its size), in a form
+   `capture::read` knows, else refused with the reason.
+5. **Matching** is by the module asked (request ID and extended address byte) and the request's bytes; answers come in
+   recorded order per request and start over at the end; the adapter's filters decide which senders show (the answer
+   ID of a request to one module, the wide filter of a sweep's probe), and an answer a filter hid is still the next
+   one. Long answers go out as ISO-TP frames, "response pending" as often as it was recorded (`Exchange::pending`).
+   The link is set up as for listening, with the capture's own ID width for its protocol, so connecting uses up none
+   of the recording. Nothing sleeps.
+
+`--record FILE` (`replay::Recorder`, a `Link` around the link the command opened) keeps every request that went out
+and what came back, and writes it when the command ends as an adapter transcript (`capture::elm::transcript`). What
+would lose a session is settled before the adapter opens (`replay::Destination::reserve`): only `icarus obd` and
+`icarus record` take it; the folder must be there and writable, which is proved by making the file the session is
+written into (its name not guessable, made only if absent, mode 0600); the file must not be there, or `--record-replace`
+given; and the place must not be in a git working tree, since a recording is a vehicle's conversation. Ctrl+C is
+caught once (`actuator::catch_interrupt_once`), so the command ends and the tape is written. The write is whole or
+not at all, and without `--record-replace` it is a hard link or a rename that replaces nothing, so a file that
+appeared meanwhile stays. Masking is `capture::mask_vins` and `mask_serials` and no more: it hides the identifiers
+Icarus knows as identity, not everything that tells one vehicle from another, so a recording is private until read
+through. The vehicle's record (`record.rs`) keeps only each answer's length, which is why a session could not be
+replayed from it.
+
+`sim:replay=FILE` (`SimCar::replaying`) is the simulated vehicle, VIN and all, answering service 01 from a drive
+recording through `drivelog::series`: a column is taken when it is one of the simulated engine's values, read by the
+time gone by on a clock the caller gives (the computer's from `Target::open`, a counted one in the tests), an empty
+cell or one that is not a number holding the last value, and encoded back to bytes by `j1979::Pid::encode`.
+
 ## Known limitations
 
-- Everything is tested against the simulated vehicle and adapter (`sim`); nothing has been tried on a real vehicle yet, and
+- Everything is tested against the simulated vehicle and adapter (`sim`), and a replay only on captures written for
+  the tests; nothing has been tried on a real vehicle yet, and
   each make's module addresses are marked "not yet checked".
 - No maker's actuator test or setting IDs are known yet: they are learned on a vehicle by watching another tool.
 - Icarus does not read or write an ECU's memory, and knows no ECU family's checksum description yet (edited images are

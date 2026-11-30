@@ -106,6 +106,9 @@ pub struct Exchange {
     pub replies: Vec<Reply>,
     /// What came instead of an answer ("NO DATA", "CAN ERROR", "no answer"...).
     pub problem: Option<String>,
+    /// How many times the module said "response pending" (7F xx 78) before the replies: they are no answers, so they
+    /// are counted, not kept among `replies` (a replay says them again).
+    pub pending: usize,
     /// A VIN or VIN-like text in the request or the replies was masked.
     pub masked: bool,
     /// A module's serial number in the request or the replies was masked (`mask_serials`).
@@ -468,6 +471,7 @@ pub fn mask_message(msg: &[u8]) -> (Vec<u8>, Hidden) {
         request: msg.to_vec(),
         replies: Vec::new(),
         problem: None,
+        pending: 0,
         masked: false,
         serial_masked: false,
         kline: None,
@@ -543,7 +547,7 @@ pub struct Options {
     pub years: Vec<[u16; 2]>,
     /// Today (YYYY-MM-DD).
     pub today: String,
-    /// "Bluetooth capture" or "bus capture".
+    /// "Bluetooth capture", "bus capture" or "adapter transcript".
     pub from: String,
     /// The capture's bytes, for its sha256.
     pub sha256: String,
@@ -1263,7 +1267,7 @@ pub fn transcript_csv(ex: &[Exchange], nrc: &dyn Fn(u8) -> String) -> String {
 /// content).
 #[derive(Clone, Debug, Default)]
 pub struct Read {
-    /// "Bluetooth capture" or "bus capture".
+    /// "Bluetooth capture", "bus capture" or "adapter transcript".
     pub from: &'static str,
     /// The file's format in words.
     pub format: String,
@@ -1272,15 +1276,34 @@ pub struct Read {
     pub notes: Vec<String>,
 }
 
-/// Reads a capture: a Bluetooth log (pcap with HCI H4 frames, or Apple PacketLogger) or a bus log (`icarus bus watch
-/// --raw`, candump), told apart by their first bytes.
+/// Reads a capture: a Bluetooth log (pcap with HCI H4 frames, or Apple PacketLogger), a bus log (`icarus bus watch
+/// --raw`, candump) or an adapter conversation written down as text (`elm::transcript`), told apart by their first
+/// bytes.
 pub fn read(bytes: &[u8]) -> Result<Read, String> {
     if btlog::looks_binary(bytes) {
-        btlog::read(bytes)
-    } else {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| "not a capture Icarus reads: neither a Bluetooth log (pcap, PacketLogger .pklg) nor a bus log (text)".to_string())?;
-        buslog::read(text)
+        return btlog::read(bytes);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        "not a capture Icarus reads: neither a Bluetooth log (pcap, PacketLogger .pklg) nor text (a bus log, an \
+         adapter transcript)"
+            .to_string()
+    })?;
+    match elm::transcript(text) {
+        Some(c) => {
+            let c = c?;
+            Ok(Read {
+                from: "adapter transcript",
+                format: "ELM327 transcript (text)".into(),
+                notes: vec![format!(
+                    "{} request(s); {} adapter command(s) followed, not kept; {} line(s) that were no command",
+                    c.exchanges.len(),
+                    c.adapter_commands,
+                    c.unreadable
+                )],
+                exchanges: c.exchanges,
+            })
+        }
+        None => buslog::read(text),
     }
 }
 
@@ -1310,6 +1333,7 @@ mod tests {
                 })
                 .collect(),
             problem: None,
+            pending: 0,
             masked: false,
             serial_masked: false,
             kline: None,
@@ -1992,5 +2016,33 @@ mod tests {
         assert_eq!(name_from_file("...pcap"), "capture");
         assert_eq!(utc(0.0), "1970-01-01T00:00:00.000Z");
         assert_eq!(utc(951_782_400.0), "2000-02-29T00:00:00.000Z");
+    }
+
+    /// ICA-127: `read` tells a transcript from a bus log by its first line, and says which it read.
+    #[test]
+    fn a_transcript_and_a_bus_log_are_told_apart() {
+        let t = read(b">ATH1\nOK\n>ATSH7E0\nOK\n>221234\n7E8 05 62 12 34 0B B8\n").unwrap();
+        assert_eq!(t.from, "adapter transcript");
+        assert_eq!(t.exchanges.len(), 1);
+        assert_eq!(
+            t.exchanges[0].replies[0].data,
+            vec![0x62, 0x12, 0x34, 0x0B, 0xB8]
+        );
+        assert!(t.notes[0].starts_with("1 request(s); 2 adapter command(s)"));
+        let b = read(
+            b"  1.000  7E0  03 22 12 34 00 00 00 00\n  1.010  7E8  03 7F 22 78 00 00 00 00\n  \
+              1.020  7E8  05 62 12 34 0B B8 00 00\n",
+        )
+        .unwrap();
+        assert_eq!(b.from, "bus capture");
+        assert_eq!(b.exchanges.len(), 1);
+        // "response pending" is counted, not kept as an answer
+        assert_eq!(
+            (b.exchanges[0].pending, b.exchanges[0].replies.len()),
+            (1, 1)
+        );
+        assert!(read(&[0xFF, 0xFE, 0x00, 0x80, 0x99]).is_err());
+        assert!(read(b"nothing a capture holds\n").is_err());
+        assert!(read(b"").is_err());
     }
 }

@@ -62,8 +62,10 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   ISO-TP; tests use `canlink::SimBus`), `slcan:/dev/ttyACM0[@baud][#bitrate]` (bus watching only, listen-only `L`, never
   `O`; tests use `slcan::recorded::Session`), `openport[:/dev/ttyACM0]` (a Tactrix OpenPort 2.0 J2534 cable, `openport.rs`
   under `passthru::PassThruLink`; tests use its stand-in `Cable`), `mongoose:/dev/ttyACM0` (a Drewtech Mongoose Pro,
-  `mongoose.rs`: raw CAN, so `canlink::CanLink` over it; its stand-in `Cable` sits on `SimBus`), `sim:j2534`;
-  `ICARUS_ADAPTER` sets a default.
+  `mongoose.rs`: raw CAN, so `canlink::CanLink` over it; its stand-in `Cable` sits on `SimBus`), `sim:j2534`,
+  `replay:FILE` (a capture played back, `replay.rs`: VINs masked, nothing written, nothing kept as a vehicle's; the
+  file stays outside the repository, and `--record` refuses to write one inside a git working tree) and `sim:replay=FILE` (the simulated vehicle on a drive recording); `--record FILE`
+  writes a session `replay:` plays back; `ICARUS_ADAPTER` sets a default.
 - Shared repositories are references only, whatever their license: they show what is missing and how a device or format
   works; nothing is copied from them (no code, no data), and docs/REFERENCES.md credits what was learned from each. One
   exception, my choice (2026-11-27): OBDex's CC0 trouble-code texts stay bundled (crates/icarus-obd/data/obdex). Any other

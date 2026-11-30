@@ -87,7 +87,9 @@ pub fn parse_line(line: &str, last: f64) -> Option<BusFrame> {
     }
     let tok = toks.get(i)?;
     let (ids, id, data) = if let Some((id, data)) = tok.split_once('#') {
-        if toks.len() != i + 1 || data.len() % 2 != 0 || data.len() > 128 {
+        // hex digits only: the bytes are cut out of it two characters at a time, and a character of several bytes
+        // (a line that is not a frame at all) would be cut in the middle
+        if toks.len() != i + 1 || !data.is_ascii() || data.len() % 2 != 0 || data.len() > 128 {
             return None;
         }
         let (ids, id) = id_of(id)?;
@@ -384,6 +386,7 @@ pub fn read(text: &str) -> Result<Read, String> {
                 request: m.data,
                 replies: vec![],
                 problem: None,
+                pending: 0,
                 masked: false,
                 serial_masked: false,
                 kline: None,
@@ -418,7 +421,9 @@ pub fn read(text: &str) -> Result<Read, String> {
             continue;
         };
         let pending = m.data.len() >= 3 && m.data[0] == 0x7F && m.data[2] == 0x78;
-        if !pending {
+        if pending {
+            ex[i].pending += 1;
+        } else {
             let functional = ex[i]
                 .tx
                 .is_some_and(|t| is_functional(ex[i].ids, t, ex[i].ext));
@@ -777,5 +782,34 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(read(&many).unwrap().exchanges.len(), 50_000);
         assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    }
+
+    /// A line with characters of several bytes where the data's hex digits go is no frame, and never a panic (it
+    /// was one: the data was cut two bytes at a time, in the middle of a character); the frames around it are read.
+    /// Made-up values.
+    #[test]
+    fn characters_of_several_bytes_are_no_frame_and_never_a_panic() {
+        for line in [
+            "(1700000000.000000) can0 7E0#0322123400000\u{e9}\u{e9}\u{e9}000",
+            "(1700000000.000000) can0 7E0#\u{e9}",
+            "(1700000000.000000) can0 7E0#\u{20ac}\u{20ac}",
+            "(1700000000.000000) can0 7\u{e9}0#0322123400000000",
+            "  1.000  7E0  03 22 12 \u{e9}4 00 00 00 00",
+            "  1.000  7\u{e9}  03 22 12 34 00 00 00 00",
+            "  \u{e9}.000  7E0  03 22 12 34 00 00 00 00",
+            "\u{1f697} \u{1f697}#\u{1f697}",
+        ] {
+            assert_eq!(parse_line(line, 0.0), None, "{line}");
+        }
+        let r = read(
+            "  1.000  7E0  03 22 12 34 00 00 00 00\n(1.005) can0 7E0#0322\u{e9}\u{e9}\u{e9}0\n  \
+             1.010  7E8  05 62 12 34 0B B8 00 00\n",
+        )
+        .unwrap();
+        assert_eq!(r.exchanges.len(), 1);
+        assert_eq!(
+            r.exchanges[0].replies[0].data,
+            vec![0x62, 0x12, 0x34, 0x0B, 0xB8]
+        );
     }
 }

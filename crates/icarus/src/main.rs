@@ -357,6 +357,20 @@ Trouble codes:
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
   ISO-TP over it itself). ICARUS_ADAPTER sets a default.
 
+  replay:FILE as the adapter: no vehicle, a capture played back (a phone's Bluetooth log, a bus log, or a session
+  written by --record). Each request is answered as the capture's module answered it, in recorded order and starting
+  over when it runs out; what the capture does not hold is NO DATA. VINs and serial numbers are masked as the file
+  loads, so the vehicle is not known from its VIN: name a set with --set and a make with --make. Nothing is written
+  to a replay (a recorded \"done\" to a write is never said again) and nothing of it is kept as a vehicle's.
+  sim:replay=FILE is the simulated vehicle answering its live values from a drive recording (a CSV of icarus record
+  or obd live --csv), in the recording's own time.
+
+  --record FILE, on a command that asks a vehicle (obd ..., record): writes the session's requests and answers to
+  FILE when the command ends (Ctrl+C ends the command and still writes it), as a text transcript replay:FILE plays
+  back. The VIN and the serial numbers Icarus knows are masked; what else a module said stays, so look through a
+  recording before sharing it. A file that is there is never replaced unless --record-replace says so; the folder
+  must be there and must not be inside a git repository. CAN only.
+
   --read-only, on any command (or ICARUS_READ_ONLY=1): this run clears, tests and changes nothing on any vehicle, whatever
   VIN it gives and whatever its Read-Only switch says (a spare ECM on the bench, a friend's vehicle). Reads all work.
 
@@ -386,7 +400,159 @@ fn main() -> ExitCode {
             icarus_obd::audit::guest_session(&through);
         }
     }
-    let r = match args.first().map(String::as_str) {
+    // --record FILE anywhere on the line (ICA-127): the session's requests and answers, written when the command ends
+    let recording = match take_record(&mut args) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("icarus: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let r = run(&args);
+    let r = match recording {
+        Some(to) => save_recording(r, to),
+        None => r,
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("icarus: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The session recording `--record FILE` asked for (ICA-127): every link a command opens is recorded onto it
+/// (`open_link`), and it is written when the command ends.
+static RECORDING: std::sync::OnceLock<icarus_obd::replay::Tape> = std::sync::OnceLock::new();
+
+/// Takes `--record FILE` and `--record-replace` out of `args`, wherever they stand: the file to record this run's
+/// session into and whether it may replace one that is there. Everything that would lose the session is refused here,
+/// before any adapter is opened: a command that asks a vehicle nothing through a link Icarus records (`recordable`),
+/// and a file that may not be written (`Destination::reserve`: there already, its folder missing or not mine to write
+/// in, inside a git repository, a guest session). From here on Ctrl+C ends the command instead of the program, so the
+/// session up to it is written (`actuator::catch_interrupt_once`: a second Ctrl+C ends the program as always).
+fn take_record(args: &mut Vec<String>) -> Result<Option<icarus_obd::replay::Destination>, String> {
+    let replace = take_flag(args, "--record-replace");
+    let Some(i) = args.iter().position(|a| a == "--record") else {
+        return if replace {
+            Err("--record-replace goes with --record FILE".into())
+        } else {
+            Ok(None)
+        };
+    };
+    if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+        return Err("--record needs the file to write the session to (--record FILE)".into());
+    }
+    let file = std::path::PathBuf::from(args.remove(i + 1));
+    args.remove(i);
+    recordable(args)?;
+    let to = icarus_obd::replay::Destination::reserve(&file, replace)?;
+    let _ = RECORDING.set(icarus_obd::replay::Tape::new());
+    actuator::catch_interrupt_once();
+    Ok(Some(to))
+}
+
+/// Whether the command on this line is one a session recording can be made of: it asks a vehicle's modules through
+/// a link (`icarus obd ...`, `icarus record`). Watching the bus, learning, the assistant's server and everything that
+/// asks no vehicle are refused before they start, not told afterwards that nothing was recorded.
+fn recordable(args: &[String]) -> Result<(), String> {
+    let (cmd, sub) = (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    );
+    match (cmd, sub) {
+        (Some("record"), Some("redecode")) => {}
+        (Some("obd" | "record"), _) => return Ok(()),
+        _ => {}
+    }
+    Err(format!(
+        "--record keeps what a command asks a vehicle's modules (icarus obd ..., icarus record); icarus {} asks them \
+         nothing through a link Icarus records, so there is no session to write",
+        // the command's own words only, never a value from the line (a VIN, a file)
+        [
+            cmd,
+            sub.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase()))
+        ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    ))
+}
+
+/// Writes the run's session recording once the command has ended, however it ended (what was asked up to an error
+/// or a Ctrl+C is a session too). A command that asked no vehicle wrote nothing to record: that is an error, not an
+/// empty file. When the command failed and the recording could not be written either, both are said.
+fn save_recording(
+    r: Result<(), String>,
+    to: icarus_obd::replay::Destination,
+) -> Result<(), String> {
+    let tape = RECORDING
+        .get()
+        .ok_or("--record: no recording was started")?;
+    let saved = recording_saved(tape, to);
+    match (r, saved) {
+        (r, Ok(())) => r,
+        (Ok(()), Err(e)) => Err(e),
+        (Err(command), Err(recording)) => Err(format!("{command}\nicarus: {recording}")),
+    }
+}
+
+/// The tape written to its file, and what the person is told of it: how many requests, and, when the session ran
+/// longer than a tape holds, that the file is not the whole session.
+fn recording_saved(
+    tape: &icarus_obd::replay::Tape,
+    to: icarus_obd::replay::Destination,
+) -> Result<(), String> {
+    if tape.is_empty() {
+        return Err(
+            "--record: this command asked a vehicle nothing through a link Icarus records, so no file was written"
+                .into(),
+        );
+    }
+    let file = to.path().display().to_string();
+    let n = tape
+        .save(to)
+        .map_err(|e| format!("--record: the session was not written: {e}"))?;
+    eprintln!(
+        "Session recorded: {n} request(s) in {file} (the VIN and the serial numbers Icarus knows are masked; look \
+         through it before sharing it; --adapter replay:{file} plays it back)"
+    );
+    if tape.lost() > 0 {
+        eprintln!(
+            "note: the recording is not the whole session: it holds the first {n} request(s), and {} more came after \
+             a recording was full",
+            tape.lost()
+        );
+    }
+    Ok(())
+}
+
+/// The link `link`, recorded when this run has `--record FILE`.
+fn recorded(link: Box<dyn Link>) -> Result<Box<dyn Link>, String> {
+    match RECORDING.get() {
+        Some(tape) => Ok(Box::new(icarus_obd::replay::Recorder::new(
+            link,
+            tape.clone(),
+        )?)),
+        None => Ok(link),
+    }
+}
+
+/// Refuses `--record` on a command that speaks to the adapter itself rather than through a link (`what`: `obd bench
+/// --digit`): its conversation is not one a recording holds.
+fn not_recorded(what: &str) -> Result<(), String> {
+    match RECORDING.get() {
+        Some(_) => Err(format!(
+            "--record keeps what a command asks the vehicle's modules; {what} speaks to the adapter itself, and is not recorded"
+        )),
+        None => Ok(()),
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
         Some("def") => cmd_def(&args[1..]),
         Some("show") => cmd_show(&args[1..]),
         Some("diff") => cmd_diff(&args[1..]),
@@ -416,17 +582,9 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some(other) => Err(format!("unknown command {other:?}\n\n{HELP}")),
-    };
-    match r {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("icarus: {e}");
-            ExitCode::FAILURE
-        }
     }
 }
 
-/// Takes every `flag` out of `args`, wherever it stands; whether there was one.
 /// What a guest run is said to have gone through in the action log (ICA-172), when its command reaches a vehicle: the
 /// command's own words only ("icarus obd codes"), never a value from the line (a VIN, an adapter's address).
 fn guest_through(args: &[String]) -> Option<String> {
@@ -446,6 +604,7 @@ fn guest_through(args: &[String]) -> Option<String> {
     Some(format!("icarus {cmd}{sub}"))
 }
 
+/// Takes every `flag` out of `args`, wherever it stands; whether there was one.
 fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
     let before = args.len();
     args.retain(|a| a != flag);
@@ -1075,6 +1234,11 @@ pub(crate) fn open_link(
     spec: &str,
     target: &Target,
 ) -> Result<(Box<dyn Link>, Option<String>), String> {
+    let (link, note) = open_unrecorded(spec, target)?;
+    Ok((recorded(link)?, note))
+}
+
+fn open_unrecorded(spec: &str, target: &Target) -> Result<(Box<dyn Link>, Option<String>), String> {
     if let Target::J2534(dev) = target {
         return icarus_obd::passthru::open_link(dev)
             .map(|l| (l, None))
@@ -1124,6 +1288,7 @@ fn elm_protocol(p: &str) -> Option<u8> {
 }
 
 fn listen_elm(args: &Args) -> Result<Elm, String> {
+    not_recorded("watching the bus")?;
     let (spec, target) = adapter_target(args)?;
     let protocol = match args.opt("protocol") {
         None => 6,
@@ -1141,6 +1306,7 @@ fn listen_elm(args: &Args) -> Result<Elm, String> {
 }
 
 fn connect_elm(args: &Args) -> Result<Elm, String> {
+    not_recorded("this command")?;
     let (spec, target) = adapter_target(args)?;
     eprintln!("connecting to {spec}...");
     let (elm, note) =
@@ -2924,6 +3090,7 @@ fn learn_session(
         note_dropped(&mut elm);
         let vehicle = match vin.as_deref() {
             Some(v) if v == sim::VIN => "the simulated vehicle".to_string(),
+            Some(v) if icarus_obd::replay::vin_is_masked(v) => "a replayed capture".to_string(),
             Some(v) => garage::get(v)
                 .map(|d| d.name())
                 .or_else(|| vehicles::for_vin(all, v).map(|p| p.name.clone()))
@@ -3505,6 +3672,12 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let mut pruner = (args.opt("all").is_none()).then(|| icarus_obd::prune::Pruner::new(&pids));
     let mut asked = pids.clone();
     loop {
+        // Ctrl+C, where it is caught (a session recording is being kept: `take_record`): the view ends here, and what
+        // was asked is written
+        if actuator::interrupted() {
+            eprintln!("stopped (Ctrl+C)");
+            return Ok(());
+        }
         let t0 = Instant::now();
         // up to six values a request on CAN; the engine's answer when it gives one, else the first module's
         let all = j1979::read_many(elm, &asked).map_err(|x| x.to_string())?;

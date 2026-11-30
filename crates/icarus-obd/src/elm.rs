@@ -45,6 +45,15 @@ pub fn connect_target(target: &crate::port::Target) -> Result<(Elm, Option<Strin
             }
             .open()
         }),
+        // a capture says which CAN it is, and holds no first request to find it with: set up as for listening, so
+        // nothing of the recording is used up by connecting
+        Target::Replay(file) => {
+            let car = crate::replay::ReplayCar::open(file)?;
+            let (protocol, about) = (car.protocol_number(), car.about().to_string());
+            Elm::listen(Box::new(car), protocol)
+                .map(|e| (e, Some(about)))
+                .map_err(|e| e.to_string())
+        }
         t => {
             let port = t.open().map_err(|e| e.to_string())?;
             Elm::connect(port)
@@ -89,7 +98,11 @@ pub fn identify_target(target: &crate::port::Target) -> Result<AdapterInfo, Stri
             },
             &how,
         )?,
-        Target::Sim { .. } | Target::Bluetooth { .. } | Target::Tcp(_) => {
+        Target::Sim { .. }
+        | Target::Bluetooth { .. }
+        | Target::Tcp(_)
+        | Target::Replay(_)
+        | Target::SimReplay(_) => {
             return identify_port(target.open().map_err(|e| e.to_string())?);
         }
         _ => {
@@ -641,6 +654,11 @@ impl Elm {
     /// itself, so a symlink moved after connecting (udev giving `/dev/obdlink` to another adapter) does not change it.
     pub fn wired(&self) -> bool {
         self.port.wired()
+    }
+
+    /// What the open port reaches in place of a vehicle, if it reaches none (`Port::stand_in`).
+    pub fn stand_in(&self) -> Option<crate::link::StandIn> {
+        self.port.stand_in()
     }
 
     /// Sends one command and returns the answer's lines (without the echo, "SEARCHING..." and blank lines). Private: a

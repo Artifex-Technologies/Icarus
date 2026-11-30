@@ -992,7 +992,7 @@ impl App {
                 }
                 if st.connect && self.link == Link::Off {
                     self.user_off = false;
-                    self.auto = self.adapter.trim() != "sim";
+                    self.auto = !icarus_obd::port::stands_in(&self.adapter);
                     self.link = Link::Busy;
                     self.last_try = std::time::Instant::now();
                     let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
@@ -1110,7 +1110,7 @@ impl App {
                     };
                     // the adapter to start with next time, and to come back to when it answers again
                     autoconn::remember(self.adapter.trim());
-                    self.auto = self.adapter.trim() != "sim";
+                    self.auto = !icarus_obd::port::stands_in(&self.adapter);
                     self.error = None;
                     self.status = "Connected.".into();
                     if self.guided == Guided::Connecting {
@@ -1399,7 +1399,7 @@ impl App {
                     self.guided = Guided::Connecting;
                     self.link = Link::Busy;
                     self.user_off = false;
-                    self.auto = self.adapter.trim() != "sim";
+                    self.auto = !icarus_obd::port::stands_in(&self.adapter);
                     self.last_try = std::time::Instant::now();
                     let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
                 }
@@ -1522,7 +1522,7 @@ impl App {
                         self.link = Link::Busy;
                         self.error = None;
                         self.user_off = false;
-                        self.auto = self.adapter.trim() != "sim";
+                        self.auto = !icarus_obd::port::stands_in(&self.adapter);
                         self.last_try = std::time::Instant::now();
                         self.connect_with_bench_make();
                     }
@@ -1749,8 +1749,14 @@ impl App {
                         .hint_text("2017 Toyota Tacoma 3.5L V6")
                         .desired_width(320.0),
                 );
+                // a name is kept by VIN: not for a replayed capture's masked one, a blank one or one that is no VIN
+                let nameable = info.vin.as_deref().is_some_and(garage::storable);
                 if ui
-                    .add_enabled(info.vin.is_some(), egui::Button::new("Save"))
+                    .add_enabled(nameable, egui::Button::new("Save"))
+                    .on_disabled_hover_text(
+                        "A name is kept by VIN, and this connection gave none that names a vehicle (a replayed \
+                         capture, a blank VIN)",
+                    )
                     .clicked()
                 {
                     save_name = true;

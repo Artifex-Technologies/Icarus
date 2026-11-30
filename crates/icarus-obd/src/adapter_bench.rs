@@ -246,6 +246,9 @@ impl Link for Timed<'_> {
     fn wired(&self) -> bool {
         self.link.wired()
     }
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        self.link.stand_in()
+    }
     fn set_ext(&mut self, ext: Option<u8>) -> Result<(), ObdError> {
         self.link.set_ext(ext)
     }

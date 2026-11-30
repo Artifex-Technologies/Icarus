@@ -202,11 +202,12 @@ pub fn save_in(dir: &Path, tx: u32, when: &str, b: &Block) -> Result<PathBuf, St
     Ok(path)
 }
 
-/// Saves the block in the vehicle's folder (`Definitions`), or Icarus's state folder for the simulated vehicle.
+/// Saves the block in the vehicle's folder (`Definitions`), or Icarus's state folder for the simulated vehicle and for
+/// a replayed capture.
 pub fn save(vin: Option<&str>, tx: u32, b: &Block) -> Result<PathBuf, String> {
     crate::guest::writes("a module's as-built data")?;
     let dir = match vin {
-        Some(v) if v != crate::sim::VIN => crate::garage::ensure(v)
+        Some(v) if !crate::garage::no_vehicle(v) => crate::garage::ensure(v)
             .map_err(|e| format!("the vehicle's folder could not be made: {e}"))?
             .join("Definitions"),
         _ => crate::garage::logs_dir(vin)?,

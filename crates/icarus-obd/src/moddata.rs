@@ -1589,6 +1589,9 @@ pub fn state_path(vin: Option<&str>) -> Result<Option<PathBuf>, String> {
             .and_then(|p| p.parent().map(|d| d.join("sim/module-data.toml")))
             .map(Some)
             .ok_or("no state folder".into()),
+        // a replayed capture's masked VIN, a blank one, one that is no VIN: like an unread VIN's, for the run only (one
+        // capture's, one bench ECU's, is not the next one's)
+        Some(v) if !crate::garage::storable(v) => Ok(None),
         Some(v) => Ok(Some(
             crate::garage::ensure(v)
                 .map_err(|x| format!("the vehicle's folder could not be made: {x}"))?
