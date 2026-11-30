@@ -321,14 +321,26 @@ mod tests {
             said
         };
         talk(0x0C);
-        // the guest session begins (this thread's, which the listener's thread joined)
+        // the guest session begins (this thread's, which the listener's thread joined): the next frame heard closes
+        // the file, and the listener says so
         icarus_obd::guest::switch(true);
-        let said = talk(0x0D);
-        assert!(
-            said.iter()
-                .any(|s| s == "guest session: the capture is no longer written"),
-            "{said:?}"
-        );
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut said = Vec::new();
+        while !said
+            .iter()
+            .any(|s| s == "guest session: the capture is no longer written")
+        {
+            assert!(
+                Instant::now() < until,
+                "the capture was not closed: {said:?}"
+            );
+            said.extend(talk(0x0D));
+        }
+        // the capture as that left it (compared whole below: the simulated bus is every test's, so what was heard
+        // before the file was closed is not this test's to say); the listener goes on hearing, and writes no more
+        let closed = std::fs::read_to_string(&file).unwrap();
+        talk(0x0D);
+        talk(0x0C);
         l.stop();
         let mut ended = false;
         for _ in 0..300 {
@@ -338,9 +350,12 @@ mod tests {
             }
         }
         assert!(ended);
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("7DF  02 01 0C"), "written before: {text}");
-        assert!(!text.contains("02 01 0D"), "not after: {text}");
+        assert!(closed.contains("7DF  02 01 0C"), "written before: {closed}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            closed,
+            "nothing was written after"
+        );
         // started in a guest session: no file, no folder
         let other = dir.join("in-a-guest-session");
         let l = start("sim:listen", 6, Some(other.clone()), || {});

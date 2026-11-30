@@ -2621,6 +2621,18 @@ pub(crate) mod tests {
                 matches!(seen.last(), Some(Event::ScanDone { found, .. }) if *found > 0),
                 "{spec}: modules found"
             );
+            // what the scan reads besides the codes (ICA-175, ICA-176: the misfire summary, the modules' snapshot
+            // records, whose set is chosen through module data's state) is read in a guest session too, and is
+            // part of what must leave the home as it was
+            assert!(
+                seen.iter().any(|e| matches!(e, Event::Misfire(_))),
+                "{spec}: the misfire summary"
+            );
+            assert!(
+                seen.iter()
+                    .any(|e| matches!(e, Event::Module(m) if !m.snapshots.is_empty())),
+                "{spec}: a module's snapshot records, or why it gives none"
+            );
             ctx.send(Cmd::Report(true)).unwrap();
             let seen = until(&erx, "the report", &|e| {
                 matches!(

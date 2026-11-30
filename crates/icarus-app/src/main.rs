@@ -7313,14 +7313,19 @@ mod guest_window {
         );
         until(&mut app, "the listener's end", |a| a.listener.is_none());
         until(&mut app, "the Guest switch", |_| icarus_obd::guest::on());
-        // the guest's vehicle, asked for its road speed: not in the capture
+        // the capture as the stop left it; then the guest's vehicle is asked for its road speed, and the file does not
+        // change (compared whole: the simulated bus is every test's, so what was heard before the stop is not this
+        // test's to say)
+        let stopped = std::fs::read_to_string(&file).unwrap();
+        assert!(stopped.contains("7DF  02 01 0C"), "{stopped}");
         for _ in 0..5 {
             let _ = icarus_obd::j1979::read(&mut talker, 0x0D);
+            std::thread::sleep(Duration::from_millis(30));
         }
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            text.contains("7DF  02 01 0C") && !text.contains("02 01 0D"),
-            "{text}"
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            stopped,
+            "nothing more was written"
         );
         drop(app);
         worker.join().unwrap();
