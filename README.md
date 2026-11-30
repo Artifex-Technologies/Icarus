@@ -99,6 +99,38 @@ icarus obd report --adapter A --scan                             # everything in
 
 The freeze frame (service 02) is what the engine was doing when the code set: speed, load, temperatures, fuel trims.
 
+A module's own freeze frames are read too (UDS snapshot records): `19 03` lists the records a module keeps and
+`19 04 <code> FF` gives each code's, and a report with `--scan` and the Modules page show them beside the code. Nothing
+in the answer says how long each identifier's data is, so a record is decoded only as far as the vehicle's module-data
+set describes the identifiers (a `22` definition's sample answer, or the bytes its values need, gives the length; its
+values are decoded as module data decodes them, US units first); from the first identifier no definition has, the rest
+of the answer is shown raw, with why. Only the codes a module shows are asked for (eight at most), with read-only
+requests, and module data's gates hold: an airbag or occupant module, an immobilizer, smart-key or certification module,
+and a module of unknown kind where it could be the airbag module get no snapshot request. KWP2000's freeze-frame
+service (12) is not read yet; `icarus mcp` gives no snapshot to an assistant.
+
+**Codes recently cleared?** A clear wipes the codes, the freeze frame and the monitors' results, which is what a seller
+hiding a fault wants, so before I trust an empty code list on a used vehicle or a friend's, `icarus obd info`, the
+report, the Vehicle page and `vehicle_check` say whether one was recent. The engine computer counts three things since
+its codes were last cleared, all standard values: distance (PID 31), warm-ups (PID 30) and engine run time (PID 4E).
+Any one of them under its threshold says "recently cleared" (the thresholds are my own: under 100 miles, under 10
+warm-ups, under 3 hours of engine running); all at or over say "no sign of a recent clear"; a vehicle that gives none
+says "cannot tell". Distances are in miles first, and a counter stopped at its top value (65,535 km, 255 warm-ups) is
+said as "at least". With the verdict come the monitors that have not run since, and the check-engine light's own
+distance and time (PIDs 21 and 4D) when they are above zero with the light off: the fault stopped by itself and nothing
+was cleared since. Disconnecting the battery, or fitting another engine computer, resets the same counters, so a recent
+clear is a reason to ask, not proof.
+
+**Misfire summary.** A report and the window's Scan my vehicle put three things together: Mode 06's misfire counts for
+each cylinder (this or the last drive cycle, and the average of the last ten), the misfire codes P0300-P0312 stored and
+pending, and each bank's long-term fuel trim. A count is judged by itself, not by its limit: the limit is where the
+engine computer sets a code, and a cylinder counting under it is misfiring all the same. It names the cylinders and how
+sure: sure when a cylinder's own code and its counts agree, likely when both counts are above zero with no code yet,
+possible when only one count is, or a code is set with nothing counted now. A bank adding or taking away 10 % or more
+is said as pointing at a lean or a rich misfire. With no misfire tests in Mode 06 (an older vehicle, one not on CAN) it
+says "not enough to tell" and lists any misfire code as what there is. It reuses the health check's reading of Mode 06;
+ranking the causes comes later.
+
 Every reading of a vehicle's codes (`obd codes`, connecting in the window) is kept in its folder
 (`Logs/codes-history.tsv`), and the Vehicle page's Code history (or `icarus garage history VIN`) says when each code was
 first and last seen, and since when it is gone (cleared, or its monitor passed).
@@ -106,6 +138,15 @@ first and last seen, and since when it is gone (cleared, or its monitor passed).
 On-board test results (`icarus obd selftests`, Mode 06, CAN vehicles): each emissions monitor's last measurement against
 its limits (a catalyst near its limit fails soon) and misfire counts per cylinder; pass or fail compares raw numbers, real
 units only where the scaling is certain.
+
+`icarus obd info`, the report and the Vehicle page also give three smaller things from SAE J1979: the OBD standard the
+vehicle was built to meet (PID 1C: OBD-II as CARB defines it, EPA OBD, EOBD, JOBD, heavy-duty OBD, WWH-OBD and so on; a
+value my table does not list is shown as its number, not guessed); each monitor's state this drive cycle (PID 41)
+beside its state since the codes were cleared (PID 01), so a monitor the engine computer has switched off until the next
+drive is told from one still waiting for its conditions; and the monitors' in-use performance counters (service 09
+PID 08, or 0B on a diesel): the ignition cycles counted, the drives that met the conditions for monitoring, and for each
+monitor (the catalyst, the oxygen sensors, EGR/VVT, secondary air, the evaporative system...) how often it ran to a
+result for the times its conditions were met, with the ratio.
 
 ## Health check
 
@@ -545,7 +586,7 @@ two to try.
 
 ## Basic, Advanced and Tuning
 
-The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Maps. The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognises by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
+The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Maps. The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
 
 ## What each vehicle answered
 
@@ -739,8 +780,8 @@ the saved file is for study only. No family's description ships yet: each needs 
 ## Sarina (or another assistant)
 
 `icarus mcp` is a Model Context Protocol server on stdin/stdout with seven read-only tools: `explain_code` (what a code
-means, where to start, the parts), `vehicle_check` (identity, check-engine light, readiness, codes explained, freeze frame,
-current values, on-board test results; the VIN's last 6 characters, its serial number, hidden unless `show_vin` is true),
+means, where to start, the parts), `vehicle_check` (identity, check-engine light, readiness, whether the codes were cleared recently, codes explained,
+freeze frame, current values, on-board test results; the VIN's last 6 characters, its serial number, hidden unless `show_vin` is true),
 `vehicle_modules` (every module's failed codes; a module that lists only codes it can set says "no trouble codes (N it
 can set, none failed)"), `module_data` (each module's own values; never the VIN or a module's serial
 number, which no set reads), `learning_sessions` (what Icarus saved while watching another tool, the VIN and serial numbers
@@ -762,9 +803,11 @@ tools too).
 ## The window
 
 `icarus-app` (Icarus in the app menu): the **Vehicle** page connects to the adapter and shows the VIN, the make's profile,
-the codes explained with Look up and parts buttons, the freeze frame, the check-engine light and readiness monitors, the
-vehicle's name, the Health check (beside the vehicle's earlier checks), and Save report, with a Bench make for an ECU on
-the bench; **Modules** scans every module for its identity and codes;
+the codes explained with Look up and parts buttons, the freeze frame, the check-engine light and readiness monitors
+(since the clear, and this drive cycle), the OBD standard the vehicle meets, whether its codes were cleared recently, how
+often its monitors have run, the vehicle's name, the Health check (beside the vehicle's earlier checks), and Save report,
+with a Bench make for an ECU on the bench; **Modules** scans every module for its identity and codes, each code with the
+snapshot records the module kept when it set;
 **Live data** picks values (one by one, or Select all and Clear selections) and draws them as they change, each with what it means; **Trail gauges** shows the trail values the vehicle gives (coolant, oil and intake temperatures, voltage, engine and road speed, load, fuel level, outside air, air pressure) as big readouts in your units, each outlined amber when it wants watching and red when it is time to stop (general bands for a petrol engine: coolant from 230 °F and 245 °F, voltage under 12.0 V and 11.5 V or over 15.0 V and 15.5 V...), with the lowest and highest since they started and road speed corrected for the tires; **Tests** runs actuator tests while a
 button is held; **Settings** shows each module setting's value and changes it (asks first; undo puts the last change
 back); **Learning** watches another tool and names what it learned; **Bus** shows every ID and message; **Maps** opens a
@@ -809,6 +852,7 @@ input, bit masks, 64-bit integers, point counts stored in the image, rescale and
 
 ```sh
 icarus obd info  --adapter A    # adapter, protocol, VIN, modules, calibration IDs, check-engine light, readiness monitors
+                                # (since the clear and this drive cycle), the OBD standard, a recent clear, in-use counters
 icarus obd codes --adapter A    # stored, pending and permanent trouble codes per module
 icarus obd health --adapter A   # codes, monitors, misfires and fuel trims beside this vehicle's earlier checks
 icarus obd pids  --adapter A    # the live values each module offers, and what each one means

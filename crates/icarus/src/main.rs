@@ -1561,32 +1561,8 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
             println!("        verification number (CVN): {}", c.1.join(", "));
         }
     }
-    let answers = elm.request(&[0x01, 0x01]).map_err(e)?;
-    for a in answers
-        .iter()
-        .filter(|a| a.data.len() >= 6 && a.data[..2] == [0x41, 0x01])
-    {
-        let Some(m) = j1979::monitors(&a.data[2..]) else {
-            continue;
-        };
-        println!("\n{} ({}):", a.module(), a.from);
-        println!(
-            "  check-engine light {}, {} confirmed code(s){}",
-            if m.mil { "ON" } else { "off" },
-            m.codes,
-            if m.diesel { "; diesel monitors" } else { "" }
-        );
-        for (name, done) in &m.tests {
-            println!(
-                "  {:<28} {}",
-                name,
-                if *done {
-                    "complete"
-                } else {
-                    "not yet run since codes were cleared"
-                }
-            );
-        }
+    for line in monitor_info(elm)? {
+        println!("{line}");
     }
     if let Ok(a) = elm.request(&[0x01, 0x03]) {
         if let Some(x) = a
@@ -1597,6 +1573,59 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What `icarus obd info` says of the monitors and what goes with them (ICA-173, ICA-174), read from the vehicle: each
+/// module's check-engine light and monitors (since codes were cleared, and this drive cycle where the module gives PID
+/// 41), the OBD standard the vehicle meets (PID 1C), whether its codes were cleared recently, and the monitors' in-use
+/// counters (09 08 or 0B).
+fn monitor_info(elm: &mut dyn Link) -> Result<Vec<String>, String> {
+    let answers = elm.request(&[0x01, 0x01]).map_err(e)?;
+    let monitors: Vec<(String, j1979::Monitors)> = answers
+        .iter()
+        .filter(|a| a.data.len() >= 6 && a.data[..2] == [0x41, 0x01])
+        .filter_map(|a| {
+            j1979::monitors(&a.data[2..]).map(|m| (format!("{} ({})", a.module(), a.from), m))
+        })
+        .collect();
+    let extras = report::Extras::read(elm, &monitors);
+    let mut out = Vec::new();
+    for (module, m) in &monitors {
+        out.push(format!("\n{module}:"));
+        out.push(format!(
+            "  check-engine light {}, {} confirmed code(s){}",
+            if m.mil { "ON" } else { "off" },
+            m.codes,
+            if m.diesel { "; diesel monitors" } else { "" }
+        ));
+        let cycle = extras
+            .cycle
+            .iter()
+            .find(|c| &c.0 == module)
+            .map(|c| &c.1[..]);
+        for (name, done) in &m.tests {
+            out.push(format!(
+                "  {:<28} {}",
+                name,
+                j1979::monitor_words(name, *done, cycle)
+            ));
+        }
+    }
+    if let Some(s) = report::Extras::standard_words(&extras.standards) {
+        out.push(format!("\nOBD standard: {s}"));
+    }
+    if let Some(c) = &extras.cleared {
+        out.push(format!("\nCodes recently cleared? {}", c.headline()));
+        out.extend(c.notes().into_iter().map(|n| format!("  {n}")));
+    }
+    for u in &extras.in_use {
+        out.push(format!(
+            "\nHow often the monitors have run, {} ({}):",
+            u.module, u.from
+        ));
+        out.extend(j1979::in_use_lines(u).into_iter().map(|l| format!("  {l}")));
+    }
+    Ok(out)
 }
 
 /// One code: its meaning, where to start, the parts usually involved, and links to look it up.
@@ -3077,6 +3106,8 @@ fn obd_pids(elm: &mut dyn Link) -> Result<(), String> {
                 Some(d) => println!("  {p:02X}  {} [{}]\n      {}", d.name, d.unit, d.about),
                 None if p == 0x01 => println!("  01  Monitor status\n      The check-engine light, the code count and which emissions self-tests have run (icarus obd info)."),
                 None if p == 0x03 => println!("  03  Fuel system status\n      Open loop (tables alone) or closed loop (corrected by the oxygen sensor) (icarus obd info)."),
+                None if p == 0x1C => println!("  1C  OBD standard\n      Which OBD rules the vehicle was built to meet: OBD-II, EOBD, JOBD... (icarus obd info)."),
+                None if p == 0x41 => println!("  41  Monitor status this drive cycle\n      Which emissions self-tests are enabled and have finished on this drive (icarus obd info)."),
                 None if p % 0x20 != 0 => println!("  {p:02X}  (a value Icarus cannot read yet)"),
                 None => {}
             }
@@ -3302,6 +3333,43 @@ fn doctor_report(
 
 #[cfg(test)]
 mod tests {
+    /// ICA-173 and ICA-174: `icarus obd info` names the OBD standard, says each monitor's state this drive cycle beside
+    /// its state since the clear, gives the in-use counters and says whether the codes were cleared recently, miles first.
+    #[test]
+    fn obd_info_says_the_standard_this_cycles_monitors_the_counters_and_a_recent_clear() {
+        use icarus_obd::sim::SimCar;
+        let lines = |car: SimCar| {
+            let mut elm = super::Elm::connect(Box::new(car)).unwrap();
+            super::monitor_info(&mut elm).unwrap().join("\n")
+        };
+        let t = lines(SimCar::new().since_clear(20, 2, 25));
+        for want in [
+            "engine (ECM/PCM) (7E8):",
+            "  check-engine light ON, 1 confirmed code(s)",
+            "  catalyst                     complete; this drive cycle: not complete yet",
+            "  evaporative system           not yet run since codes were cleared; this drive cycle: not complete yet",
+            "  oxygen sensor                complete; this drive cycle: complete",
+            "OBD standard: OBD-II as defined by CARB (California)",
+            "Codes recently cleared? recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running since the \
+             codes were cleared",
+            "  disconnecting the battery or fitting another engine computer resets these counters",
+            "How often the monitors have run, engine (ECM/PCM) (7E8):",
+            "  ignition cycles: 1,482; drives that met the conditions for monitoring: 1,105",
+            "  EGR / VVT: completed 842 of the 1,105 times its conditions were met (ratio 0.76)",
+            "  evaporative system: completed 96 of the 310 times its conditions were met (ratio 0.31)",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        let t = lines(SimCar::new().since_clear(4000, 180, 5200));
+        assert!(
+            t.contains("Codes recently cleared? no sign of a recent clear: 2485 mi (4000 km), 180 warm-ups"),
+            "{t}"
+        );
+        // the simulated vehicle as it is gives no counters since a clear: said, not guessed
+        let t = lines(SimCar::new());
+        assert!(t.contains("Codes recently cleared? cannot tell:"), "{t}");
+    }
+
     /// ICA-216: `icarus doctor` on a made-up computer: every check said, the adapter's only with --adapter, nothing
     /// else on the line taken.
     #[test]

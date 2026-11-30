@@ -1,6 +1,8 @@
-//! A diagnostic report: everything a code read found, in one Markdown file to keep, print or show a mechanic: the vehicle,
-//! the check-engine light and monitors, every code with its meaning, where to start and the parts usually involved (with
-//! search and parts links), the freeze frame, the modules and a snapshot of live values. Reports hold the VIN: they are
+//! A diagnostic report: everything a code read found, in one Markdown file to keep, print or show a mechanic: the vehicle
+//! (the OBD standard it meets), the check-engine light and monitors (since codes were cleared, and this drive cycle),
+//! whether the codes were cleared recently, the monitors' in-use counters, every code with its meaning, where to start
+//! and the parts usually involved (with search and parts links), the freeze frame, a misfire summary, the modules (each
+//! code with the module's own snapshot records beside it) and a snapshot of live values. Reports hold the VIN: they are
 //! saved on this computer (`~/Documents/Icarus/reports` by default) and never sent anywhere.
 
 use crate::dtc;
@@ -33,6 +35,14 @@ pub struct Diagnosis {
     pub protocol: String,
     pub voltage: Option<f64>,
     pub monitors: Vec<(String, Monitors)>,
+    /// This drive cycle's monitors (01 PID 41), per module as `monitors` names it; none from a vehicle without it.
+    pub cycle: Vec<(String, j1979::CycleMonitors)>,
+    /// The OBD standard each module says the vehicle meets (01 PID 1C; `j1979::obd_standard` names it).
+    pub standards: Vec<(String, u8)>,
+    /// The monitors' in-use performance counters (09 PID 08, or 0B on a diesel).
+    pub in_use: Vec<j1979::InUse>,
+    /// Whether the codes were cleared recently (ICA-174), when the counters could be asked.
+    pub cleared: Option<crate::cleared::Cleared>,
     pub fuel_system: Option<&'static str>,
     /// (kind, module, codes) from the standard OBD-II services.
     pub codes: Vec<(&'static str, String, Vec<String>)>,
@@ -41,6 +51,9 @@ pub struct Diagnosis {
     /// Per module (by request ID), the identification values it refused (and why) or did not answer
     /// (`uds::module_identity_notes`): what a vehicle does not give is as telling as what it gives.
     pub module_notes: Vec<(u32, Vec<String>)>,
+    /// Per module (its request ID and address byte), the snapshot records it keeps with the codes it shows, and why
+    /// there are none where that is worth saying (`snapshot`, ICA-176).
+    pub snapshots: Vec<(u32, Option<u8>, crate::snapshot::ModuleSnapshots)>,
     pub snapshot: Vec<(u8, f64)>,
     /// On-board test results (service 06; CAN vehicles).
     pub selftests: Vec<crate::mode06::TestResult>,
@@ -103,6 +116,13 @@ pub fn collect(
                 .find(|x| x.data.len() >= 3 && x.data[..2] == [0x41, 0x03])
         })
         .map(|x| j1979::fuel_system(x.data[2]));
+    // ICA-173 and ICA-174: the standard the vehicle meets, this drive cycle's monitors, the in-use counters, and whether
+    // the codes were cleared recently. A vehicle that gives none of them leaves each empty.
+    let extras = Extras::read(elm, &d.monitors);
+    d.standards = extras.standards;
+    d.cycle = extras.cycle;
+    d.in_use = extras.in_use;
+    d.cleared = extras.cleared;
     let cvns = j1979::cvns(elm).unwrap_or_default();
     d.calibrations = j1979::calibration_ids(elm)
         .unwrap_or_default()
@@ -143,6 +163,9 @@ pub fn collect(
             .clone()
             .or_else(|| vehicles::find(profiles, "generic").ok().cloned());
         let protocol = elm.protocol();
+        // what the modules' snapshot records are gated and decoded by (ICA-176), found once
+        let snapshots =
+            crate::snapshot::Context::for_vehicle(elm, profiles, crate::fence::current());
         for m in profile
             .as_ref()
             .map(|p| vehicles::candidates_on(p, protocol))
@@ -169,11 +192,82 @@ pub fn collect(
                 if !notes.is_empty() {
                     d.module_notes.push((m.tx, notes));
                 }
+                if let Ok(read) = &codes {
+                    let s = snapshots.read_or_note(elm, &m, read);
+                    if !s.is_empty() {
+                        d.snapshots.push((m.tx, m.ext, s));
+                    }
+                }
                 d.modules.push((m, id, codes));
             }
         }
     }
     Ok(d)
+}
+
+/// What ICA-173 and ICA-174 read beside the monitors: the report, `icarus obd info` and the window's Vehicle page all
+/// show them, so they are read in one place. Reads only; a vehicle that gives none of a thing leaves it empty.
+#[derive(Clone, Debug, Default)]
+pub struct Extras {
+    /// The OBD standard each module says the vehicle meets (01 PID 1C): (module as `monitors` names it, the value).
+    pub standards: Vec<(String, u8)>,
+    /// This drive cycle's monitors (01 PID 41) per module.
+    pub cycle: Vec<(String, j1979::CycleMonitors)>,
+    /// In-use performance tracking (09 PID 08, or 0B).
+    pub in_use: Vec<j1979::InUse>,
+    /// Whether the codes were cleared recently, when the counters could be asked.
+    pub cleared: Option<crate::cleared::Cleared>,
+}
+
+impl Extras {
+    /// Read from the vehicle on `link`, with its `monitors` (01 PID 01, each named "module (ID)") as already read: the
+    /// engine's give the cleared verdict its check-engine light and the monitors not yet run.
+    pub fn read(link: &mut dyn Link, monitors: &[(String, Monitors)]) -> Extras {
+        let label = |module: &str, from: &str| format!("{module} ({from})");
+        Extras {
+            standards: j1979::obd_standards(link)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(from, module, v)| (label(module, &from), v))
+                .collect(),
+            cycle: j1979::cycle_monitors(link, &|from| {
+                monitors
+                    .iter()
+                    .find(|m| m.0.ends_with(&format!("({from})")))
+                    .map(|m| m.1.diesel)
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(from, module, t)| (label(module, &from), t))
+            .collect(),
+            in_use: j1979::in_use(link).unwrap_or_default(),
+            cleared: crate::cleared::check(link, crate::cleared::engine_monitors(monitors)).ok(),
+        }
+    }
+
+    /// The OBD standard in words: one module's, or each module's when they differ ("..., engine (ECM/PCM) (7E8)").
+    pub fn standard_words(standards: &[(String, u8)]) -> Option<String> {
+        let (_, first) = standards.first()?;
+        if standards.iter().all(|s| s.1 == *first) {
+            return Some(j1979::obd_standard(*first));
+        }
+        Some(
+            standards
+                .iter()
+                .map(|(module, v)| format!("{} ({module})", j1979::obd_standard(*v)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+}
+
+/// Text with its first letter a capital, for a line or a sentence of its own ("Recently cleared: ...").
+pub fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 fn code_block(out: &mut String, code: &str, states: &str, d: &Diagnosis) {
@@ -250,6 +344,9 @@ pub fn markdown(d: &Diagnosis) -> String {
     if let Some(f) = d.fuel_system {
         let _ = writeln!(o, "| Fuel system | {f} |");
     }
+    if let Some(s) = Extras::standard_words(&d.standards) {
+        let _ = writeln!(o, "| OBD standard | {s} |");
+    }
     for (module, ids, cvn) in &d.calibrations {
         let cvn = if cvn.is_empty() {
             String::new()
@@ -271,18 +368,36 @@ pub fn markdown(d: &Diagnosis) -> String {
             if m.mil { "ON" } else { "off" },
             m.codes
         );
+        let cycle = d.cycle.iter().find(|c| &c.0 == module).map(|c| &c.1[..]);
         for (t, done) in &m.tests {
-            let _ = writeln!(
-                o,
-                "- {t}: {}",
-                if *done {
-                    "complete"
-                } else {
-                    "not yet run since codes were cleared"
-                }
-            );
+            let _ = writeln!(o, "- {t}: {}", j1979::monitor_words(t, *done, cycle));
         }
         let _ = writeln!(o);
+    }
+    if let Some(c) = &d.cleared {
+        let _ = writeln!(
+            o,
+            "## Codes recently cleared?\n\n{}.\n",
+            capital(&c.headline())
+        );
+        for n in c.notes() {
+            let _ = writeln!(o, "- {}", capital(&n));
+        }
+        let _ = writeln!(o);
+    }
+    if !d.in_use.is_empty() {
+        let _ = writeln!(
+            o,
+            "## How often the monitors have run\n\nThe engine module's in-use counters (service 09): how often each \
+             monitor ran to a result, for the times the vehicle was driven in a way that lets it.\n"
+        );
+        for u in &d.in_use {
+            let _ = writeln!(o, "{} ({}):\n", u.module, u.from);
+            for line in j1979::in_use_lines(u) {
+                let _ = writeln!(o, "- {line}");
+            }
+            let _ = writeln!(o);
+        }
     }
     let _ = writeln!(o, "## Trouble codes (OBD-II)\n");
     if d.codes.is_empty() {
@@ -328,6 +443,16 @@ pub fn markdown(d: &Diagnosis) -> String {
             let _ = writeln!(o);
         }
     }
+    let misfire = crate::misfire::of_diagnosis(d);
+    let _ = writeln!(
+        o,
+        "## Misfire summary\n\n{}.\n",
+        capital(&misfire.headline())
+    );
+    for line in misfire.details() {
+        let _ = writeln!(o, "- {}", capital(&line));
+    }
+    let _ = writeln!(o);
     if !d.selftests.is_empty() {
         let _ = writeln!(o, "## On-board test results\n\nThe engine module's own measurements and their limits (service 06):\n");
         let mut last = None;
@@ -377,11 +502,32 @@ pub fn markdown(d: &Diagnosis) -> String {
                     }
                     None => {
                         let _ = writeln!(o);
+                        let kept = d
+                            .snapshots
+                            .iter()
+                            .find(|s| s.0 == m.tx && s.1 == m.ext)
+                            .map(|s| &s.2);
                         for c in &read.codes {
                             code_block(&mut o, &c.code, &c.states.join(", "), d);
+                            // the module's own freeze frame for this code, beside it (ICA-176)
+                            if let Some(s) = kept.and_then(|k| k.of(&c.code, c.failure_type)) {
+                                let _ = writeln!(
+                                    o,
+                                    "  - What the module kept when the code set (its snapshot records):"
+                                );
+                                for line in s.lines() {
+                                    let _ = match line.strip_prefix("  ") {
+                                        Some(value) => writeln!(o, "      - {value}"),
+                                        None => writeln!(o, "    - {}", capital(&line)),
+                                    };
+                                }
+                            }
                         }
                         if let Some(more) = read.others() {
                             let _ = writeln!(o, "- {more}");
+                        }
+                        for n in kept.map(|k| &k.notes[..]).unwrap_or_default() {
+                            let _ = writeln!(o, "- {}", capital(n));
                         }
                     }
                 },
@@ -562,6 +708,180 @@ mod tests {
             p.ends_with("Documents/Icarus/reports/icarus-report-2026-11-07-19-40.md"),
             "{}",
             p.display()
+        );
+    }
+
+    /// One `### ` section of a report, from its heading to the next.
+    fn section<'m>(md: &'m str, head: &str) -> &'m str {
+        let at = md.find(head).unwrap_or_else(|| panic!("{head:?} in\n{md}"));
+        let rest = at + head.len();
+        &md[at..md[rest..].find("\n##").map_or(md.len(), |e| rest + e)]
+    }
+
+    /// ICA-173, ICA-174 and ICA-175 in the report: the OBD standard by name, each monitor this drive cycle beside its
+    /// state since the clear, the in-use counters, whether the codes were cleared recently (miles first), and the
+    /// misfire summary.
+    #[test]
+    fn a_report_says_the_standard_the_counters_a_recent_clear_and_the_misfires() {
+        let report = |car: SimCar| {
+            let mut elm = Elm::connect(Box::new(car)).unwrap();
+            markdown(&collect(&mut elm, &vehicles::builtin(), false).unwrap())
+        };
+        let md = report(SimCar::new().since_clear(20, 2, 25));
+        for want in [
+            "| OBD standard | OBD-II as defined by CARB (California) |",
+            "- catalyst: complete; this drive cycle: not complete yet",
+            "- evaporative system: not yet run since codes were cleared; this drive cycle: not complete yet",
+            "- misfire: complete; this drive cycle: complete",
+            "## Codes recently cleared?\n\nRecently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running \
+             since the codes were cleared (recent by distance, under 100 mi; warm-ups, under 10; engine time, under 3 \
+             h).\n\n- 1 monitor not yet run since: evaporative system",
+            "- Disconnecting the battery or fitting another engine computer resets these counters as a clear does",
+            "## How often the monitors have run\n",
+            "engine (ECM/PCM) (7E8):\n\n- ignition cycles: 1,482; drives that met the conditions for monitoring: 1,105\n",
+            "- EGR / VVT: completed 842 of the 1,105 times its conditions were met (ratio 0.76)",
+            "- catalyst, bank 2: completed 0 of the 0 times its conditions were met (no ratio yet)",
+            "## Misfire summary\n\nMisfire on cylinder 3 (likely).\n\n- Cylinder 3: likely. Mode 06 counts 7 this or \
+             the last drive cycle and an average of 3 over the last 10; no misfire code yet",
+            "- Long-term fuel trim: bank 1 +11.7 %. Bank 1 is adding a lot of fuel: a lean misfire fits",
+        ] {
+            assert!(md.contains(want), "missing {want:?} in\n{md}");
+        }
+        // the sections in reading order: the monitors, the clear, the counters, the codes, the misfires, the tests
+        let at = |head: &str| md.find(head).unwrap_or_else(|| panic!("{head:?} in\n{md}"));
+        let order = [
+            "## Check-engine light and readiness monitors",
+            "## Codes recently cleared?",
+            "## How often the monitors have run",
+            "## Trouble codes (OBD-II)",
+            "## Freeze frame",
+            "## Misfire summary",
+            "## On-board test results",
+        ];
+        assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{md}");
+        let md = report(SimCar::new().since_clear(4000, 180, 5200));
+        assert!(
+            md.contains(
+                "## Codes recently cleared?\n\nNo sign of a recent clear: 2485 mi (4000 km), 180 warm-ups and 87 h of \
+                 engine running since the codes were cleared.\n"
+            ),
+            "{md}"
+        );
+        // a vehicle that gives no counters, a standard my table lacks, and no misfire tests: each said, none guessed
+        let md = report(
+            SimCar::new()
+                .with_obd_standard(0x2A)
+                .without_misfire_tests(),
+        );
+        for want in [
+            "| OBD standard | standard number 42 (0x2A), which Icarus's table does not list |",
+            "## Codes recently cleared?\n\nCannot tell: this vehicle gives none of the three counters",
+            "## Misfire summary\n\nNot enough to tell: this vehicle's on-board test results (Mode 06) hold no misfire \
+             tests.\n\n- No misfire code is set (P0300-P0312, stored or pending)",
+        ] {
+            assert!(md.contains(want), "missing {want:?} in\n{md}");
+        }
+        // with P0303 stored: the code and the counts agree
+        let md = report(SimCar::new().with_obd_codes(&[[0x03, 0x03]], &[]));
+        assert!(
+            md.contains(
+                "## Misfire summary\n\nMisfire on cylinder 3 (sure).\n\n- Cylinder 3: sure. P0303 stored, and Mode 06 \
+                 counts 7 this or the last drive cycle and an average of 3 over the last 10: the code and the counts \
+                 agree"
+            ),
+            "{md}"
+        );
+    }
+
+    /// ICA-176's done: the simulated UDS module's snapshot is beside its code in the report, decoded up to the first
+    /// identifier its module-data file does not have; the gated modules are not asked and say why.
+    #[test]
+    fn a_report_shows_a_modules_snapshot_beside_its_code() {
+        // P0301 at the engine's UDS side, whose module-data file knows 1F01, 1F02 and 1F06 but not 1F30
+        let p0301 = [0x01, 0x00, 0x00, 0x50, 0x03, 0x01, 0x00, 0x24];
+        let mut elm = Elm::connect(Box::new(SimCar::new().with_codes(0x700, &p0301))).unwrap();
+        let d = collect(&mut elm, &vehicles::builtin(), true).unwrap();
+        let md = markdown(&d);
+        let engine = section(&md, "### 700 engine (UDS)\n");
+        let code = engine
+            .find("- **P0301** (pending, failed since codes were cleared)")
+            .unwrap();
+        let kept = engine
+            .find("  - What the module kept when the code set (its snapshot records):")
+            .unwrap_or_else(|| panic!("{engine}"));
+        let more = engine.find("- and 1 more it can set, none failed").unwrap();
+        assert!(code < kept && kept < more, "beside its code:\n{engine}");
+        for want in [
+            "    - Snapshot record 01 (1 identifier):\n      - short-term fuel trim, bank 1: 2.3 %\n      - long-term \
+             fuel trim, bank 1: 11.7 %\n",
+            "    - Snapshot record 02 (4 identifiers, 2 decoded):\n      - short-term fuel trim, bank 1: 7.8 %\n",
+            "      - coolant temperature: 194 °F (90 °C)\n",
+            "      - vehicle speed: 44.74 mph (72 km/h)\n",
+            "      - calibration tag: ICARUS\n    - The rest, raw: 1F 30 12 34 56 1F 06 01 10 CC 5A (identifier 1F30 is \
+             in no module-data definition for this module, so its length is not known: from it on the answer is raw)\n",
+        ] {
+            assert!(engine.contains(want), "missing {want:?} in\n{engine}");
+        }
+        // 1F06 comes after the unknown identifier: raw, though the file knows it
+        assert!(!engine.contains("22 1F06"), "{engine}");
+        // the engine at its OBD-II address: no file has its identifiers, so the record is raw from the first
+        let obd = section(&md, "### 7E0 ");
+        assert!(
+            obd.contains(
+                "    - Snapshot record 01 (2 identifiers, 0 decoded):\n    - The rest, raw: 1F 40 21 98 1F 41 82 \
+                 (identifier 1F40 is in no module-data definition"
+            ),
+            "{obd}"
+        );
+        // the main body module behind the gateway keeps none, and says so; the ABS spoke KWP2000 and is not asked
+        let body = d
+            .snapshots
+            .iter()
+            .find(|s| s.0 == 0x750 && s.1 == Some(0x40))
+            .unwrap_or_else(|| panic!("{:?}", d.snapshots));
+        assert_eq!(
+            body.2.notes,
+            ["no snapshot records: the module refuses 19 03 (sub-function not supported)"]
+        );
+        assert!(md.contains(
+            "- No snapshot records: the module refuses 19 03 (sub-function not supported)"
+        ));
+        assert!(!d.snapshots.iter().any(|s| s.0 == 0x7B0));
+        // the airbag module with a code: its code is read as before, its snapshot is not asked for
+        let srs = [0x90, 0x01, 0x00, 0x09];
+        let (rec, sent) =
+            crate::sim::recording::Recorder::new(SimCar::new().with_codes(0x780, &srs));
+        let mut elm = Elm::connect(Box::new(rec)).unwrap();
+        let d = collect(&mut elm, &vehicles::builtin(), true).unwrap();
+        let airbag = d.snapshots.iter().find(|s| s.0 == 0x780).unwrap();
+        assert!(airbag.2.snapshots.is_empty());
+        assert_eq!(
+            airbag.2.notes,
+            ["its snapshot records are not read (airbag module: identity only)"]
+        );
+        // every 19 03 sent went to a module other than the airbag's (the header set before it says where)
+        let sent = sent.lock().unwrap();
+        let mut header = String::new();
+        let mut asked = Vec::new();
+        for line in sent.iter().map(|l| l.trim_end_matches('\r')) {
+            if let Some(h) = line.strip_prefix("ATSH") {
+                header = h.trim().to_string();
+            } else if line.starts_with("1903") || line.starts_with("1904") {
+                asked.push(header.clone());
+            }
+        }
+        assert!(
+            !asked.is_empty() && !asked.iter().any(|h| h == "780"),
+            "{asked:?}"
+        );
+        let md = markdown(&d);
+        let airbag = section(&md, "### 780 ");
+        assert!(
+            airbag.contains("**B1001**")
+                && airbag
+                    .contains("- Its snapshot records are not read (airbag module: identity only)")
+                && !airbag.contains("What the module kept"),
+            "{airbag}"
         );
     }
 }

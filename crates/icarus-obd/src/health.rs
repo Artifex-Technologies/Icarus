@@ -226,6 +226,46 @@ pub fn is_misfire_count(name: &str, unit: &str) -> bool {
         && (n.contains("count") || u.is_empty() || u.starts_with("count"))
 }
 
+/// One of Mode 06's misfire counts (MIDs A1-AD, TIDs 0B and 0C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CylinderCount {
+    /// The cylinder (MIDs A2-AD: 1-12); None for all cylinders together (MID A1).
+    pub cylinder: Option<u8>,
+    /// TID 0B, the average of the last 10 drive cycles; otherwise TID 0C, this or the last drive cycle.
+    pub average: bool,
+    pub count: i64,
+}
+
+impl CylinderCount {
+    /// As the history names it: "cylinder 3, average of the last 10 drive cycles".
+    pub fn name(&self) -> String {
+        let who = match self.cylinder {
+            None => "all cylinders".to_string(),
+            Some(n) => format!("cylinder {n}"),
+        };
+        let when = if self.average {
+            "average of the last 10 drive cycles"
+        } else {
+            "this or the last drive cycle"
+        };
+        format!("{who}, {when}")
+    }
+}
+
+/// Mode 06's misfire counts among on-board test results (`mode06::read`), in the order the vehicle gave them: the health
+/// check keeps them in its history, and the misfire summary (`misfire`, ICA-175) names cylinders by them.
+pub fn mode06_misfires(results: &[crate::mode06::TestResult]) -> Vec<CylinderCount> {
+    results
+        .iter()
+        .filter(|t| (0xA1..=0xAD).contains(&t.mid) && matches!(t.tid, 0x0B | 0x0C))
+        .map(|t| CylinderCount {
+            cylinder: (t.mid != 0xA1).then(|| t.mid - 0xA1),
+            average: t.tid == 0x0B,
+            count: t.value,
+        })
+        .collect()
+}
+
 /// The module-data values a health check reads (`vehicledata::read_values`): the misfire counts.
 pub fn misfire_value(v: &icarus_core::moddata::ValueDef) -> bool {
     is_misfire_count(&v.name, &v.unit)
@@ -331,23 +371,10 @@ pub fn check(
     // misfires: Mode 06's counts, then the module data's
     match crate::mode06::read(link) {
         Ok(results) => {
-            for t in results
-                .iter()
-                .filter(|t| (0xA1..=0xAD).contains(&t.mid) && matches!(t.tid, 0x0B | 0x0C))
-            {
-                let who = if t.mid == 0xA1 {
-                    "all cylinders".to_string()
-                } else {
-                    format!("cylinder {}", t.mid - 0xA1)
-                };
-                let when = if t.tid == 0x0B {
-                    "average of the last 10 drive cycles"
-                } else {
-                    "this or the last drive cycle"
-                };
+            for m in mode06_misfires(&results) {
                 c.entry.misfires.push(Misfire {
-                    name: format!("{who}, {when}"),
-                    count: t.value as f64,
+                    name: m.name(),
+                    count: m.count as f64,
                 });
             }
         }

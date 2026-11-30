@@ -480,6 +480,78 @@ pub fn module_dtcs(elm: &mut dyn Link, tx: u32, rx: u32) -> Result<CodesRead, Ob
     Ok(Err(tried.join("; ")))
 }
 
+/// A snapshot record a module keeps (UDS `19 03`'s list): the code's three bytes as the module sends them (two for the
+/// code, one for its failure type) and the record's number.
+pub type SnapshotId = ([u8; 3], u8);
+
+/// UDS `19 03` answer: `59 03 (<3 bytes DTC> <record number>)*`, the snapshot records the module keeps (ISO 14229-1's
+/// reportDTCSnapshotIdentification). None for anything else.
+pub fn parse_snapshot_ids(d: &[u8]) -> Option<Vec<SnapshotId>> {
+    if d.len() < 2 || d[0] != 0x59 || d[1] != 0x03 {
+        return None;
+    }
+    Some(
+        d[2..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| ([c[0], c[1], c[2]], c[3]))
+            .collect(),
+    )
+}
+
+/// What a module did with one of the two snapshot requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Snapshots<T> {
+    Given(T),
+    /// `7F 19 <code>`: many modules keep no snapshot records and refuse the sub-function (12).
+    Refused(u8),
+    /// No answer.
+    Silent,
+    /// An answer that is not the one asked for.
+    Unreadable,
+}
+
+/// The snapshot records a module keeps (UDS `19 03`): a module's own freeze frames, one or more for a code (ICA-176).
+/// A read: service 19 is on the read-only list, and nothing else is sent.
+pub fn snapshot_ids(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+) -> Result<Snapshots<Vec<SnapshotId>>, ObdError> {
+    Ok(match ask(elm, tx, rx, &[0x19, 0x03])? {
+        None => Snapshots::Silent,
+        Some(a) => match (parse_snapshot_ids(&a.data), a.refusal()) {
+            (Some(ids), _) => Snapshots::Given(ids),
+            (None, Some((_, code))) => Snapshots::Refused(code),
+            (None, None) => Snapshots::Unreadable,
+        },
+    })
+}
+
+/// Every snapshot record of one code (UDS `19 04 <code> FF`, ISO 14229-1's reportDTCSnapshotRecordByDTCNumber with
+/// record number FF, all of them): the code's status and the records' bytes as they follow it in `59 04 <code> <status>`:
+/// each record its number, how many identifiers it holds, then each identifier and its data with nothing between them
+/// (`snapshot::decode` splits them where a module-data definition knows the lengths). A read.
+pub fn snapshot_records(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+    code: [u8; 3],
+) -> Result<Snapshots<(u8, Vec<u8>)>, ObdError> {
+    let req = [0x19, 0x04, code[0], code[1], code[2], 0xFF];
+    Ok(match ask(elm, tx, rx, &req)? {
+        None => Snapshots::Silent,
+        Some(a) => match a.refusal() {
+            Some((_, c)) => Snapshots::Refused(c),
+            None if a.data.len() >= 6 && a.data[..2] == [0x59, 0x04] && a.data[2..5] == code => {
+                Snapshots::Given((a.data[5], a.data[6..].to_vec()))
+            }
+            None => Snapshots::Unreadable,
+        },
+    })
+}
+
 /// The standard UDS identification values (ISO 14229 data identifiers F187-F197).
 pub const IDENTITY: &[(u16, &str)] = &[
     (0xF187, "part number"),

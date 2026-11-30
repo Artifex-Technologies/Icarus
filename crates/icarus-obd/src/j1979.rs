@@ -530,14 +530,26 @@ pub fn monitors(b: &[u8]) -> Option<Monitors> {
         return None;
     }
     let diesel = b[1] & 0x08 != 0;
+    Some(Monitors {
+        mil: b[0] & 0x80 != 0,
+        codes: b[0] & 0x7F,
+        diesel,
+        tests: monitor_tests(&b[1..4], diesel),
+    })
+}
+
+/// The monitors bytes B, C and D of PID 01 or PID 41 name (the two share one layout): (name, complete) for each monitor
+/// the bytes mark as there. Byte B's low three bits and byte C say which monitors there are (PID 41: which are enabled
+/// this drive cycle); byte B's bits 4-6 and byte D are set while one has not finished.
+fn monitor_tests(b: &[u8], diesel: bool) -> Vec<(&'static str, bool)> {
     let mut tests = Vec::new();
     for (bit, name) in [
         (0, "misfire"),
         (1, "fuel system"),
         (2, "comprehensive components"),
     ] {
-        if b[1] & (1 << bit) != 0 {
-            tests.push((name, b[1] & (0x10 << bit) == 0));
+        if b[0] & (1 << bit) != 0 {
+            tests.push((name, b[0] & (0x10 << bit) == 0));
         }
     }
     let names: [&str; 8] = if diesel {
@@ -564,16 +576,315 @@ pub fn monitors(b: &[u8]) -> Option<Monitors> {
         ]
     };
     for (bit, name) in names.iter().enumerate() {
-        if !name.is_empty() && b[2] & (1 << bit) != 0 {
-            tests.push((name, b[3] & (1 << bit) == 0));
+        if !name.is_empty() && b[1] & (1 << bit) != 0 {
+            tests.push((name, b[2] & (1 << bit) == 0));
         }
     }
-    Some(Monitors {
-        mil: b[0] & 0x80 != 0,
-        codes: b[0] & 0x7F,
-        diesel,
-        tests,
-    })
+    tests
+}
+
+/// This drive cycle's monitors (name, complete this drive cycle), as PID 41 gives them.
+pub type CycleMonitors = Vec<(&'static str, bool)>;
+
+/// This drive cycle's monitors (service 01 PID 41, ICA-173): (name, complete this drive cycle) for each monitor the
+/// module has enabled this cycle. PID 01 says which monitors have run since codes were cleared; PID 41 says what this
+/// drive has done so far, so a monitor that will not run (the module has switched it off until the next cycle: a fault,
+/// the fuel level, the weather) is told from one still waiting for its conditions. Its bytes are laid out as PID 01's
+/// (byte A is not used); `diesel` is PID 01's word on which monitors the engine has, where the caller has it (PID 41's
+/// own bit otherwise).
+pub fn monitors_this_cycle(b: &[u8], diesel: Option<bool>) -> Option<CycleMonitors> {
+    (b.len() >= 4).then(|| monitor_tests(&b[1..4], diesel.unwrap_or(b[1] & 0x08 != 0)))
+}
+
+/// Each module's monitors this drive cycle (`monitors_this_cycle`); none from a vehicle that does not give PID 41.
+/// `diesel` gives PID 01's word on a module's engine (by the ID it answers from), where the caller read it, so both
+/// lists name the monitors alike.
+pub fn cycle_monitors(
+    elm: &mut dyn Link,
+    diesel: &dyn Fn(&str) -> Option<bool>,
+) -> Result<PerModule<CycleMonitors>, ObdError> {
+    let answers = match elm.request(&[0x01, 0x41]) {
+        Ok(a) => a,
+        Err(ObdError::NoData) => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    Ok(answers
+        .iter()
+        .filter(|a| a.data.len() >= 6 && a.data[..2] == [0x41, 0x41])
+        .filter_map(|a| {
+            monitors_this_cycle(&a.data[2..], diesel(&a.from))
+                .map(|t| (a.from.clone(), a.module(), t))
+        })
+        .collect())
+}
+
+/// One monitor in words, as the report, `icarus obd info` and the Vehicle page say it: PID 01's state since codes were
+/// cleared and, where the module gave PID 41 (`cycle`), this drive cycle's beside it.
+pub fn monitor_words(name: &str, done: bool, cycle: Option<&[(&'static str, bool)]>) -> String {
+    let since = if done {
+        "complete"
+    } else {
+        "not yet run since codes were cleared"
+    };
+    match cycle.map(|c| c.iter().find(|t| t.0 == name).map(|t| t.1)) {
+        None => since.to_string(),
+        Some(Some(true)) => format!("{since}; this drive cycle: complete"),
+        Some(Some(false)) => format!("{since}; this drive cycle: not complete yet"),
+        Some(None) => {
+            format!("{since}; this drive cycle: not enabled (it will not run until the next one)")
+        }
+    }
+}
+
+/// The OBD standard a vehicle was built to meet (service 01 PID 1C, SAE J1979's table; ICA-173), in words; a value the
+/// table does not list as its number, so nothing is guessed.
+pub fn obd_standard(v: u8) -> String {
+    let name = match v {
+        0x01 => "OBD-II as defined by CARB (California)",
+        0x02 => "OBD as defined by the EPA (US federal)",
+        0x03 => "OBD and OBD-II (EPA and CARB)",
+        0x04 => "OBD-I",
+        0x05 => "not built to meet any OBD standard",
+        0x06 => "EOBD (Europe)",
+        0x07 => "EOBD and OBD-II",
+        0x08 => "EOBD and OBD",
+        0x09 => "EOBD, OBD and OBD-II",
+        0x0A => "JOBD (Japan)",
+        0x0B => "JOBD and OBD-II",
+        0x0C => "JOBD and EOBD",
+        0x0D => "JOBD, EOBD and OBD-II",
+        0x11 => "Engine Manufacturer Diagnostics (EMD)",
+        0x12 => "Engine Manufacturer Diagnostics, enhanced (EMD+)",
+        0x13 => "heavy-duty OBD, child or partial (HD OBD-C)",
+        0x14 => "heavy-duty OBD (HD OBD)",
+        0x15 => "World Wide Harmonized OBD (WWH-OBD)",
+        0x17 => "heavy-duty Euro OBD stage I without NOx control (HD EOBD-I)",
+        0x18 => "heavy-duty Euro OBD stage I with NOx control (HD EOBD-I N)",
+        0x19 => "heavy-duty Euro OBD stage II without NOx control (HD EOBD-II)",
+        0x1A => "heavy-duty Euro OBD stage II with NOx control (HD EOBD-II N)",
+        0x1C => "Brazil OBD phase 1 (OBDBr-1)",
+        0x1D => "Brazil OBD phase 2 (OBDBr-2)",
+        0x1E => "Korean OBD (KOBD)",
+        0x1F => "India OBD I (IOBD I)",
+        0x20 => "India OBD II (IOBD II)",
+        0x21 => "heavy-duty Euro OBD stage VI",
+        _ => return format!("standard number {v} (0x{v:02X}), which Icarus's table does not list"),
+    };
+    name.to_string()
+}
+
+/// The OBD standard each module says the vehicle meets (service 01 PID 1C; `obd_standard` names it); none from a vehicle
+/// that does not give it.
+pub fn obd_standards(elm: &mut dyn Link) -> Result<PerModule<u8>, ObdError> {
+    let answers = match elm.request(&[0x01, 0x1C]) {
+        Ok(a) => a,
+        Err(ObdError::NoData) => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    Ok(answers
+        .iter()
+        .filter(|a| a.data.len() >= 3 && a.data[..2] == [0x41, 0x1C])
+        .map(|a| (a.from.clone(), a.module(), a.data[2]))
+        .collect())
+}
+
+/// One monitor's in-use performance counters (service 09 PID 08 or 0B): how often it ran to a result, and how often the
+/// vehicle was driven in a way that should let it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUseMonitor {
+    pub name: &'static str,
+    /// Times the monitor ran to a result (the numerator).
+    pub completions: u16,
+    /// Times the conditions it needs were met (the denominator).
+    pub conditions: u16,
+}
+
+impl InUseMonitor {
+    /// Completions for each time its conditions were met: the in-use ratio the emissions rules watch (a low one is a
+    /// monitor that seldom gets to run). None while the conditions have never been met.
+    pub fn ratio(&self) -> Option<f64> {
+        (self.conditions > 0).then(|| self.completions as f64 / self.conditions as f64)
+    }
+}
+
+/// A module's in-use performance tracking (service 09 PID 08, spark ignition; PID 0B, compression ignition; ICA-173): how
+/// many ignition cycles it has counted, how many drives met the general conditions for monitoring, and each monitor's own
+/// two counters. A counter stops at 65,535.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    pub from: String,
+    pub module: &'static str,
+    /// From PID 0B: a diesel's monitors.
+    pub diesel: bool,
+    /// Drives that met the general conditions for monitoring (OBDCOND).
+    pub conditions_met: u16,
+    /// Ignition cycles counted (IGNCNTR).
+    pub ignition_cycles: u16,
+    pub monitors: Vec<InUseMonitor>,
+}
+
+/// The monitors of PID 08's counters after the first two, a pair each (completions, conditions met), in SAE J1979's
+/// order: 16 counters at first, 20 with the secondary oxygen sensors, 28 with the air-fuel ratio sensors and the
+/// particulate filter.
+const IN_USE_SPARK: &[&str] = &[
+    "catalyst, bank 1",
+    "catalyst, bank 2",
+    "oxygen sensor, bank 1",
+    "oxygen sensor, bank 2",
+    "EGR / VVT",
+    "secondary air",
+    "evaporative system",
+    "secondary oxygen sensor, bank 1",
+    "secondary oxygen sensor, bank 2",
+    "air-fuel ratio sensor, bank 1",
+    "air-fuel ratio sensor, bank 2",
+    "particulate filter, bank 1",
+    "particulate filter, bank 2",
+];
+
+/// PID 0B's, likewise: 16 counters, or 18 with the fuel system.
+const IN_USE_DIESEL: &[&str] = &[
+    "NMHC catalyst",
+    "NOx / SCR catalyst",
+    "NOx adsorber",
+    "particulate filter",
+    "exhaust gas sensor",
+    "EGR / VVT",
+    "boost pressure",
+    "fuel system",
+];
+
+/// In-use performance tracking from service 09 answers to `pid` (08 or 0B): `49 <pid> <count>` and the counters, two
+/// bytes each, high byte first; older buses send them a few to a numbered message, which join up the same way. Counters
+/// past the table's last monitor are left out; a module that sent fewer than the first two gives nothing.
+pub fn parse_in_use(answers: &[Answer], pid: u8) -> Vec<InUse> {
+    let mut bodies: PerModule<Vec<u8>> = Vec::new();
+    for a in answers
+        .iter()
+        .filter(|a| a.data.len() > 3 && a.data[0] == 0x49 && a.data[1] == pid)
+    {
+        // byte 2 is the counter count on CAN and the message number on older buses: either way the counters come after
+        let body = &a.data[3..];
+        match bodies.iter_mut().find(|o| o.0 == a.from) {
+            Some(o) => o.2.extend_from_slice(body),
+            None => bodies.push((a.from.clone(), a.module(), body.to_vec())),
+        }
+    }
+    let names = if pid == 0x0B {
+        IN_USE_DIESEL
+    } else {
+        IN_USE_SPARK
+    };
+    bodies
+        .into_iter()
+        .filter_map(|(from, module, bytes)| {
+            let n: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            (n.len() >= 2).then(|| InUse {
+                from,
+                module,
+                diesel: pid == 0x0B,
+                conditions_met: n[0],
+                ignition_cycles: n[1],
+                monitors: n[2..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(names)
+                    .map(|(c, name)| InUseMonitor {
+                        name,
+                        completions: c[0],
+                        conditions: c[1],
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// Each module's in-use performance tracking: PID 08, and PID 0B from a vehicle that gives no 08 (a diesel); none from
+/// one that gives neither (vehicles before about 2005 need not).
+pub fn in_use(elm: &mut dyn Link) -> Result<Vec<InUse>, ObdError> {
+    for pid in [0x08, 0x0B] {
+        match elm.request(&[0x09, pid]) {
+            Ok(a) => {
+                let found = parse_in_use(&a, pid);
+                if !found.is_empty() {
+                    return Ok(found);
+                }
+            }
+            Err(ObdError::NoData) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(vec![])
+}
+
+/// "1,234": a count with thousands separators.
+pub fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A module's in-use counters as lines of text (the report, `icarus obd info`, the Vehicle page): the two general
+/// counters first, then each monitor's completions, the times its conditions were met, and their ratio. A counter at
+/// 65,535 has stopped counting and is said as "at least".
+pub fn in_use_lines(u: &InUse) -> Vec<String> {
+    let count = |n: u16| {
+        format!(
+            "{}{}",
+            if n == u16::MAX { "at least " } else { "" },
+            thousands(n as u64)
+        )
+    };
+    let mut out = vec![format!(
+        "ignition cycles: {}; drives that met the conditions for monitoring: {}",
+        count(u.ignition_cycles),
+        count(u.conditions_met)
+    )];
+    for m in &u.monitors {
+        out.push(format!(
+            "{}: completed {} of the {} times its conditions were met{}",
+            m.name,
+            count(m.completions),
+            count(m.conditions),
+            match m.ratio() {
+                Some(r) => format!(" (ratio {r:.2})"),
+                None => " (no ratio yet)".to_string(),
+            }
+        ));
+    }
+    out
+}
+
+/// The two bytes of a trouble code as `dtc` writes it ("P0171": 01 71), for asking a module about that code; None for
+/// text that is not a code.
+pub fn dtc_bytes(code: &str) -> Option<[u8; 2]> {
+    let c = code.as_bytes();
+    if c.len() != 5 || !code.is_ascii() {
+        return None;
+    }
+    let letter = match c[0] {
+        b'P' => 0u8,
+        b'C' => 1,
+        b'B' => 2,
+        b'U' => 3,
+        _ => return None,
+    };
+    let first = (c[1] as char).to_digit(4)? as u8;
+    let rest = u16::from_str_radix(&code[2..], 16).ok()?;
+    Some([letter << 6 | first << 4 | (rest >> 8) as u8, rest as u8])
 }
 
 /// PID 03, fuel system status: whether the ECU is using the oxygen sensor (closed loop) or its tables alone (open loop).
@@ -829,6 +1140,210 @@ mod tests {
         assert_eq!(
             fuel_system(2),
             "closed loop: correcting fuel from the oxygen sensor"
+        );
+    }
+
+    /// ICA-173: PID 1C's standard by name (a value the table does not list as its number), PID 41's monitors each
+    /// complete or not this drive cycle, and the in-use counters of 09 08.
+    #[test]
+    fn the_standard_this_cycles_monitors_and_the_in_use_counters() {
+        assert_eq!(obd_standard(0x01), "OBD-II as defined by CARB (California)");
+        assert_eq!(obd_standard(0x06), "EOBD (Europe)");
+        assert_eq!(obd_standard(0x0A), "JOBD (Japan)");
+        assert_eq!(obd_standard(0x14), "heavy-duty OBD (HD OBD)");
+        assert_eq!(obd_standard(0x15), "World Wide Harmonized OBD (WWH-OBD)");
+        assert_eq!(
+            obd_standard(0x0E),
+            "standard number 14 (0x0E), which Icarus's table does not list"
+        );
+        assert!(obd_standard(0xFB).starts_with("standard number 251"));
+        // PID 41: byte A unused; misfire, fuel and components enabled, components not complete; catalyst, evaporative
+        // system, oxygen sensor and its heater enabled, the evaporative system and the oxygen sensor not complete
+        let c = monitors_this_cycle(&[0x00, 0x47, 0x65, 0x24], None).unwrap();
+        assert_eq!(
+            c,
+            vec![
+                ("misfire", true),
+                ("fuel system", true),
+                ("comprehensive components", false),
+                ("catalyst", true),
+                ("evaporative system", false),
+                ("oxygen sensor", false),
+                ("oxygen sensor heater", true),
+            ]
+        );
+        assert!(monitors_this_cycle(&[0x00, 0x47, 0x65], None).is_none());
+        // a diesel's names when PID 01 said so, whatever PID 41's own bit says
+        let d = monitors_this_cycle(&[0x00, 0x00, 0x41, 0x40], Some(true)).unwrap();
+        assert_eq!(
+            d,
+            vec![("NMHC catalyst", true), ("particulate filter", false)]
+        );
+        // beside PID 01's state
+        assert_eq!(
+            monitor_words("evaporative system", false, Some(&c)),
+            "not yet run since codes were cleared; this drive cycle: not complete yet"
+        );
+        assert_eq!(
+            monitor_words("catalyst", true, Some(&c)),
+            "complete; this drive cycle: complete"
+        );
+        assert_eq!(
+            monitor_words("EGR / VVT", true, Some(&c)),
+            "complete; this drive cycle: not enabled (it will not run until the next one)"
+        );
+        assert_eq!(monitor_words("catalyst", true, None), "complete");
+        // 09 08 on CAN: 20 counters
+        let mut data = vec![0x49, 0x08, 0x14];
+        for n in [
+            987u16, 1234, 412, 987, 0, 0, 500, 987, 0, 0, 300, 600, 0, 0, 65, 520, 480, 987, 0, 0,
+        ] {
+            data.extend(n.to_be_bytes());
+        }
+        let u = parse_in_use(
+            &[Answer {
+                from: "7E8".into(),
+                data,
+            }],
+            0x08,
+        );
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].conditions_met, u[0].ignition_cycles), (987, 1234));
+        assert_eq!(u[0].monitors.len(), 9);
+        let egr = u[0]
+            .monitors
+            .iter()
+            .find(|m| m.name == "EGR / VVT")
+            .unwrap();
+        assert_eq!((egr.completions, egr.conditions), (300, 600));
+        assert_eq!(egr.ratio(), Some(0.5));
+        assert_eq!(
+            u[0].monitors[1].ratio(),
+            None,
+            "bank 2's catalyst never had its conditions"
+        );
+        let lines = in_use_lines(&u[0]);
+        assert_eq!(
+            lines[0],
+            "ignition cycles: 1,234; drives that met the conditions for monitoring: 987"
+        );
+        assert!(
+            lines.contains(
+                &"EGR / VVT: completed 300 of the 600 times its conditions were met (ratio 0.50)"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(
+                &"catalyst, bank 2: completed 0 of the 0 times its conditions were met (no ratio yet)"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        // an older bus: four bytes a numbered message; a counter at 65,535 has stopped
+        let k: Vec<Answer> = [
+            [0x49, 0x08, 0x01, 0xFF, 0xFF, 0x00, 0x10],
+            [0x49, 0x08, 0x02, 0x00, 0x03, 0x00, 0x09],
+        ]
+        .iter()
+        .map(|d| Answer {
+            from: "486B10".into(),
+            data: d.to_vec(),
+        })
+        .collect();
+        let u = parse_in_use(&k, 0x08);
+        assert_eq!((u[0].conditions_met, u[0].ignition_cycles), (65535, 16));
+        assert_eq!(
+            u[0].monitors,
+            vec![InUseMonitor {
+                name: "catalyst, bank 1",
+                completions: 3,
+                conditions: 9
+            }]
+        );
+        assert!(in_use_lines(&u[0])[0].ends_with("for monitoring: at least 65,535"));
+        // a diesel's (09 0B)
+        let mut data = vec![0x49, 0x0B, 0x10];
+        for n in [50u16, 80, 10, 50, 0, 0, 0, 0, 20, 40, 0, 0, 30, 50, 0, 0] {
+            data.extend(n.to_be_bytes());
+        }
+        let u = parse_in_use(
+            &[Answer {
+                from: "7E8".into(),
+                data,
+            }],
+            0x0B,
+        );
+        assert!(u[0].diesel);
+        assert_eq!(u[0].monitors[3].name, "particulate filter");
+        assert_eq!(u[0].monitors[5].ratio(), Some(0.6));
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(1234567), "1,234,567");
+        // a code's two bytes, back from its text
+        for (a, b) in [
+            (0x01, 0x71),
+            (0x03, 0x01),
+            (0x41, 0x23),
+            (0xC1, 0x00),
+            (0x92, 0x34),
+        ] {
+            assert_eq!(dtc_bytes(&dtc(a, b)), Some([a, b]));
+        }
+        assert_eq!(dtc_bytes("P017"), None);
+        assert_eq!(dtc_bytes("X0171"), None);
+        assert_eq!(dtc_bytes("P4171"), None);
+    }
+
+    /// ICA-173's done: the simulated vehicle answers 1C, 41 and 09 08.
+    #[test]
+    fn the_simulated_vehicle_gives_its_standard_cycle_monitors_and_in_use_counters() {
+        use crate::sim::SimCar;
+        let mut elm = crate::elm::Elm::connect(Box::new(SimCar::new())).unwrap();
+        let std = obd_standards(&mut elm).unwrap();
+        assert_eq!(std.len(), 1);
+        assert_eq!(
+            (std[0].0.as_str(), obd_standard(std[0].2)),
+            ("7E8", "OBD-II as defined by CARB (California)".to_string())
+        );
+        let cycle = cycle_monitors(&mut elm, &|_| None).unwrap();
+        assert_eq!(cycle.len(), 1);
+        assert_eq!(
+            cycle[0].2,
+            vec![
+                ("misfire", true),
+                ("fuel system", true),
+                ("comprehensive components", true),
+                ("catalyst", false),
+                ("evaporative system", false),
+                ("oxygen sensor", true),
+                ("oxygen sensor heater", true),
+            ]
+        );
+        let u = in_use(&mut elm).unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].ignition_cycles, u[0].conditions_met), (1482, 1105));
+        let egr = u[0]
+            .monitors
+            .iter()
+            .find(|m| m.name == "EGR / VVT")
+            .unwrap();
+        assert_eq!((egr.completions, egr.conditions), (842, 1105));
+        let evap = u[0]
+            .monitors
+            .iter()
+            .find(|m| m.name == "evaporative system")
+            .unwrap();
+        assert_eq!((evap.completions, evap.conditions), (96, 310));
+        assert_eq!(u[0].monitors.len(), 9, "20 counters");
+        // a vehicle that gives a standard Icarus's table does not have: its number
+        let mut elm =
+            crate::elm::Elm::connect(Box::new(SimCar::new().with_obd_standard(0x2A))).unwrap();
+        let std = obd_standards(&mut elm).unwrap();
+        assert_eq!(
+            obd_standard(std[0].2),
+            "standard number 42 (0x2A), which Icarus's table does not list"
         );
     }
 

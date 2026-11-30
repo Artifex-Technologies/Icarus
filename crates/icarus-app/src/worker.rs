@@ -160,6 +160,9 @@ pub struct Info {
     pub make: Result<icarus_obd::benchmake::WriteMake, String>,
     /// (module, monitors) from service 01 PID 01.
     pub monitors: Vec<(String, Monitors)>,
+    /// What goes with the monitors (ICA-173, ICA-174): the OBD standard the vehicle meets, this drive cycle's monitors,
+    /// the monitors' in-use counters, and whether the codes were cleared recently.
+    pub extras: icarus_obd::report::Extras,
     pub fuel_system: Option<&'static str>,
     /// Live values the engine offers that Icarus can read.
     pub live: Vec<u8>,
@@ -246,6 +249,9 @@ pub struct ModuleView {
     /// The identification values it did not give: refused (the request and why) or no answer (Advanced shows them).
     pub notes: Vec<String>,
     pub dtcs: uds::CodesRead,
+    /// The snapshot records it keeps with the codes it shows (its own freeze frames, ICA-176), shown beside each code;
+    /// and why there are none, where that is worth saying (Advanced shows it).
+    pub snapshots: icarus_obd::snapshot::ModuleSnapshots,
 }
 
 pub enum Event {
@@ -257,6 +263,9 @@ pub enum Event {
     Disconnected,
     ScanStarted(String, usize),
     Module(ModuleView),
+    /// The misfire summary read at the end of a scan (ICA-175): Mode 06's counts per cylinder, the misfire codes and
+    /// the long-term trims, put together.
+    Misfire(Box<icarus_obd::misfire::Summary>),
     ScanDone {
         found: usize,
         unreachable: Vec<String>,
@@ -535,7 +544,7 @@ pub(crate) fn run_with(
                     // every request ID: everything is asked again, the record's refusals too
                     e.remember(&icarus_obd::record::Record::default());
                 }
-                if let Err(m) = scan(e, &profiles, profile.as_deref(), sweep, &send) {
+                if let Err(m) = scan(e, &profiles, profile.as_deref(), sweep, &fence(), &send) {
                     send(Event::Failed(m));
                 }
             }
@@ -1219,6 +1228,7 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
                 .find(|x| x.data.len() >= 3 && x.data[..2] == [0x41, 0x03])
         })
         .map(|x| j1979::fuel_system(x.data[2]));
+    let extras = icarus_obd::report::Extras::read(elm, &monitors);
     let mut live: Vec<u8> = j1979::supported(elm)
         .map_err(e)?
         .into_iter()
@@ -1274,6 +1284,7 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
         profile,
         make,
         monitors,
+        extras,
         fuel_system,
         live,
         codes,
@@ -1305,11 +1316,15 @@ fn read_settings(elm: &mut Elm, defs: &[SettingDef], vin: Option<&str>) -> Vec<S
         .collect()
 }
 
+/// A scan: each module of the profile (or of the sweep) with its identity, its codes and, beside the codes it shows, the
+/// snapshot records it keeps with them (ICA-176: read only where module data's gates allow, `fence` the key modules'
+/// fence as it stands); then the misfire summary (ICA-175). Reads only.
 fn scan(
     elm: &mut Elm,
     profiles: &[Profile],
     wanted: Option<&str>,
     sweep: bool,
+    fence: &icarus_obd::fence::Fence,
     send: &impl Fn(Event),
 ) -> Result<(), String> {
     let e = |x: ObdError| x.to_string();
@@ -1331,6 +1346,7 @@ fn scan(
     send(Event::ScanStarted(profile.name.clone(), list.len()));
     let (mut found, mut unreachable) = (0, Vec::new());
     let mut guard = uds::ScanGuard::new(profiles);
+    let snapshots = icarus_obd::snapshot::Context::for_vehicle(elm, profiles, fence.clone());
     for (i, m) in list.iter().enumerate() {
         if let Some(why) = m.unreachable(elm.reach()) {
             unreachable.push(format!("{:03X}  {}: {why}", m.tx, m.name));
@@ -1357,14 +1373,23 @@ fn scan(
                     notes,
                     dtcs,
                 } = *s;
+                let kept = match &dtcs {
+                    Ok(read) => snapshots.read_or_note(elm, &addr, read),
+                    Err(_) => Default::default(),
+                };
                 send(Event::Module(ModuleView {
                     addr,
                     identity,
                     notes,
                     dtcs,
+                    snapshots: kept,
                 }));
             }
         }
+    }
+    // which cylinders misfire, for Scan my vehicle (a vehicle that gives nothing for it says "not enough to tell")
+    if let Ok(m) = icarus_obd::misfire::read(elm) {
+        send(Event::Misfire(Box::new(m)));
     }
     send(Event::ScanDone { found, unreachable });
     Ok(())
@@ -1382,13 +1407,49 @@ pub(crate) mod tests {
     fn the_modules_page_shows_a_module_listing_only_codes_it_can_set_as_clean() {
         let mut elm = Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).unwrap();
         let got = std::sync::Mutex::new(Vec::new());
-        scan(&mut elm, &vehicles::builtin(), None, false, &|e| {
-            if let Event::Module(m) = e {
-                got.lock().unwrap().push(m);
-            }
-        })
+        let misfire = std::sync::Mutex::new(None);
+        scan(
+            &mut elm,
+            &vehicles::builtin(),
+            None,
+            false,
+            &icarus_obd::fence::Fence::default(),
+            &|e| match e {
+                Event::Module(m) => got.lock().unwrap().push(m),
+                Event::Misfire(m) => *misfire.lock().unwrap() = Some(*m),
+                _ => {}
+            },
+        )
         .unwrap();
         let got = got.into_inner().unwrap();
+        // ICA-176: the engine's P0171 comes with the snapshot record the module keeps for it, raw here (no module-data
+        // file describes 7E0's identifiers); a clean module and a KWP2000 one have none, and the airbag module is not asked
+        let engine = got.iter().find(|m| m.addr.tx == 0x7E0).unwrap();
+        let kept = engine.snapshots.of("P0171", Some(0x00)).unwrap();
+        assert_eq!(
+            crate::snapshot_lines(&engine.snapshots, "P0171", Some(0x00)),
+            kept.lines()
+        );
+        assert_eq!(
+            kept.lines()[0],
+            "snapshot record 01 (2 identifiers, 0 decoded):"
+        );
+        assert!(kept.lines()[1].starts_with("the rest, raw: 1F 40 21 98 1F 41 82"));
+        for tx in [0x700, 0x7B0, 0x780] {
+            let m = got.iter().find(|m| m.addr.tx == tx).unwrap();
+            assert!(m.snapshots.is_empty(), "{tx:03X}: {:?}", m.snapshots);
+        }
+        // ICA-175: the scan ends with the misfire summary, cylinder 3 named from Mode 06's counts alone, as Scan my
+        // vehicle says it
+        let misfire = misfire.into_inner().unwrap().unwrap();
+        let (headline, details) = crate::misfire_text(&misfire);
+        assert_eq!(headline, "Misfire check: misfire on cylinder 3 (likely).");
+        assert!(
+            details[0].starts_with(
+                "Cylinder 3: likely. Mode 06 counts 7 this or the last drive cycle and an average of 3 over the last 10"
+            ),
+            "{details:?}"
+        );
         let at = |tx: u32| {
             let m = got.iter().find(|m| m.addr.tx == tx).unwrap();
             m.dtcs.as_ref().unwrap().clone()
@@ -1409,6 +1470,71 @@ pub(crate) mod tests {
             crate::clean_codes_label(&cluster, "UDS").as_deref(),
             Some("No trouble codes (UDS)"),
             "a module that lists none"
+        );
+    }
+
+    /// ICA-173 and ICA-174 on the Vehicle page: connecting reads the OBD standard, this drive cycle's monitors, the
+    /// monitors' in-use counters and the counters since a clear, and the card says "recently cleared" in miles first.
+    #[test]
+    fn the_vehicle_page_gets_the_standard_the_counters_and_a_recent_clear() {
+        use icarus_obd::cleared::Verdict;
+        use icarus_obd::sim::SimCar;
+        let info = |car: SimCar| {
+            let mut elm = Elm::connect(Box::new(car)).unwrap();
+            gather(&mut elm, &vehicles::builtin()).unwrap()
+        };
+        let low = info(SimCar::new().since_clear(20, 2, 25));
+        assert_eq!(
+            icarus_obd::report::Extras::standard_words(&low.extras.standards).as_deref(),
+            Some("OBD-II as defined by CARB (California)")
+        );
+        // this drive cycle's monitors are found by the name the monitors card has for the module
+        let (module, monitors) = &low.monitors[0];
+        let cycle = low.extras.cycle.iter().find(|c| &c.0 == module).unwrap();
+        let words = |name: &str| {
+            let done = monitors.tests.iter().find(|t| t.0 == name).unwrap().1;
+            j1979::monitor_words(name, done, Some(&cycle.1))
+        };
+        assert_eq!(
+            words("catalyst"),
+            "complete; this drive cycle: not complete yet"
+        );
+        assert_eq!(
+            words("evaporative system"),
+            "not yet run since codes were cleared; this drive cycle: not complete yet"
+        );
+        assert_eq!(
+            j1979::in_use_lines(&low.extras.in_use[0])[0],
+            "ignition cycles: 1,482; drives that met the conditions for monitoring: 1,105"
+        );
+        let cleared = low.extras.cleared.as_ref().unwrap();
+        assert_eq!(cleared.verdict, Verdict::Recent);
+        let (headline, notes) = crate::cleared_text(cleared);
+        assert_eq!(
+            headline,
+            "Recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running since the codes were cleared \
+             (recent by distance, under 100 mi; warm-ups, under 10; engine time, under 3 h)."
+        );
+        assert_eq!(
+            notes[0],
+            "1 monitor not yet run since: evaporative system (as after a clear; an emissions test wants them complete)."
+        );
+        assert!(
+            notes[1]
+                .starts_with("Disconnecting the battery or fitting another engine computer resets"),
+            "{notes:?}"
+        );
+        let high = info(SimCar::new().since_clear(4000, 180, 5200));
+        let cleared = high.extras.cleared.as_ref().unwrap();
+        assert_eq!(cleared.verdict, Verdict::NoSign);
+        assert!(crate::cleared_text(cleared)
+            .0
+            .starts_with("No sign of a recent clear: 2485 mi (4000 km), 180 warm-ups"),);
+        // the simulated vehicle as it is gives no counters since a clear
+        let plain = info(SimCar::new());
+        assert_eq!(
+            plain.extras.cleared.as_ref().unwrap().verdict,
+            Verdict::CannotTell
         );
     }
 

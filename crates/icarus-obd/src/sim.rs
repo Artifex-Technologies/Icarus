@@ -308,6 +308,17 @@ pub struct SimCar {
     brd_lies: bool,
     /// The status bits a module supports (`with_availability`), where a test gives it fewer than all (FF).
     availability: Vec<(u32, u8)>,
+    /// The OBD standard the engine says the vehicle meets (01 PID 1C): OBD-II as CARB defines it (01), unless a test gives
+    /// another (`with_obd_standard`).
+    obd_standard: u8,
+    /// What the engine has counted since its codes were last cleared (`since_clear`): (km, warm-ups, engine minutes), given
+    /// by 01 PIDs 31, 30 and 4E, with the check-engine light's own distance and time (21, 4D). None: the engine does not
+    /// offer them, as the simulated vehicle did before ICA-174.
+    since_clear: Option<(u16, u8, u16)>,
+    /// OBD-II codes a test gives the engine in place of its own (`with_obd_codes`): (stored, pending), two bytes a code.
+    obd_codes: Option<(Vec<u8>, Vec<u8>)>,
+    /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.
+    no_misfire_tests: bool,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -414,7 +425,7 @@ const UDS_SERVICES: &[UdsService] = &[
     UdsService {
         sid: 0x19,
         min_len: 2,
-        subs: &[0x02],
+        subs: &[0x02, 0x03, 0x04],
         extended_only: false,
     },
     UdsService {
@@ -437,22 +448,51 @@ const UDS_SERVICES: &[UdsService] = &[
     },
 ];
 
-/// The services one module has beside `UDS_SERVICES`: OBD-II's 01 at the engine, a local identifier (21) and output
-/// control (2F) at 7E0, writing identifiers (2E, extended session only) at the cluster.
+/// The services one module has beside `UDS_SERVICES`, or has its own way: OBD-II's 01 at the engine, a local identifier
+/// (21) and output control (2F) at 7E0, writing identifiers (2E, extended session only) at the cluster; and the main body
+/// module behind the gateway (`NO_SNAPSHOTS`) reads its codes (19 02) but keeps no snapshot records, so it has neither
+/// 19 03 nor 19 04 (ICA-176).
 fn module_takes(tx: u32, engine: u32, sid: u8) -> Option<UdsService> {
-    let (min_len, extended_only) = match sid {
-        0x01 if tx == engine => (2, false),
-        0x21 if tx == 0x7E0 => (2, false),
-        0x2F if tx == 0x7E0 => (4, false),
-        0x2E if tx == 0x7C0 => (4, true),
+    let (min_len, extended_only, subs): (usize, bool, &'static [u8]) = match sid {
+        0x01 if tx == engine => (2, false, &[]),
+        0x21 if tx == 0x7E0 => (2, false, &[]),
+        0x2F if tx == 0x7E0 => (4, false, &[]),
+        0x2E if tx == 0x7C0 => (4, true, &[]),
+        0x19 if tx == NO_SNAPSHOTS => (2, false, &[0x02]),
         _ => return None,
     };
     Some(UdsService {
         sid,
         min_len,
-        subs: &[],
+        subs,
         extended_only,
     })
+}
+
+/// The simulated module that keeps no snapshot records: the main body module behind Toyota's gateway (750, address 40).
+/// It refuses `19 03` and `19 04` with "sub-function not supported" (12), as a module without them does.
+pub const NO_SNAPSHOTS: u32 = 0x7540;
+
+/// The simulated modules' snapshot records (UDS freeze frames, ICA-176; made up): what `19 04 <code> FF` gives after the
+/// code and its status, for the module at `tx`. Each record is its number, how many identifiers it holds, then each
+/// identifier and its data, with nothing between them to say where one ends.
+///
+/// The engine's UDS side (700) keeps two: record 01 with its fuel trims (1F02), and record 02 with the trims, the long
+/// 1F01, an identifier no module-data file has (1F30, three bytes) and 1F06 after it. Every other module keeps one
+/// record of two identifiers no file has (1F40, 1F41).
+fn snapshot_records(tx: u32) -> Vec<u8> {
+    if tx != 0x700 {
+        return vec![0x01, 0x02, 0x1F, 0x40, 0x21, 0x98, 0x1F, 0x41, 0x82];
+    }
+    let mut d = vec![0x01, 0x01, 0x1F, 0x02, 131, 143];
+    d.extend([0x02, 0x04, 0x1F, 0x02, 138, 144]);
+    // 1F01 as it is read: coolant 90 C, intake air 24 C, 2,150 rpm, 72 km/h, knock correction -1.0, 13.9 V, the tag
+    d.extend([0x1F, 0x01, 130, 64, 0x21, 0x98, 72, (-2i8) as u8, 139]);
+    d.extend(b"ICARUS");
+    d.extend([0u8; 7]);
+    d.extend([0x1F, 0x30, 0x12, 0x34, 0x56]);
+    d.extend([0x1F, 0x06, 0x01, 0x10, 0xCC, 0x5A]);
+    d
 }
 
 /// Services whose sub-function byte carries ISO 14229-1's "suppress positive response" bit (80): with it set, the module
@@ -478,7 +518,14 @@ fn iso_refusal(svc: Option<&UdsService>, req: &[u8], extended: bool) -> Option<u
     }
     let length_right = match (svc.sid, req.len()) {
         (0x10 | 0x11 | 0x3E, n) => n == 2,
-        (0x19, n) => n == 3,     // 19 02 and its status mask
+        // 19 02 and its status mask; 19 03 alone; 19 04, the code's three bytes and the record number
+        (0x19, n) => {
+            n == match req[1] {
+                0x03 => 2,
+                0x04 => 6,
+                _ => 3,
+            }
+        }
         (0x14, n) => n == 4,     // the group of codes, three bytes
         (0x22, n) => n % 2 == 1, // identifiers of two bytes each
         _ => true,
@@ -493,9 +540,12 @@ impl Default for SimCar {
 }
 
 const ENGINE_PIDS: &[u8] = &[
-    0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x14, 0x15, 0x1F,
-    0x20, 0x2F, 0x33, 0x3C, 0x40, 0x42, 0x44, 0x46, 0x49,
+    0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x14, 0x15, 0x1C,
+    0x1F, 0x20, 0x2F, 0x33, 0x3C, 0x40, 0x41, 0x42, 0x44, 0x46, 0x49,
 ];
+/// The values a vehicle that counts since its codes were cleared offers besides (`since_clear`): the check-engine
+/// light's distance and time (21, 4D), warm-ups, distance and time since the clear (30, 31, 4E).
+const SINCE_CLEAR_PIDS: &[u8] = &[0x21, 0x30, 0x31, 0x4D, 0x4E];
 const TCM_PIDS: &[u8] = &[0x0D];
 
 impl SimCar {
@@ -564,6 +614,10 @@ impl SimCar {
             brd: false,
             brd_lies: false,
             availability: Vec::new(),
+            obd_standard: 0x01,
+            since_clear: None,
+            obd_codes: None,
+            no_misfire_tests: false,
         }
     }
 
@@ -799,6 +853,45 @@ impl SimCar {
     pub fn with_vin(self, vin: &str) -> SimCar {
         SimCar {
             vin: vin.to_string(),
+            ..self
+        }
+    }
+
+    /// The same vehicle with its engine counting since its codes were last cleared (ICA-174): `km` driven, `warm_ups`
+    /// engine warm-ups and `minutes` of engine running, which it gives as 01 PIDs 31, 30 and 4E (and offers in its PID
+    /// maps), with the check-engine light's own distance and time (21 and 4D: 40 km and 55 minutes with the light on).
+    /// Clearing its codes (04, engine off) puts every one of them back to zero, as on a vehicle.
+    pub fn since_clear(self, km: u16, warm_ups: u8, minutes: u16) -> SimCar {
+        SimCar {
+            since_clear: Some((km, warm_ups, minutes)),
+            ..self
+        }
+    }
+
+    /// The same vehicle saying it meets OBD standard `value` (01 PID 1C).
+    #[cfg(test)]
+    pub(crate) fn with_obd_standard(self, value: u8) -> SimCar {
+        SimCar {
+            obd_standard: value,
+            ..self
+        }
+    }
+
+    /// The same vehicle with the engine giving these OBD-II codes in place of its own: `stored` (service 03) and
+    /// `pending` (07), two bytes a code as it sends them.
+    #[cfg(test)]
+    pub(crate) fn with_obd_codes(self, stored: &[[u8; 2]], pending: &[[u8; 2]]) -> SimCar {
+        SimCar {
+            obd_codes: Some((stored.concat(), pending.concat())),
+            ..self
+        }
+    }
+
+    /// The same vehicle with no misfire tests among its on-board test results (service 06 without MIDs A1-A7).
+    #[cfg(test)]
+    pub(crate) fn without_misfire_tests(self) -> SimCar {
+        SimCar {
+            no_misfire_tests: true,
             ..self
         }
     }
@@ -1166,11 +1259,17 @@ impl SimCar {
 
     /// On-board test results (service 06): an oxygen sensor, the catalyst (passing, at 43 % of its limit), the evaporative
     /// system, and misfire counts for six cylinders, cylinder 3 misfiring a little.
-    fn mode06(mid: u8) -> Option<Vec<u8>> {
-        const MIDS: &[u8] = &[
+    fn mode06(mid: u8, misfire: bool) -> Option<Vec<u8>> {
+        const ALL: &[u8] = &[
             0x01, 0x20, 0x21, 0x39, 0x40, 0x60, 0x80, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
             0xA7,
         ];
+        // an engine that keeps no misfire tests here (`without_misfire_tests`): MIDs A1-A7 neither listed nor answered
+        const NO_MISFIRE: &[u8] = &[0x01, 0x20, 0x21, 0x39];
+        let mids = if misfire { ALL } else { NO_MISFIRE };
+        if !mids.contains(&mid) && mid != 0x00 {
+            return None;
+        }
         let block = |tid: u8, uasid: u8, v: u16, lo: u16, hi: u16| {
             [
                 &[mid, tid, uasid][..],
@@ -1182,7 +1281,7 @@ impl SimCar {
         };
         Some(match mid {
             0x00 | 0x20 | 0x40 | 0x60 | 0x80 | 0xA0 => {
-                [&[mid][..], &Self::bitmap(MIDS, mid)].concat()
+                [&[mid][..], &Self::bitmap(mids, mid)].concat()
             }
             0x01 => [
                 block(0x01, 0x0A, 0x0E10, 0x0E10, 0x0E10),
@@ -1259,11 +1358,31 @@ impl SimCar {
                 _ => {}
             }
         }
+        let cleared = self.cleared.contains(&0x7E0);
         Some(match pid {
-            0x00 | 0x20 | 0x40 => Self::bitmap(ENGINE_PIDS, pid).to_vec(),
+            0x00 | 0x20 | 0x40 => {
+                let mut offered = ENGINE_PIDS.to_vec();
+                if self.since_clear.is_some() {
+                    offered.extend(SINCE_CLEAR_PIDS);
+                }
+                Self::bitmap(&offered, pid).to_vec()
+            }
             // MIL on, 1 code, evaporative test not yet run; after a clear: light off, no codes, every test to run again
-            0x01 if self.cleared.contains(&0x7E0) => vec![0x00, 0x07, 0x65, 0x65],
+            0x01 if cleared => vec![0x00, 0x07, 0x65, 0x65],
             0x01 => vec![0x81, 0x07, 0x65, 0x04],
+            0x1C => vec![self.obd_standard],
+            // this drive cycle (laid out as 01): every monitor enabled, the catalyst's and the evaporative system's not
+            // complete yet; after a clear, none of the others either
+            0x41 if cleared => vec![0x00, 0x07, 0x65, 0x65],
+            0x41 => vec![0x00, 0x07, 0x65, 0x05],
+            // since the codes were cleared (`since_clear`): all zero again after a clear, as the light's own counters
+            0x21 | 0x31 | 0x4D | 0x4E if self.since_clear.is_some() && cleared => vec![0, 0],
+            0x30 if self.since_clear.is_some() && cleared => vec![0],
+            0x21 if self.since_clear.is_some() => 40u16.to_be_bytes().to_vec(),
+            0x4D if self.since_clear.is_some() => 55u16.to_be_bytes().to_vec(),
+            0x30 => vec![self.since_clear?.1],
+            0x31 => self.since_clear?.0.to_be_bytes().to_vec(),
+            0x4E => self.since_clear?.2.to_be_bytes().to_vec(),
             0x03 if self.open_loop => vec![0x04, 0x00],
             0x03 => vec![0x02, 0x00],
             0x04 => vec![52],
@@ -1482,7 +1601,10 @@ impl SimCar {
                 }
             }
             let own = module_takes(tx, engine, sid);
-            let svc = UDS_SERVICES.iter().find(|s| s.sid == sid).or(own.as_ref());
+            // a module's own way with a service first (`module_takes`), then what every module takes
+            let svc = own
+                .as_ref()
+                .or_else(|| UDS_SERVICES.iter().find(|s| s.sid == sid));
             if let Some(code) = iso_refusal(svc, req, self.extended.contains(&tx)) {
                 return refuse(code);
             }
@@ -1599,6 +1721,37 @@ impl SimCar {
                 .engine_pid(*pid)
                 .map(|d| [&[0x41, *pid][..], &d].concat()),
             ([0x19, 0x02, 0xFF], true) if tx == 0x7E1 => refuse(0x31),
+            // snapshot records (UDS freeze frames, ICA-176): 19 03 lists one record (01; the engine's UDS side at 700 a
+            // second, 02) for each code with a failure bit; 19 04 <code> <record or FF> gives them (`snapshot_records`)
+            ([0x19, 0x03], true) => {
+                let mut out = vec![0x59, 0x03];
+                for c in codes
+                    .chunks(4)
+                    .filter(|c| c.len() == 4 && crate::uds::uds_failed(c[3]))
+                {
+                    for record in 1..=if tx == 0x700 { 2u8 } else { 1 } {
+                        out.extend_from_slice(&[c[0], c[1], c[2], record]);
+                    }
+                }
+                Some(out)
+            }
+            ([0x19, 0x04, a, b, ft, record], true) => {
+                let Some(c) = codes.chunks(4).find(|c| {
+                    c.len() == 4 && c[..3] == [*a, *b, *ft] && crate::uds::uds_failed(c[3])
+                }) else {
+                    return refuse(0x31);
+                };
+                let all = snapshot_records(tx);
+                // the records one after another; one asked by its number is cut out of them
+                let records: Vec<u8> = match *record {
+                    0xFF => all,
+                    0x01 if tx == 0x700 => all[..6].to_vec(),
+                    0x02 if tx == 0x700 => all[6..].to_vec(),
+                    0x01 => all,
+                    _ => return refuse(0x31),
+                };
+                Some([&[0x59, 0x04, *a, *b, *ft, c[3]][..], &records].concat())
+            }
             ([0x18, ..], false) if tx == 0x7C4 => refuse(0x11),
             ([0x13, ..], false) if tx == 0x7C4 => {
                 Some([&[0x53, (codes.len() / 2) as u8][..], codes].concat())
@@ -1782,10 +1935,12 @@ impl SimCar {
             [0x03] => {
                 msgs.push((
                     "7E8",
-                    if self.cleared.contains(&0x7E0) {
-                        vec![0x43, 0x00]
-                    } else {
-                        vec![0x43, 0x01, 0x01, 0x71]
+                    match &self.obd_codes {
+                        _ if self.cleared.contains(&0x7E0) => vec![0x43, 0x00],
+                        Some((stored, _)) => {
+                            [&[0x43, (stored.len() / 2) as u8][..], stored].concat()
+                        }
+                        None => vec![0x43, 0x01, 0x01, 0x71],
                     },
                 ));
                 msgs.push(("7E9", vec![0x43, 0x00]));
@@ -1806,11 +1961,19 @@ impl SimCar {
                 }
             }
             [0x06, mid] => {
-                if let Some(d) = Self::mode06(*mid) {
+                if let Some(d) = Self::mode06(*mid, !self.no_misfire_tests) {
                     msgs.push(("7E8", [&[0x46][..], &d].concat()));
                 }
             }
-            [0x07] => msgs.push(("7E8", vec![0x47, 0x00])),
+            [0x07] => msgs.push((
+                "7E8",
+                match &self.obd_codes {
+                    Some((_, pending)) if !self.cleared.contains(&0x7E0) => {
+                        [&[0x47, (pending.len() / 2) as u8][..], pending].concat()
+                    }
+                    _ => vec![0x47, 0x00],
+                },
+            )),
             [0x0A] => msgs.push(("7E8", vec![0x4A, 0x00])),
             [0x09, 0x02] => {
                 self.next_vin();
@@ -1830,6 +1993,18 @@ impl SimCar {
                 ));
             }
             [0x09, 0x06] => msgs.push(("7E8", vec![0x49, 0x06, 0x01, 0x1C, 0xA5, 0x0F, 0x3E])),
+            // in-use performance tracking (ICA-173), 20 counters: the conditions met and the ignition cycles, then each
+            // monitor's completions and conditions (catalyst, oxygen sensor, EGR/VVT, secondary air, evaporative system,
+            // secondary oxygen sensor; no bank 2 and no secondary air on this engine)
+            [0x09, 0x08] => {
+                let counters: [u16; 20] = [
+                    1105, 1482, 612, 1105, 0, 0, 980, 1105, 0, 0, 842, 1105, 0, 0, 96, 310, 955,
+                    1105, 0, 0,
+                ];
+                let mut d = vec![0x49, 0x08, counters.len() as u8];
+                d.extend(counters.iter().flat_map(|c| c.to_be_bytes()));
+                msgs.push(("7E8", d));
+            }
             [0x09, 0x0A] => {
                 msgs.push((
                     "7E8",
@@ -2419,6 +2594,90 @@ mod tests {
         assert_eq!(car.module(0x7C0, &[0x11, 0x01]), Some(vec![0x51, 0x01]));
         assert!(!car.extended.contains(&0x7C0));
         assert_eq!(car.module(0x7C0, &[0x11, 0x83]), None, "suppressed");
+    }
+
+    /// ICA-176: the simulated UDS modules answer `19 03` (the snapshot records they keep) and `19 04` (a code's records),
+    /// refusing in ISO 14229-1's order; the body module behind the gateway keeps none and has neither sub-function.
+    #[test]
+    fn the_simulated_modules_keep_snapshot_records() {
+        let mut car = SimCar::new();
+        // the engine at 7E0: P0171, one record
+        assert_eq!(
+            car.module(0x7E0, &[0x19, 0x03]),
+            Some(vec![0x59, 0x03, 0x01, 0x71, 0x00, 0x01])
+        );
+        let all = car
+            .module(0x7E0, &[0x19, 0x04, 0x01, 0x71, 0x00, 0xFF])
+            .unwrap();
+        assert_eq!(all[..6], [0x59, 0x04, 0x01, 0x71, 0x00, 0x09]);
+        assert_eq!(
+            all[6..],
+            [0x01, 0x02, 0x1F, 0x40, 0x21, 0x98, 0x1F, 0x41, 0x82]
+        );
+        assert_eq!(
+            car.module(0x7E0, &[0x19, 0x04, 0x01, 0x71, 0x00, 0x01]),
+            Some(all)
+        );
+        // the length wrong for the sub-function (13), then what is asked out of range (31): a code it does not have, a
+        // record it does not keep
+        for (req, code) in [
+            (&[0x19, 0x03, 0x00][..], 0x13),
+            (&[0x19, 0x04, 0x01, 0x71, 0x00][..], 0x13),
+            (&[0x19, 0x04, 0x01, 0x71, 0x00, 0xFF, 0x00][..], 0x13),
+            (&[0x19, 0x04, 0x04, 0x20, 0x00, 0xFF][..], 0x31),
+            (&[0x19, 0x04, 0x01, 0x71, 0x00, 0x02][..], 0x31),
+        ] {
+            assert_eq!(
+                car.module(0x7E0, req),
+                Some(vec![0x7F, 0x19, code]),
+                "{req:02X?}"
+            );
+        }
+        // a module with no failed code lists no record (the engine's UDS side lists only codes it can set), and gives
+        // none for one of those
+        assert_eq!(car.module(0x700, &[0x19, 0x03]), Some(vec![0x59, 0x03]));
+        assert_eq!(
+            car.module(0x700, &[0x19, 0x04, 0x01, 0x00, 0x00, 0xFF]),
+            Some(vec![0x7F, 0x19, 0x31])
+        );
+        // with a failed code it keeps two records, each asked for alone or both with FF
+        let mut car = SimCar::new().with_codes(0x700, &[0x03, 0x01, 0x00, 0x24]);
+        assert_eq!(
+            car.module(0x700, &[0x19, 0x03]),
+            Some(vec![
+                0x59, 0x03, 0x03, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x02
+            ])
+        );
+        let ask = |car: &mut SimCar, record: u8| {
+            car.module(0x700, &[0x19, 0x04, 0x03, 0x01, 0x00, record])
+                .unwrap()[6..]
+                .to_vec()
+        };
+        let (first, second) = (ask(&mut car, 0x01), ask(&mut car, 0x02));
+        assert_eq!(first, [0x01, 0x01, 0x1F, 0x02, 131, 143]);
+        assert_eq!(second[..2], [0x02, 0x04]);
+        assert_eq!(ask(&mut car, 0xFF), [first, second].concat());
+        // the body module behind the gateway reads its codes but has no snapshot sub-function: 12, before the length
+        assert_eq!(
+            car.module(NO_SNAPSHOTS, &[0x19, 0x02, 0xFF]).unwrap()[..2],
+            [0x59, 0x02]
+        );
+        for req in [
+            &[0x19, 0x03][..],
+            &[0x19, 0x03, 0x00][..],
+            &[0x19, 0x04, 0x92, 0x34, 0x00, 0xFF][..],
+        ] {
+            assert_eq!(
+                car.module(NO_SNAPSHOTS, req),
+                Some(vec![0x7F, 0x19, 0x12]),
+                "{req:02X?}"
+            );
+        }
+        // a KWP2000 module does not know the service
+        assert_eq!(
+            car.module(0x7B0, &[0x19, 0x03]),
+            Some(vec![0x7F, 0x19, 0x11])
+        );
     }
 
     /// ICA-153: `19 02` is answered with the module's own availability mask, not the mask asked with, and lists the codes

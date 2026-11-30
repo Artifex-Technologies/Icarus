@@ -414,6 +414,8 @@ struct App {
     /// on and closed when that one ends (ICA-105).
     confirms: confirm::Confirms,
     selftests: Option<Vec<icarus_obd::mode06::TestResult>>,
+    /// The misfire summary the last scan ended with (ICA-175): Scan my vehicle shows it under the codes.
+    misfire: Option<icarus_obd::misfire::Summary>,
     /// The last health check (ICA-214), and whether one is under way.
     health: Option<Result<icarus_obd::health::Health, String>>,
     checking_health: bool,
@@ -625,6 +627,7 @@ impl App {
             test_reading: None,
             confirms: Default::default(),
             selftests: None,
+            misfire: None,
             health: None,
             checking_health: false,
             setup: None,
@@ -1072,6 +1075,7 @@ impl App {
                     self.modules.clear();
                     self.history.clear();
                     self.selftests = None;
+                    self.misfire = None;
                     self.health = None;
                     self.checking_health = false;
                     self.setting_views.clear();
@@ -1158,9 +1162,11 @@ impl App {
                 Event::ScanStarted(profile, n) => {
                     self.modules.clear();
                     self.unreachable.clear();
+                    self.misfire = None;
                     self.scan_note = format!("{profile}: {n} addresses");
                 }
                 Event::Module(m) => self.modules.push(m),
+                Event::Misfire(m) => self.misfire = Some(*m),
                 Event::ScanDone { found, unreachable } => {
                     self.scanning = false;
                     if self.guided == Guided::Scanning {
@@ -1357,6 +1363,7 @@ impl App {
                 .color(pal.green)
                 .strong(),
             );
+            self.misfire_summary(ui, pal);
             return;
         }
         ui.label(
@@ -1388,8 +1395,28 @@ impl App {
             }
             ui.add_space(4.0);
         }
+        self.misfire_summary(ui, pal);
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new("This is where to start, not a diagnosis. Each code has more on the Modules page (causes, parts, a web search); clearing codes is there too.").small().weak()).wrap());
+    }
+
+    /// Scan my vehicle's misfire summary (ICA-175): which cylinders and how sure, from Mode 06's counts, the misfire
+    /// codes and the long-term trims together; "not enough to tell" where the vehicle gives no misfire tests.
+    fn misfire_summary(&self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let Some(m) = &self.misfire else { return };
+        let (headline, details) = misfire_text(m);
+        ui.add_space(8.0);
+        let color = if !m.enough() {
+            pal.dim
+        } else if m.any() {
+            pal.amber
+        } else {
+            pal.green
+        };
+        ui.label(RichText::new(headline).color(color).strong());
+        for d in details {
+            ui.add(egui::Label::new(RichText::new(d).weak()).wrap());
+        }
     }
 
     fn connect_row(&mut self, ui: &mut egui::Ui) {
@@ -1535,6 +1562,11 @@ impl App {
                     if let Some(f) = info.fuel_system {
                         row(ui, "Fuel system", f);
                     }
+                    if let Some(s) =
+                        icarus_obd::report::Extras::standard_words(&info.extras.standards)
+                    {
+                        row(ui, "OBD standard", &s);
+                    }
                 });
         });
         let mut links: Vec<String> = Vec::new();
@@ -1646,22 +1678,55 @@ impl App {
                         .strong(),
                     );
                     ui.add_space(4.0);
+                    // this drive cycle's state beside it, where the module gives it (01 PID 41, ICA-173)
+                    let cycle = info
+                        .extras
+                        .cycle
+                        .iter()
+                        .find(|c| &c.0 == module)
+                        .map(|c| &c.1[..]);
                     for (name, done) in &m.tests {
                         ui.horizontal(|ui| {
                             dot(ui, if *done { pal.green } else { pal.amber }, *done);
                             ui.label(*name);
                             ui.label(
-                                RichText::new(if *done {
-                                    "complete"
-                                } else {
-                                    "not yet run since codes were cleared"
-                                })
-                                .weak(),
+                                RichText::new(j1979::monitor_words(name, *done, cycle)).weak(),
                             );
                         });
                     }
                 },
             );
+        }
+        // ICA-174: whether the codes were cleared recently, before an empty code list is trusted
+        if let Some(c) = &info.extras.cleared {
+            card(ui, pal, "Codes recently cleared?", |ui| {
+                let (headline, notes) = cleared_text(c);
+                let color = match c.verdict {
+                    icarus_obd::cleared::Verdict::Recent => pal.amber,
+                    icarus_obd::cleared::Verdict::NoSign => pal.green,
+                    icarus_obd::cleared::Verdict::CannotTell => pal.dim,
+                };
+                ui.add(egui::Label::new(RichText::new(headline).color(color).strong()).wrap());
+                for n in notes {
+                    ui.add(egui::Label::new(RichText::new(n).weak()).wrap());
+                }
+            });
+        }
+        // ICA-173: the monitors' in-use counters (how often each has run, for the times it could have)
+        for u in &info.extras.in_use {
+            let title = format!("How often the monitors have run: {} ({})", u.module, u.from);
+            card(ui, pal, &title, |ui| {
+                ui.label(
+                    RichText::new(
+                        "The engine computer's own counters: how often each monitor ran to a result, for the times \
+                         the vehicle was driven in a way that lets it.",
+                    )
+                    .weak(),
+                );
+                for line in j1979::in_use_lines(u) {
+                    ui.add(egui::Label::new(line).wrap());
+                }
+            });
         }
         card(ui, pal, "Code history", |ui| match &info.history {
             Err(why) => {
@@ -2202,9 +2267,29 @@ impl App {
                                 vehicle,
                                 &mut links,
                             );
+                            // the module's own freeze frame for this code, beside it (ICA-176)
+                            let kept = snapshot_lines(&m.snapshots, &c.code, c.failure_type);
+                            if !kept.is_empty() {
+                                ui.label(
+                                    RichText::new("What the module kept when the code set:")
+                                        .small()
+                                        .strong(),
+                                );
+                                for line in kept {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(line).small().weak()).wrap(),
+                                    );
+                                }
+                            }
                         }
                         if let Some(more) = read.others() {
                             ui.label(RichText::new(more).small().color(pal.dim));
+                        }
+                        // Advanced: why a module's snapshot records were not read, or not all of them
+                        if adv {
+                            for n in &m.snapshots.notes {
+                                ui.add(egui::Label::new(RichText::new(n).small().weak()).wrap());
+                            }
                         }
                         // airbag modules: never cleared by Icarus (clear::refused); say so where the button would be. The
                         // clear path takes 11-bit IDs on the main bus only: a 29-bit module, one answering outside
@@ -5452,6 +5537,41 @@ fn code_extra(states: &[&str], failure_type: Option<u8>, lang: &str, advanced: b
 
 /// The Modules page's line for a module with no code to show (ICA-207): "No trouble codes (93 it can set, none failed)
 /// (UDS)" for one that lists every code it can set with none failed, "No trouble codes (UDS)" for one that lists none.
+/// The snapshot records a module keeps for one of its codes, as the Modules page shows them beside it (ICA-176): each
+/// record's values decoded where the vehicle's module-data set knows the identifiers, the rest raw with why. None read:
+/// no lines.
+fn snapshot_lines(
+    kept: &icarus_obd::snapshot::ModuleSnapshots,
+    code: &str,
+    failure_type: Option<u8>,
+) -> Vec<String> {
+    kept.of(code, failure_type)
+        .map(|s| s.lines())
+        .unwrap_or_default()
+}
+
+/// The Vehicle page's "Codes recently cleared?" card (ICA-174): the verdict's line and what goes with it.
+fn cleared_text(c: &icarus_obd::cleared::Cleared) -> (String, Vec<String>) {
+    (
+        format!("{}.", icarus_obd::report::capital(&c.headline())),
+        c.notes()
+            .iter()
+            .map(|n| format!("{}.", icarus_obd::report::capital(n)))
+            .collect(),
+    )
+}
+
+/// Scan my vehicle's misfire summary (ICA-175): its headline and the lines under it.
+fn misfire_text(m: &icarus_obd::misfire::Summary) -> (String, Vec<String>) {
+    (
+        format!("Misfire check: {}.", m.headline()),
+        m.details()
+            .iter()
+            .map(|d| format!("{}.", icarus_obd::report::capital(d)))
+            .collect(),
+    )
+}
+
 fn clean_codes_label(read: &icarus_obd::uds::ModuleCodes, lang: &str) -> Option<String> {
     let clean = read.none_failed()?;
     let mut c = clean.chars();

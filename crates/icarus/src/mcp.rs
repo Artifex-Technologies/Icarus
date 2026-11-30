@@ -32,7 +32,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "vehicle_check",
-            "description": "Read the connected vehicle (OBD adapter): identity, check-engine light, readiness, trouble codes explained, freeze frame, current values. Read-only. The VIN's last 6 characters (its serial number) are hidden unless show_vin is true.",
+            "description": "Read the connected vehicle (OBD adapter): identity, check-engine light, readiness, whether its codes were cleared recently (distance, warm-ups and engine time since a clear), trouble codes explained, freeze frame, current values. Read-only. The VIN's last 6 characters (its serial number) are hidden unless show_vin is true.",
             "inputSchema": {"type": "object", "properties": {
                 "show_vin": {"type": "boolean", "description": "optional: the whole VIN; only when the person asks for it"}
             }}
@@ -300,6 +300,13 @@ fn check_text(d: &report::Diagnosis, notes: &str, show_vin: bool) -> String {
     }
     if let Some(f) = d.fuel_system {
         o += &format!("Fuel system: {f}.\n");
+    }
+    // ICA-174: a clear hides codes, so an assistant is told whether one was recent before it reads "no codes" as healthy
+    if let Some(c) = &d.cleared {
+        o += &format!("Codes recently cleared? {}.\n", c.headline());
+        for n in c.notes() {
+            o += &format!("  {n}.\n");
+        }
     }
     if d.codes.is_empty() {
         o += "No OBD-II trouble codes stored, pending or permanent.\n";
@@ -649,6 +656,45 @@ mod tests {
         ] {
             assert_eq!(show_vin(&args), whole, "{args}");
         }
+    }
+
+    /// ICA-174: vehicle_check says whether the codes were cleared recently, the distance in miles first, and that a
+    /// battery disconnect resets the same counters.
+    #[test]
+    fn vehicle_check_says_whether_the_codes_were_cleared_recently() {
+        use icarus_obd::sim::SimCar;
+        let all = vehicles::builtin();
+        let text = |car: SimCar| {
+            let mut elm = Elm::connect(Box::new(car)).unwrap();
+            let d = report::collect(&mut elm, &all, false).unwrap();
+            check_text(&d, "", false)
+        };
+        let low = text(SimCar::new().since_clear(20, 2, 25));
+        assert!(
+            low.contains(
+                "Codes recently cleared? recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running \
+                 since the codes were cleared"
+            ),
+            "{low}"
+        );
+        assert!(
+            low.contains("1 monitor not yet run since: evaporative system")
+                && low.contains(
+                    "disconnecting the battery or fitting another engine computer resets"
+                ),
+            "{low}"
+        );
+        let high = text(SimCar::new().since_clear(4000, 180, 5200));
+        assert!(
+            high.contains("Codes recently cleared? no sign of a recent clear: 2485 mi (4000 km), 180 warm-ups"),
+            "{high}"
+        );
+        assert!(!high.contains("disconnecting the battery"), "{high}");
+        let none = text(SimCar::new());
+        assert!(
+            none.contains("Codes recently cleared? cannot tell"),
+            "{none}"
+        );
     }
 
     /// ICA-202: vehicle_check gives the simulated vehicle's freeze frame and current values in US units first (mph, °F,
