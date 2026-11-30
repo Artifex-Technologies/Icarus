@@ -698,6 +698,7 @@ struct Named {
 /// several values. A layout (`--bit`, `--bits`, `--signed`, `--mul`, `--div`, `--add`, `--unit`) makes it a number
 /// unless `--kind` says otherwise. The value stays not checked: that is for the vehicle (`icarus obd data --check`).
 fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named, String> {
+    icarus_obd::guest::writes("a module-data set")?;
     let [_, set, module, id] = args.pos.as_slice() else {
         return Err(NAME_USAGE.into());
     };
@@ -1271,6 +1272,13 @@ fn open_set(args: &Args) -> Result<Opened, String> {
     let state_path = moddata::state_path(vin)?;
     let mut state = match &state_path {
         Some(p) => State::load(p)?,
+        None if icarus_obd::guest::on() => {
+            eprintln!(
+                "note: {}: what each request does is kept for this run only",
+                icarus_obd::guest::SAID
+            );
+            State::default()
+        }
         None => {
             eprintln!(
                 "note: the VIN could not be read, so what each request does is kept for this run only (never shared with \

@@ -1,6 +1,13 @@
 //! Linux's own CAN interfaces (SocketCAN): USB CAN adapters such as a CANable show up as `can0`, set up once with
 //! `sudo ip link set can0 up type can bitrate 500000`. The bus monitor only reads frames from them (it never writes to the
 //! socket, like the adapter's monitor mode); diagnostics (`canlink`, `--adapter can:can0`) send requests through them.
+//!
+//! An interface set to another bit rate than the vehicle's must not go on sending (ICA-107): every frame it sends is a
+//! burst of errors to the modules on the bus, and they can set lost-communication codes. So the diagnostic socket asks
+//! the kernel for its error frames (`watch_errors`: CAN_RAW_ERR_FILTER for no acknowledgment, protocol errors, the
+//! controller's state and bus-off; `trouble_in` reads them), and the interface's own state and error counters are read
+//! over rtnetlink before the first frame (`link_state`). `canlink` stops sending on either and says why. The idea is
+//! from endurodave's OBDII-Adapter-Software ("fast bus get off"), written fresh (docs/REFERENCES.md).
 
 use crate::bus::Frame;
 use std::io;
@@ -13,6 +20,19 @@ const CAN_EFF_FLAG: u32 = 0x8000_0000;
 const CAN_RTR_FLAG: u32 = 0x4000_0000;
 const CAN_ERR_FLAG: u32 = 0x2000_0000;
 
+// linux/can/raw.h and linux/can/error.h: the error frames a raw socket may ask for, by class (in the frame's ID)
+const SOL_CAN_RAW: libc::c_int = 101;
+const CAN_RAW_ERR_FILTER: libc::c_int = 2;
+const CAN_ERR_CRTL: u32 = 0x004;
+const CAN_ERR_PROT: u32 = 0x008;
+const CAN_ERR_ACK: u32 = 0x020;
+const CAN_ERR_BUSOFF: u32 = 0x040;
+/// The classes the diagnostic socket asks for: no acknowledgment, protocol errors, the controller's state, bus-off.
+pub const ERR_FILTER: u32 = CAN_ERR_ACK | CAN_ERR_PROT | CAN_ERR_CRTL | CAN_ERR_BUSOFF;
+// a controller error frame's second data byte: the error-warning and the error-passive level reached (receive, transmit)
+const CAN_ERR_CRTL_WARNING: u8 = 0x04 | 0x08;
+const CAN_ERR_CRTL_PASSIVE: u8 = 0x10 | 0x20;
+
 #[repr(C)]
 struct SockaddrCan {
     family: libc::sa_family_t,
@@ -22,7 +42,37 @@ struct SockaddrCan {
 }
 
 #[derive(Debug)]
-pub struct CanSocket(OwnedFd);
+pub struct CanSocket {
+    fd: OwnedFd,
+    /// The bus trouble the last error frame read told of, not yet taken (`Frames::take_trouble`).
+    trouble: Option<crate::canlink::BusTrouble>,
+}
+
+/// What a frame from the kernel says is wrong on the bus, when it is an error frame of a class that means Icarus should
+/// stop sending (ICA-107): the worst it names. None for a data frame, and for an error frame that is no reason to stop
+/// (a buffer overflow, the controller back to error-active).
+pub fn trouble_in(raw: &[u8; 16]) -> Option<crate::canlink::BusTrouble> {
+    use crate::canlink::BusTrouble;
+    let id = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if id & CAN_ERR_FLAG == 0 {
+        return None;
+    }
+    // the controller's state is the frame's second data byte
+    let crtl = if id & CAN_ERR_CRTL != 0 { raw[9] } else { 0 };
+    if id & CAN_ERR_BUSOFF != 0 {
+        Some(BusTrouble::BusOff)
+    } else if crtl & CAN_ERR_CRTL_PASSIVE != 0 {
+        Some(BusTrouble::ErrorPassive)
+    } else if crtl & CAN_ERR_CRTL_WARNING != 0 {
+        Some(BusTrouble::ErrorWarning)
+    } else if id & CAN_ERR_ACK != 0 {
+        Some(BusTrouble::NoAck)
+    } else if id & CAN_ERR_PROT != 0 {
+        Some(BusTrouble::Protocol)
+    } else {
+        None
+    }
+}
 
 /// Opens a raw CAN socket on an interface (`can0`, `vcan0`...).
 pub fn open(ifname: &str) -> io::Result<CanSocket> {
@@ -59,7 +109,7 @@ pub fn open(ifname: &str) -> io::Result<CanSocket> {
             format!("{ifname}: {e} (is it a CAN interface, and up?)"),
         ));
     }
-    Ok(CanSocket(fd))
+    Ok(CanSocket { fd, trouble: None })
 }
 
 /// A classic CAN frame from the kernel's 16-byte `struct can_frame` (ID with flags, length, 3 reserved bytes, 8 data bytes).
@@ -105,7 +155,7 @@ impl CanSocket {
     /// The next frame as the kernel gives it, waiting up to `timeout`.
     fn read_raw(&self, timeout: Duration) -> io::Result<Option<[u8; 16]>> {
         let mut p = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -117,7 +167,7 @@ impl CanSocket {
             return Ok(None);
         }
         let mut raw = [0u8; 16];
-        let n = unsafe { libc::read(self.0.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len()) };
+        let n = unsafe { libc::read(self.fd.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len()) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -129,7 +179,7 @@ impl CanSocket {
 impl crate::canlink::Frames for CanSocket {
     fn send(&mut self, f: &Frame) -> io::Result<()> {
         let raw = encode(f)?;
-        let n = unsafe { libc::write(self.0.as_raw_fd(), raw.as_ptr().cast(), raw.len()) };
+        let n = unsafe { libc::write(self.fd.as_raw_fd(), raw.as_ptr().cast(), raw.len()) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -153,16 +203,57 @@ impl crate::canlink::Frames for CanSocket {
             if let Some(f) = decode(&raw, 0.0) {
                 return Ok(Some(f));
             }
+            // an error frame that means stop sending (ICA-107) ends the wait at once: the link asks `take_trouble`
+            if let Some(t) = trouble_in(&raw) {
+                self.trouble = Some(t);
+                return Ok(None);
+            }
             if left.is_zero() {
                 return Ok(None);
             }
         }
     }
 
+    /// Asks the kernel for this socket's error frames (ICA-107: `ERR_FILTER`), which a raw socket does not get unasked.
+    fn watch_errors(&mut self) -> io::Result<()> {
+        let r = unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                SOL_CAN_RAW,
+                CAN_RAW_ERR_FILTER,
+                (&ERR_FILTER as *const u32).cast(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn take_trouble(&mut self) -> Option<crate::canlink::BusTrouble> {
+        self.trouble.take()
+    }
+
+    /// The state and error counters of the interface this socket is bound to (by its index), as the kernel tells them
+    /// over rtnetlink. None for an interface with no CAN data (a vcan) or when the kernel does not answer.
+    fn link_state(&mut self) -> Option<LinkState> {
+        link_state_in(&getlink_index(self.bound()?)?)
+    }
+
     /// The interface this socket is bound to (by its index, which a rename does not change, so a name given to another
     /// interface since opening does not change the answer), judged as `Target::wired` judges a CAN interface: a CAN
     /// adapter sysfs puts on USB.
     fn wired(&self) -> bool {
+        self.sockname().is_some_and(|sa| {
+            bound_on_usb(&crate::port::ThisComputer, sa.family, sa.ifindex, &name_of)
+        })
+    }
+}
+
+impl CanSocket {
+    /// The address this socket is bound to, as getsockname gives it.
+    fn sockname(&self) -> Option<SockaddrCan> {
         let mut sa = SockaddrCan {
             family: 0,
             ifindex: 0,
@@ -171,12 +262,19 @@ impl crate::canlink::Frames for CanSocket {
         let mut len = std::mem::size_of::<SockaddrCan>() as libc::socklen_t;
         let r = unsafe {
             libc::getsockname(
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 (&mut sa as *mut SockaddrCan).cast(),
                 &mut len,
             )
         };
-        r == 0 && bound_on_usb(&crate::port::ThisComputer, sa.family, sa.ifindex, &name_of)
+        (r == 0).then_some(sa)
+    }
+
+    /// The index of the CAN interface this socket is bound to.
+    fn bound(&self) -> Option<libc::c_uint> {
+        let sa = self.sockname()?;
+        (sa.family == AF_CAN as libc::sa_family_t && sa.ifindex > 0)
+            .then_some(sa.ifindex as libc::c_uint)
     }
 }
 
@@ -214,11 +312,96 @@ const IFINFOMSG: usize = 16;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_CAN_BITTIMING: u16 = 1;
+const IFLA_CAN_STATE: u16 = 4;
+const IFLA_CAN_BERR_COUNTER: u16 = 8;
+
+/// A CAN controller's state as the kernel tells it (linux/can/netlink.h, `enum can_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanState {
+    /// Working: both error counters under 96.
+    ErrorActive,
+    /// An error counter at 96 or more.
+    ErrorWarning,
+    /// An error counter at 128 or more: the controller no longer signals the errors it sees.
+    ErrorPassive,
+    /// The transmit error counter past 255: the controller has taken itself off the bus.
+    BusOff,
+    /// The interface is down.
+    Stopped,
+    Sleeping,
+}
+
+impl CanState {
+    fn from_kernel(n: u32) -> Option<CanState> {
+        Some(match n {
+            0 => CanState::ErrorActive,
+            1 => CanState::ErrorWarning,
+            2 => CanState::ErrorPassive,
+            3 => CanState::BusOff,
+            4 => CanState::Stopped,
+            5 => CanState::Sleeping,
+            _ => return None,
+        })
+    }
+
+    /// As `ip -details link show` writes it.
+    pub fn words(self) -> &'static str {
+        match self {
+            CanState::ErrorActive => "error-active",
+            CanState::ErrorWarning => "error-warning",
+            CanState::ErrorPassive => "error-passive",
+            CanState::BusOff => "bus-off",
+            CanState::Stopped => "stopped",
+            CanState::Sleeping => "sleeping",
+        }
+    }
+}
+
+/// What the kernel says of a CAN interface (ICA-107): the bit rate it was set up with, its controller's state and its
+/// error counters. Each None when the kernel's answer does not carry it (a driver without counters, a vcan).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkState {
+    pub bitrate: Option<u32>,
+    pub state: Option<CanState>,
+    /// The controller's error counters: (transmit, receive).
+    pub errors: Option<(u16, u16)>,
+}
+
+impl LinkState {
+    /// The state and counters in words: "error-passive, transmit errors 136, receive errors 0".
+    pub fn words(&self) -> String {
+        let mut w: Vec<String> = self.state.iter().map(|s| s.words().to_string()).collect();
+        if let Some((tx, rx)) = self.errors {
+            w.push(format!("transmit errors {tx}, receive errors {rx}"));
+        }
+        w.join(", ")
+    }
+
+    /// Whether nothing should be sent on an interface in this state: its controller already at the error-warning level,
+    /// error-passive or bus-off (a wrong bit rate, or nothing else on the bus), or the interface down.
+    pub fn troubled(&self) -> bool {
+        matches!(
+            self.state,
+            Some(
+                CanState::ErrorWarning
+                    | CanState::ErrorPassive
+                    | CanState::BusOff
+                    | CanState::Stopped
+            )
+        )
+    }
+}
 
 /// The bit rate an interface was set up with (`ip link set can0 type can bitrate N`), as the kernel tells it over rtnetlink
 /// (ICA-68). None for an interface without CAN bit timing (vcan) or when the kernel does not answer.
 pub fn bitrate(ifname: &str) -> Option<u32> {
     bitrate_in(&getlink(ifname)?)
+}
+
+/// An interface's bit rate, state and error counters (ICA-107), from the same rtnetlink answer the bit rate is read from.
+/// None for an interface with no CAN data (vcan) or when the kernel does not answer.
+pub fn link_state(ifname: &str) -> Option<LinkState> {
+    link_state_in(&getlink(ifname)?)
 }
 
 /// The kernel's answer to RTM_GETLINK for one interface (read only: nothing is sent on the interface).
@@ -228,6 +411,11 @@ fn getlink(ifname: &str) -> Option<Vec<u8>> {
     if index == 0 {
         return None;
     }
+    getlink_index(index)
+}
+
+/// `getlink` for the interface numbered `index`.
+fn getlink_index(index: libc::c_uint) -> Option<Vec<u8>> {
     let fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -284,9 +472,9 @@ fn attributes(mut b: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
-/// The bit rate in the kernel's answer to RTM_GETLINK: the link's IFLA_LINKINFO, its IFLA_INFO_DATA, its
-/// IFLA_CAN_BITTIMING, whose first field is the bit rate. None for anything else (an error, another kind of link, vcan).
-pub fn bitrate_in(answer: &[u8]) -> Option<u32> {
+/// The CAN attributes in the kernel's answer to RTM_GETLINK: the link's IFLA_LINKINFO, its IFLA_INFO_DATA. None for
+/// anything else (an error, another kind of link, a vcan, which has no data).
+fn can_data(answer: &[u8]) -> Option<Vec<(u16, &[u8])>> {
     if answer.len() < NLMSG_HDR + IFINFOMSG {
         return None;
     }
@@ -300,12 +488,36 @@ pub fn bitrate_in(answer: &[u8]) -> Option<u32> {
         .into_iter()
         .find(|(k, _)| *k == IFLA_INFO_DATA)?
         .1;
-    let timing = attributes(data)
-        .into_iter()
-        .find(|(k, _)| *k == IFLA_CAN_BITTIMING)?
-        .1;
+    Some(attributes(data))
+}
+
+/// The bit rate in the kernel's answer to RTM_GETLINK: the first field of its IFLA_CAN_BITTIMING. None for anything else
+/// (an error, another kind of link, vcan).
+pub fn bitrate_in(answer: &[u8]) -> Option<u32> {
+    let data = can_data(answer)?;
+    let timing = data.iter().find(|(k, _)| *k == IFLA_CAN_BITTIMING)?.1;
     let rate = u32::from_ne_bytes(timing.get(0..4)?.try_into().ok()?);
     (rate > 0).then_some(rate)
+}
+
+/// The bit rate, the controller's state (IFLA_CAN_STATE) and its error counters (IFLA_CAN_BERR_COUNTER: transmit, then
+/// receive, 16 bits each) in the kernel's answer to RTM_GETLINK (ICA-107). None when the answer has no CAN data at all;
+/// a field the answer does not carry (or a state number the kernel has added since) is None in it.
+pub fn link_state_in(answer: &[u8]) -> Option<LinkState> {
+    let data = can_data(answer)?;
+    let of = |kind: u16| data.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v);
+    Some(LinkState {
+        bitrate: bitrate_in(answer),
+        state: of(IFLA_CAN_STATE)
+            .and_then(|v| Some(u32::from_ne_bytes(v.get(0..4)?.try_into().ok()?)))
+            .and_then(CanState::from_kernel),
+        errors: of(IFLA_CAN_BERR_COUNTER).and_then(|v| {
+            Some((
+                u16::from_ne_bytes(v.get(0..2)?.try_into().ok()?),
+                u16::from_ne_bytes(v.get(2..4)?.try_into().ok()?),
+            ))
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -399,6 +611,172 @@ mod tests {
         let mut long = a.clone();
         long[..4].copy_from_slice(&9999u32.to_ne_bytes());
         assert_eq!(bitrate_in(&long), Some(250_000));
+    }
+
+    /// ICA-107: the controller's state and error counters are read out of the same answer, laid out as the kernel
+    /// writes a `can` link's data: IFLA_CAN_BITTIMING (1), IFLA_CAN_BITTIMING_CONST (2), IFLA_CAN_CLOCK (3),
+    /// IFLA_CAN_STATE (4), IFLA_CAN_CTRLMODE (5), IFLA_CAN_RESTART_MS (6), IFLA_CAN_BERR_COUNTER (8). A vcan link, an
+    /// error message and an answer cut before the data give none; a link without counters gives its state alone.
+    #[test]
+    fn the_state_and_error_counters_from_the_kernels_answer() {
+        let link = |state: u32, counters: Option<(u16, u16)>| {
+            let mut timing = 500_000u32.to_ne_bytes().to_vec();
+            timing.extend_from_slice(&[0; 28]);
+            let mut data = [
+                attr(IFLA_CAN_BITTIMING, &timing),
+                attr(2, &[0; 48]),
+                attr(3, &8_000_000u32.to_ne_bytes()),
+                attr(IFLA_CAN_STATE, &state.to_ne_bytes()),
+                attr(5, &[0; 8]),
+                attr(6, &0u32.to_ne_bytes()),
+            ]
+            .concat();
+            if let Some((tx, rx)) = counters {
+                data.extend(attr(
+                    IFLA_CAN_BERR_COUNTER,
+                    &[tx.to_ne_bytes(), rx.to_ne_bytes()].concat(),
+                ));
+            }
+            let info = [attr(1, b"can\0"), attr(IFLA_INFO_DATA | 0x8000, &data)].concat();
+            answer(
+                RTM_NEWLINK,
+                &[
+                    attr(3, b"can0\0"),
+                    attr(4, &16u32.to_ne_bytes()),
+                    attr(IFLA_LINKINFO | 0x8000, &info),
+                ]
+                .concat(),
+            )
+        };
+        let passive = link_state_in(&link(2, Some((136, 3)))).unwrap();
+        assert_eq!(
+            passive,
+            LinkState {
+                bitrate: Some(500_000),
+                state: Some(CanState::ErrorPassive),
+                errors: Some((136, 3)),
+            }
+        );
+        assert_eq!(
+            passive.words(),
+            "error-passive, transmit errors 136, receive errors 3"
+        );
+        assert!(passive.troubled());
+        for (n, state, troubled) in [
+            (0, CanState::ErrorActive, false),
+            (1, CanState::ErrorWarning, true),
+            (2, CanState::ErrorPassive, true),
+            (3, CanState::BusOff, true),
+            (4, CanState::Stopped, true),
+            (5, CanState::Sleeping, false),
+        ] {
+            let s = link_state_in(&link(n, Some((0, 0)))).unwrap();
+            assert_eq!((s.state, s.troubled()), (Some(state), troubled), "{n}");
+        }
+        // a driver that reports no counters, and a state number from a newer kernel
+        let bare = link_state_in(&link(0, None)).unwrap();
+        assert_eq!(
+            (bare.state, bare.errors),
+            (Some(CanState::ErrorActive), None)
+        );
+        assert_eq!(bare.words(), "error-active");
+        let newer = link_state_in(&link(9, Some((1, 2)))).unwrap();
+        assert_eq!((newer.state, newer.troubled()), (None, false));
+        // the bit rate is still read from it
+        assert_eq!(bitrate_in(&link(2, Some((136, 3)))), Some(500_000));
+        let vcan = answer(
+            RTM_NEWLINK,
+            &[
+                attr(3, b"vcan0\0"),
+                attr(IFLA_LINKINFO, &attr(1, b"vcan\0")),
+            ]
+            .concat(),
+        );
+        assert_eq!(link_state_in(&vcan), None);
+        let a = link(2, Some((136, 3)));
+        assert_eq!(
+            link_state_in(&answer(2, &a[32..])),
+            None,
+            "an error message"
+        );
+        assert_eq!(link_state_in(&a[..40]), None, "cut short");
+        assert_eq!(link_state_in(&[]), None);
+        assert_eq!(link_state("no-such-can9"), None);
+        assert_eq!(link_state("lo"), None, "not a CAN interface");
+    }
+
+    /// ICA-107: the kernel's error frames, by class (the frame's ID) and the controller's state (its second data
+    /// byte): the worst a frame names is what it says; a data frame, a buffer overflow and the controller back to
+    /// error-active are no reason to stop.
+    #[test]
+    fn what_an_error_frame_says() {
+        use crate::canlink::BusTrouble;
+        let frame = |class: u32, crtl: u8| {
+            let mut raw = [0u8; 16];
+            raw[..4].copy_from_slice(&(class | CAN_ERR_FLAG).to_ne_bytes());
+            raw[4] = 8;
+            raw[9] = crtl;
+            raw
+        };
+        assert_eq!(trouble_in(&frame(CAN_ERR_ACK, 0)), Some(BusTrouble::NoAck));
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_PROT, 0)),
+            Some(BusTrouble::Protocol)
+        );
+        // a bus error comes with the protocol class (0x080 | 0x008)
+        assert_eq!(trouble_in(&frame(0x088, 0)), Some(BusTrouble::Protocol));
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL, 0x08)),
+            Some(BusTrouble::ErrorWarning)
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL, 0x04)),
+            Some(BusTrouble::ErrorWarning)
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL, 0x20)),
+            Some(BusTrouble::ErrorPassive)
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL | CAN_ERR_ACK, 0x28)),
+            Some(BusTrouble::ErrorPassive),
+            "the worst it names"
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_BUSOFF, 0)),
+            Some(BusTrouble::BusOff)
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_BUSOFF | CAN_ERR_CRTL, 0x20)),
+            Some(BusTrouble::BusOff)
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL, 0x01)),
+            None,
+            "a receive overflow"
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL, 0x40)),
+            None,
+            "back to error-active"
+        );
+        assert_eq!(
+            trouble_in(&frame(0x002, 0)),
+            None,
+            "lost arbitration is not asked for"
+        );
+        // a state byte without the controller class is not a state
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_ACK, 0x20)),
+            Some(BusTrouble::NoAck)
+        );
+        let mut data = [0u8; 16];
+        data[..4].copy_from_slice(&0x7E8u32.to_ne_bytes());
+        data[9] = 0x20;
+        assert_eq!(trouble_in(&data), None, "a data frame");
+        assert_eq!(ERR_FILTER, 0x06C, "ACK, protocol, controller and bus-off");
+        // an error frame is still no data frame
+        assert!(decode(&frame(CAN_ERR_ACK, 0), 0.0).is_none());
     }
 
     /// The request is one the kernel answers: the loopback interface's link (read only, nothing sent on any network) comes

@@ -296,6 +296,11 @@ Trouble codes:
   --read-only, on any command (or ICARUS_READ_ONLY=1): this run clears, tests and changes nothing on any vehicle, whatever
   VIN it gives and whatever its Read-Only switch says (a spare ECM on the bench, a friend's vehicle). Reads all work.
 
+  --guest, on any command: a friend's vehicle leaves nothing on this computer. Nothing of it is written (no vehicle
+  folder, no code or health history, no record, no recording, no log, nothing learned; obd report shows the report,
+  and --out FILE or obd live --csv FILE still write where I say), and the run is read-only as with --read-only. The
+  action log keeps one line that a guest session ran, with no VIN.
+
   --make NAME on obd clear, test, service, setting and setting-undo (and the lists tests, services, settings): a bench
   ECU's make (a profile's own name: icarus vehicles), for this run's connection only, and only when its VIN reads blank
   (none, all 0s, spaces or F's, or not 17 characters); any other VIN refuses it (a VIN that names a make must agree,
@@ -308,6 +313,14 @@ fn main() -> ExitCode {
     // ICARUS_READ_ONLY=1, which the lock reads itself
     if take_flag(&mut args, lock::SESSION_FLAG) {
         lock::hold_session_read_only();
+    }
+    // --guest anywhere on the line (ICA-172): nothing of the vehicle is written, and the run is read-only; the action
+    // log keeps one line that a guest session ran, when the command reaches a vehicle
+    if take_flag(&mut args, icarus_obd::guest::FLAG) {
+        icarus_obd::guest::hold();
+        if let Some(through) = guest_through(&args) {
+            icarus_obd::audit::guest_session(&through);
+        }
     }
     let r = match args.first().map(String::as_str) {
         Some("def") => cmd_def(&args[1..]),
@@ -350,6 +363,25 @@ fn main() -> ExitCode {
 }
 
 /// Takes every `flag` out of `args`, wherever it stands; whether there was one.
+/// What a guest run is said to have gone through in the action log (ICA-172), when its command reaches a vehicle: the
+/// command's own words only ("icarus obd codes"), never a value from the line (a VIN, an adapter's address).
+fn guest_through(args: &[String]) -> Option<String> {
+    let cmd = args.first().map(String::as_str)?;
+    if !matches!(cmd, "obd" | "bus" | "learn" | "record" | "mcp") {
+        return None;
+    }
+    let sub = args
+        .get(1)
+        .filter(|s| {
+            cmd == "obd"
+                && !s.starts_with('-')
+                && s.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        })
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
+    Some(format!("icarus {cmd}{sub}"))
+}
+
 fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
     let before = args.len();
     args.retain(|a| a != flag);
@@ -1055,7 +1087,8 @@ fn connect_elm(args: &Args) -> Result<Elm, String> {
 /// VIN says which vehicle (one more read).
 fn keep_record(link: &mut dyn Link) {
     let outcomes = link.take_outcomes();
-    if outcomes.is_empty() {
+    // nothing of a guest's vehicle is kept (ICA-172): not even its VIN is read for it
+    if outcomes.is_empty() || icarus_obd::guest::on() {
         return;
     }
     let Ok(Some(vin)) = icarus_obd::j1979::vin(link) else {
@@ -1349,6 +1382,15 @@ fn obd_asbuilt(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         let hex: Vec<String> = bytes.iter().map(|x| format!("{x:02X}")).collect();
         println!("{did:04X}  {}", hex.join(" "));
     }
+    // a guest's vehicle (ICA-172): shown above, not saved
+    if icarus_obd::guest::on() {
+        println!(
+            "{} identifiers read; not saved ({}).",
+            b.len(),
+            icarus_obd::guest::SAID
+        );
+        return Ok(());
+    }
     let p = icarus_obd::asbuilt::save(vin.as_deref(), tx, &b)?;
     println!(
         "{} identifiers saved to {} (the way back before any change).",
@@ -1526,7 +1568,9 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
         println!("Battery:   {v:.1} V at the OBD port");
     }
     println!("Protocol:  {}", elm.protocol().describe());
-    if lock::session_read_only() {
+    if icarus_obd::guest::on() {
+        println!("Writes:    none: a guest session (--guest): nothing is changed on the vehicle, nothing of it is kept");
+    } else if lock::session_read_only() {
         println!("Writes:    none: this session is read-only (--read-only or ICARUS_READ_ONLY=1)");
     }
     println!(
@@ -1826,6 +1870,10 @@ fn obd_service(args: &Args) -> Result<(), String> {
         return Ok(());
     }
     actuator::catch_interrupt();
+    // ICA-111: a battery that passes but is low for a write is said, not refused (the run's own check decides)
+    if let Some(advice) = icarus_obd::service::battery_advice(&mut elm) {
+        println!("Note: {advice}.");
+    }
     let status = icarus_obd::service::run(&mut elm, s, wired)?;
     println!(
         "Done{}. Every run is in ~/.local/state/icarus/actions.log.",
@@ -2089,6 +2137,10 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
         return Ok(());
     }
     settings::ready(&mut elm, s)?;
+    // ICA-111: a battery that passes but is low for a write is said, not refused
+    if let Some(advice) = settings::battery_advice(&mut elm) {
+        println!("Note: {advice}.");
+    }
     if !s.checked {
         println!("WARNING: not yet checked on a vehicle. {}", s.note);
     }
@@ -2344,6 +2396,15 @@ fn obd_health(elm: &mut dyn Link) -> Result<(), String> {
 
 fn obd_report(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let d = report::collect(elm, &profiles(), args.opt("scan").is_some()).map_err(e)?;
+    // a guest's report (ICA-172) is shown; it is saved only where --out says
+    if icarus_obd::guest::on() && args.opt("out").is_none() {
+        print!("{}", report::markdown(&d));
+        eprintln!(
+            "Report shown, not saved ({}); --out FILE saves it where you say.",
+            icarus_obd::guest::SAID
+        );
+        return Ok(());
+    }
     let p = report::save(&d, args.opt("out").map(std::path::PathBuf::from))
         .map_err(|x| x.to_string())?;
     println!("Report saved: {}", p.display());
@@ -2652,6 +2713,8 @@ fn bus_watch(
 
 /// `icarus learn`: nothing to or from a key module of `fence` (`fence::current`) is learned or written down.
 fn cmd_learn(a: &[String], fence: icarus_obd::fence::Fence) -> Result<(), String> {
+    // nothing is learned from a guest's vehicle (ICA-172): said before the adapter is opened
+    icarus_obd::guest::writes("a learning session")?;
     // each line typed while watching is a mark; "stop" ends the session (as do Ctrl+C and --seconds)
     let (ltx, lrx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -3602,6 +3665,136 @@ mod tests {
         assert!(
             why.contains("the make changed since the confirmation"),
             "{why}"
+        );
+    }
+
+    /// ICA-172: --guest is taken out wherever it stands, and the action log's line names the command's own words only:
+    /// never a value from the line (an adapter's address, a VIN), and nothing for a command that reaches no vehicle.
+    #[test]
+    fn guest_is_a_flag_of_every_command_and_its_line_names_no_value() {
+        let line = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let mut a = line(&[
+            "--guest",
+            "obd",
+            "codes",
+            "--adapter",
+            "bt:AA:BB:CC:DD:EE:FF",
+        ]);
+        assert!(take_flag(&mut a, icarus_obd::guest::FLAG));
+        assert_eq!(a.len(), 4);
+        assert_eq!(guest_through(&a).as_deref(), Some("icarus obd codes"));
+        for (args, through) in [
+            (
+                &["obd", "--adapter", "sim", "codes"][..],
+                Some("icarus obd"),
+            ),
+            (&["obd", "1ABCDEFGH12345678"], Some("icarus obd")),
+            (
+                &["obd", "setting-undo", "Chime"],
+                Some("icarus obd setting-undo"),
+            ),
+            (
+                &["record", "--adapter", "/dev/ttyUSB0"],
+                Some("icarus record"),
+            ),
+            (
+                &["learn", "--adapter", "bt:AA:BB:CC:DD:EE:FF"],
+                Some("icarus learn"),
+            ),
+            (&["bus", "watch"], Some("icarus bus")),
+            (&["mcp"], Some("icarus mcp")),
+            (&["garage", "read-only", "1ABCDEFGH12345678", "on"], None),
+            (&["vin", "1ABCDEFGH12345678"], None),
+            (&[], None),
+        ] {
+            assert_eq!(guest_through(&line(args)).as_deref(), through, "{args:?}");
+        }
+        // the line itself: the command's words, plain characters only, 40 at most
+        assert_eq!(
+            icarus_obd::audit::guest_line("icarus obd codes"),
+            "guest session: icarus obd codes ran as a guest: nothing of the vehicle was kept (no VIN, no codes, no \
+             report, no recording) and nothing on it was changed"
+        );
+        let said =
+            icarus_obd::audit::guest_line(&format!("icarus\n obd: #codes/{}", "x".repeat(80)));
+        assert!(
+            said.starts_with(&format!(
+                "guest session: icarus obd codes{} ran as a guest",
+                "x".repeat(24)
+            )),
+            "{said}"
+        );
+    }
+
+    /// ICA-172, a guest run of the command: every write, a recording and a learning session are refused before the
+    /// adapter is opened (the adapter named here does not exist: opening it would say so instead); a vehicle's name and
+    /// its Read-Only switch are not written; the reads go, a report is shown without being saved (a save by itself would
+    /// have been refused) and written where `--out` says; and the vehicle gets no folder.
+    #[test]
+    fn a_guest_run_writes_nothing_and_changes_nothing() {
+        const FRIEND: &str = "3ABCDEFGH12345678";
+        let line = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert!(icarus_obd::test_home_active());
+        icarus_obd::guest::switch(true);
+        for write in ["clear", "test", "service", "setting", "setting-undo"] {
+            let e = cmd_obd(&line(&[
+                write,
+                "Chime",
+                "--adapter",
+                "/dev/no-such-adapter",
+                "--yes",
+            ]))
+            .unwrap_err();
+            assert!(
+                e.starts_with("session read-only") && e.contains("guest session"),
+                "{write}: {e}"
+            );
+        }
+        let guest = |r: Result<(), String>, what: &str| {
+            let e = r.unwrap_err();
+            assert!(
+                e.contains("guest session: ") && e.contains(what),
+                "{what}: {e}"
+            );
+        };
+        guest(
+            record::cmd_record(&line(&["--adapter", "/dev/no-such-adapter"])),
+            "a recording",
+        );
+        guest(
+            cmd_learn(
+                &line(&["--adapter", "/dev/no-such-adapter"]),
+                icarus_obd::fence::Fence::default(),
+            ),
+            "a learning session",
+        );
+        guest(
+            cmd_garage(&line(&[sim::VIN, "2017 Toyota Tacoma"])),
+            "a vehicle's name",
+        );
+        guest(
+            cmd_garage(&line(&["read-only", sim::VIN, "on"])),
+            "the Read-Only list",
+        );
+        // the reads go on a friend's vehicle, nothing of it kept
+        let mut link = Elm::connect(Box::new(sim::SimCar::new().with_vin(FRIEND))).unwrap();
+        obd_info(&mut link).unwrap();
+        obd_codes(&mut link).unwrap();
+        obd_health(&mut link).unwrap();
+        obd_report(&mut link, &parse_args(&[], &["out"]).unwrap()).unwrap();
+        keep_record(&mut link);
+        let out =
+            std::env::temp_dir().join(format!("icarus-guest-report-{}.md", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let by_hand = line(&["--out", &out.to_string_lossy()]);
+        obd_report(&mut link, &parse_args(&by_hand, &["out"]).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&out).unwrap().contains("P0171"));
+        let _ = std::fs::remove_file(&out);
+        assert!(!garage::library().join(FRIEND).exists(), "no folder for it");
+        assert!(icarus_obd::history::load(FRIEND).is_empty());
+        assert!(
+            !garage::library().join(FRIEND).exists(),
+            "nor by asking for its history"
         );
     }
 

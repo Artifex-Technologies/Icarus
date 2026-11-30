@@ -632,6 +632,10 @@ pub fn free_path(d: &Diagnosis) -> PathBuf {
 
 /// Writes the report and returns where (never over another report unless `path` names it).
 pub fn save(d: &Diagnosis, path: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    // a guest's report is shown (`markdown`), and saved only where I say by hand (ICA-172): never by itself
+    if path.is_none() {
+        crate::guest::writes_io("a report")?;
+    }
     if let Some(v) = d.vin.as_deref() {
         let _ = garage::ensure(v); // the vehicle's folder, with its Reports folder (not for the simulation)
     }

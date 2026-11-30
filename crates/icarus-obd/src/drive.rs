@@ -883,6 +883,8 @@ impl Recorder {
             self.closed.push(p.close()?);
         }
         self.part_no += 1;
+        // a guest's drive is not recorded (ICA-172): asked before each part's file is made
+        crate::guest::writes("a recording")?;
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let base = if self.part_no == 1 {
             format!("drive-{}", self.stamp)

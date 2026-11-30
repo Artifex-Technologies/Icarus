@@ -199,12 +199,23 @@ seconds, judged for the battery fitted. Engine running: whether the alternator c
 how charged it is. A vehicle with battery management (BMW, VW/Audi, Mercedes, many newer Fords and Rams) also stores the
 battery type, set by "battery registration": a per-make configuration change for later.
 
+The verdict says where its voltage came from: "Measured by the engine computer (PID 42)", or, where the vehicle does not
+offer that value, "Measured by the adapter at the OBD port (ATRV)". An adapter's own reading can be off (a clone's by
+about 1.5 V), so a verdict from it that is not good, or would be another within 0.3 V, says to check with a multimeter
+on the battery before acting on it.
+
+Before a write, the battery is the adapter's reading at that moment. Changing a setting and running a service routine
+are refused under 12.0 V, and when the adapter cannot measure it. From 12.0 V to under 12.4 V they go ahead with a note
+that a charger on the battery is safer (and that a multimeter settles a reading that close); at 12.4 V or more nothing
+is said. The note is words only: it refuses nothing and lets nothing through.
+
 ## Vehicle folders
 
 Every vehicle connected (with a VIN) gets a folder in `~/Documents/Icarus/Vehicles/`, named after the name it was given
 (else its VIN; renaming the vehicle renames the folder): **OEM tunes**, **Custom tunes**, **Definitions**, **Reports**
 (the vehicle's reports go here) and **Logs**, and its maintenance log (`maintenance.toml`, below). A stock image imported as OEM is copied in read-only and never replaced: it is
-the way back. Beside them, once made: `fuel.toml` (the fuel log, below) and `experiments.toml` (A/B experiments).
+the way back. Beside them, once made: `fuel.toml` (the fuel log, below) and `experiments.toml` (A/B experiments). A vehicle
+connected as a guest gets no folder ("Guest mode", below).
 
 ## The Read-Only switch
 
@@ -230,6 +241,38 @@ setting says why on its error line. Nothing turns it off until the run ends. A w
 when it does not answer so (an Icarus from before this), the later start says the window may still change a vehicle and
 ends with an error, and I close that window and start again. A start whose line does not parse says so itself (exit 2)
 and hands nothing to the open window.
+
+### Guest mode: a friend's vehicle
+
+Looking at a friend's vehicle would otherwise leave a trail on my computer: a folder under Vehicles, its codes'
+history, reports, recordings. `--guest` on any command (`icarus obd codes --adapter /dev/ttyUSB0 --guest`),
+`icarus-app --guest`, or the **Guest** switch beside Connect in the window, makes the session a guest's:
+
+- **Nothing of the vehicle is written**: no vehicle folder, no code history, no health history, no record of what its
+  modules answered, no module-data state, no recording, no fuel or maintenance log, no experiment, no name, details or
+  tires, no as-built file, nothing learned (no test, setting, routine or session), no entry in the Read-Only list, and
+  the adapter is not remembered as the one to start with; a listening device's capture (Settings) is shown, not
+  written. A report is **shown** instead of saved (`obd report` prints
+  it; the window shows it in the Report card with a Copy button); `obd report --out FILE` and `obd live --csv FILE`
+  still write the file I name by hand. A recording (`icarus record`, Record drive) and a learning session
+  (`icarus learn`) are refused.
+- **Nothing on the vehicle is changed**: the session is read-only exactly as with `--read-only`, so a clear, an
+  actuator test, a setting and a service routine are refused before anything is sent ("session read-only: this is a
+  guest session"), by every write path and by the adapter link itself.
+
+Every read works as usual: codes, modules, live data, module data, the health check (shown beside nothing, not kept).
+Guest mode only adds a refusal: it lifts no check, no fence, no caution, and it does not turn a Read-Only switch or a
+`--read-only` session off. The one thing kept is a line in the action log (`~/.local/state/icarus/actions.log`) that a
+guest session ran and what ran as one ("a connection in the window", "icarus obd codes"): no VIN, no adapter address, nothing read; and
+nothing else is logged while it is on. Icarus's own settings (Basic or Advanced, which devices only listen, the values
+a recording watches) are not the vehicle's and are saved as always.
+
+`--guest` holds until Icarus is closed. The window's switch is chosen before connecting and cannot change while
+connected (a connection is a guest's to its end); off again after disconnecting, the next connection is kept like any
+other. The window connects to the adapter it used last by itself when it starts, before the switch can be reached, so
+for a friend's vehicle I start it with `icarus-app --guest`; a window already open that is handed `--guest` by a later
+start becomes a guest (and read-only) for the rest of its run and answers that it is, and when it does not answer so
+(an Icarus from before guest mode) the later start ends with an error, as for `--read-only`.
 
 A spare ECM on the bench with a blank VIN gives no make, and the airbag caution (a module the make's profile does not
 name could be the airbag module) would then refuse every module write to it. So a bench connection can be given its make:
@@ -590,7 +633,7 @@ icarus obd service "Throttle relearn (simulated)" --adapter sim:off --yes   # ru
 
 Running one checks first: the definition (never an airbag module, nor a key module by its address), the Read-Only
 switch, a cable for coding, the battery
-at 12 V or more, its conditions (engine off, parked...). Only the session (10 01/03), tester present and that routine's
+at 12 V or more (under 12.4 V it runs with a note that a charger is safer: "Battery and charging"), its conditions (engine off, parked...). Only the session (10 01/03), tester present and that routine's
 own start, stop and result requests go out; its result is asked for until the module gives it or the time limit stops it;
 the default session comes back whatever happened, and every run is in `~/.local/state/icarus/actions.log`. `sim:off` has
 two to try.
@@ -630,7 +673,7 @@ The fence is in code (`crates/icarus-obd/src/settings.rs`): only reading and wri
 `22`/`2E`, KWP2000 `21`/`3B`, the session they need and tester present); never security access, routines or programming;
 never airbag or occupant-detection modules, immobilizer or key settings, or odometer values, and nothing at all (not even
 a read) in an immobilizer, smart-key or certification module, by its address. A change needs a wired adapter
-(not Bluetooth or Wi-Fi), the battery at 12 V or more, and its conditions (by default engine off and parked). The value
+(not Bluetooth or Wi-Fi), the battery at 12 V or more (under 12.4 V it goes ahead with a note that a charger is safer), and its conditions (by default engine off and parked). The value
 there before is read and written to the vehicle's `Logs/settings-changes.tsv` before anything is written; the new value is
 read back, and if the module did not take it, the old one is written back. Only named values from the profile can be
 written: a value never seen on the vehicle goes into its profile first, by hand. Every change is in
@@ -830,7 +873,7 @@ the mean of its readings), and draws the drive's GPS track coloured by speed whe
 no map is fetched). Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]
 [--learn-seconds N]` (a learning watch at start, for demonstrations), `--read-only` (a read-only session: "The Read-Only
-switch").
+switch"), `--guest` (a friend's vehicle: nothing kept, nothing changed: "Guest mode").
 
 ## What it does today
 
@@ -981,7 +1024,8 @@ The adapter `A` is one of:
 | `mongoose:/dev/ttyACM0` | a Drewtech Mongoose Pro J2534 cable on that port, through Icarus's own driver (11-bit CAN; docs/INTERFACES.md) |
 | `sim:j2534` | the simulated vehicle behind a simulated J2534 device |
 
-`ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter.
+`ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
+`--guest` makes it a guest session (read-only, and nothing of the vehicle kept).
 
 Through a CAN interface Icarus speaks ISO 15765-2 (ISO-TP) itself over raw frames, with no ELM327 in between and no kernel
 `can-isotp` module: OBD-II's broadcast on `7DF` (or `18DB33F1`; it tries 11-bit CAN, then 29-bit), each module at its own
@@ -989,7 +1033,19 @@ IDs, long answers and requests put together and split with flow control both way
 message that stops halfway reported, never kept short. The `obd` commands work the same (`icarus obd info --adapter can0`);
 the interface cannot measure the battery, and its bit rate is whatever `ip link` set: Icarus asks the kernel for it (over
 rtnetlink) and names it beside the interface, and at 250 kbit/s the protocol is ISO 15765-4's 250 kbit/s one. As on every link, a request that
-would change a vehicle switched to Read-Only is refused before any frame is sent. Pair a Bluetooth adapter once with `bluetoothctl` (`scan on`, `pair`, `trust`); Icarus
+would change a vehicle switched to Read-Only is refused before any frame is sent.
+
+An interface set to another bit rate than the vehicle's must not go on sending: each frame it sends is an error on the
+bus, and the modules that see it can set lost-communication codes (U0100 and the like). So Icarus gets off such a bus
+fast. Before its first frame it asks the kernel (the same rtnetlink answer) for the interface's state and error counters,
+and an interface already at the error-warning level, error-passive, bus-off or down is refused with nothing sent
+("can0 is error-passive, transmit errors 136, receive errors 0 before Icarus sent anything"). It also asks the socket
+for the bus's error frames, and when the first request brings one (nothing acknowledged the frame, a protocol error, the
+controller at the warning level, error-passive or bus-off) the connect ends there, with no second try, and says to
+check the rate with `ip -details link show can0`. The same later in a session stops the link for good: a message being
+sent ends between two frames, and every further request is refused until I connect again. This protects SocketCAN
+only (an ELM327 or OBDLink finds the rate itself), and is tested on the simulated bus and on made-up kernel answers: I
+own no CAN interface yet. Pair a Bluetooth adapter once with `bluetoothctl` (`scan on`, `pair`, `trust`); Icarus
 connects to it directly, no `rfcomm bind` needed.
 
 ## Build

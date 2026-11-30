@@ -267,6 +267,8 @@ impl Start {
                 "--connect" => s.connect = true,
                 // the session floor (ICA-192) is taken from the whole line before it is read here (`take_floor`)
                 icarus_obd::lock::SESSION_FLAG => {}
+                // a guest session (ICA-172) is taken from the whole line too (`take_guest`), and is read-only
+                icarus_obd::guest::FLAG => {}
                 "--scan" => s.scan = true,
                 "--module-data" => s.module_data = true,
                 "--live" => s.live = true,
@@ -351,11 +353,23 @@ impl Start {
 /// Whether a start's line asks for the session floor (ICA-192), held at once through `hold` when it does: `--read-only`
 /// anywhere on it (where an option took it as its value too, and beside an option this window does not know), or
 /// ICARUS_READ_ONLY in this start's environment (`env_on`). It does not wait for the line to be read, so a line that
-/// does not parse cannot lose it.
+/// does not parse cannot lose it. `--guest` (ICA-172) asks for it too: a guest session is read-only.
 fn take_floor(args: &[String], env_on: bool, hold: &dyn Fn()) -> bool {
-    let asked = env_on || args.iter().any(|a| a == icarus_obd::lock::SESSION_FLAG);
+    let asked = env_on
+        || args.iter().any(|a| a == icarus_obd::lock::SESSION_FLAG)
+        || icarus_obd::guest::asked(args);
     if asked {
         hold();
+    }
+    asked
+}
+
+/// A start's line that asks for a guest session (ICA-172: `--guest` anywhere on it) makes this run one, for good; like
+/// the floor, before the line is read.
+fn take_guest(args: &[String]) -> bool {
+    let asked = icarus_obd::guest::asked(args);
+    if asked {
+        icarus_obd::guest::hold();
     }
     asked
 }
@@ -400,6 +414,9 @@ struct App {
     /// A report with every module's codes too.
     report_all: bool,
     last_report: Option<String>,
+    /// The Guest switch as last set (ICA-172; the worker answers with what holds), and a guest session's report, shown.
+    guest: bool,
+    shown_report: Option<String>,
     /// Each module's own values as last read (Modules page), and whether a reading is under way.
     module_data: Option<Result<icarus_obd::vehicledata::VehicleValues, String>>,
     reading_data: bool,
@@ -583,6 +600,8 @@ impl App {
             // the session floor first, on this thread and whatever the rest of the line says (ICA-192), so the start that
             // asked for it hears that this window holds it
             take_floor(&args, false, &icarus_obd::lock::hold_session_read_only);
+            // and a guest session (ICA-172): this window is one from now on
+            take_guest(&args);
             let held = icarus_obd::lock::session_read_only();
             let _ = handed_tx.send(args);
             c2.request_repaint();
@@ -618,6 +637,8 @@ impl App {
             name_edit: String::new(),
             report_all: true,
             last_report: None,
+            guest: icarus_obd::guest::on(),
+            shown_report: None,
             module_data: None,
             reading_data: false,
             test_values: HashMap::new(),
@@ -899,7 +920,10 @@ impl App {
     fn take_handed(&mut self, ctx: &egui::Context) {
         while let Ok(args) = self.handed.try_recv() {
             // a later start asking for read-only made this window read-only as it was handed over, before its line was read
-            // (single::listen in `new`); nothing makes it writable again
+            // (single::listen in `new`); nothing makes it writable again. The same for a guest session (ICA-172)
+            if icarus_obd::guest::held() {
+                self.guest = true;
+            }
             if let Ok(st) = Start::parse(&args) {
                 if st.record {
                     if self.link == Link::On && self.recording.is_none() {
@@ -1154,6 +1178,8 @@ impl App {
                 Event::Disconnected => {
                     self.link = Link::Off;
                     self.info = None;
+                    // a guest's report goes with its connection (ICA-172)
+                    self.shown_report = None;
                     // a bench make belongs to the connection it was named for (ICA-222): gone with it
                     self.forget_bench_make();
                     self.live_on = false;
@@ -1259,6 +1285,11 @@ impl App {
                     self.status = format!("Report saved: {p}");
                     self.last_report = Some(p);
                 }
+                Event::ReportShown(text) => {
+                    self.status = "Report shown, not saved (guest session).".into();
+                    self.shown_report = Some(text);
+                }
+                Event::Guest(on) => self.guest = on,
                 Event::ModuleData(r) => {
                     self.reading_data = false;
                     self.status = match &r {
@@ -1453,6 +1484,36 @@ impl App {
                 .small()
                 .weak(),
         );
+        // ICA-172: a friend's vehicle. Chosen before Connect and held for that connection: nothing of the vehicle is
+        // written, and the session is read-only. A window started with --guest stays a guest
+        ui.horizontal(|ui| {
+            let held = icarus_obd::guest::held();
+            if held {
+                self.guest = true;
+            }
+            let mut guest = self.guest;
+            let changed = ui
+                .add_enabled(
+                    self.link == Link::Off && !held,
+                    egui::Checkbox::new(&mut guest, "Guest"),
+                )
+                .on_disabled_hover_text(if held {
+                    "Started with --guest: a guest session until Icarus is closed"
+                } else {
+                    "Disconnect to change it: a connection is a guest's to its end"
+                })
+                .changed();
+            if changed {
+                self.set_guest(guest);
+            }
+            ui.label(
+                RichText::new(
+                    "a friend's vehicle: nothing of it is kept (no folder, history, recording or report; a report is shown) and nothing on it is changed",
+                )
+                .small()
+                .weak(),
+            );
+        });
         // ICA-222: a bench ECU whose VIN reads blank gives no make, so every module write to it would be refused; its
         // make is named here before Connect, for that connection only (never guessed: a profile's own name)
         ui.horizontal(|ui| {
@@ -1491,6 +1552,13 @@ impl App {
         let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
     }
 
+    /// The Guest switch (ICA-172), asked of the worker, which holds it and answers with what holds now (it changes only
+    /// between connections).
+    fn set_guest(&mut self, on: bool) {
+        self.guest = on;
+        let _ = self.tx.send(Cmd::Guest(on));
+    }
+
     /// Forgets the bench make (ICA-222): the field emptied, and the worker told, so no later connection takes it.
     fn forget_bench_make(&mut self) {
         self.bench_make.clear();
@@ -1523,7 +1591,9 @@ impl App {
                     row(
                         ui,
                         "Writes",
-                        if icarus_obd::lock::session_read_only() {
+                        if self.guest {
+                            "none: a guest session (nothing is changed on the vehicle, nothing of it is kept)"
+                        } else if icarus_obd::lock::session_read_only() {
                             "none: this session is read-only (--read-only or ICARUS_READ_ONLY=1)"
                         } else if info.vin.as_deref().is_some_and(|v| self.is_read_only(v)) {
                             "none: Read-Only is on (Garage)"
@@ -1730,6 +1800,10 @@ impl App {
             });
         }
         card(ui, pal, "Code history", |ui| match &info.history {
+            // a guest session keeps none (ICA-172): said, not shown as a fault
+            Err(why) if why.starts_with(icarus_obd::guest::SAID) => {
+                ui.label(RichText::new(why).weak());
+            }
             Err(why) => {
                 ui.colored_label(pal.amber, format!("The history could not be kept: {why}"));
             }
@@ -1970,7 +2044,13 @@ impl App {
             ui.label(RichText::new("Everything above (and, if chosen, every module's codes) in one file to keep or show a mechanic, with search and parts links. Saved in ~/Documents/Icarus/reports.").weak());
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.report_all, "with every module");
-                if ui.button("Save report").clicked() {
+                // a guest's report is shown here, not saved (ICA-172)
+                let button = if self.guest {
+                    "Show report"
+                } else {
+                    "Save report"
+                };
+                if ui.button(button).clicked() {
                     report = true;
                 }
                 if let Some(p) = &self.last_report {
@@ -1979,6 +2059,20 @@ impl App {
                     }
                 }
             });
+            if let Some(text) = &self.shown_report {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Guest session: shown, not saved.").weak());
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("guest-report")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).monospace().small()).wrap());
+                    });
+            }
         });
         if let Some(p) = &info.profile {
             if !p.notes.is_empty() {
@@ -3373,7 +3467,11 @@ impl App {
                 ui.spinner();
             } else if ui.button("Listen").clicked() {
                 let spec = devices[self.listen_pick].clone();
-                let dir = icarus_obd::drivelog::folders().into_iter().next();
+                // a guest session (ICA-172) keeps no capture: what is heard is shown only
+                let dir = icarus_obd::drivelog::folders()
+                    .into_iter()
+                    .next()
+                    .filter(|_| !icarus_obd::guest::on());
                 let r = self.repaint.clone();
                 let l = listen::start(&spec, self.listen_protocol, dir, move || r());
                 self.listen_file = l.file.clone();
@@ -4177,12 +4275,15 @@ impl App {
             }
             Some((kind @ ("oem" | "custom" | "def"), src, dir)) => {
                 let r = if kind == "def" {
-                    std::fs::create_dir_all(dir.join("Definitions")).and_then(|_| {
-                        let to = dir
-                            .join("Definitions")
-                            .join(src.file_name().unwrap_or_default());
-                        std::fs::copy(&src, &to).map(|_| to)
-                    })
+                    // (nothing is added to a vehicle's folder in a guest session: ICA-172, as `garage::import` asks)
+                    icarus_obd::guest::writes_io("a definition in a vehicle's folder")
+                        .and_then(|()| std::fs::create_dir_all(dir.join("Definitions")))
+                        .and_then(|_| {
+                            let to = dir
+                                .join("Definitions")
+                                .join(src.file_name().unwrap_or_default());
+                            std::fs::copy(&src, &to).map(|_| to)
+                        })
                 } else {
                     garage::import(&dir, &src, kind == "oem")
                 };
@@ -6092,6 +6193,8 @@ impl LearnSetting {
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // the session floor (ICA-192) held from the whole line, then the line read, before anything is handed over
+    // a guest session (ICA-172) the same way: from the whole line, before it is read
+    take_guest(&args);
     let begun = match begin(
         args,
         icarus_obd::lock::env_asks_read_only(),
@@ -6099,7 +6202,7 @@ fn main() -> eframe::Result {
     ) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("icarus-app: {e}\nusage: icarus-app [--read-only] [--connect] [--adapter A] [--page vehicle|modules|live|logs|tests|settings|learning|bus|maps|garage|tools] [--scan] [--live] [--record] [--learn [--mark TEXT] [--learn-seconds N]] [--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]] [--map NAME [--cell R,C]] [--view cells|2d|3d]");
+            eprintln!("icarus-app: {e}\nusage: icarus-app [--read-only] [--guest] [--connect] [--adapter A] [--page vehicle|modules|live|logs|tests|settings|learning|bus|maps|garage|tools] [--scan] [--live] [--record] [--learn [--mark TEXT] [--learn-seconds N]] [--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]] [--map NAME [--cell R,C]] [--view cells|2d|3d]");
             std::process::exit(2);
         }
     };
@@ -6109,8 +6212,9 @@ fn main() -> eframe::Result {
         single::Handed::Taken => return Ok(()),
         single::Handed::NotReadOnly => {
             eprintln!(
-                "icarus-app: the window already open took this start but did not say it is read-only now (an Icarus from \
-                 before --read-only, maybe), so it may still change a vehicle: close it and start again with --read-only"
+                "icarus-app: the window already open took this start but did not say it is read-only now (or, for \
+                 --guest, a guest session: an Icarus from before either, maybe), so it may still change a vehicle or keep \
+                 its files: close it and start again with the same options"
             );
             std::process::exit(1);
         }
@@ -6589,6 +6693,38 @@ mod read_only_start {
         assert!(!b.read_only);
         assert_eq!(held.get(), 0);
         assert_eq!(b.hand, line(&["--page", "live"]));
+    }
+
+    /// ICA-172 at start: `icarus-app --guest` is a guest session for the whole run, taken from the whole line like the
+    /// floor (which it holds too: a guest session is read-only), and the line a window already open is handed carries
+    /// both, so that window becomes a guest and says it is read-only. A line without it starts no guest session.
+    #[test]
+    fn a_start_as_a_guest_holds_the_floor_and_stays_a_guest() {
+        let held = Cell::new(0);
+        let hold = || held.set(held.get() + 1);
+        assert!(!take_guest(&line(&["--page", "live", "--mark", "guest"])));
+        assert!(!icarus_obd::guest::on());
+        let b = begin(line(&["--page", "live"]), false, &hold).unwrap();
+        assert!(!b.read_only && !icarus_obd::guest::asked(&b.hand));
+        // the line read: --guest is an option of the window's, and asks for the floor
+        let b = begin(line(&["--guest", "--connect"]), false, &hold).unwrap();
+        assert!(b.read_only && b.start.connect);
+        assert_eq!(held.get(), 1, "the floor held");
+        assert_eq!(b.hand, line(&["--guest", "--connect", "--read-only"]));
+        // as the window already open takes that line (single::listen): a guest from then on
+        assert!(take_floor(&b.hand, false, &hold));
+        assert!(take_guest(&b.hand));
+        assert!(icarus_obd::guest::held() && icarus_obd::guest::on());
+        assert!(
+            icarus_obd::guest::switch(false),
+            "the switch does not end a guest session started with --guest"
+        );
+        assert!(icarus_obd::lock::session_read_only());
+        // beside an option the window does not know, it is still taken (the line itself is this start's error)
+        held.set(0);
+        assert!(take_floor(&line(&["--sacn", "--guest"]), false, &hold));
+        assert_eq!(held.get(), 1);
+        assert!(begin(line(&["--sacn", "--guest"]), false, &hold).is_err());
     }
 }
 

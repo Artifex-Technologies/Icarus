@@ -441,6 +441,8 @@ pub fn load(dir: &Path) -> Result<Log, String> {
 /// command line changing the log at once do not lose one another's change.
 fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     use std::os::fd::AsRawFd;
+    // every change of the log takes this lock: none in a guest session (ICA-172)
+    crate::guest::writes("the maintenance log")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let lp = dir.join(".maintenance.lock");
     let lock = std::fs::OpenOptions::new()
@@ -463,6 +465,7 @@ fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, Str
 
 /// Saves the log in a vehicle's folder, its services in date order.
 pub fn save(dir: &Path, log: &Log) -> Result<(), String> {
+    crate::guest::writes("the maintenance log")?;
     let mut log = log.clone();
     log.services.sort_by_key(|s| s.when());
     log.intervals

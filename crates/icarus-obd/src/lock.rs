@@ -14,6 +14,11 @@
 //! the switch alone does not cover it. `writes_allowed` asks the floor first, before the VIN is read, so the write paths
 //! refuse with nothing sent, and the links (`Elm`, `CanLink`, `PassThruLink`, so the OpenPort and the Mongoose too) refuse
 //! the same requests `changes_vehicle` names that they refuse for a switched vehicle. The floor is turned on, never off.
+//!
+//! A guest session (ICA-172, `crate::guest`: `--guest`, or the window's Guest switch) is read-only the same way:
+//! `session_read_only` and `session_allows_changes` answer for it as for the floor, so every write path and every link
+//! refuse with nothing sent. The window's switch can go off again between connections; the floor never does, and a guest
+//! session lifts neither it nor a vehicle's switch.
 
 use crate::link::Link;
 use std::collections::BTreeSet;
@@ -56,10 +61,16 @@ pub fn hold_session_read_only() {
     SESSION.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Whether this run is read-only: `hold_session_read_only` was called, or ICARUS_READ_ONLY asks for it (kept once seen,
-/// so the variable unset later does not turn the floor off).
-#[cfg(not(test))]
+/// Whether this session changes nothing on any vehicle: the floor is held (`--read-only`, ICARUS_READ_ONLY), or it is a
+/// guest session (ICA-172).
 pub fn session_read_only() -> bool {
+    floor_held() || crate::guest::on()
+}
+
+/// Whether the floor is held: `hold_session_read_only` was called, or ICARUS_READ_ONLY asks for it (kept once seen, so the
+/// variable unset later does not turn the floor off).
+#[cfg(not(test))]
+fn floor_held() -> bool {
     use std::sync::atomic::Ordering;
     if SESSION.load(Ordering::SeqCst) {
         return true;
@@ -71,15 +82,24 @@ pub fn session_read_only() -> bool {
     false
 }
 
-/// Whether this test's session is read-only (`hold_session_read_only` on its own thread; the environment is not asked).
+/// Whether this test's floor is held (`hold_session_read_only` on its own thread; the environment is not asked).
 #[cfg(test)]
-pub fn session_read_only() -> bool {
+fn floor_held() -> bool {
     SESSION_FOR_TEST.with(|s| s.get())
 }
 
 /// The session floor's answer, asked before anything is sent to a vehicle: the reason when this run is read-only.
 pub fn session_allows_changes() -> Result<(), String> {
-    if !session_read_only() {
+    // a guest session says so itself (and logs nothing: `audit::log` is silent in one); the floor may be held as well
+    // (the window's --guest holds both), and refuses on once the Guest switch is off
+    if crate::guest::on() {
+        return Err(
+            "session read-only: this is a guest session (--guest, or the Guest switch), so Icarus clears, tests and \
+             changes nothing on the vehicle, and keeps nothing of it"
+                .into(),
+        );
+    }
+    if !floor_held() {
         return Ok(());
     }
     crate::audit::log("write refused: the session is read-only");
@@ -148,6 +168,8 @@ pub fn read_only() -> BTreeSet<String> {
 
 /// Turns a vehicle's Read-Only switch on or off.
 pub fn set_in(file: &Path, vin: &str, on: bool) -> Result<(), String> {
+    // a guest session keeps no VIN, and is read-only whatever the list says (ICA-172)
+    crate::guest::writes("the Read-Only list")?;
     let mut all = list_in(file);
     if on {
         all.insert(normal(vin));

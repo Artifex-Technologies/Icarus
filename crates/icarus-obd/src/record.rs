@@ -160,6 +160,8 @@ impl Record {
 
 /// Where `vin`'s record is kept: its garage folder (made when missing), or the state folder for the simulated vehicle.
 pub fn path(vin: &str) -> Result<PathBuf, String> {
+    // it makes the folder: not for a guest's vehicle, nor the simulated one's in the state folder (ICA-172)
+    crate::guest::writes("the vehicle's record")?;
     let dir = if vin == crate::sim::VIN {
         crate::audit::path()
             .and_then(|p| p.parent().map(|d| d.join("sim")))
@@ -191,6 +193,7 @@ pub fn merge_in(
     if outcomes.is_empty() {
         return Ok(());
     }
+    crate::guest::writes("the vehicle's record")?;
     let mut r = load_in(file);
     r.add(outcomes, adapter, protocol, now);
     let text = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
@@ -201,6 +204,10 @@ pub fn merge_in(
 
 /// Adds `outcomes` to `vin`'s record.
 pub fn merge(vin: &str, outcomes: &[Outcome], adapter: &str, protocol: &str) -> Result<(), String> {
+    // what a guest's modules answered is not kept (ICA-172): nothing to say every few seconds
+    if crate::guest::on() {
+        return Ok(());
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

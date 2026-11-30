@@ -18,6 +18,10 @@ pub enum Cmd {
     /// The make named for a bench ECU (ICA-222; None: none), for the next connection only: it is kept on that connection
     /// when its VIN reads blank (`benchmake::bind`), and goes with it.
     BenchMake(Option<String>),
+    /// The Guest switch (ICA-172: `icarus_obd::guest`), on or off: taken only between connections (a connection made
+    /// as a guest stays one to its end), and answered with `Event::Guest`. A window started with `--guest` stays a guest
+    /// whatever this says.
+    Guest(bool),
     Disconnect,
     /// Scan modules: the profile to use (None: from the VIN), and whether to sweep every ID.
     Scan {
@@ -271,6 +275,10 @@ pub enum Event {
         unreachable: Vec<String>,
     },
     ReportSaved(String),
+    /// A guest session's report (ICA-172): its text, shown and not saved.
+    ReportShown(String),
+    /// Whether this is a guest session now (ICA-172), after the Guest switch was asked to change.
+    Guest(bool),
     /// Each module's own values, or why they could not be read.
     ModuleData(Result<Box<icarus_obd::vehicledata::VehicleValues>, String>),
     SelfTests(Vec<icarus_obd::mode06::TestResult>),
@@ -480,6 +488,17 @@ pub(crate) fn run_with(
                 }
             }
             Some(Cmd::BenchMake(m)) => bench = m,
+            Some(Cmd::Guest(on)) => {
+                // only between connections: a vehicle connected as a guest stays one until it is disconnected
+                if elm.is_none() && recorder.is_none() {
+                    icarus_obd::guest::switch(on);
+                } else {
+                    send(Event::Status(
+                        "Disconnect to change the Guest switch: a connection is a guest's to its end.".into(),
+                    ));
+                }
+                send(Event::Guest(icarus_obd::guest::on()));
+            }
             Some(Cmd::Connect(s)) => {
                 spec = s.clone();
                 let spec = s;
@@ -523,6 +542,10 @@ pub(crate) fn run_with(
                         }
                         elm = Some(e);
                         lost = false;
+                        // the one line a guest session leaves (ICA-172): that it ran, with no VIN
+                        if icarus_obd::guest::on() {
+                            icarus_obd::audit::guest_session("a connection in the window");
+                        }
                         send(Event::Connected(Box::new(info)));
                     }
                     Err(m) => send(Event::Failed(m)),
@@ -570,6 +593,11 @@ pub(crate) fn run_with(
                     )));
                     continue;
                 };
+                // a guest's drive is not recorded (ICA-172): said before anything is read for it
+                if let Err(why) = icarus_obd::guest::writes("a recording") {
+                    send(Event::Recording(Rec::Failed(why)));
+                    continue;
+                }
                 notifier.quiet = how.quiet;
                 match start_recording(e, &offered, &profiles, &how, vin.clone()) {
                     Ok((r, notes)) => {
@@ -594,10 +622,16 @@ pub(crate) fn run_with(
                 let Some(e) = elm.as_mut() else { continue };
                 live.clear();
                 send(Event::Status("Reading everything for the report...".into()));
-                match report::collect(e, &profiles, scan)
-                    .map_err(|x| x.to_string())
-                    .and_then(|d| report::save(&d, None).map_err(|x| x.to_string()))
-                {
+                let read = report::collect(e, &profiles, scan).map_err(|x| x.to_string());
+                // a guest's report is shown, not saved (ICA-172)
+                if icarus_obd::guest::on() {
+                    match read {
+                        Ok(d) => send(Event::ReportShown(report::markdown(&d))),
+                        Err(m) => send(Event::Failed(m)),
+                    }
+                    continue;
+                }
+                match read.and_then(|d| report::save(&d, None).map_err(|x| x.to_string())) {
                     Ok(p) => send(Event::ReportSaved(p.display().to_string())),
                     Err(m) => send(Event::Failed(m)),
                 }
@@ -751,12 +785,14 @@ pub(crate) fn run_with(
                 live.clear();
                 let wired = e.wired();
                 send(Event::Status(format!("Running {}...", def.name)));
+                // ICA-111: a battery that passes but is low for a write is said with the result, not refused
+                let advice = battery_note(icarus_obd::service::battery_advice(e));
                 send(Event::ServiceDone(
                     icarus_obd::service::run(e, &def, wired).map(|status| {
                         if status.is_empty() {
-                            format!("{}: done.", def.name)
+                            format!("{}: done.{advice}", def.name)
                         } else {
-                            format!("{}: done; the module answered {status}.", def.name)
+                            format!("{}: done; the module answered {status}.{advice}", def.name)
                         }
                     }),
                 ));
@@ -772,6 +808,8 @@ pub(crate) fn run_with(
                 }
                 let Some(e) = elm.as_mut() else { continue };
                 live.clear();
+                // ICA-111: a battery that passes but is low for a write is said with the result, not refused
+                let advice = battery_note(settings::battery_advice(e));
                 // the port opened at connect, judged by its own device: a symlink moved since cannot make it wired
                 let result = if !e.wired() {
                     Err("changing a setting writes the module's memory: connect through a wired adapter (a USB cable); this connection is not one Linux puts on USB (Bluetooth, Wi-Fi and built-in serial ports are not)".to_string())
@@ -784,7 +822,7 @@ pub(crate) fn run_with(
                 let said = result.map(|c| match c {
                     None => format!("{}: already so, nothing written.", def.name),
                     Some(c) => format!(
-                        "{}: {} -> {} (read back from the module). The value before is kept in the vehicle's Logs folder.",
+                        "{}: {} -> {} (read back from the module). The value before is kept in the vehicle's Logs folder.{advice}",
                         def.name,
                         def.show(&c.before),
                         def.show(&c.after)
@@ -892,8 +930,10 @@ pub(crate) fn run_with(
                         .map(vehicles::candidates)
                         .unwrap_or_default();
                     let text = learning::session_text(&a, &what, &vehicle, &modules);
+                    // nothing is learned from a guest's vehicle (ICA-172): the session is shown, not saved
                     last.saved = Some(
-                        garage::logs_dir(vin.as_deref())
+                        icarus_obd::guest::writes("a learning session")
+                            .and_then(|()| garage::logs_dir(vin.as_deref()))
                             .and_then(|d| learning::save(&d, &text))
                             .map(|p| p.display().to_string()),
                     );
@@ -1045,6 +1085,18 @@ pub(crate) fn run_with(
             }
         }
     }
+}
+
+/// The battery's advice (ICA-111: `actuator::battery_advice`) as a sentence after a write's result; nothing when there
+/// is none.
+fn battery_note(advice: Option<String>) -> String {
+    advice
+        .map(|a| {
+            let mut c = a.chars();
+            let first = c.next().map(|f| f.to_uppercase().collect::<String>());
+            format!(" {}{}.", first.unwrap_or_default(), c.as_str())
+        })
+        .unwrap_or_default()
 }
 
 /// Starts a recording on the open connection: the values the vehicle offers, its module data (the set chosen as `icarus obd
@@ -1256,11 +1308,14 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
         readings.push((label.to_string(), this));
     }
     // the vehicle's code history (its folder; nothing without a VIN)
-    let history = icarus_obd::history::record(vin.as_deref(), &readings).map(|()| {
-        vin.as_deref()
-            .map(icarus_obd::history::load)
-            .unwrap_or_default()
-    });
+    // (a guest's codes are shown, not kept: ICA-172)
+    let history = icarus_obd::guest::writes("the code history")
+        .and_then(|()| icarus_obd::history::record(vin.as_deref(), &readings))
+        .map(|()| {
+            vin.as_deref()
+                .map(icarus_obd::history::load)
+                .unwrap_or_default()
+        });
     let freeze = j1979::freeze_frame(elm).map_err(e)?;
     let vehicle = vin.as_deref().and_then(garage::get);
     let tests = vehicles::tests_for(profile.as_ref(), vin.as_deref());
@@ -2460,5 +2515,312 @@ pub(crate) mod tests {
             "{text}"
         );
         drop(home);
+    }
+
+    /// A friend's vehicle, with a VIN of its own (made up): running (`friend`), or parked with the engine off
+    /// (`parked`); and the simulated vehicle itself (`sim`), whose files go to the state folder.
+    const FRIEND: &str = "1ABCDEFGH12345678";
+
+    fn a_friends_vehicle(spec: &str) -> Result<Elm, String> {
+        let car = match spec {
+            "friend" => icarus_obd::sim::SimCar::new().with_vin(FRIEND),
+            "parked" => icarus_obd::sim::SimCar::engine_off().with_vin(FRIEND),
+            "sim" => icarus_obd::sim::SimCar::new(),
+            s => return Err(format!("no adapter {s} in this test")),
+        };
+        Elm::connect(Box::new(car)).map_err(|e| e.to_string())
+    }
+
+    /// Every file and folder under `root`, with each file's bytes.
+    fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    out.push((p.clone(), None));
+                    todo.push(p);
+                } else {
+                    out.push((p.clone(), std::fs::read(&p).ok()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// ICA-172: a whole guest session through the window's worker, on a friend's vehicle and on the simulated one:
+    /// connected, every module scanned, a report (shown, not saved), a health check (not kept), each module's own
+    /// values, a recording tried (refused), a learning watch (not saved), and a clear, a routine, a setting change and
+    /// an actuator test each refused as in a read-only session. Afterwards the home is as it was (my own vehicle's
+    /// folder and files untouched, nothing under Vehicles, Documents or the state folder for the guest's) but for the
+    /// action log, which has one line a guest connection, with no VIN. The switch does not go off while connected; off
+    /// after the disconnect, the same vehicle is kept as any other and its codes are cleared.
+    #[test]
+    fn a_whole_guest_session_leaves_the_home_as_it_was() {
+        let home = crate::TestHome::new("worker-guest");
+        assert!(icarus_obd::test_home_active());
+        // my own vehicle, there before: its folder and its fuel log
+        let mine = icarus_obd::garage::ensure("5TFICARUSOWNER001").unwrap();
+        assert!(mine.starts_with(&home.dir));
+        icarus_obd::fuel::FuelLog::default().save(&mine).unwrap();
+        let before = tree(&home.dir);
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &a_friends_vehicle,
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        let guest_now = |erx: &mpsc::Receiver<Event>| -> bool {
+            match until(erx, "the Guest switch's answer", &|e| {
+                matches!(e, Event::Guest(_))
+            })
+            .last()
+            {
+                Some(Event::Guest(on)) => *on,
+                _ => unreachable!(),
+            }
+        };
+        let said_guest = |m: &str| m.starts_with(icarus_obd::guest::SAID);
+        ctx.send(Cmd::Guest(true)).unwrap();
+        assert!(guest_now(&erx));
+        let mut lines = 0;
+        for spec in ["friend", "sim"] {
+            ctx.send(Cmd::Connect(spec.into())).unwrap();
+            let seen = until(&erx, "the guest connection", &|e| {
+                matches!(e, Event::Connected(_) | Event::Failed(_))
+            });
+            let Some(Event::Connected(info)) = seen.last() else {
+                panic!("{spec}: not connected");
+            };
+            lines += 1;
+            let on = info.connection.clone();
+            assert!(on.vin.is_some(), "{spec}: the VIN is read and shown");
+            assert!(
+                matches!(&info.history, Err(why) if said_guest(why)),
+                "{spec}: no code history"
+            );
+            // the Guest switch does not go off while connected
+            ctx.send(Cmd::Guest(false)).unwrap();
+            assert!(guest_now(&erx), "{spec}: a guest's to its end");
+            ctx.send(Cmd::Scan {
+                profile: None,
+                sweep: false,
+            })
+            .unwrap();
+            let seen = until(&erx, "the scan", &|e| {
+                matches!(e, Event::ScanDone { .. } | Event::Failed(_))
+            });
+            assert!(
+                matches!(seen.last(), Some(Event::ScanDone { found, .. }) if *found > 0),
+                "{spec}: modules found"
+            );
+            ctx.send(Cmd::Report(true)).unwrap();
+            let seen = until(&erx, "the report", &|e| {
+                matches!(
+                    e,
+                    Event::ReportShown(_) | Event::ReportSaved(_) | Event::Failed(_)
+                )
+            });
+            let Some(Event::ReportShown(text)) = seen.last() else {
+                panic!("{spec}: the report was not shown");
+            };
+            assert!(text.contains("P0171"), "{spec}: the report's own text");
+            ctx.send(Cmd::Health).unwrap();
+            let seen = until(&erx, "the health check", &|e| matches!(e, Event::Health(_)));
+            let Some(Event::Health(Ok(h))) = seen.last() else {
+                panic!("{spec}: no health check");
+            };
+            assert!(
+                matches!(&h.kept, Err(why) if said_guest(why)),
+                "{spec}: shown, not kept: {:?}",
+                h.kept
+            );
+            ctx.send(Cmd::ModuleData).unwrap();
+            until(&erx, "the module data", &|e| {
+                matches!(e, Event::ModuleData(_))
+            });
+            ctx.send(Cmd::SettingsRead).unwrap();
+            until(&erx, "the settings", &|e| matches!(e, Event::Settings(_)));
+            ctx.send(Cmd::Record(Some(RecordStart {
+                gps: None,
+                quiet: true,
+                watch: vec![],
+            })))
+            .unwrap();
+            let seen = until(&erx, "the recording's refusal", &|e| {
+                matches!(e, Event::Recording(_))
+            });
+            assert!(
+                matches!(seen.last(), Some(Event::Recording(Rec::Failed(why))) if said_guest(why)),
+                "{spec}: no recording"
+            );
+            // a learning watch: watched, and its session not saved
+            ctx.send(Cmd::BusStart(None, true)).unwrap();
+            ctx.send(Cmd::BusStop).unwrap();
+            let seen = until(
+                &erx,
+                "the watch's end",
+                &|e| matches!(e, Event::Bus(v) if !v.running),
+            );
+            let Some(Event::Bus(last)) = seen.last() else {
+                unreachable!()
+            };
+            assert!(
+                matches!(&last.saved, Some(Err(why)) if said_guest(why)),
+                "{spec}: the session is not saved: {:?}",
+                last.saved
+            );
+            // every write: refused as in a read-only session, each naming the guest session
+            let chime = icarus_obd::sim::settings().remove(0);
+            let off = chime.values["off"].clone();
+            for c in [
+                Cmd::Clear {
+                    target: None,
+                    on: on.clone(),
+                },
+                Cmd::Service {
+                    def: icarus_obd::sim::services().remove(1),
+                    on: on.clone(),
+                },
+                Cmd::SettingChange {
+                    def: chime,
+                    value: Some(off),
+                    on: on.clone(),
+                },
+                Cmd::TestStart {
+                    def: icarus_obd::sim::tests().remove(0),
+                    value: 30.0,
+                },
+                Cmd::Disconnect,
+            ] {
+                ctx.send(c).unwrap();
+            }
+            let after = until(&erx, "the disconnect", &|e| {
+                matches!(e, Event::Disconnected)
+            });
+            let refused = |m: &str| m.contains("session read-only") && m.contains("guest session");
+            let count = |f: &dyn Fn(&Event) -> bool| after.iter().filter(|e| f(e)).count();
+            assert_eq!(
+                count(&|e| matches!(e, Event::ClearFailed(m) if refused(m))),
+                1,
+                "{spec}: the clear"
+            );
+            assert_eq!(
+                count(&|e| matches!(e, Event::ServiceDone(Err(m)) if refused(m))),
+                1,
+                "{spec}: the routine"
+            );
+            assert_eq!(
+                count(&|e| matches!(e, Event::SettingDone(Err(m)) if refused(m))),
+                1,
+                "{spec}: the setting"
+            );
+            assert_eq!(
+                count(&|e| matches!(e, Event::TestStopped { why, .. } if refused(why))),
+                1,
+                "{spec}: the test"
+            );
+            assert_eq!(
+                count(&|e| matches!(
+                    e,
+                    Event::Cleared(..)
+                        | Event::TestStarted(_)
+                        | Event::SettingDone(Ok(_))
+                        | Event::ServiceDone(Ok(_))
+                        | Event::ReportSaved(_)
+                )),
+                0,
+                "{spec}: nothing was carried out"
+            );
+        }
+        // the home: as it was, but for the action log's one line a guest connection
+        let log = home.dir.join("state/icarus/actions.log");
+        let kept = std::fs::read_to_string(&log).expect("the action log");
+        let after: Vec<_> = tree(&home.dir)
+            .into_iter()
+            .filter(|(p, _)| !log.starts_with(p))
+            .collect();
+        assert_eq!(after, before, "nothing else was written");
+        assert!(!home
+            .dir
+            .join("Documents/Icarus/Vehicles")
+            .join(FRIEND)
+            .exists());
+        assert!(!home.dir.join("state/icarus/sim").exists());
+        assert_eq!(kept.lines().count(), lines, "{kept}");
+        for l in kept.lines() {
+            assert!(
+                l.contains("guest session: a connection in the window ran as a guest: nothing of the vehicle"),
+                "{l}"
+            );
+            for private in [FRIEND, &FRIEND[11..], icarus_obd::sim::VIN, "P0171"] {
+                assert!(!l.contains(private), "{l}");
+            }
+        }
+        // the switch off, between connections: the same vehicle is one like any other again
+        ctx.send(Cmd::Guest(false)).unwrap();
+        assert!(!guest_now(&erx));
+        ctx.send(Cmd::Connect("parked".into())).unwrap();
+        let seen = until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_) | Event::Failed(_))
+        });
+        let Some(Event::Connected(info)) = seen.last() else {
+            panic!("not connected");
+        };
+        assert!(info.history.is_ok(), "{:?}", info.history.as_ref().err());
+        ctx.send(Cmd::Clear {
+            target: None,
+            on: info.connection.clone(),
+        })
+        .unwrap();
+        let seen = until(&erx, "the clear", &|e| {
+            matches!(
+                e,
+                Event::Cleared(..) | Event::ClearFailed(_) | Event::Failed(_)
+            )
+        });
+        assert!(
+            matches!(seen.last(), Some(Event::Cleared(..))),
+            "cleared once the switch is off"
+        );
+        let folder = home.dir.join("Documents/Icarus/Vehicles").join(FRIEND);
+        assert!(folder.join("Logs/codes-history.tsv").exists());
+        assert_eq!(
+            icarus_obd::garage::files(&folder, "Reports").len(),
+            1,
+            "the report before the clear"
+        );
+        drop(ctx);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// ICA-111 through the window's worker: the battery's advice becomes a sentence after a write's result, and
+    /// nothing when there is none.
+    #[test]
+    fn the_battery_advice_follows_a_writes_result() {
+        assert_eq!(battery_note(None), "");
+        let said = battery_note(icarus_obd::actuator::battery_advice_at(12.2, 12.0));
+        assert!(
+            said.starts_with(" The battery is at 12.2 V") && said.ends_with("this close."),
+            "{said}"
+        );
+        assert_eq!(
+            battery_note(icarus_obd::actuator::battery_advice_at(12.6, 12.0)),
+            ""
+        );
+        assert_eq!(
+            battery_note(icarus_obd::actuator::battery_advice_at(11.9, 12.0)),
+            "",
+            "a refusal is the write's own to say"
+        );
     }
 }

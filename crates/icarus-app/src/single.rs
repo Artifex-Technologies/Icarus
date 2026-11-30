@@ -5,7 +5,8 @@
 //! The open one answers with a line: it took them, and whether it is read-only now. A start that asks for a read-only
 //! session (ICA-192) waits for that answer, and when the open window does not say it is read-only (an Icarus from before
 //! the answer says nothing) it says so and ends with an error, never quietly leaving a window that can still change a
-//! vehicle.
+//! vehicle. A start that asks for a guest session (ICA-172, `--guest`) must hear that the open window is a guest's now
+//! the same way: one that is only read-only would still keep the vehicle's folder, history and reports.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -36,6 +37,8 @@ pub fn decode(line: &str) -> Vec<String> {
 /// The open Icarus's answers: it took the arguments, and it is read-only now too.
 const TAKEN: &str = "taken";
 const TAKEN_READ_ONLY: &str = "taken read-only";
+/// Read-only, and a guest session for the rest of its run (ICA-172).
+const TAKEN_GUEST: &str = "taken read-only guest";
 
 /// How handing a start's arguments over went.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +48,8 @@ pub enum Handed {
     /// The open one took them (and said it is read-only now, when that was asked).
     Taken,
     /// A read-only session was asked for, and the open one took the arguments without saying it is read-only: it may still
-    /// change a vehicle.
+    /// change a vehicle. Or a guest session was asked for (`--guest` on the line), and it did not say it is a guest's: it
+    /// may still keep the vehicle's files.
     NotReadOnly,
 }
 
@@ -73,7 +77,10 @@ fn hand_over_on(mut s: UnixStream, args: &[String], read_only: bool) -> Handed {
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let mut answer = String::new();
     let _ = BufReader::new(s).read_line(&mut answer);
-    if answer.trim_end() == TAKEN_READ_ONLY {
+    let answer = answer.trim_end();
+    // a guest session asked for (ICA-172): only a window that says it is one will do; read-only alone: either answer
+    let guest = icarus_obd::guest::asked(args);
+    if answer == TAKEN_GUEST || (!guest && answer == TAKEN_READ_ONLY) {
         Handed::Taken
     } else {
         Handed::NotReadOnly
@@ -102,10 +109,11 @@ fn serve(conn: &UnixStream, on_args: &dyn Fn(Vec<String>) -> bool) {
     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
     if BufReader::new(conn).read_line(&mut line).is_ok() {
-        let answer = if on_args(decode(&line)) {
-            TAKEN_READ_ONLY
-        } else {
-            TAKEN
+        // (a guest session for the run is held on this thread by `on_args`, when the line asked for one)
+        let answer = match on_args(decode(&line)) {
+            true if icarus_obd::guest::held() => TAKEN_GUEST,
+            true => TAKEN_READ_ONLY,
+            false => TAKEN,
         };
         // a start that does not wait for the answer has gone already: nothing to tell
         let mut w = conn;
@@ -187,6 +195,49 @@ mod tests {
             Handed::Taken
         );
         w.join().unwrap();
+    }
+
+    /// The open window as `App::new` answers a later start: read-only when the line asks for it or for a guest session,
+    /// a guest for the rest of its run when the line has `--guest` (`guest::hold` on the serving thread, as `take_guest`
+    /// does); `knows_guest` false stands in for an Icarus from before guest mode, which only holds the floor.
+    fn window_taking(knows_guest: bool) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let (start, window) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            serve(&window, &|a| {
+                if knows_guest && icarus_obd::guest::asked(&a) {
+                    icarus_obd::guest::hold();
+                }
+                a.iter()
+                    .any(|x| x == icarus_obd::lock::SESSION_FLAG || x == icarus_obd::guest::FLAG)
+            });
+        });
+        (start, t)
+    }
+
+    /// ICA-172: a start that asks for a guest session hears from the open window that it is a guest's now; a window
+    /// that only says it is read-only (an Icarus from before guest mode) would still keep the vehicle's files, so the
+    /// start says so and ends. A start asking only for read-only takes a guest window's answer too.
+    #[test]
+    fn a_window_open_must_say_it_is_a_guests() {
+        let asked = line(&["--guest", "--connect", "--read-only"]);
+        let (s, w) = window_taking(true);
+        assert_eq!(hand_over_on(s, &asked, true), Handed::Taken);
+        w.join().unwrap();
+        let (s, w) = window_taking(false);
+        assert_eq!(hand_over_on(s, &asked, true), Handed::NotReadOnly);
+        w.join().unwrap();
+        // a window that is a guest's already, asked only for read-only by a later start
+        let (start, window) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            icarus_obd::guest::hold();
+            serve(&window, &|_| true);
+        });
+        assert_eq!(
+            hand_over_on(start, &line(&["--read-only"]), true),
+            Handed::Taken
+        );
+        t.join().unwrap();
+        assert!(!icarus_obd::guest::on(), "each thread's own in tests");
     }
 
     #[test]

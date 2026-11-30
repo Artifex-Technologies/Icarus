@@ -176,6 +176,7 @@ pub fn details(vin: &str) -> Details {
 
 /// Saves a vehicle's details in `file` (all empty: forgotten), the text fields trimmed.
 pub fn set_details_in(file: &Path, vin: &str, d: &Details) -> Result<(), String> {
+    crate::guest::writes("a vehicle's details")?;
     let tidy = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let d = Details {
         nickname: tidy(&d.nickname),
@@ -265,6 +266,8 @@ pub fn folder_in(lib: &Path, vin: &str, name: Option<&str>) -> PathBuf {
 
 /// Makes a vehicle's folder with its subfolders and its `vehicle.toml` (VIN and name).
 pub fn ensure_in(lib: &Path, vin: &str, name: Option<&str>) -> std::io::Result<PathBuf> {
+    // a guest's vehicle gets no folder (ICA-172); nor is another's made or renamed meanwhile
+    crate::guest::writes_io("a vehicle's folder")?;
     let dir = folder_in(lib, vin, name);
     for f in FOLDERS {
         std::fs::create_dir_all(dir.join(f))?;
@@ -287,6 +290,8 @@ pub fn ensure_in(lib: &Path, vin: &str, name: Option<&str>) -> std::io::Result<P
 /// Where a vehicle's own records go (setting changes, learning sessions): its folder's `Logs`, made if needed. The
 /// simulated vehicle, or one whose VIN could not be read, uses `~/.local/state/icarus/sim` instead.
 pub fn logs_dir(vin: Option<&str>) -> Result<PathBuf, String> {
+    // not the simulated vehicle's in the state folder either (ICA-172)
+    crate::guest::writes("a vehicle's Logs folder")?;
     let dir = match vin {
         Some(v) if v != crate::sim::VIN => ensure(v)
             .map_err(|x| format!("the vehicle's folder could not be made: {x}"))?
@@ -380,6 +385,7 @@ pub fn files(dir: &Path, sub: &str) -> Vec<(String, u64)> {
 /// accident: it is the way back), or into "Custom tunes". Never over an existing file: a second copy gets " (2)".
 pub fn import(dir: &Path, src: &Path, oem: bool) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
+    crate::guest::writes_io("a tune in a vehicle's folder")?;
     let sub = dir.join(if oem { "OEM tunes" } else { "Custom tunes" });
     std::fs::create_dir_all(&sub)?;
     let name = src
@@ -420,6 +426,7 @@ pub fn get(vin: &str) -> Option<Described> {
 }
 
 pub fn set(vin: &str, name: &str) -> Result<(), String> {
+    crate::guest::writes("a vehicle's name")?;
     let p = path().ok_or("no config folder")?;
     let mut all = load();
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -500,6 +507,7 @@ pub fn tires(vin: &str) -> Option<TireSetting> {
 
 /// Saves (Some) or forgets (None) a vehicle's tire setting in `file`; the sizes must parse.
 pub fn set_tires_in(file: &Path, vin: &str, t: Option<TireSetting>) -> Result<(), String> {
+    crate::guest::writes("a vehicle's tires")?;
     let mut all = tires_in(file);
     match t {
         Some(t) => {

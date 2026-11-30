@@ -1,4 +1,5 @@
-//! Battery and charging: the voltage the engine module sees (PID 42, else the adapter's reading of the port), with engine
+//! Battery and charging: the voltage the engine module sees (PID 42, else the adapter's reading of the port, and the
+//! verdict says which: ICA-111), with engine
 //! speed, over some seconds, judged for the battery fitted. Engine running: is the alternator charging enough for this
 //! battery (an AGM wants a higher absorption voltage than a flooded one) and not too much. Engine off (after sitting an
 //! hour, so the surface charge has gone): about how charged it is.
@@ -34,6 +35,18 @@ impl Battery {
     }
 }
 
+/// Where a check's voltages came from (ICA-111).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The engine computer's own reading (OBD-II PID 42, control module voltage).
+    Module,
+    /// The adapter's reading at the OBD port (an ELM327's ATRV): the engine computer gave none. A clone's can be about
+    /// 1.5 V off.
+    Adapter,
+    /// Some samples from each.
+    Both,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
     pub running: bool,
@@ -41,8 +54,46 @@ pub struct Check {
     pub avg: f64,
     pub min: f64,
     pub max: f64,
+    /// What the voltages mean, and (from `check`) where they were measured.
     pub verdict: String,
     pub ok: bool,
+    /// Where the voltages were measured (`check` says; None from `judge` alone, which is given only numbers).
+    pub source: Option<Source>,
+}
+
+impl Check {
+    /// Where the voltages came from, in words (ICA-111); for the adapter's own reading, that it can be off, and to
+    /// check with a multimeter when the verdict is not good or would be another within 0.3 V (`close`).
+    pub fn source_words(source: Source, close: bool) -> String {
+        let multimeter = if close {
+            " This reading is one to check with a multimeter on the battery before acting on it."
+        } else {
+            ""
+        };
+        match source {
+            Source::Module => "Measured by the engine computer (PID 42).".into(),
+            Source::Adapter => format!(
+                "Measured by the adapter at the OBD port (ATRV): the engine computer gives no voltage here (PID 42), \
+                 and an adapter's own reading can be off (a clone's by about 1.5 V).{multimeter}"
+            ),
+            Source::Both => format!(
+                "Measured partly by the engine computer (PID 42) and partly by the adapter at the OBD port (ATRV), \
+                 whose own reading can be off (a clone's by about 1.5 V).{multimeter}"
+            ),
+        }
+    }
+
+    /// This check as measured from `source`: the source kept, and said after the verdict.
+    fn measured_by(mut self, source: Source, battery: Battery) -> Check {
+        // a borderline reading: the verdict would be good or not good the other way 0.3 V higher or lower
+        let close = !self.ok
+            || [self.avg - 0.3, self.avg + 0.3]
+                .iter()
+                .any(|v| judge(&[*v], self.running, battery).is_some_and(|c| c.ok != self.ok));
+        self.verdict = format!("{} {}", self.verdict, Check::source_words(source, close));
+        self.source = Some(source);
+        self
+    }
 }
 
 /// Judges voltages (engine running or not) for a battery.
@@ -111,6 +162,7 @@ pub fn judge(volts: &[f64], running: bool, battery: Battery) -> Option<Check> {
         max,
         verdict: verdict.trim_end().to_string(),
         ok,
+        source: None,
     })
 }
 
@@ -124,6 +176,8 @@ pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check
             .map(|x| x.value)
     };
     let mut volts = Vec::new();
+    // how many of them the engine computer gave, and how many the adapter (ICA-111)
+    let (mut module, mut adapter) = (0usize, 0usize);
     let mut rpm_max: f64 = 0.0;
     let end = Instant::now() + Duration::from_secs(seconds.max(2));
     while Instant::now() < end {
@@ -134,8 +188,11 @@ pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check
             Err(x) => return Err(e(x)),
         };
         let v = match v {
-            Some(v) => Some(v),
-            None => elm.voltage(),
+            Some(v) => {
+                module += 1;
+                Some(v)
+            }
+            None => elm.voltage().inspect(|_| adapter += 1),
         };
         if let Some(v) = v {
             volts.push(v);
@@ -145,7 +202,14 @@ pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check
         }
         std::thread::sleep(Duration::from_millis(500).saturating_sub(t0.elapsed()));
     }
-    judge(&volts, rpm_max >= 400.0, battery).ok_or_else(|| "no voltage could be read".into())
+    let source = match (module, adapter) {
+        (_, 0) => Source::Module,
+        (0, _) => Source::Adapter,
+        _ => Source::Both,
+    };
+    judge(&volts, rpm_max >= 400.0, battery)
+        .map(|c| c.measured_by(source, battery))
+        .ok_or_else(|| "no voltage could be read".into())
 }
 
 #[cfg(test)]
@@ -179,8 +243,104 @@ mod tests {
         let mut elm = Elm::connect(Box::new(crate::sim::SimCar::new())).unwrap();
         let c = check(&mut elm, 2, Battery::Agm).unwrap();
         assert!(c.running && c.ok && (c.avg - 14.1).abs() < 0.01, "{c:?}");
+        // ICA-111: the verdict says where the voltage came from
+        assert_eq!(c.source, Some(Source::Module));
+        assert!(
+            c.verdict
+                .ends_with("Measured by the engine computer (PID 42)."),
+            "{}",
+            c.verdict
+        );
+        assert!(!c.verdict.contains("ATRV") && !c.verdict.contains("multimeter"));
         let mut elm = Elm::connect(Box::new(crate::sim::SimCar::engine_off())).unwrap();
         let c = check(&mut elm, 2, Battery::Agm).unwrap();
         assert!(!c.running && (c.avg - 12.65).abs() < 0.01, "{c:?}");
+        assert_eq!(c.source, Some(Source::Module));
+    }
+
+    /// The simulated vehicle, engine off, behind an adapter that passes everything on but the engine computer's
+    /// voltage: `01 42` gets NO DATA, as from a vehicle that does not offer it.
+    struct NoPid42 {
+        car: crate::sim::SimCar,
+        said: std::collections::VecDeque<u8>,
+    }
+
+    impl crate::port::Port for NoPid42 {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            let asked: String = data
+                .iter()
+                .map(|b| *b as char)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if asked.starts_with("0142") {
+                self.said.extend(b"NO DATA\r\r>".iter());
+                return Ok(());
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            if self.said.is_empty() {
+                return self.car.recv(buf, timeout);
+            }
+            let n = buf.len().min(self.said.len());
+            for (b, s) in buf.iter_mut().zip(self.said.drain(..n)) {
+                *b = s;
+            }
+            Ok(n)
+        }
+    }
+
+    /// ICA-111: with PID 42 unanswered the check falls back to the adapter's ATRV (12.6 V on the simulated adapter)
+    /// and says so: the adapter's reading, that a clone's can be off, and, since 12.6 V resting is within 0.3 V of
+    /// another verdict for an AGM, a multimeter.
+    #[test]
+    fn a_verdict_from_the_adapters_reading_says_so() {
+        let mut elm = Elm::connect(Box::new(NoPid42 {
+            car: crate::sim::SimCar::engine_off(),
+            said: Default::default(),
+        }))
+        .unwrap();
+        let c = check(&mut elm, 2, Battery::Agm).unwrap();
+        assert_eq!(c.source, Some(Source::Adapter));
+        assert!(!c.running && (c.avg - 12.6).abs() < 0.01, "{c:?}");
+        assert!(
+            c.verdict
+                .contains("Measured by the adapter at the OBD port (ATRV)")
+                && c.verdict
+                    .contains("the engine computer gives no voltage here (PID 42)")
+                && c.verdict.contains("a clone's by about 1.5 V"),
+            "{}",
+            c.verdict
+        );
+        assert!(c.verdict.contains("multimeter"), "{}", c.verdict);
+        assert!(c.verdict.starts_with("Resting at 12.60 V"), "{}", c.verdict);
+    }
+
+    /// The source's words: the multimeter only for a reading close to the line (or a verdict that is not good), and
+    /// never for the engine computer's own.
+    #[test]
+    fn the_source_in_words() {
+        let far = judge(&[14.45], true, Battery::Agm)
+            .unwrap()
+            .measured_by(Source::Adapter, Battery::Agm);
+        assert!(far.ok && far.verdict.contains("(ATRV)"), "{}", far.verdict);
+        assert!(!far.verdict.contains("multimeter"), "{}", far.verdict);
+        let close = judge(&[14.6], true, Battery::Agm)
+            .unwrap()
+            .measured_by(Source::Adapter, Battery::Agm);
+        assert!(
+            close.ok && close.verdict.contains("multimeter"),
+            "{}",
+            close.verdict
+        );
+        let bad = judge(&[12.1], false, Battery::Flooded)
+            .unwrap()
+            .measured_by(Source::Both, Battery::Flooded);
+        assert!(!bad.ok && bad.verdict.contains("partly") && bad.verdict.contains("multimeter"));
+        let module = judge(&[12.1], false, Battery::Flooded)
+            .unwrap()
+            .measured_by(Source::Module, Battery::Flooded);
+        assert!(!module.verdict.contains("multimeter") && module.source == Some(Source::Module));
+        assert_eq!(judge(&[12.6], false, Battery::Agm).unwrap().source, None);
     }
 }

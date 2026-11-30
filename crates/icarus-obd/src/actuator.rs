@@ -338,6 +338,30 @@ pub fn battery_holds(link: &mut dyn Link, min: f64, what: &str) -> Result<f64, S
     }
 }
 
+/// Under this a battery that passes a write's check is still low for one (ICA-111): the write goes ahead, with the
+/// advice that a charger is safer.
+pub const CHARGER_ADVISED_UNDER: f64 = 12.4;
+
+/// What to say of a battery at `volts` before a write that needs `min` (ICA-111): advice when it passes the check but is
+/// under 12.4 V, None at 12.4 V or more. Words only: it refuses nothing and lets nothing through. Under `min`, or not
+/// a number, it says nothing, since `battery_holds` refuses the write and says why.
+pub fn battery_advice_at(volts: f64, min: f64) -> Option<String> {
+    (volts.is_finite() && volts >= min && volts < CHARGER_ADVISED_UNDER).then(|| {
+        format!(
+            "the battery is at {volts:.1} V, as the adapter measures it at the OBD port (an ELM327's ATRV): enough to \
+             go ahead (at least {min} V), but under {CHARGER_ADVISED_UNDER} V a charger on the battery is safer for a \
+             write. An adapter's own reading can be off (clones by about 1.5 V): a multimeter on the battery settles \
+             one this close"
+        )
+    })
+}
+
+/// `battery_advice_at` for the battery as `link` measures it now. A reading for the words only: the write's own check
+/// (`battery_holds`) measures again and decides, and a link that cannot measure gets no advice, only that refusal.
+pub fn battery_advice(link: &mut dyn Link, min: f64) -> Option<String> {
+    battery_advice_at(link.voltage()?, min)
+}
+
 /// Whether the conditions hold now: engine speed and road speed from the standard OBD-II values.
 pub fn conditions_hold(elm: &mut dyn Link, conds: &[Condition]) -> Result<(), String> {
     let engine = |r: Vec<j1979::Reading>| {

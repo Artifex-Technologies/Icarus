@@ -221,6 +221,7 @@ impl FuelLog {
     /// Writes the log into a vehicle's folder: a temporary file of this process's own, synced, then renamed over the old
     /// one, so a crash or another program writing at the same moment never leaves half a file.
     pub fn save(&self, dir: &Path) -> Result<PathBuf, String> {
+        crate::guest::writes("the fuel log")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let f = dir.join(FILE);
         crate::vehicles::write_replacing(&f, &self.text())?;
@@ -235,6 +236,7 @@ impl FuelLog {
         change: impl FnOnce(&mut FuelLog) -> Result<T, String>,
     ) -> Result<(T, FuelLog, PathBuf), String> {
         use std::os::unix::io::AsRawFd;
+        crate::guest::writes("the fuel log")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let held = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {

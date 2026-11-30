@@ -96,6 +96,7 @@ pub fn load(dir: &Path) -> Result<BTreeMap<String, Experiment>, String> {
 
 /// Keeps an experiment in a vehicle's folder under its name (one of that name replaced).
 pub fn save(dir: &Path, name: &str, e: &Experiment) -> Result<std::path::PathBuf, String> {
+    crate::guest::writes("an experiment")?;
     let mut all = load(dir)?;
     all.insert(name.to_string(), e.clone());
     let body = toml::to_string(&all).map_err(|e| e.to_string())?;

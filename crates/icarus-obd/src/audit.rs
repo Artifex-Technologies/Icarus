@@ -14,6 +14,36 @@ pub fn path() -> Option<std::path::PathBuf> {
 }
 
 pub fn log(line: &str) {
+    // a guest session (ICA-172) logs nothing of the vehicle: only that it ran (`guest_session`)
+    if crate::guest::on() {
+        return;
+    }
+    write(line)
+}
+
+/// The one line a guest session leaves (ICA-172): that one ran, and what ran as one (`what`: "a connection in the
+/// window", "icarus obd codes"; letters, digits, spaces and hyphens only are kept, 40 at most). No VIN, no adapter
+/// address, nothing read.
+pub fn guest_session(what: &str) {
+    write(&guest_line(what));
+}
+
+/// The action log's line for a guest session.
+pub fn guest_line(what: &str) -> String {
+    let what: String = what
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-'))
+        .take(40)
+        .collect();
+    format!(
+        "{}: {} ran as a guest: nothing of the vehicle was kept (no VIN, no codes, no report, no recording) and nothing \
+         on it was changed",
+        crate::guest::SAID,
+        what.trim()
+    )
+}
+
+fn write(line: &str) {
     if cfg!(test) {
         return;
     }

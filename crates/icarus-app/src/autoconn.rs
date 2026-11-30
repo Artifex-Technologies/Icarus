@@ -33,6 +33,10 @@ pub fn remember(spec: &str) {
     if spec.is_empty() || spec == "sim" || spec.contains('\n') {
         return;
     }
+    // a guest session (ICA-172) may be on a friend's adapter: not the one to start with next time
+    if icarus_obd::guest::on() {
+        return;
+    }
     if let Some(p) = remembered_path() {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);

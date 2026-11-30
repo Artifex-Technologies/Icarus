@@ -620,6 +620,8 @@ fn add_entry_in(
         };
         name_taken(&new, p, &source)?;
     }
+    // nothing learned on a guest's vehicle goes into my files (ICA-172)
+    crate::guest::writes("a learned entry")?;
     let dir = dir().ok_or("no config folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let p = dir.join(format!("{profile_id}.toml"));
@@ -713,6 +715,8 @@ fn name_taken(new: &Profile, have: &Profile, source: &str) -> Result<(), String>
 /// the files Icarus rewrites (a vehicle profile here, a vehicle's maintenance log in maintenance.rs).
 pub(crate) fn write_replacing(p: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
+    // a vehicle profile, a fuel log, a maintenance log: none is written in a guest session (ICA-172)
+    crate::guest::writes(p.file_name().and_then(|n| n.to_str()).unwrap_or("the file"))?;
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = p.with_file_name(format!(".{name}.new-{}", std::process::id()));
     let written = (|| {

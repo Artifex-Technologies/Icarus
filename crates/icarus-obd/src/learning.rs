@@ -110,6 +110,7 @@ pub fn session_text(
 
 /// Saves a session in `dir` as `learning-YYYY-MM-DD-HHMM.md` (a number added if that name is taken).
 pub fn save(dir: &Path, text: &str) -> Result<PathBuf, String> {
+    crate::guest::writes("a learning session")?;
     std::fs::create_dir_all(dir).map_err(|x| format!("{}: {x}", dir.display()))?;
     let stamp: String = crate::report::now()
         .chars()

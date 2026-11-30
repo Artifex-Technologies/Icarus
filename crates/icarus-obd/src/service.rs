@@ -170,6 +170,12 @@ fn hex(b: &[u8]) -> String {
         .join(" ")
 }
 
+/// What to say of the battery before a routine runs (ICA-111): between 12.0 and 12.4 V it goes ahead and a charger is
+/// safer (`actuator::battery_advice`). Words only; `run` refuses under 12 V as before.
+pub fn battery_advice(link: &mut dyn Link) -> Option<String> {
+    crate::actuator::battery_advice(link, MIN_VOLTS)
+}
+
 /// Runs the routine: the definition, the Read-Only switch, the link (`wired` for an entry that needs a cable), the
 /// battery and the conditions first; the session it needs; start; its results when asked for; the default session again
 /// whatever happened. Returns what the module answered (the routine's status bytes, in hex).
@@ -408,5 +414,43 @@ mod tests {
                 .any(|f| f.id == 0x7C0 && f.data[..5] == [0x04, 0x31, 0x01, 0x02, 0x03]),
             "the routine was started"
         );
+    }
+
+    /// ICA-111: at 12.2 V a routine runs, with the advice that a charger is safer; at 12.6 V there is none; at 11.9 V
+    /// it is refused as before, with no advice in place of the reason, and nothing goes to the module.
+    #[test]
+    fn a_low_battery_that_passes_runs_with_advice_and_never_lets_one_through() {
+        use crate::canlink::{CanLink, SimBus};
+        crate::lock::switch_for_test(&[]);
+        let all = crate::sim::services();
+        let reset = all.iter().find(|s| s.name.starts_with("Oil")).unwrap();
+        let on_bus = |volts: Option<f64>| {
+            let mut bus = SimBus::new(SimCar::engine_off());
+            bus.voltage = volts;
+            CanLink::connect(bus, "vcan0").unwrap()
+        };
+        let started = |l: &CanLink<SimBus>| {
+            l.frames()
+                .sent
+                .iter()
+                .any(|f| f.id == 0x7C0 && f.data[1] == 0x31)
+        };
+        let mut l = on_bus(Some(12.2));
+        let said = battery_advice(&mut l).expect("advice at 12.2 V");
+        assert!(
+            said.contains("12.2 V") && said.contains("a charger on the battery is safer"),
+            "{said}"
+        );
+        assert!(run(&mut l, reset, true).is_ok(), "and it runs");
+        assert!(started(&l));
+        let mut l = on_bus(Some(12.6));
+        assert_eq!(battery_advice(&mut l), None, "none at 12.6 V");
+        assert!(run(&mut l, reset, true).is_ok());
+        let mut l = on_bus(Some(11.9));
+        assert_eq!(battery_advice(&mut l), None, "a refusal is not advice");
+        let e = run(&mut l, reset, true).unwrap_err();
+        assert!(e.contains("11.9 V") && e.contains("at least 12 V"), "{e}");
+        assert!(!started(&l), "nothing went to the module");
+        assert_eq!(battery_advice(&mut on_bus(None)), None);
     }
 }

@@ -767,6 +767,7 @@ pub fn load_in(file: &Path) -> Vec<Entry> {
 /// Adds one check to the history in `file` (the folder made if needed).
 pub fn append_in(file: &Path, e: &Entry) -> Result<(), String> {
     use std::io::Write;
+    crate::guest::writes("the health history")?;
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|x| format!("{}: {x}", d.display()))?;
     }
@@ -805,6 +806,10 @@ pub fn keep(c: Check) -> Health {
         check: c,
         kept: Err(why.into()),
     };
+    // a guest's check is shown beside nothing, and not kept (ICA-172)
+    if let Err(why) = crate::guest::writes("the health history") {
+        return unkept(c, &why);
+    }
     let Some(vin) = c.vin.clone() else {
         return unkept(
             c,

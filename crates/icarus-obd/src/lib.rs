@@ -25,6 +25,7 @@ pub mod fence;
 pub mod fuel;
 pub mod garage;
 pub mod gps;
+pub mod guest;
 pub mod health;
 pub mod history;
 pub mod j1939;

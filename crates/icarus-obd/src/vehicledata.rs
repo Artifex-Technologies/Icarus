@@ -173,7 +173,12 @@ pub fn choose_for(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, S
         None => State::default(),
     };
     let mut notes = Vec::new();
-    if state_path.is_none() {
+    if crate::guest::on() {
+        notes.push(format!(
+            "{}: what each request did is kept for this reading only",
+            crate::guest::SAID
+        ));
+    } else if state_path.is_none() {
         notes.push(
             "the VIN could not be read, so what each request did is kept for this reading only"
                 .to_string(),

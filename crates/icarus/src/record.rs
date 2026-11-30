@@ -25,6 +25,9 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     if !args.pos.is_empty() {
         return Err(USAGE.into());
     }
+    // a guest's drive is not recorded (ICA-172): said before the adapter is opened (obd live --csv FILE writes the
+    // values where I say)
+    icarus_obd::guest::writes("a recording")?;
     let auto = args.opt("auto").is_some();
     // the adapter named, else ICARUS_ADAPTER, else the one the window used last
     let spec = args

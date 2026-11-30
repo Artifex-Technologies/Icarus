@@ -992,6 +992,7 @@ pub fn model_fits(phrase: &str, model: &str) -> bool {
 
 /// Writes an import as a set in `root` (the user's library): refuses to replace a set that is there unless `replace`.
 pub fn write_set(root: &Path, imp: &Imported, replace: bool) -> Result<PathBuf, String> {
+    crate::guest::writes("a module-data set")?;
     let set = imp
         .set
         .as_ref()
@@ -1578,6 +1579,10 @@ pub struct ValueState {
 /// `~/.local/state/icarus/sim/`. None for a vehicle whose VIN could not be read: its state is kept for the run only, never
 /// shared with the simulation's or another unknown vehicle's.
 pub fn state_path(vin: Option<&str>) -> Result<Option<PathBuf>, String> {
+    // a guest's vehicle (ICA-172): no folder, its state for the run only
+    if crate::guest::on() {
+        return Ok(None);
+    }
     match vin {
         None => Ok(None),
         Some(v) if v == crate::sim::VIN => crate::audit::path()
@@ -1602,6 +1607,10 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        // for the run only in a guest session (ICA-172; `state_path` gives no file then)
+        if crate::guest::on() {
+            return Ok(());
+        }
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }

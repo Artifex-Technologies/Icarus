@@ -186,6 +186,7 @@ pub fn parse(t: &str) -> Block {
 
 /// Saves the block in `dir` (the vehicle's `Definitions`) as `as-built-<module>-<when>.txt`, never over an existing file.
 pub fn save_in(dir: &Path, tx: u32, when: &str, b: &Block) -> Result<PathBuf, String> {
+    crate::guest::writes("a module's as-built data")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let stamp: String = when
         .chars()
@@ -203,6 +204,7 @@ pub fn save_in(dir: &Path, tx: u32, when: &str, b: &Block) -> Result<PathBuf, St
 
 /// Saves the block in the vehicle's folder (`Definitions`), or Icarus's state folder for the simulated vehicle.
 pub fn save(vin: Option<&str>, tx: u32, b: &Block) -> Result<PathBuf, String> {
+    crate::guest::writes("a module's as-built data")?;
     let dir = match vin {
         Some(v) if v != crate::sim::VIN => crate::garage::ensure(v)
             .map_err(|e| format!("the vehicle's folder could not be made: {e}"))?

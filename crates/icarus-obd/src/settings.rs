@@ -344,6 +344,8 @@ pub fn log_for(vin: Option<&str>) -> Result<std::path::PathBuf, String> {
 }
 
 fn append(log: &Path, c: &Change) -> Result<(), String> {
+    // never reached in a guest session, which changes no setting (ICA-172): asked all the same
+    crate::guest::writes("a setting's change")?;
     if let Some(d) = log.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -395,6 +397,12 @@ pub fn ready(link: &mut dyn Link, s: &SettingDef) -> Result<(), String> {
     s.allowed()?;
     battery_holds(link, MIN_VOLTS, "changing a setting")?;
     conditions_hold(link, &s.conditions)
+}
+
+/// What to say of the battery before a setting is changed (ICA-111): between 12.0 and 12.4 V the change goes ahead and
+/// a charger is safer (`actuator::battery_advice`). Words only; `ready` and `change` refuse under 12 V as before.
+pub fn battery_advice(link: &mut dyn Link) -> Option<String> {
+    crate::actuator::battery_advice(link, MIN_VOLTS)
 }
 
 /// Changes the setting to `value` (bytes): conditions and battery first, the value there before read and written to `log`,
@@ -891,6 +899,63 @@ mod tests {
         let c = change(&mut l, &s, &s.values["off"], &log).unwrap().unwrap();
         assert_eq!((c.before, c.after), (vec![0x01], vec![0x00]));
         assert_eq!(read(&mut l, &s).unwrap().1.as_deref(), Some("off"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-111: at 12.2 V a setting is ready and its change goes ahead, with the advice that a charger is safer; at
+    /// 12.6 V there is none; at 11.9 V it is refused as before (and no advice stands in for the refusal); a link that
+    /// cannot measure is refused as before, with no advice either.
+    #[test]
+    fn a_low_battery_that_passes_is_changed_with_advice_and_never_let_through() {
+        use crate::canlink::{CanLink, SimBus};
+        crate::lock::switch_for_test(&[]);
+        let s = chime();
+        let dir = scratch("advice");
+        let log = log_path(&dir);
+        let on_bus = |volts: Option<f64>| {
+            let mut bus = SimBus::new(SimCar::engine_off());
+            bus.voltage = volts;
+            CanLink::connect(bus, "vcan0").unwrap()
+        };
+        let mut l = on_bus(Some(12.2));
+        let said = battery_advice(&mut l).expect("advice at 12.2 V");
+        assert!(
+            said.contains("12.2 V") && said.contains("a charger on the battery is safer"),
+            "{said}"
+        );
+        assert!(
+            said.contains("ATRV") && said.contains("multimeter"),
+            "{said}"
+        );
+        assert!(ready(&mut l, &s).is_ok(), "ready all the same");
+        let c = change(&mut l, &s, &s.values["off"], &log).unwrap().unwrap();
+        assert_eq!((c.before, c.after), (vec![0x01], vec![0x00]), "and changed");
+        let mut l = on_bus(Some(12.6));
+        assert_eq!(battery_advice(&mut l), None, "none at 12.6 V");
+        assert!(ready(&mut l, &s).is_ok());
+        // the edges: 12.0 V passes with advice, 12.4 V with none
+        assert!(battery_advice(&mut on_bus(Some(12.0))).is_some());
+        assert_eq!(battery_advice(&mut on_bus(Some(12.4))), None);
+        let mut l = on_bus(Some(11.9));
+        assert_eq!(battery_advice(&mut l), None, "a refusal is not advice");
+        let sent = l.frames().sent.len();
+        let e = ready(&mut l, &s).unwrap_err();
+        assert!(e.contains("11.9 V") && e.contains("at least 12 V"), "{e}");
+        let e = change(&mut l, &s, &s.values["on"], &log).unwrap_err();
+        assert!(e.contains("11.9 V") && e.contains("at least 12 V"), "{e}");
+        assert!(
+            !l.frames().sent[sent..]
+                .iter()
+                .any(|f| f.id == s.module as u32),
+            "nothing went to the module"
+        );
+        for volts in [None, Some(f64::NAN)] {
+            let mut l = on_bus(volts);
+            assert_eq!(battery_advice(&mut l), None);
+            assert!(ready(&mut l, &s)
+                .unwrap_err()
+                .contains("cannot measure the battery"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
