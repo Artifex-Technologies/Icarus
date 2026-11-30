@@ -636,8 +636,9 @@ pub fn monitor_words(name: &str, done: bool, cycle: Option<&[(&'static str, bool
     }
 }
 
-/// The OBD standard a vehicle was built to meet (service 01 PID 1C, SAE J1979's table; ICA-173), in words; a value the
-/// table does not list as its number, so nothing is guessed.
+/// The OBD standard a vehicle was built to meet (service 01 PID 1C, ICA-173), in words. The values are SAE J1979's as
+/// Wikipedia's table of OBD-II PIDs gives them (checked against that table, not against the standard's own text); a
+/// value the table leaves reserved or does not have is shown as its number, so nothing is guessed.
 pub fn obd_standard(v: u8) -> String {
     let name = match v {
         0x01 => "OBD-II as defined by CARB (California)",
@@ -653,6 +654,8 @@ pub fn obd_standard(v: u8) -> String {
         0x0B => "JOBD and OBD-II",
         0x0C => "JOBD and EOBD",
         0x0D => "JOBD, EOBD and OBD-II",
+        0x0E => "OBD, EOBD and KOBD",
+        0x0F => "OBD, OBD-II, EOBD and KOBD",
         0x11 => "Engine Manufacturer Diagnostics (EMD)",
         0x12 => "Engine Manufacturer Diagnostics, enhanced (EMD+)",
         0x13 => "heavy-duty OBD, child or partial (HD OBD-C)",
@@ -662,12 +665,15 @@ pub fn obd_standard(v: u8) -> String {
         0x18 => "heavy-duty Euro OBD stage I with NOx control (HD EOBD-I N)",
         0x19 => "heavy-duty Euro OBD stage II without NOx control (HD EOBD-II)",
         0x1A => "heavy-duty Euro OBD stage II with NOx control (HD EOBD-II N)",
+        0x1B => "heavy-duty zero-emission vehicle (HD ZEV)",
         0x1C => "Brazil OBD phase 1 (OBDBr-1)",
         0x1D => "Brazil OBD phase 2 (OBDBr-2)",
         0x1E => "Korean OBD (KOBD)",
         0x1F => "India OBD I (IOBD I)",
         0x20 => "India OBD II (IOBD II)",
         0x21 => "heavy-duty Euro OBD stage VI",
+        0x22 => "OBD, OBD-II and heavy-duty OBD",
+        0x23 => "Brazil OBD phase 3 (OBDBr-3)",
         _ => return format!("standard number {v} (0x{v:02X}), which Icarus's table does not list"),
     };
     name.to_string()
@@ -688,20 +694,21 @@ pub fn obd_standards(elm: &mut dyn Link) -> Result<PerModule<u8>, ObdError> {
         .collect())
 }
 
-/// One monitor's in-use performance counters (service 09 PID 08 or 0B): how often it ran to a result, and how often the
-/// vehicle was driven in a way that should let it.
+/// One monitor's in-use performance counters (service 09 PID 08 or 0B): two counters the engine computer keeps by
+/// different rules, so neither bounds the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InUseMonitor {
     pub name: &'static str,
-    /// Times the monitor ran to a result (the numerator).
+    /// Times the monitor ran to a result (the numerator): counted when it finishes, at most once a drive.
     pub completions: u16,
-    /// Times the conditions it needs were met (the denominator).
+    /// Times the driving conditions the rules set for this monitor were counted (the denominator): a drive of a set
+    /// length, speed and idle time, whether or not the monitor ran. It can be the smaller of the two.
     pub conditions: u16,
 }
 
 impl InUseMonitor {
-    /// Completions for each time its conditions were met: the in-use ratio the emissions rules watch (a low one is a
-    /// monitor that seldom gets to run). None while the conditions have never been met.
+    /// Completions over the counted driving conditions: the in-use ratio the emissions rules watch (a low one is a
+    /// monitor that seldom gets to run). It can be above 1. None while no driving conditions have been counted.
     pub fn ratio(&self) -> Option<f64> {
         (self.conditions > 0).then(|| self.completions as f64 / self.conditions as f64)
     }
@@ -723,9 +730,10 @@ pub struct InUse {
     pub monitors: Vec<InUseMonitor>,
 }
 
-/// The monitors of PID 08's counters after the first two, a pair each (completions, conditions met), in SAE J1979's
-/// order: 16 counters at first, 20 with the secondary oxygen sensors, 28 with the air-fuel ratio sensors and the
-/// particulate filter.
+/// The monitors of PID 08's counters after the first two, a pair each (completions, driving conditions), in SAE
+/// J1979's order: 16 counters at first, 20 with the secondary oxygen sensors. The first nine pairs are as Wikipedia's
+/// table of OBD-II PIDs lists them (checked against it). A module may send 28: which monitors the last four pairs are
+/// for I have not been able to check, so they are named by their place, not by a monitor.
 const IN_USE_SPARK: &[&str] = &[
     "catalyst, bank 1",
     "catalyst, bank 2",
@@ -736,13 +744,13 @@ const IN_USE_SPARK: &[&str] = &[
     "evaporative system",
     "secondary oxygen sensor, bank 1",
     "secondary oxygen sensor, bank 2",
-    "air-fuel ratio sensor, bank 1",
-    "air-fuel ratio sensor, bank 2",
-    "particulate filter, bank 1",
-    "particulate filter, bank 2",
+    "counters 21 and 22 (which monitor is not verified)",
+    "counters 23 and 24 (which monitor is not verified)",
+    "counters 25 and 26 (which monitor is not verified)",
+    "counters 27 and 28 (which monitor is not verified)",
 ];
 
-/// PID 0B's, likewise: 16 counters, or 18 with the fuel system.
+/// PID 0B's, likewise: 16 counters, or 18 with the fuel system (checked against the same table).
 const IN_USE_DIESEL: &[&str] = &[
     "NMHC catalyst",
     "NOx / SCR catalyst",
@@ -838,7 +846,8 @@ pub fn thousands(n: u64) -> String {
 }
 
 /// A module's in-use counters as lines of text (the report, `icarus obd info`, the Vehicle page): the two general
-/// counters first, then each monitor's completions, the times its conditions were met, and their ratio. A counter at
+/// counters first, then for each monitor how often it ran to a result, how often its driving conditions were counted,
+/// and their ratio. The two are counted by different rules, so the line never says one "of" the other. A counter at
 /// 65,535 has stopped counting and is said as "at least".
 pub fn in_use_lines(u: &InUse) -> Vec<String> {
     let count = |n: u16| {
@@ -848,6 +857,7 @@ pub fn in_use_lines(u: &InUse) -> Vec<String> {
             thousands(n as u64)
         )
     };
+    let times = |n: u16| format!("{} time{}", count(n), if n == 1 { "" } else { "s" });
     let mut out = vec![format!(
         "ignition cycles: {}; drives that met the conditions for monitoring: {}",
         count(u.ignition_cycles),
@@ -855,13 +865,13 @@ pub fn in_use_lines(u: &InUse) -> Vec<String> {
     )];
     for m in &u.monitors {
         out.push(format!(
-            "{}: completed {} of the {} times its conditions were met{}",
+            "{}: ran to a result {}; driving conditions counted {} ({})",
             m.name,
-            count(m.completions),
-            count(m.conditions),
+            times(m.completions),
+            times(m.conditions),
             match m.ratio() {
-                Some(r) => format!(" (ratio {r:.2})"),
-                None => " (no ratio yet)".to_string(),
+                Some(r) => format!("ratio {r:.2}"),
+                None => "no ratio yet".to_string(),
             }
         ));
     }
@@ -1152,10 +1162,25 @@ mod tests {
         assert_eq!(obd_standard(0x0A), "JOBD (Japan)");
         assert_eq!(obd_standard(0x14), "heavy-duty OBD (HD OBD)");
         assert_eq!(obd_standard(0x15), "World Wide Harmonized OBD (WWH-OBD)");
+        // the values the public table has beyond the first lists
+        assert_eq!(obd_standard(0x0E), "OBD, EOBD and KOBD");
+        assert_eq!(obd_standard(0x0F), "OBD, OBD-II, EOBD and KOBD");
         assert_eq!(
-            obd_standard(0x0E),
-            "standard number 14 (0x0E), which Icarus's table does not list"
+            obd_standard(0x1B),
+            "heavy-duty zero-emission vehicle (HD ZEV)"
         );
+        assert_eq!(obd_standard(0x22), "OBD, OBD-II and heavy-duty OBD");
+        assert_eq!(obd_standard(0x23), "Brazil OBD phase 3 (OBDBr-3)");
+        // a reserved value, and one past the table's end: their numbers
+        assert_eq!(
+            obd_standard(0x10),
+            "standard number 16 (0x10), which Icarus's table does not list"
+        );
+        assert_eq!(
+            obd_standard(0x16),
+            "standard number 22 (0x16), which Icarus's table does not list"
+        );
+        assert!(obd_standard(0x24).starts_with("standard number 36"));
         assert!(obd_standard(0xFB).starts_with("standard number 251"));
         // PID 41: byte A unused; misfire, fuel and components enabled, components not complete; catalyst, evaporative
         // system, oxygen sensor and its heater enabled, the evaporative system and the oxygen sensor not complete
@@ -1229,14 +1254,14 @@ mod tests {
         );
         assert!(
             lines.contains(
-                &"EGR / VVT: completed 300 of the 600 times its conditions were met (ratio 0.50)"
+                &"EGR / VVT: ran to a result 300 times; driving conditions counted 600 times (ratio 0.50)"
                     .to_string()
             ),
             "{lines:?}"
         );
         assert!(
             lines.contains(
-                &"catalyst, bank 2: completed 0 of the 0 times its conditions were met (no ratio yet)"
+                &"catalyst, bank 2: ran to a result 0 times; driving conditions counted 0 times (no ratio yet)"
                     .to_string()
             ),
             "{lines:?}"
@@ -1263,6 +1288,63 @@ mod tests {
             }]
         );
         assert!(in_use_lines(&u[0])[0].ends_with("for monitoring: at least 65,535"));
+        // the two counters follow different rules: completions may be the larger (a ratio above 1), and one is "1 time"
+        let odd = InUse {
+            from: "7E8".into(),
+            module: "engine (ECM/PCM)",
+            diesel: false,
+            conditions_met: 40,
+            ignition_cycles: 60,
+            monitors: vec![
+                InUseMonitor {
+                    name: "oxygen sensor, bank 1",
+                    completions: 52,
+                    conditions: 40,
+                },
+                InUseMonitor {
+                    name: "evaporative system",
+                    completions: 1,
+                    conditions: 65_535,
+                },
+            ],
+        };
+        assert_eq!(odd.monitors[0].ratio(), Some(1.3));
+        let lines = in_use_lines(&odd);
+        assert_eq!(
+            lines[1],
+            "oxygen sensor, bank 1: ran to a result 52 times; driving conditions counted 40 times (ratio 1.30)"
+        );
+        assert_eq!(
+            lines[2],
+            "evaporative system: ran to a result 1 time; driving conditions counted at least 65,535 times (ratio 0.00)"
+        );
+        assert!(!lines.iter().any(|l| l.contains(" of the ")), "{lines:?}");
+        // 28 counters: the last four pairs are named by their place, since which monitors they are is not verified
+        let mut data = vec![0x49, 0x08, 0x1C];
+        for n in 1..=28u16 {
+            data.extend(n.to_be_bytes());
+        }
+        let u = parse_in_use(
+            &[Answer {
+                from: "7E8".into(),
+                data,
+            }],
+            0x08,
+        );
+        assert_eq!(u[0].monitors.len(), 13);
+        assert_eq!(u[0].monitors[8].name, "secondary oxygen sensor, bank 2");
+        assert_eq!(
+            (
+                u[0].monitors[9].name,
+                u[0].monitors[9].completions,
+                u[0].monitors[9].conditions
+            ),
+            ("counters 21 and 22 (which monitor is not verified)", 21, 22)
+        );
+        assert_eq!(
+            u[0].monitors[12].name,
+            "counters 27 and 28 (which monitor is not verified)"
+        );
         // a diesel's (09 0B)
         let mut data = vec![0x49, 0x0B, 0x10];
         for n in [50u16, 80, 10, 50, 0, 0, 0, 0, 20, 40, 0, 0, 30, 50, 0, 0] {

@@ -1712,14 +1712,15 @@ impl App {
                 }
             });
         }
-        // ICA-173: the monitors' in-use counters (how often each has run, for the times it could have)
+        // ICA-173: the monitors' in-use counters (how often each ran, and how often its driving conditions were counted)
         for u in &info.extras.in_use {
             let title = format!("How often the monitors have run: {} ({})", u.module, u.from);
             card(ui, pal, &title, |ui| {
                 ui.label(
                     RichText::new(
-                        "The engine computer's own counters: how often each monitor ran to a result, for the times \
-                         the vehicle was driven in a way that lets it.",
+                        "The engine computer's own counters: how often each monitor ran to a result, and how often \
+                         the driving conditions set for it were counted. The two are counted by different rules, so \
+                         the first can be the larger.",
                     )
                     .weak(),
                 );

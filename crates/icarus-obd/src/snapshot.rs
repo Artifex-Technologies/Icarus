@@ -1,15 +1,20 @@
 //! A module's own freeze frames (ICA-176): the snapshot records a UDS module keeps with a trouble code, what it measured
-//! at the moment the code set, as OBD-II's freeze frame is for the engine's emissions codes. From ISO 14229-1:
+//! at the moment the code set, as OBD-II's freeze frame is for the engine's emissions codes. The two requests are ISO
+//! 14229-1's (their layouts as I know them, checked in review against a public description, not against the standard's
+//! text):
 //!
 //! - `19 03` lists the records: the code and a record number each (`uds::snapshot_ids`);
 //! - `19 04 <code> FF` gives every record of one code (`uds::snapshot_records`): the record's number, how many data
 //!   identifiers it holds, then each identifier (two bytes) and its data.
 //!
 //! Nothing in the answer says how long an identifier's data is: the module's maker knows, a reader has to. So a record
-//! is decoded only as far as the vehicle's module-data set knows the identifiers (`decode`): an identifier one of the
-//! module's `22` definitions describes is as long as that definition's sample answer, or the bytes its values need, and
-//! its values are decoded as module data decodes them. From the first identifier no definition has, the rest of the
-//! answer is kept raw, later records too, since where they start is not known.
+//! is split only as far as the vehicle's module-data set knows the identifiers' lengths (`decode`), and only one thing
+//! there is a length: the sample answer of one of the module's `22` definitions for that identifier (what the module
+//! really sent for it). A definition without a sample (every imported set's, OBDb's among them) gives only the least
+//! bytes its values need (`min_len`), which is a lower bound: the identifier may be longer. Such an identifier has its
+//! values decoded, since they sit at known places from its start, and the splitting stops there: what follows it stays
+//! raw, unless it uses exactly the rest of the answer. From the first identifier no definition has, the rest is raw
+//! too, later records with it, since where they start is not known. Nothing is ever split by a guess.
 //!
 //! **Reads only, through the gates that are there.** Service 19 is on `uds`'s read-only list and nothing else is sent.
 //! `refused` asks module data's gates before anything goes out: an airbag or occupant module gets no snapshot request,
@@ -72,11 +77,20 @@ pub struct ModuleSnapshots {
     pub notes: Vec<String>,
 }
 
-/// How many data bytes identifier `did` holds by `def`, and the definition that says so: one of the module's `22`
-/// requests for it (for the vehicle's model year when it is known and the request names years), as long as its sample
-/// answer, or the bytes its values need (`min_len`). None when the module's file has no such request, or one that says
-/// nothing about its length.
-fn known(def: Option<&ModuleDef>, did: u16, year: Option<u16>) -> Option<(&RequestDef, usize)> {
+/// What a module-data definition says about how many data bytes an identifier holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Length {
+    /// Its sample answer's: what the module sent for it.
+    Exact(usize),
+    /// The bytes its values need (`min_len`), with no sample: a lower bound, the identifier may be longer.
+    AtLeast(usize),
+}
+
+/// What `def` knows of identifier `did`'s length, and the definition that says so: one of the module's `22` requests for
+/// it (for the vehicle's model year when it is known and the request names years). Its sample answer gives the length;
+/// without one, `min_len` gives only the least it can be. None when the module's file has no such request, or one that
+/// says nothing of either.
+fn known(def: Option<&ModuleDef>, did: u16, year: Option<u16>) -> Option<(&RequestDef, Length)> {
     def?.requests
         .iter()
         .filter(|r| r.service == 0x22 && r.ident == did)
@@ -85,10 +99,10 @@ fn known(def: Option<&ModuleDef>, did: u16, year: Option<u16>) -> Option<(&Reque
         })
         .find_map(|r| {
             let len = match r.sample_data() {
-                Ok(Some(d)) => d.len(),
-                _ => r.min_len.unwrap_or(0),
+                Ok(Some(d)) if !d.is_empty() => Length::Exact(d.len()),
+                _ => Length::AtLeast(r.min_len.filter(|n| *n > 0)?),
             };
-            (len > 0).then_some((r, len))
+            Some((r, len))
         })
 }
 
@@ -100,8 +114,10 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Splits the records of a `19 04` answer (the bytes after the code and its status) by the lengths `def` knows: the
-/// records decoded, the bytes left raw, and why. Stops at the first identifier `def` has no length for, a record that
-/// ends too soon, or a record that says it holds no identifier.
+/// records decoded, the bytes left raw, and why. An identifier is stepped over only by a length that is one (a
+/// definition's sample answer); one whose definition gives only the least bytes its values need has its values decoded
+/// and ends the splitting, unless it uses exactly the rest of the answer. It stops as well at the first identifier `def`
+/// has nothing for, a record that ends too soon, or a record that says it holds no identifier.
 pub fn decode(
     d: &[u8],
     def: Option<&ModuleDef>,
@@ -131,9 +147,10 @@ pub fn decode(
         }
         i += 2;
         for k in 0..rec.count {
-            let stop = |rec: Record, mut records: Vec<Record>, why: String| {
+            // the record as far as it got, the bytes from `from` on raw, and why
+            let stop = |rec: Record, mut records: Vec<Record>, from: usize, why: String| {
                 records.push(rec);
-                (records, d[i..].to_vec(), Some(why))
+                (records, d[from..].to_vec(), Some(why))
             };
             if d.len() - i < 2 {
                 let why = format!(
@@ -142,23 +159,35 @@ pub fn decode(
                     k + 1,
                     rec.count
                 );
-                return stop(rec, records, why);
+                return stop(rec, records, i, why);
             }
             let did = u16::from_be_bytes([d[i], d[i + 1]]);
-            let Some((r, len)) = known(def, did, year) else {
+            let Some((r, length)) = known(def, did, year) else {
                 let why = format!(
                     "identifier {did:04X} is in no module-data definition for this module, so its length is not known: \
                      from it on the answer is raw"
                 );
-                return stop(rec, records, why);
+                return stop(rec, records, i, why);
             };
-            let Some(data) = d.get(i + 2..i + 2 + len) else {
+            let left = d.len() - (i + 2);
+            let (len, whole) = match length {
+                Length::Exact(n) => (n, true),
+                // a lower bound that uses exactly what is left is the identifier whole
+                Length::AtLeast(n) => (n, left == n),
+            };
+            if left < len {
                 let why = format!(
-                    "identifier {did:04X} holds {len} bytes by its definition, and the answer has fewer left: from it \
-                     on the answer is raw"
+                    "identifier {did:04X} holds {}{len} bytes by its definition, and the answer has fewer left: from \
+                     it on the answer is raw",
+                    if matches!(length, Length::Exact(_)) {
+                        ""
+                    } else {
+                        "at least "
+                    }
                 );
-                return stop(rec, records, why);
-            };
+                return stop(rec, records, i, why);
+            }
+            let data = &d[i + 2..i + 2 + len];
             let values = match moddata::decode_all(r, data, year) {
                 Outcome::Values(v) => v,
                 _ => Vec::new(),
@@ -169,6 +198,14 @@ pub fn decode(
                 values,
             });
             i += 2 + len;
+            if !whole {
+                // its values sit at known places from its start, so they are decoded; where it ends is not known
+                let why = format!(
+                    "identifier {did:04X}'s definition has no sample answer: it gives the least bytes its values need \
+                     ({len}), not the identifier's length, so where it ends is not known and what follows it is raw"
+                );
+                return stop(rec, records, i, why);
+            }
         }
         records.push(rec);
     }
@@ -311,9 +348,23 @@ pub fn refused(
     }
 }
 
+/// What a module's negative answer to a snapshot request comes to in words. "Response pending" (78) and "busy" (21)
+/// are waited out and the request sent again (`uds`'s window of `WINDOW_SENDS`); a module that still answers one of
+/// them after the last send was busy, not refusing.
+fn refusal(request: &str, code: u8) -> String {
+    match code {
+        0x78 | 0x21 => format!(
+            "the module was still busy after {} tries at {request}",
+            uds::WINDOW_SENDS
+        ),
+        c => format!("the module refuses {request} ({})", uds::nrc(c)),
+    }
+}
+
 /// Reads the snapshot records of the codes `codes` shows, from the module at `m`, decoded by `def` (its module-data
-/// file). A module that answered its codes in KWP2000, or shows none, is asked nothing. The caller has asked `refused`.
-pub fn read(
+/// file). A module that answered its codes in KWP2000, or shows none, is asked nothing. Not gated: only `Context::read`
+/// calls it, after `refused`.
+fn read(
     link: &mut dyn Link,
     m: &ModuleAddr,
     codes: &ModuleCodes,
@@ -329,10 +380,8 @@ pub fn read(
         let ids = match uds::snapshot_ids(l, tx, rx)? {
             Snapshots::Given(ids) => ids,
             Snapshots::Refused(c) => {
-                out.notes.push(format!(
-                    "no snapshot records: the module refuses 19 03 ({})",
-                    uds::nrc(c)
-                ));
+                out.notes
+                    .push(format!("no snapshot records: {}", refusal("19 03", c)));
                 return Ok(());
             }
             Snapshots::Silent => {
@@ -374,9 +423,9 @@ pub fn read(
                     });
                 }
                 Snapshots::Refused(code) => out.notes.push(format!(
-                    "{}-{ft:02X}: its snapshot was refused ({})",
+                    "{}-{ft:02X}: its snapshot was not read: {}",
                     c.code,
-                    uds::nrc(code)
+                    refusal("19 04", code)
                 )),
                 Snapshots::Silent => out
                     .notes
@@ -534,13 +583,15 @@ mod tests {
         );
         assert!(got.notes.is_empty(), "{:?}", got.notes);
         let s = got.of("P0301", Some(0x00)).unwrap();
-        // record 01 whole; record 02 as far as 1F01, then 1F30 that no file has, and 1F06 after it stays raw too
+        // record 01 whole (1F01, whose definition has a sample answer: 20 bytes); record 02 as far as its 1F01, then
+        // 1F30 that no file has, and 1F06 after it stays raw though the file has it
         assert_eq!(s.records.len(), 2);
         assert_eq!((s.records[0].number, s.records[0].count), (1, 1));
         assert_eq!(s.records[0].identifiers.len(), 1);
-        assert_eq!((s.records[1].number, s.records[1].count), (2, 4));
+        assert_eq!(s.records[0].identifiers[0].data.len(), 20);
+        assert_eq!((s.records[1].number, s.records[1].count), (2, 3));
         let dids: Vec<u16> = s.records[1].identifiers.iter().map(|i| i.did).collect();
-        assert_eq!(dids, [0x1F02, 0x1F01]);
+        assert_eq!(dids, [0x1F01]);
         assert_eq!(
             s.raw,
             [0x1F, 0x30, 0x12, 0x34, 0x56, 0x1F, 0x06, 0x01, 0x10, 0xCC, 0x5A]
@@ -548,11 +599,14 @@ mod tests {
         let lines = s.lines();
         let want = [
             "snapshot record 01 (1 identifier):",
-            "  short-term fuel trim, bank 1: 2.3 %",
-            "  long-term fuel trim, bank 1: 11.7 %",
-            "snapshot record 02 (4 identifiers, 2 decoded):",
-            "  short-term fuel trim, bank 1: 7.8 %",
-            "  long-term fuel trim, bank 1: 12.5 %",
+            "  coolant temperature: 185 °F (85 °C)",
+            "  intake air temperature: 68 °F (20 °C)",
+            "  engine speed: 1800 rpm",
+            "  vehicle speed: 37.28 mph (60 km/h)",
+            "  knock correction: 0.0 °",
+            "  battery voltage: 14.0 V",
+            "  calibration tag: ICARUS",
+            "snapshot record 02 (3 identifiers, 1 decoded):",
             "  coolant temperature: 194 °F (90 °C)",
             "  intake air temperature: 75.2 °F (24 °C)",
             "  engine speed: 2150 rpm",
@@ -733,19 +787,193 @@ mod tests {
         );
     }
 
+    /// A definition as an importer leaves it (OBDb's, a capture's without its answer): values at their places, no sample
+    /// answer. Here the module's identifier 2001 really holds 8 bytes, and its values use the first 4.
+    const IMPORTED: &str = r#"
+format = 1
+
+[module]
+name = "body"
+tx = 0x7C0
+kind = "body"
+
+[[request]]
+service = 0x22
+ident = 0x2001
+
+  [[request.value]]
+  id = "T_SPEED"
+  name = "wheel speed"
+  byte = 0
+  bits = 16
+  div = 100.0
+  unit = "km/h"
+
+  [[request.value]]
+  id = "T_VOLT"
+  name = "supply voltage"
+  byte = 2
+  bits = 16
+  div = 1000.0
+  decimals = 1
+  unit = "V"
+
+[[request]]
+service = 0x22
+ident = 0x2002
+
+  [[request.value]]
+  id = "T_TEMP"
+  name = "temperature"
+  byte = 0
+  bits = 8
+  add = -40.0
+  unit = "°C"
+"#;
+
+    /// The review's finding: `min_len` is the least bytes a definition's values need, not the identifier's length. An
+    /// 8-byte identifier whose values use 4 must not have its tail read as the next identifier: its values are decoded
+    /// and the splitting stops, the rest raw with the reason. Only a sample answer steps over an identifier.
+    #[test]
+    fn a_definition_without_a_sample_answer_does_not_split_what_follows() {
+        let def = icarus_core::moddata::parse_module(IMPORTED, "a test").unwrap();
+        assert_eq!(
+            def.requests[0].min_len,
+            Some(4),
+            "filled in from the values"
+        );
+        assert!(def.requests[0].sample.is_none());
+        // record 01: 2001 (8 bytes on this module: 72.00 km/h, 13.9 V, then four bytes no value names, which read as
+        // an identifier 2002 and its data if the 4 were taken for a length), then the real 2002 (61 C)
+        let d = [
+            0x01, 0x02, 0x20, 0x01, 0x1C, 0x20, 0x36, 0x4C, 0x20, 0x02, 0x7B, 0x00, 0x20, 0x02, 101,
+        ];
+        let (records, raw, why) = decode(&d, Some(&def), None);
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].number, records[0].count), (1, 2));
+        // one identifier, its values right; no second one made out of its tail
+        assert_eq!(records[0].identifiers.len(), 1, "{records:?}");
+        let id = &records[0].identifiers[0];
+        assert_eq!((id.did, &id.data[..]), (0x2001, &d[4..8]));
+        let values: Vec<String> = id.values.iter().map(value_text).collect();
+        assert_eq!(values, ["44.74 mph (72 km/h)", "13.9 V"]);
+        assert_eq!(raw, d[8..], "everything after the bytes its values need");
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "identifier 2001's definition has no sample answer: it gives the least bytes its values need (4), not \
+                 the identifier's length, so where it ends is not known and what follows it is raw"
+            )
+        );
+        let s = Snapshot {
+            code: "B1001".into(),
+            failure_type: 0,
+            records,
+            raw,
+            why_raw: why,
+        };
+        let lines = s.lines();
+        assert_eq!(lines[0], "snapshot record 01 (2 identifiers, 1 decoded):");
+        assert_eq!(lines[1], "  wheel speed: 44.74 mph (72 km/h)");
+        assert!(
+            lines[3].starts_with(
+                "the rest, raw: 20 02 7B 00 20 02 65 (identifier 2001's definition has no sample"
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("temperature")),
+            "{lines:?}"
+        );
+        // when it uses exactly the rest of the answer, it is the identifier whole: nothing raw
+        let (records, raw, why) = decode(
+            &[0x01, 0x01, 0x20, 0x01, 0x1C, 0x20, 0x36, 0x4C],
+            Some(&def),
+            None,
+        );
+        assert_eq!(records[0].identifiers.len(), 1);
+        assert!(raw.is_empty() && why.is_none(), "{raw:?} {why:?}");
+        // fewer bytes than its values need
+        let (records, raw, why) = decode(
+            &[0x01, 0x01, 0x20, 0x01, 0x1C, 0x20, 0x36],
+            Some(&def),
+            None,
+        );
+        assert!(records[0].identifiers.is_empty());
+        assert_eq!(raw, [0x20, 0x01, 0x1C, 0x20, 0x36]);
+        assert!(
+            why.unwrap()
+                .starts_with("identifier 2001 holds at least 4 bytes by its definition, and the answer has fewer left"),
+        );
+        // with the module's own answer as a sample (8 bytes), the definition has a length: 2001 is stepped over and
+        // the real 2002 after it is found
+        let with_sample = IMPORTED.replacen(
+            "ident = 0x2001\n",
+            "ident = 0x2001\nsample = \"62 20 01 1C 20 36 4C 20 02 7B 00\"\n",
+            1,
+        );
+        let def = icarus_core::moddata::parse_module(&with_sample, "a test").unwrap();
+        let (records, raw, why) = decode(&d, Some(&def), None);
+        assert_eq!(records[0].identifiers.len(), 2);
+        assert_eq!(records[0].identifiers[0].data, d[4..12]);
+        // 2002 has no sample either, and here it uses exactly the rest: whole
+        assert_eq!(
+            value_text(&records[0].identifiers[1].values[0]),
+            "141.8 °F (61 °C)"
+        );
+        assert!(raw.is_empty() && why.is_none(), "{raw:?} {why:?}");
+    }
+
+    /// A module still answering "response pending" or "busy" after the last send was busy, not refusing.
+    #[test]
+    fn a_module_still_busy_is_not_said_to_refuse() {
+        assert_eq!(
+            refusal("19 03", 0x78),
+            "the module was still busy after 4 tries at 19 03"
+        );
+        assert_eq!(
+            refusal("19 04", 0x21),
+            "the module was still busy after 4 tries at 19 04"
+        );
+        assert_eq!(
+            refusal("19 03", 0x12),
+            "the module refuses 19 03 (sub-function not supported)"
+        );
+    }
+
     #[test]
     fn records_are_split_by_the_lengths_a_definition_knows() {
         let set = moddata::load_set("sim", None, &crate::vehicles::builtin()).unwrap();
         let def = set.module(0x700);
-        // two whole records
+        // 1F01's definition has a sample answer (20 bytes): a length. 1F02's and 1F07's have none: lower bounds
+        let long: Vec<u8> = (1..=20).collect();
+        let d = [
+            &[0x01, 0x01, 0x1F, 0x01][..],
+            &long[..],
+            &[0x05, 0x01, 0x1F, 0x07, 1, 2, 3][..],
+        ]
+        .concat();
+        let (records, raw, why) = decode(&d, def, Some(2017));
+        assert!(raw.is_empty() && why.is_none(), "{raw:?} {why:?}");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].identifiers[0].data, long);
+        assert_eq!(records[1].number, 5);
+        assert_eq!(
+            records[1].identifiers[0].data,
+            [1, 2, 3],
+            "exactly the rest"
+        );
+        // 1F02 without a sample, and more after it: its two values decoded, the next record raw
         let d = [
             0x01, 0x01, 0x1F, 0x02, 131, 143, 0x05, 0x01, 0x1F, 0x07, 1, 2, 3,
         ];
         let (records, raw, why) = decode(&d, def, Some(2017));
-        assert!(raw.is_empty() && why.is_none());
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[1].number, 5);
-        assert_eq!(records[1].identifiers[0].data, [1, 2, 3]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].identifiers[0].values.len(), 2);
+        assert_eq!(raw, d[6..]);
+        assert!(why
+            .unwrap()
+            .starts_with("identifier 1F02's definition has no sample answer"));
         // with no definition at all: raw from the first identifier, the record's number and count kept
         let (records, raw, why) = decode(&d, None, None);
         assert_eq!(records.len(), 1);
@@ -754,21 +982,23 @@ mod tests {
         assert!(why
             .unwrap()
             .starts_with("identifier 1F02 is in no module-data definition"));
-        // a known identifier cut short
-        let (records, raw, why) = decode(&[0x01, 0x01, 0x1F, 0x02, 131], def, None);
+        // an identifier with a length, cut short
+        let (records, raw, why) = decode(&[0x01, 0x01, 0x1F, 0x01, 1, 2, 3], def, None);
         assert_eq!(records.len(), 1);
-        assert_eq!(raw, [0x1F, 0x02, 131]);
+        assert_eq!(raw, [0x1F, 0x01, 1, 2, 3]);
         assert!(why.unwrap().starts_with(
-            "identifier 1F02 holds 2 bytes by its definition, and the answer has fewer left"
+            "identifier 1F01 holds 20 bytes by its definition, and the answer has fewer left"
         ),);
         // a record that ends before the identifiers it says it holds, a stray byte, a record with none
-        let (_, raw, why) = decode(&[0x01, 0x02, 0x1F, 0x02, 131, 143], def, None);
+        let whole = [&[0x01, 0x02, 0x1F, 0x01][..], &long[..]].concat();
+        let (_, raw, why) = decode(&whole, def, None);
         assert!(raw.is_empty());
         assert_eq!(
             why.unwrap(),
             "record 01 ends before identifier 2 of the 2 it says it holds"
         );
-        let (records, raw, why) = decode(&[0x01, 0x01, 0x1F, 0x02, 131, 143, 0x02], def, None);
+        let stray = [&[0x01, 0x01, 0x1F, 0x01][..], &long[..], &[0x02][..]].concat();
+        let (records, raw, why) = decode(&stray, def, None);
         assert_eq!((records.len(), raw), (1, vec![0x02]));
         assert_eq!(why.unwrap(), "a byte is left over after the last record");
         let (records, raw, why) = decode(&[0x01, 0x00, 0x1F, 0x02], def, None);
@@ -777,6 +1007,23 @@ mod tests {
         assert!(why
             .unwrap()
             .starts_with("record 01 says it holds no identifier"));
+        // 1F06 where it can be decoded (it uses exactly the rest): its value prints by its name
+        let (records, raw, why) =
+            decode(&[0x01, 0x01, 0x1F, 0x06, 0x01, 0x10, 0xCC, 0x5A], def, None);
+        let s = Snapshot {
+            code: "P0301".into(),
+            failure_type: 0,
+            records,
+            raw,
+            why_raw: why,
+        };
+        assert_eq!(
+            s.lines(),
+            [
+                "snapshot record 01 (1 identifier):",
+                "  22 1F06 (4 bytes): 01 10 CC 5A"
+            ]
+        );
         // a definition for other model years does not describe this vehicle's identifier
         let (_, raw, _) = decode(&[0x01, 0x01, 0x1F, 0x04, 9], def, Some(2017));
         assert_eq!(raw, [0x1F, 0x04, 9]);

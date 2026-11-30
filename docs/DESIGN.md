@@ -41,7 +41,7 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Each module's own live data (Toyota: KWP2000 `21` local identifiers and UDS `22`; e.g. transmission fluid temperature) | build 1 done 2026-11-14, tested on the simulated vehicle: the definition format (`icarus-core` `moddata`: TOML sets, one formula for every source, three bit orders), the OBDb importer (`icarus import obdb`, the user's downloaded file, attribution shown), reading (`icarus obd data`: 21/22 only, gates at load and at send, paced, per-vehicle state), ISO-TP checks (lost, repeated or missing frames are errors). Build 2 done 2026-11-21: the window's Module data card and `icarus mcp`'s `module_data` (`icarus_obd::vehicledata`: the set chosen as `obd data` chooses it, each module read once, the state kept). |
 | Many makes, not one vehicle: a TOML profile per make (module addresses, quirks), picked by the VIN; user files add or correct | done: 12 makes + generic; addresses from public sources, each `checked = false` until seen on a vehicle |
 | Code descriptions, where to start, parts usually involved, look-up and parts links, freeze frame, saved reports | done 2026-11-07 (standard codes in Icarus's words; maker codes per profile `[codes]`) |
-| A module's own freeze frames (UDS snapshot records) | done 2026-11-29 (ICA-176), tested on the simulated vehicle: `19 03` lists the records, `19 04 <code> FF` reads each shown code's (eight codes a module at most); an identifier is split out and decoded only where the vehicle's module-data set has a `22` definition for it (its sample answer's length, or the bytes its values need), and from the first one no definition has, the rest of the answer stays raw with the reason, later records too; beside the code in a report with `--scan` and on the Modules page. Reads only (`crates/icarus-obd/src/snapshot.rs`; service 19 was already on `uds.rs`'s read-only list), behind module data's gates: no request to an airbag or occupant module, a key module (the fence), or a module of unknown kind where it could be the airbag module (the make's profile names none, the make is not known, 29-bit CAN). Not offered through `icarus mcp`. KWP2000's freeze-frame service (12) waits until I have seen it in my own captures |
+| A module's own freeze frames (UDS snapshot records) | done 2026-11-29 (ICA-176), tested on the simulated vehicle: `19 03` lists the records, `19 04 <code> FF` reads each shown code's (eight codes a module at most); a record is split only by a length the vehicle's module-data set really has, which is a `22` definition's sample answer for that identifier; a definition without one (every imported set's) gives only the least bytes its values need, so that identifier's values are decoded and the rest of the answer stays raw unless it uses exactly what is left; from the first identifier no definition has, the rest stays raw as well, later records too, each time with the reason; beside the code in a report with `--scan` and on the Modules page. Reads only (`crates/icarus-obd/src/snapshot.rs`; service 19 was already on `uds.rs`'s read-only list), behind module data's gates: no request to an airbag or occupant module, a key module (the fence), or a module of unknown kind where it could be the airbag module (the make's profile names none, the make is not known, 29-bit CAN). Not offered through `icarus mcp`. KWP2000's freeze-frame service (12) waits until I have seen it in my own captures |
 | Clear codes | done 2026-11-07: asks first, engine off, a report saved before; OBD-II 04, UDS/KWP 14 per module; logged. Since 2026-11-28 (ICA-200): where the vehicle's profile names no airbag module (or its make is not known), a module of unknown kind (one the sweep found, or the profile does not name) is not cleared, from the window or `obd clear --module`: it could be the airbag module |
 | Actuator tests (run the fan, open the throttle, cycle the ABS pump, click a relay) | done 2026-11-07: the engine (actuator.rs: allow-list, airbag ban, conditions, 30 s cap, hold-to-run, control returned on every path, log), `[[test]]` profile entries, five on the simulated vehicle. |
 | Learn module data from another tool: a phone's Bluetooth log of an app and its adapter (pcap, PacketLogger), or a bus log (`icarus bus watch --raw`, candump) | done 2026-11-19, tested on small files written for the tests (`icarus import btlog`/`buslog`, docs/CAPTURES.md): a timed transcript and a set of every identifier a module answered on a data read (21, 22; identity reads 1A, 22 F190 and 22 F18C listed, not imported), unnamed and unverified; only the OBD conversation kept, VINs masked (in requests and answers), module serial numbers always |
@@ -91,20 +91,27 @@ in: my truck's go in from its own identity reads once I have confirmed them.
 Four things read with the standard services and said in words, each a pure function over what was read, so the report,
 `icarus obd info`, the window and `icarus mcp` say the same:
 
-- **The standard and the monitors' counters** (ICA-173, `j1979.rs`): PID 1C's value named from SAE J1979's table, a value
-  the table does not list shown as its number; PID 41's monitors (this drive cycle) beside PID 01's (since the clear),
+- **The standard and the monitors' counters** (ICA-173, `j1979.rs`): PID 1C's value named as SAE J1979 defines it
+  (the values checked against Wikipedia's table of OBD-II PIDs, not against the standard's text), a value the table
+  leaves reserved or lacks shown as its number; PID 41's monitors (this drive cycle) beside PID 01's (since the clear),
   through one decoder since the two share a layout; service 09 PID 08 (0B on a diesel), the in-use performance
-  counters, each monitor's completions over the times its conditions were met.
+  counters: for each monitor how often it ran to a result and how often its driving conditions were counted, never one
+  "of" the other, since the two follow different rules. The pairs past the 20 counters the public table names are
+  shown by their place, not named.
 - **Codes recently cleared?** (ICA-174, `cleared.rs`): distance, warm-ups and engine time since the clear (PIDs 31, 30,
-  4E). Any one under its threshold decides "recently cleared", since each counts only what happened since; the
-  thresholds are my own (100 miles, 10 warm-ups, 3 hours). A stopped counter is "at least"; the monitors not yet run
-  and the check-engine light's own counters (21, 4D) nonzero with the light off are noted; and it always says that a
-  battery disconnect or another engine computer resets the same counters. A vehicle that gives none of the three says
-  "cannot tell": nothing is inferred from the monitors alone.
+  4E). Any one under its threshold decides, since each counts only what happened since; the thresholds are my own
+  (100 miles, 10 warm-ups, 3 hours). The verdict never states a clear as a fact, because a battery disconnect and
+  another engine computer reset the same counters: it reads "counters recently reset: codes cleared, the battery
+  disconnected, or the engine computer replaced". A stopped counter is "at least"; an engine time under ten hours is
+  not rounded, so 2 h 50 min never reads as the 3 h it is under; the monitors not yet run and the check-engine light's
+  own counters (21, 4D) nonzero with the light off are noted. A vehicle that gives none of the three says "cannot
+  tell": nothing is inferred from the monitors alone.
 - **Misfire summary** (ICA-175, `misfire.rs`): Mode 06's per-cylinder counts as the health check reads them
   (`health::mode06_misfires`, one reader for both), judged by the count and not by the limit; P0300-P0312 stored and
-  pending; long-term trim by bank. Sure, likely or possible for each cylinder; "not enough to tell" without misfire
-  tests in Mode 06. It names cylinders, not causes (ICA-46).
+  pending; long-term trim by bank. Sure, likely or possible for each cylinder, the counts and their size said in each
+  line, and counts of 1 or 2 never more than possible by themselves; "not enough to tell" without misfire tests in
+  Mode 06, and "Mode 06 was not read" when it was not (the report keeps the reason). It names cylinders, not causes
+  (ICA-46).
 - **A module's snapshot records** (ICA-176, `snapshot.rs`): in the table above.
 
 ## Editing (files only)
@@ -216,9 +223,11 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 - No maker's actuator test or setting IDs are known yet: they are learned on a vehicle by watching another tool.
 - Icarus does not read or write an ECU's memory, and knows no ECU family's checksum description yet (edited images are
   saved as files only).
-- A module's snapshot record is decoded only as far as a module-data definition knows its identifiers' lengths; every
-  record of a code is read in one answer (`19 04 <code> FF`), so an unknown identifier in one record leaves the records
-  after it raw as well. KWP2000's freeze-frame service (12) is not read.
+- A module's snapshot record is split only by a definition's sample answer (a length). Imported module-data sets carry
+  no sample answers, so with one of those a record is decoded as far as its first identifier's values and the rest
+  stays raw; a sample comes from a capture, or is written into the definition by hand. Every record of a code is read
+  in one answer (`19 04 <code> FF`), so whatever ends the splitting in one record leaves the records after it raw as
+  well. KWP2000's freeze-frame service (12) is not read.
 - The simulated vehicle gives the counters since a clear (PIDs 21, 30, 31, 4D, 4E) only when a test asks for them
   (`SimCar::since_clear`), so on `sim` the "codes recently cleared?" verdict reads "cannot tell".
 - Not supported yet: BMW's gateway (its answers carry the tester's address, not the module's), clearing codes of modules

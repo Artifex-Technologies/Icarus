@@ -477,23 +477,37 @@ pub const NO_SNAPSHOTS: u32 = 0x7540;
 /// code and its status, for the module at `tx`. Each record is its number, how many identifiers it holds, then each
 /// identifier and its data, with nothing between them to say where one ends.
 ///
-/// The engine's UDS side (700) keeps two: record 01 with its fuel trims (1F02), and record 02 with the trims, the long
-/// 1F01, an identifier no module-data file has (1F30, three bytes) and 1F06 after it. Every other module keeps one
-/// record of two identifiers no file has (1F40, 1F41).
+/// The engine's UDS side (700) keeps two: record 01 with the long 1F01 (the one identifier its module-data file gives a
+/// sample answer, and so a length), and record 02 with 1F01 again, an identifier no file has (1F30, three bytes) and
+/// 1F06 after it. Every other module keeps one record of two identifiers no file has (1F40, 1F41).
 fn snapshot_records(tx: u32) -> Vec<u8> {
     if tx != 0x700 {
         return vec![0x01, 0x02, 0x1F, 0x40, 0x21, 0x98, 0x1F, 0x41, 0x82];
     }
-    let mut d = vec![0x01, 0x01, 0x1F, 0x02, 131, 143];
-    d.extend([0x02, 0x04, 0x1F, 0x02, 138, 144]);
-    // 1F01 as it is read: coolant 90 C, intake air 24 C, 2,150 rpm, 72 km/h, knock correction -1.0, 13.9 V, the tag
-    d.extend([0x1F, 0x01, 130, 64, 0x21, 0x98, 72, (-2i8) as u8, 139]);
-    d.extend(b"ICARUS");
-    d.extend([0u8; 7]);
+    // 1F01 as it is read (20 bytes): coolant and intake air (+40), engine speed (x4), road speed, knock correction
+    // (signed, x2), battery (x10), the calibration tag and padding
+    let long = |coolant: u8, air: u8, rpm: u16, kmh: u8, knock: i8, volts: u8| {
+        let mut d = vec![0x1F, 0x01, coolant, air];
+        d.extend((rpm * 4).to_be_bytes());
+        d.extend([kmh, knock as u8, volts]);
+        d.extend(b"ICARUS");
+        d.extend([0u8; 7]);
+        d
+    };
+    // record 01, when the code first set: 85 C, 20 C, 1,800 rpm, 60 km/h, no knock correction, 14.0 V
+    let mut d = vec![0x01, 0x01];
+    d.extend(long(125, 60, 1800, 60, 0, 140));
+    // record 02, the latest: 90 C, 24 C, 2,150 rpm, 72 km/h, -1.0 degrees, 13.9 V; then 1F30 and 1F06
+    d.extend([0x02, 0x03]);
+    d.extend(long(130, 64, 2150, 72, -2, 139));
     d.extend([0x1F, 0x30, 0x12, 0x34, 0x56]);
     d.extend([0x1F, 0x06, 0x01, 0x10, 0xCC, 0x5A]);
     d
 }
+
+/// The bytes of the simulated engine's first snapshot record at 700 (`snapshot_records`): its number, its count, one
+/// identifier of 20 bytes.
+const FIRST_RECORD: usize = 2 + 2 + 20;
 
 /// Services whose sub-function byte carries ISO 14229-1's "suppress positive response" bit (80): with it set, the module
 /// does what it is asked and answers only a refusal.
@@ -929,9 +943,8 @@ impl SimCar {
     }
 
     /// The same vehicle with the module at `tx` giving `codes` (as it sends them: UDS 4 bytes a code, the status last) in
-    /// place of its own.
-    #[cfg(test)]
-    pub(crate) fn with_codes(mut self, tx: u32, codes: &[u8]) -> SimCar {
+    /// place of its own. For tests, the window's and the command's too.
+    pub fn with_codes(mut self, tx: u32, codes: &[u8]) -> SimCar {
         self.codes_for.push((tx, codes.to_vec()));
         self
     }
@@ -1745,8 +1758,8 @@ impl SimCar {
                 // the records one after another; one asked by its number is cut out of them
                 let records: Vec<u8> = match *record {
                     0xFF => all,
-                    0x01 if tx == 0x700 => all[..6].to_vec(),
-                    0x02 if tx == 0x700 => all[6..].to_vec(),
+                    0x01 if tx == 0x700 => all[..FIRST_RECORD].to_vec(),
+                    0x02 if tx == 0x700 => all[FIRST_RECORD..].to_vec(),
                     0x01 => all,
                     _ => return refuse(0x31),
                 };
@@ -2654,8 +2667,17 @@ mod tests {
                 .to_vec()
         };
         let (first, second) = (ask(&mut car, 0x01), ask(&mut car, 0x02));
-        assert_eq!(first, [0x01, 0x01, 0x1F, 0x02, 131, 143]);
-        assert_eq!(second[..2], [0x02, 0x04]);
+        assert_eq!(
+            first.len(),
+            2 + 2 + 20,
+            "its number and count, then 1F01 and its 20 bytes"
+        );
+        assert_eq!(first[..6], [0x01, 0x01, 0x1F, 0x01, 125, 60]);
+        assert_eq!(second[..6], [0x02, 0x03, 0x1F, 0x01, 130, 64]);
+        assert_eq!(
+            second[24..],
+            [0x1F, 0x30, 0x12, 0x34, 0x56, 0x1F, 0x06, 0x01, 0x10, 0xCC, 0x5A]
+        );
         assert_eq!(ask(&mut car, 0xFF), [first, second].concat());
         // the body module behind the gateway reads its codes but has no snapshot sub-function: 12, before the length
         assert_eq!(

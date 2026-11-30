@@ -1405,7 +1405,25 @@ pub(crate) mod tests {
     /// failed) as clean, with no code rows, and the engine's failed P0171 at 7E0 still as a code.
     #[test]
     fn the_modules_page_shows_a_module_listing_only_codes_it_can_set_as_clean() {
-        let mut elm = Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).unwrap();
+        /// The simulated adapter behind a port that keeps every line sent to it.
+        struct Taped(
+            icarus_obd::sim::SimCar,
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        );
+        impl icarus_obd::port::Port for Taped {
+            fn send(&mut self, d: &[u8]) -> std::io::Result<()> {
+                let line = String::from_utf8_lossy(d).trim().to_string();
+                self.1.lock().unwrap().push(line);
+                self.0.send(d)
+            }
+            fn recv(&mut self, b: &mut [u8], t: Duration) -> std::io::Result<usize> {
+                self.0.recv(b, t)
+            }
+        }
+        // the simulated airbag module given a code (B1001, confirmed), so its snapshot would be asked for but for the gate
+        let tape = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let car = icarus_obd::sim::SimCar::new().with_codes(0x780, &[0x90, 0x01, 0x00, 0x09]);
+        let mut elm = Elm::connect(Box::new(Taped(car, tape.clone()))).unwrap();
         let got = std::sync::Mutex::new(Vec::new());
         let misfire = std::sync::Mutex::new(None);
         scan(
@@ -1435,10 +1453,37 @@ pub(crate) mod tests {
             "snapshot record 01 (2 identifiers, 0 decoded):"
         );
         assert!(kept.lines()[1].starts_with("the rest, raw: 1F 40 21 98 1F 41 82"));
-        for tx in [0x700, 0x7B0, 0x780] {
+        for tx in [0x700, 0x7B0] {
             let m = got.iter().find(|m| m.addr.tx == tx).unwrap();
             assert!(m.snapshots.is_empty(), "{tx:03X}: {:?}", m.snapshots);
         }
+        // the airbag module's code is read as before, and no snapshot request went to it: by what it shows, and by
+        // every line sent to the adapter (the header set last says where a request went)
+        let airbag = got.iter().find(|m| m.addr.tx == 0x780).unwrap();
+        assert_eq!(airbag.dtcs.as_ref().unwrap().codes[0].code, "B1001");
+        assert!(airbag.snapshots.snapshots.is_empty());
+        assert_eq!(
+            airbag.snapshots.notes,
+            ["its snapshot records are not read (airbag module: identity only)"]
+        );
+        assert!(crate::snapshot_lines(&airbag.snapshots, "B1001", Some(0x00)).is_empty());
+        let mut header = String::new();
+        let mut asked: Vec<(String, String)> = Vec::new();
+        for line in tape.lock().unwrap().iter() {
+            if let Some(h) = line.strip_prefix("ATSH") {
+                header = h.to_string();
+            } else if line.starts_with("19") {
+                asked.push((header.clone(), line.clone()));
+            }
+        }
+        let to = |module: &str, request: &str| {
+            asked
+                .iter()
+                .any(|(h, l)| h == module && l.starts_with(request))
+        };
+        assert!(to("780", "1902"), "its codes were asked for: {asked:?}");
+        assert!(to("7E0", "1903") && to("7E0", "1904"), "{asked:?}");
+        assert!(!to("780", "1903") && !to("780", "1904"), "{asked:?}");
         // ICA-175: the scan ends with the misfire summary, cylinder 3 named from Mode 06's counts alone, as Scan my
         // vehicle says it
         let misfire = misfire.into_inner().unwrap().unwrap();
@@ -1474,7 +1519,8 @@ pub(crate) mod tests {
     }
 
     /// ICA-173 and ICA-174 on the Vehicle page: connecting reads the OBD standard, this drive cycle's monitors, the
-    /// monitors' in-use counters and the counters since a clear, and the card says "recently cleared" in miles first.
+    /// monitors' in-use counters and the counters since a clear, and the card says they were reset recently (by a
+    /// clear, the battery or another engine computer: its amber line never states a clear as a fact), miles first.
     #[test]
     fn the_vehicle_page_gets_the_standard_the_counters_and_a_recent_clear() {
         use icarus_obd::cleared::Verdict;
@@ -1512,17 +1558,17 @@ pub(crate) mod tests {
         let (headline, notes) = crate::cleared_text(cleared);
         assert_eq!(
             headline,
-            "Recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running since the codes were cleared \
-             (recent by distance, under 100 mi; warm-ups, under 10; engine time, under 3 h)."
+            "Counters recently reset: codes cleared, the battery disconnected, or the engine computer replaced. 12 mi \
+             (20 km), 2 warm-ups and 25 min of engine running since (recent by distance, under 100 mi; warm-ups, under \
+             10; engine time, under 3 h)."
         );
         assert_eq!(
             notes[0],
-            "1 monitor not yet run since: evaporative system (as after a clear; an emissions test wants them complete)."
+            "1 monitor not yet run since: evaporative system (as after a reset; an emissions test wants them complete)."
         );
-        assert!(
-            notes[1]
-                .starts_with("Disconnecting the battery or fitting another engine computer resets"),
-            "{notes:?}"
+        assert_eq!(
+            notes[1],
+            "The counters cannot say which of the three it was: a reason to ask, not proof a fault was hidden."
         );
         let high = info(SimCar::new().since_clear(4000, 180, 5200));
         let cleared = high.extras.cleared.as_ref().unwrap();

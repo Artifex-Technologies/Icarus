@@ -32,7 +32,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "vehicle_check",
-            "description": "Read the connected vehicle (OBD adapter): identity, check-engine light, readiness, whether its codes were cleared recently (distance, warm-ups and engine time since a clear), trouble codes explained, freeze frame, current values. Read-only. The VIN's last 6 characters (its serial number) are hidden unless show_vin is true.",
+            "description": "Read the connected vehicle (OBD adapter): identity, check-engine light, readiness, whether its codes may have been cleared recently (distance, warm-ups and engine time since the counters were reset: by a clear, a battery disconnect or another engine computer), trouble codes explained, freeze frame, current values. Read-only. The VIN's last 6 characters (its serial number) are hidden unless show_vin is true.",
             "inputSchema": {"type": "object", "properties": {
                 "show_vin": {"type": "boolean", "description": "optional: the whole VIN; only when the person asks for it"}
             }}
@@ -301,7 +301,8 @@ fn check_text(d: &report::Diagnosis, notes: &str, show_vin: bool) -> String {
     if let Some(f) = d.fuel_system {
         o += &format!("Fuel system: {f}.\n");
     }
-    // ICA-174: a clear hides codes, so an assistant is told whether one was recent before it reads "no codes" as healthy
+    // ICA-174: a clear hides codes, so an assistant is told whether the counters were reset recently (a clear, the
+    // battery, another engine computer) before it reads "no codes" as healthy
     if let Some(c) = &d.cleared {
         o += &format!("Codes recently cleared? {}.\n", c.headline());
         for n in c.notes() {
@@ -658,8 +659,8 @@ mod tests {
         }
     }
 
-    /// ICA-174: vehicle_check says whether the codes were cleared recently, the distance in miles first, and that a
-    /// battery disconnect resets the same counters.
+    /// ICA-174: vehicle_check says whether the counters since a clear were reset recently, the distance in miles first,
+    /// and names in the verdict itself what resets them: a clear, the battery disconnected, another engine computer.
     #[test]
     fn vehicle_check_says_whether_the_codes_were_cleared_recently() {
         use icarus_obd::sim::SimCar;
@@ -672,16 +673,14 @@ mod tests {
         let low = text(SimCar::new().since_clear(20, 2, 25));
         assert!(
             low.contains(
-                "Codes recently cleared? recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running \
-                 since the codes were cleared"
+                "Codes recently cleared? counters recently reset: codes cleared, the battery disconnected, or the \
+                 engine computer replaced. 12 mi (20 km), 2 warm-ups and 25 min of engine running since"
             ),
             "{low}"
         );
         assert!(
             low.contains("1 monitor not yet run since: evaporative system")
-                && low.contains(
-                    "disconnecting the battery or fitting another engine computer resets"
-                ),
+                && low.contains("the counters cannot say which of the three it was"),
             "{low}"
         );
         let high = text(SimCar::new().since_clear(4000, 180, 5200));
@@ -689,7 +688,7 @@ mod tests {
             high.contains("Codes recently cleared? no sign of a recent clear: 2485 mi (4000 km), 180 warm-ups"),
             "{high}"
         );
-        assert!(!high.contains("disconnecting the battery"), "{high}");
+        assert!(!high.contains("battery"), "{high}");
         let none = text(SimCar::new());
         assert!(
             none.contains("Codes recently cleared? cannot tell"),

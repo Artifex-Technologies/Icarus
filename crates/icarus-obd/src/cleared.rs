@@ -7,15 +7,19 @@
 //! - warm-ups since codes were cleared (01 PID 30; stops at 255);
 //! - engine run time since codes were cleared (01 PID 4E, minutes; stops at 65,535).
 //!
-//! Any one of them under its threshold says "recently cleared": each counts only what happened since the clear, so one
-//! low counter is enough, whatever the others say. The thresholds are Icarus's own, about what an emissions shop's
+//! Any one of them under its threshold says the counters were reset recently: each counts only what happened since, so
+//! one low counter is enough, whatever the others say. The thresholds are Icarus's own, about what an emissions shop's
 //! readiness rule of thumb comes to: `RECENT_KM` (100 miles), `RECENT_WARM_UPS`, `RECENT_MINUTES`. A counter that has
-//! stopped at its top value is said as "at least". Beside the verdict: the monitors that have not run since (as after a
-//! clear), and the check-engine light's own distance and time (01 PIDs 21 and 4D), which a clear zeroes too, so nonzero
-//! with the light off is a fault that came and went by itself with no clear since.
+//! stopped at its top value is said as "at least".
 //!
-//! Disconnecting the battery, or fitting another engine computer, resets the same counters: a recent clear is a reason
-//! to ask, not proof that a fault was hidden. Reads only.
+//! **Low counters do not prove a clear.** Disconnecting the battery, or fitting another engine computer, resets the
+//! same counters, and nothing read here tells the three apart. So the verdict never states a clear as a fact: its first
+//! words are "counters recently reset: codes cleared, the battery disconnected, or the engine computer replaced", a
+//! reason to ask, not proof that a fault was hidden.
+//!
+//! Beside the verdict: the monitors that have not run since, and the check-engine light's own distance and time (01
+//! PIDs 21 and 4D), which a clear zeroes too, so nonzero with the light off is a fault that came and went by itself with
+//! no clear since. Reads only.
 
 use crate::elm::ObdError;
 use crate::j1979::{self, Monitors};
@@ -64,7 +68,10 @@ pub enum Verdict {
 impl Verdict {
     pub fn words(self) -> &'static str {
         match self {
-            Verdict::Recent => "recently cleared",
+            // never a clear stated as fact: the counters cannot tell a clear from the other two
+            Verdict::Recent => {
+                "counters recently reset: codes cleared, the battery disconnected, or the engine computer replaced"
+            }
             Verdict::NoSign => "no sign of a recent clear",
             Verdict::CannotTell => "cannot tell",
         }
@@ -87,13 +94,17 @@ fn distance(km: u16) -> String {
     )
 }
 
-/// "25 min", "66 h", "at least 1092 h" of engine running.
+/// Engine running time: "25 min", "2 h 50 min", "9 h"; from 10 hours on in whole hours ("87 h"), where the minutes no
+/// longer matter; "at least 1092 h" for a counter stopped at its top value. Under 10 hours nothing is rounded, so a time
+/// just under a threshold never reads as the threshold itself.
 fn run_time(minutes: u16) -> String {
     let at_least = if minutes == u16::MAX { "at least " } else { "" };
-    if minutes < 120 {
-        format!("{at_least}{minutes} min")
-    } else {
-        format!("{at_least}{:.0} h", minutes as f64 / 60.0)
+    let (h, m) = (minutes / 60, minutes % 60);
+    match (h, m) {
+        (0..=1, _) => format!("{at_least}{minutes} min"),
+        (2..=9, 0) => format!("{at_least}{h} h"),
+        (2..=9, _) => format!("{at_least}{h} h {m} min"),
+        _ => format!("{at_least}{:.0} h", minutes as f64 / 60.0),
     }
 }
 
@@ -122,8 +133,8 @@ pub fn judge(counters: Counters) -> Cleared {
 }
 
 impl Cleared {
-    /// The verdict in one line: "recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running since the codes
-    /// were cleared (recent by distance, under 100 mi; ...)".
+    /// The verdict in one line: "counters recently reset: codes cleared, the battery disconnected, or the engine computer
+    /// replaced. 12 mi (20 km), 2 warm-ups and 25 min of engine running since (recent by distance, under 100 mi; ...)".
     pub fn headline(&self) -> String {
         let c = &self.counters;
         let mut since = Vec::new();
@@ -157,12 +168,13 @@ impl Cleared {
                 self.verdict.words()
             ),
             Verdict::Recent => format!(
-                "{}: {since} since the codes were cleared (recent by {})",
+                "{}. {} since (recent by {})",
                 self.verdict.words(),
+                crate::report::capital(&since),
                 by.join("; ")
             ),
             Verdict::NoSign => format!(
-                "{}: {since} since the codes were cleared",
+                "{}: {since} since the counters were last reset",
                 self.verdict.words()
             ),
         }
@@ -178,7 +190,7 @@ impl Cleared {
         let plural = if n == 1 { "" } else { "s" };
         match self.verdict {
             Verdict::Recent if n > 0 => out.push(format!(
-                "{n} monitor{plural} not yet run since: {list} (as after a clear; an emissions test wants them complete)"
+                "{n} monitor{plural} not yet run since: {list} (as after a reset; an emissions test wants them complete)"
             )),
             Verdict::Recent if c.monitors_read => {
                 out.push("every monitor has run again since".to_string())
@@ -189,7 +201,7 @@ impl Cleared {
             )),
             Verdict::CannotTell if n > 0 => out.push(format!(
                 "{n} monitor{plural} not yet run since codes were cleared: {list} (the only sign there is here: it fits \
-                 a recent clear, and a monitor that seldom runs)"
+                 a recent reset, and a monitor that seldom runs)"
             )),
             _ => {}
         }
@@ -211,8 +223,7 @@ impl Cleared {
         }
         if self.verdict == Verdict::Recent {
             out.push(
-                "disconnecting the battery or fitting another engine computer resets these counters as a clear does: \
-                 a reason to ask, not proof a fault was hidden"
+                "the counters cannot say which of the three it was: a reason to ask, not proof a fault was hidden"
                     .to_string(),
             );
         }
@@ -289,27 +300,27 @@ mod tests {
         check(&mut elm, m.as_ref()).unwrap()
     }
 
-    /// ICA-174's done: the simulator with low counters gives "recently cleared" and with high counters "no sign of a
-    /// recent clear", distances in miles.
+    /// ICA-174's done: the simulator with low counters gives the recent verdict and with high counters "no sign of a
+    /// recent clear", distances in miles. The recent verdict names the three things that reset the counters, never a
+    /// clear as a fact.
     #[test]
     fn low_counters_say_recently_cleared_and_high_ones_no_sign() {
         let low = on(SimCar::new().since_clear(20, 2, 25));
         assert_eq!(low.verdict, Verdict::Recent);
         assert_eq!(
             low.headline(),
-            "recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running since the codes were cleared \
-             (recent by distance, under 100 mi; warm-ups, under 10; engine time, under 3 h)"
+            "counters recently reset: codes cleared, the battery disconnected, or the engine computer replaced. 12 mi \
+             (20 km), 2 warm-ups and 25 min of engine running since (recent by distance, under 100 mi; warm-ups, under \
+             10; engine time, under 3 h)"
         );
         let notes = low.notes();
         assert_eq!(
             notes[0],
-            "1 monitor not yet run since: evaporative system (as after a clear; an emissions test wants them complete)"
+            "1 monitor not yet run since: evaporative system (as after a reset; an emissions test wants them complete)"
         );
-        assert!(
-            notes.last().unwrap().starts_with(
-                "disconnecting the battery or fitting another engine computer resets these counters"
-            ),
-            "{notes:?}"
+        assert_eq!(
+            notes.last().unwrap(),
+            "the counters cannot say which of the three it was: a reason to ask, not proof a fault was hidden"
         );
         // the light is on: its distance and time are no note
         assert_eq!(low.counters.mil, Some(true));
@@ -323,8 +334,8 @@ mod tests {
         assert_eq!(high.verdict, Verdict::NoSign);
         assert_eq!(
             high.headline(),
-            "no sign of a recent clear: 2485 mi (4000 km), 180 warm-ups and 87 h of engine running since the codes were \
-             cleared"
+            "no sign of a recent clear: 2485 mi (4000 km), 180 warm-ups and 87 h of engine running since the counters \
+             were last reset"
         );
         assert_eq!(
             high.notes(),
@@ -358,8 +369,8 @@ mod tests {
         assert_eq!(trip.verdict, Verdict::Recent);
         assert_eq!(
             trip.headline(),
-            "recently cleared: 559 mi (900 km), 2 warm-ups and 9 h of engine running since the codes were cleared \
-             (recent by warm-ups, under 10)"
+            "counters recently reset: codes cleared, the battery disconnected, or the engine computer replaced. 559 mi \
+             (900 km), 2 warm-ups and 9 h of engine running since (recent by warm-ups, under 10)"
         );
         // at the thresholds: not recent
         let edge = judge(Counters {
@@ -392,7 +403,7 @@ mod tests {
         });
         assert_eq!(
             one.headline(),
-            "no sign of a recent clear: 7456 mi (12000 km) since the codes were cleared"
+            "no sign of a recent clear: 7456 mi (12000 km) since the counters were last reset"
         );
         // every counter stopped at its top
         let top = judge(Counters {
@@ -405,9 +416,37 @@ mod tests {
         assert_eq!(
             top.headline(),
             "no sign of a recent clear: at least 40722 mi (65535 km), at least 255 warm-ups and at least 1092 h of \
-             engine running since the codes were cleared"
+             engine running since the counters were last reset"
         );
         assert_eq!(warm_ups(1), "1 warm-up");
+        // engine time just under its threshold never reads as the threshold: "2 h 50 min ... under 3 h", not "3 h"
+        let near = judge(Counters {
+            km: Some(900),
+            warm_ups: Some(40),
+            minutes: Some(170),
+            ..Default::default()
+        });
+        assert_eq!(near.verdict, Verdict::Recent);
+        assert!(
+            near.headline()
+                .ends_with("40 warm-ups and 2 h 50 min of engine running since (recent by engine time, under 3 h)"),
+            "{}",
+            near.headline()
+        );
+        for (minutes, words) in [
+            (0, "0 min"),
+            (119, "119 min"),
+            (120, "2 h"),
+            (151, "2 h 31 min"),
+            (179, "2 h 59 min"),
+            (180, "3 h"),
+            (599, "9 h 59 min"),
+            (600, "10 h"),
+            (5200, "87 h"),
+            (65_535, "at least 1092 h"),
+        ] {
+            assert_eq!(run_time(minutes), words, "{minutes} min");
+        }
     }
 
     /// The light's own distance and time, nonzero with the light off: a fault that came and went, and no clear since.
@@ -493,7 +532,8 @@ mod tests {
         assert!(after.counters.incomplete.len() >= 4, "{after:?}");
         assert!(
             after.headline().starts_with(
-                "recently cleared: 0 mi (0 km), 0 warm-ups and 0 min of engine running"
+                "counters recently reset: codes cleared, the battery disconnected, or the engine computer replaced. 0 \
+                 mi (0 km), 0 warm-ups and 0 min of engine running since"
             ),
             "{}",
             after.headline()

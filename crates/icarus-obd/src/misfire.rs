@@ -8,10 +8,15 @@
 //! - the long-term fuel trim of each bank (01 PIDs 07 and 09): a bank adding much fuel points at a lean misfire.
 //!
 //! How sure: **sure** when a cylinder's own code and its counts agree; **likely** when both of its counts are above zero
-//! with no code yet; **possible** when only one count is, or a code is set but nothing is counted now (an earlier or an
-//! intermittent misfire). With no misfire tests in Mode 06 (an older vehicle, or one not on CAN) the answer is "not
-//! enough to tell", and any misfire code is said as what there is. Which cause is likeliest is ICA-46's to rank.
-//! Reads only.
+//! with no code yet, unless they are tiny; **possible** when only one count is, when the counts are no more than `TINY`
+//! (a count of 1 or 2 is worth watching, not calling), or when a code is set but nothing is counted now (an earlier or
+//! an intermittent misfire). Every line says the counts themselves and how many that is in a word (`size`: barely any,
+//! a few, many, a great many; the steps are Icarus's own, since what one count stands for differs from maker to maker),
+//! so a count of 1 and a count of 500 do not read alike.
+//!
+//! With no misfire tests in Mode 06 (an older vehicle) the answer is "not enough to tell", and when Mode 06 could not be
+//! read at all (a vehicle not on CAN) it says that instead of saying there are no tests; any misfire code is said as
+//! what there is. Which cause is likeliest is ICA-46's to rank. Reads only.
 
 use crate::elm::ObdError;
 use crate::health;
@@ -81,6 +86,36 @@ fn trim_words(t: f64) -> String {
     format!("{t:+.1} %")
 }
 
+/// Counts up to this are too few to call a cylinder "likely" by themselves.
+pub const TINY: i64 = 2;
+
+/// How many a count is, in a word. The steps are Icarus's own: what one count stands for differs by maker.
+pub fn size(count: i64) -> &'static str {
+    if count <= TINY {
+        "barely any"
+    } else if count <= 20 {
+        "a few"
+    } else if count <= 200 {
+        "many"
+    } else {
+        "a great many"
+    }
+}
+
+/// The larger of a cylinder's two counts (0 with neither).
+fn largest(average: Option<i64>, recent: Option<i64>) -> i64 {
+    average.unwrap_or(0).max(recent.unwrap_or(0))
+}
+
+/// The counts with their size in a word: "7 this or the last drive cycle and an average of 3 over the last 10 (a few)".
+fn sized(average: Option<i64>, recent: Option<i64>) -> String {
+    format!(
+        "{} ({})",
+        counts_words(average, recent),
+        size(largest(average, recent))
+    )
+}
+
 /// "7 this or the last drive cycle and an average of 3 over the last 10", from what the vehicle gave.
 fn counts_words(average: Option<i64>, recent: Option<i64>) -> String {
     match (recent, average) {
@@ -130,6 +165,8 @@ pub fn summarize(
             let sure = match (counted, own.is_empty()) {
                 (0, true) => return None,
                 (0, false) | (1, true) => Sure::Possible,
+                // both counts above zero, but tiny: worth watching, not calling
+                (_, true) if largest(average, recent) <= TINY => Sure::Possible,
                 (_, true) => Sure::Likely,
                 (_, false) => Sure::Sure,
             };
@@ -229,12 +266,15 @@ impl Summary {
                 (false, true) => format!(
                     "{}, and Mode 06 counts {}: the code and the counts agree",
                     codes.join(", "),
-                    counts_words(c.average, c.recent)
+                    sized(c.average, c.recent)
                 ),
                 (false, false) if tested => format!(
                     "{}, but Mode 06 counts none for it now: an earlier or an intermittent misfire",
                     codes.join(", ")
                 ),
+                (false, false) if self.unread.is_some() => {
+                    format!("{}; Mode 06 was not read", codes.join(", "))
+                }
                 (false, false) => format!(
                     "{}; Mode 06 has no misfire test for this cylinder",
                     codes.join(", ")
@@ -242,11 +282,16 @@ impl Summary {
                 (true, _) if c.sure == Sure::Likely => format!(
                     "Mode 06 counts {}; no misfire code yet (a count under the limit that sets one is a misfire all \
                      the same)",
-                    counts_words(c.average, c.recent)
+                    sized(c.average, c.recent)
+                ),
+                (true, _) if largest(c.average, c.recent) <= TINY => format!(
+                    "Mode 06 counts {}; no misfire code (a count of {}: watch whether it comes back)",
+                    sized(c.average, c.recent),
+                    largest(c.average, c.recent)
                 ),
                 (true, _) => format!(
                     "Mode 06 counts {}; no misfire code (one count alone: watch whether it comes back)",
-                    counts_words(c.average, c.recent)
+                    sized(c.average, c.recent)
                 ),
             };
             out.push(format!("cylinder {}: {}. {text}", c.number, c.sure.word()));
@@ -364,8 +409,9 @@ pub fn read(link: &mut dyn Link) -> Result<Summary, ObdError> {
     Ok(s)
 }
 
-/// The summary of a reading already made for a report (`report::Diagnosis`): its Mode 06 results, its stored and pending
-/// codes and the long-term trims among its live values. Nothing more is asked of the vehicle.
+/// The summary of a reading already made for a report (`report::Diagnosis`): its Mode 06 results (or why Mode 06 was
+/// not read), its stored and pending codes and the long-term trims among its live values. Nothing more is asked of the
+/// vehicle.
 pub fn of_diagnosis(d: &crate::report::Diagnosis) -> Summary {
     let codes: Vec<(&str, String)> = d
         .codes
@@ -382,7 +428,9 @@ pub fn of_diagnosis(d: &crate::report::Diagnosis) -> Summary {
             _ => None,
         })
         .collect();
-    summarize(&d.selftests, &codes, &trims)
+    let mut s = summarize(&d.selftests, &codes, &trims);
+    s.unread = d.selftests_unread.clone();
+    s
 }
 
 #[cfg(test)]
@@ -411,8 +459,8 @@ mod tests {
         let lines = s.lines();
         assert_eq!(
             lines[1],
-            "cylinder 3: likely. Mode 06 counts 7 this or the last drive cycle and an average of 3 over the last 10; \
-             no misfire code yet (a count under the limit that sets one is a misfire all the same)"
+            "cylinder 3: likely. Mode 06 counts 7 this or the last drive cycle and an average of 3 over the last 10 (a \
+             few); no misfire code yet (a count under the limit that sets one is a misfire all the same)"
         );
         assert_eq!(
             lines[2],
@@ -433,7 +481,7 @@ mod tests {
         assert_eq!(
             lines[1],
             "cylinder 3: sure. P0303 stored, and Mode 06 counts 7 this or the last drive cycle and an average of 3 \
-             over the last 10: the code and the counts agree"
+             over the last 10 (a few): the code and the counts agree"
         );
         assert_eq!(lines[2], "P0300 (random, or several cylinders) pending");
 
@@ -501,8 +549,8 @@ mod tests {
         let d = s.details();
         assert_eq!(
             d[0],
-            "cylinder 2: possible. Mode 06 counts 4 this or the last drive cycle and an average of 0 over the last 10; \
-             no misfire code (one count alone: watch whether it comes back)"
+            "cylinder 2: possible. Mode 06 counts 4 this or the last drive cycle and an average of 0 over the last 10 \
+             (a few); no misfire code (one count alone: watch whether it comes back)"
         );
         assert_eq!(
             d[2],
@@ -547,6 +595,83 @@ mod tests {
             s.headline(),
             "not enough to tell: Mode 06 counts misfires for all cylinders together only (5 this or the last drive \
              cycle), not for each one"
+        );
+        // a count of 1 and a count of 500 do not read alike: tiny counts are only possible, and each line says the size
+        let sizes: Vec<TestResult> = [(0xA2, 1, 1), (0xA3, 300, 500), (0xA4, 30, 12), (0xA5, 1, 2)]
+            .iter()
+            .flat_map(|(mid, avg, now)| [result(*mid, 0x0B, *avg), result(*mid, 0x0C, *now)])
+            .collect();
+        let s = summarize(&sizes, &[("stored", "P0304".to_string())], &[]);
+        let sure: Vec<(u8, Sure)> = s.cylinders.iter().map(|c| (c.number, c.sure)).collect();
+        assert_eq!(
+            sure,
+            [
+                (1, Sure::Possible),
+                (2, Sure::Likely),
+                (3, Sure::Likely),
+                (4, Sure::Sure)
+            ]
+        );
+        let d = s.details();
+        assert_eq!(
+            d[0],
+            "cylinder 1: possible. Mode 06 counts 1 this or the last drive cycle and an average of 1 over the last 10 \
+             (barely any); no misfire code (a count of 1: watch whether it comes back)"
+        );
+        assert!(
+            d[1].starts_with(
+                "cylinder 2: likely. Mode 06 counts 500 this or the last drive cycle and an average of 300 over the \
+                 last 10 (a great many); no misfire code yet"
+            ),
+            "{d:?}"
+        );
+        assert!(
+            d[2].contains("an average of 30 over the last 10 (many)"),
+            "{d:?}"
+        );
+        // a code and a tiny count still agree: sure, and the size is said
+        assert!(
+            d[3].starts_with(
+                "cylinder 4: sure. P0304 stored, and Mode 06 counts 2 this or the last drive cycle"
+            ) && d[3].contains("(barely any): the code and the counts agree"),
+            "{d:?}"
+        );
+        assert_eq!(
+            [
+                size(0),
+                size(2),
+                size(3),
+                size(20),
+                size(21),
+                size(200),
+                size(201)
+            ],
+            [
+                "barely any",
+                "barely any",
+                "a few",
+                "a few",
+                "many",
+                "many",
+                "a great many"
+            ]
+        );
+        // Mode 06 not read at all (a vehicle not on CAN) is said as that, not as "no misfire tests"
+        let d = crate::report::Diagnosis {
+            selftests_unread: Some(
+                "on-board test results are read on CAN vehicles only so far".into(),
+            ),
+            codes: vec![("stored", "engine (7E8)".into(), vec!["P0302".into()])],
+            ..Default::default()
+        };
+        let s = of_diagnosis(&d);
+        assert_eq!(
+            s.headline(),
+            "not enough to tell: Mode 06 was not read (on-board test results are read on CAN vehicles only so far)"
+        );
+        assert_eq!(
+            s.details()[0],
+            "cylinder 2: possible. P0302 stored; Mode 06 was not read"
         );
         // the codes that name a cylinder
         assert_eq!(cylinder_of("P0301"), Some(1));

@@ -57,6 +57,9 @@ pub struct Diagnosis {
     pub snapshot: Vec<(u8, f64)>,
     /// On-board test results (service 06; CAN vehicles).
     pub selftests: Vec<crate::mode06::TestResult>,
+    /// Why Mode 06 was not read, when it was not (a vehicle not on CAN): the misfire summary then says so, instead of
+    /// saying the vehicle keeps no misfire tests.
+    pub selftests_unread: Option<String>,
     /// Each module's calibration IDs and verification numbers (service 09 PIDs 04 and 06): which software it runs, and
     /// whether it has been changed (a tune changes the CVN).
     pub calibrations: Vec<(String, Vec<String>, Vec<String>)>,
@@ -149,7 +152,7 @@ pub fn collect(
         }
     }
     d.freeze = j1979::freeze_frame(elm)?;
-    d.selftests = crate::mode06::read(elm).unwrap_or_default();
+    (d.selftests, d.selftests_unread) = selftests(elm);
     for p in [0x05, 0x0C, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0F, 0x42, 0x44] {
         if let Ok(r) = j1979::read(elm, p) {
             if let Some(x) = r.iter().find(|x| x.from == "7E8").or(r.first()) {
@@ -203,6 +206,17 @@ pub fn collect(
         }
     }
     Ok(d)
+}
+
+/// Mode 06's results, or why they were not read (a vehicle not on CAN; a failure on the way): the reason is kept, so
+/// the misfire summary says Mode 06 was not read instead of saying the vehicle keeps no misfire tests.
+fn selftests(link: &mut dyn Link) -> (Vec<crate::mode06::TestResult>, Option<String>) {
+    match crate::mode06::read(link) {
+        Ok(results) => (results, None),
+        // the reason as it is (Mode 06 is read on CAN only so far), not as something the adapter said
+        Err(ObdError::Adapter(why)) => (Vec::new(), Some(why)),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    }
 }
 
 /// What ICA-173 and ICA-174 read beside the monitors: the report, `icarus obd info` and the window's Vehicle page all
@@ -389,7 +403,8 @@ pub fn markdown(d: &Diagnosis) -> String {
         let _ = writeln!(
             o,
             "## How often the monitors have run\n\nThe engine module's in-use counters (service 09): how often each \
-             monitor ran to a result, for the times the vehicle was driven in a way that lets it.\n"
+             monitor ran to a result, and how often the driving conditions set for it were counted. The two are \
+             counted by different rules, so the first can be the larger.\n"
         );
         for u in &d.in_use {
             let _ = writeln!(o, "{} ({}):\n", u.module, u.from);
@@ -733,16 +748,17 @@ mod tests {
             "- catalyst: complete; this drive cycle: not complete yet",
             "- evaporative system: not yet run since codes were cleared; this drive cycle: not complete yet",
             "- misfire: complete; this drive cycle: complete",
-            "## Codes recently cleared?\n\nRecently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running \
-             since the codes were cleared (recent by distance, under 100 mi; warm-ups, under 10; engine time, under 3 \
-             h).\n\n- 1 monitor not yet run since: evaporative system",
-            "- Disconnecting the battery or fitting another engine computer resets these counters as a clear does",
+            "## Codes recently cleared?\n\nCounters recently reset: codes cleared, the battery disconnected, or the \
+             engine computer replaced. 12 mi (20 km), 2 warm-ups and 25 min of engine running since (recent by \
+             distance, under 100 mi; warm-ups, under 10; engine time, under 3 h).\n\n- 1 monitor not yet run since: \
+             evaporative system",
+            "- The counters cannot say which of the three it was: a reason to ask, not proof a fault was hidden",
             "## How often the monitors have run\n",
             "engine (ECM/PCM) (7E8):\n\n- ignition cycles: 1,482; drives that met the conditions for monitoring: 1,105\n",
-            "- EGR / VVT: completed 842 of the 1,105 times its conditions were met (ratio 0.76)",
-            "- catalyst, bank 2: completed 0 of the 0 times its conditions were met (no ratio yet)",
+            "- EGR / VVT: ran to a result 842 times; driving conditions counted 1,105 times (ratio 0.76)",
+            "- catalyst, bank 2: ran to a result 0 times; driving conditions counted 0 times (no ratio yet)",
             "## Misfire summary\n\nMisfire on cylinder 3 (likely).\n\n- Cylinder 3: likely. Mode 06 counts 7 this or \
-             the last drive cycle and an average of 3 over the last 10; no misfire code yet",
+             the last drive cycle and an average of 3 over the last 10 (a few); no misfire code yet",
             "- Long-term fuel trim: bank 1 +11.7 %. Bank 1 is adding a lot of fuel: a lean misfire fits",
         ] {
             assert!(md.contains(want), "missing {want:?} in\n{md}");
@@ -763,7 +779,7 @@ mod tests {
         assert!(
             md.contains(
                 "## Codes recently cleared?\n\nNo sign of a recent clear: 2485 mi (4000 km), 180 warm-ups and 87 h of \
-                 engine running since the codes were cleared.\n"
+                 engine running since the counters were last reset.\n"
             ),
             "{md}"
         );
@@ -786,9 +802,32 @@ mod tests {
         assert!(
             md.contains(
                 "## Misfire summary\n\nMisfire on cylinder 3 (sure).\n\n- Cylinder 3: sure. P0303 stored, and Mode 06 \
-                 counts 7 this or the last drive cycle and an average of 3 over the last 10: the code and the counts \
-                 agree"
+                 counts 7 this or the last drive cycle and an average of 3 over the last 10 (a few): the code and the \
+                 counts agree"
             ),
+            "{md}"
+        );
+        // a vehicle not on CAN: Mode 06 is not read (nothing is sent for it), the reason is kept, and the report says
+        // that, not that the vehicle holds no misfire tests
+        let (rec, sent) = crate::sim::recording::Recorder::new(SimCar::new());
+        let mut elm = Elm::connect(Box::new(rec)).unwrap();
+        elm.protocol = crate::elm::Protocol::Iso9141;
+        sent.lock().unwrap().clear();
+        let (results, unread) = selftests(&mut elm);
+        assert!(results.is_empty() && sent.lock().unwrap().is_empty());
+        assert_eq!(
+            unread.as_deref(),
+            Some("on-board test results are read on CAN vehicles only so far")
+        );
+        let md = markdown(&Diagnosis {
+            selftests_unread: unread,
+            ..Default::default()
+        });
+        assert!(
+            md.contains(
+                "## Misfire summary\n\nNot enough to tell: Mode 06 was not read (on-board test results are read on CAN \
+                 vehicles only so far).\n"
+            ) && !md.contains("hold no misfire tests"),
             "{md}"
         );
     }
@@ -797,7 +836,8 @@ mod tests {
     /// identifier its module-data file does not have; the gated modules are not asked and say why.
     #[test]
     fn a_report_shows_a_modules_snapshot_beside_its_code() {
-        // P0301 at the engine's UDS side, whose module-data file knows 1F01, 1F02 and 1F06 but not 1F30
+        // P0301 at the engine's UDS side, whose module-data file gives 1F01 a sample answer (a length), has 1F06
+        // without one, and does not have 1F30
         let p0301 = [0x01, 0x00, 0x00, 0x50, 0x03, 0x01, 0x00, 0x24];
         let mut elm = Elm::connect(Box::new(SimCar::new().with_codes(0x700, &p0301))).unwrap();
         let d = collect(&mut elm, &vehicles::builtin(), true).unwrap();
@@ -812,17 +852,29 @@ mod tests {
         let more = engine.find("- and 1 more it can set, none failed").unwrap();
         assert!(code < kept && kept < more, "beside its code:\n{engine}");
         for want in [
-            "    - Snapshot record 01 (1 identifier):\n      - short-term fuel trim, bank 1: 2.3 %\n      - long-term \
-             fuel trim, bank 1: 11.7 %\n",
-            "    - Snapshot record 02 (4 identifiers, 2 decoded):\n      - short-term fuel trim, bank 1: 7.8 %\n",
-            "      - coolant temperature: 194 °F (90 °C)\n",
+            "    - Snapshot record 01 (1 identifier):\n      - coolant temperature: 185 °F (85 °C)\n      - intake air \
+             temperature: 68 °F (20 °C)\n",
+            "      - vehicle speed: 37.28 mph (60 km/h)\n",
+            "    - Snapshot record 02 (3 identifiers, 1 decoded):\n      - coolant temperature: 194 °F (90 °C)\n",
             "      - vehicle speed: 44.74 mph (72 km/h)\n",
             "      - calibration tag: ICARUS\n    - The rest, raw: 1F 30 12 34 56 1F 06 01 10 CC 5A (identifier 1F30 is \
              in no module-data definition for this module, so its length is not known: from it on the answer is raw)\n",
         ] {
             assert!(engine.contains(want), "missing {want:?} in\n{engine}");
         }
-        // 1F06 comes after the unknown identifier: raw, though the file knows it
+        // 1F06 comes after the unknown identifier: its bytes are in the raw rest and it is not among the identifiers
+        // decoded, though the file has it (decoded, its value would print by its name, "22 1F06 (4 bytes)")
+        let kept = &d.snapshots.iter().find(|s| s.0 == 0x700).unwrap().2;
+        let snapshot = kept.of("P0301", Some(0x00)).unwrap();
+        let decoded: Vec<Vec<u16>> = snapshot
+            .records
+            .iter()
+            .map(|r| r.identifiers.iter().map(|i| i.did).collect())
+            .collect();
+        assert_eq!(decoded, [vec![0x1F01], vec![0x1F01]]);
+        assert!(snapshot
+            .raw
+            .ends_with(&[0x1F, 0x06, 0x01, 0x10, 0xCC, 0x5A]));
         assert!(!engine.contains("22 1F06"), "{engine}");
         // the engine at its OBD-II address: no file has its identifiers, so the record is raw from the first
         let obd = section(&md, "### 7E0 ");

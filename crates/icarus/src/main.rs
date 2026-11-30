@@ -3334,7 +3334,8 @@ fn doctor_report(
 #[cfg(test)]
 mod tests {
     /// ICA-173 and ICA-174: `icarus obd info` names the OBD standard, says each monitor's state this drive cycle beside
-    /// its state since the clear, gives the in-use counters and says whether the codes were cleared recently, miles first.
+    /// its state since the clear, gives the in-use counters and says whether the counters since a clear were reset
+    /// recently (a clear, the battery or another engine computer: never a clear as a fact), miles first.
     #[test]
     fn obd_info_says_the_standard_this_cycles_monitors_the_counters_and_a_recent_clear() {
         use icarus_obd::sim::SimCar;
@@ -3350,13 +3351,13 @@ mod tests {
             "  evaporative system           not yet run since codes were cleared; this drive cycle: not complete yet",
             "  oxygen sensor                complete; this drive cycle: complete",
             "OBD standard: OBD-II as defined by CARB (California)",
-            "Codes recently cleared? recently cleared: 12 mi (20 km), 2 warm-ups and 25 min of engine running since the \
-             codes were cleared",
-            "  disconnecting the battery or fitting another engine computer resets these counters",
+            "Codes recently cleared? counters recently reset: codes cleared, the battery disconnected, or the engine \
+             computer replaced. 12 mi (20 km), 2 warm-ups and 25 min of engine running since (recent by distance",
+            "  the counters cannot say which of the three it was: a reason to ask, not proof a fault was hidden",
             "How often the monitors have run, engine (ECM/PCM) (7E8):",
             "  ignition cycles: 1,482; drives that met the conditions for monitoring: 1,105",
-            "  EGR / VVT: completed 842 of the 1,105 times its conditions were met (ratio 0.76)",
-            "  evaporative system: completed 96 of the 310 times its conditions were met (ratio 0.31)",
+            "  EGR / VVT: ran to a result 842 times; driving conditions counted 1,105 times (ratio 0.76)",
+            "  evaporative system: ran to a result 96 times; driving conditions counted 310 times (ratio 0.31)",
         ] {
             assert!(t.contains(want), "missing {want:?} in\n{t}");
         }

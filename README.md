@@ -101,34 +101,42 @@ The freeze frame (service 02) is what the engine was doing when the code set: sp
 
 A module's own freeze frames are read too (UDS snapshot records): `19 03` lists the records a module keeps and
 `19 04 <code> FF` gives each code's, and a report with `--scan` and the Modules page show them beside the code. Nothing
-in the answer says how long each identifier's data is, so a record is decoded only as far as the vehicle's module-data
-set describes the identifiers (a `22` definition's sample answer, or the bytes its values need, gives the length; its
-values are decoded as module data decodes them, US units first); from the first identifier no definition has, the rest
-of the answer is shown raw, with why. Only the codes a module shows are asked for (eight at most), with read-only
-requests, and module data's gates hold: an airbag or occupant module, an immobilizer, smart-key or certification module,
-and a module of unknown kind where it could be the airbag module get no snapshot request. KWP2000's freeze-frame
-service (12) is not read yet; `icarus mcp` gives no snapshot to an assistant.
+in the answer says how long each identifier's data is, so a record is split only by lengths the vehicle's module-data
+set really knows, and only one thing there is a length: the sample answer of a `22` definition for that identifier
+(what the module sent for it). A definition without a sample, which is every imported set's (OBDb's among them), gives
+only the least bytes its values need, and the identifier may be longer: its values are decoded (US units first), and
+the rest of the answer stays raw, unless the identifier uses exactly what is left. From the first identifier no
+definition has, the rest is raw too. Each time the reason is said beside the raw bytes; nothing is split by a guess.
+Only the codes a module shows are asked for (eight at most), with read-only requests, and module data's gates hold: an
+airbag or occupant module, an immobilizer, smart-key or certification module, and a module of unknown kind where it
+could be the airbag module get no snapshot request. KWP2000's freeze-frame service (12) is not read yet; `icarus mcp`
+gives no snapshot to an assistant.
 
 **Codes recently cleared?** A clear wipes the codes, the freeze frame and the monitors' results, which is what a seller
 hiding a fault wants, so before I trust an empty code list on a used vehicle or a friend's, `icarus obd info`, the
-report, the Vehicle page and `vehicle_check` say whether one was recent. The engine computer counts three things since
-its codes were last cleared, all standard values: distance (PID 31), warm-ups (PID 30) and engine run time (PID 4E).
-Any one of them under its threshold says "recently cleared" (the thresholds are my own: under 100 miles, under 10
-warm-ups, under 3 hours of engine running); all at or over say "no sign of a recent clear"; a vehicle that gives none
-says "cannot tell". Distances are in miles first, and a counter stopped at its top value (65,535 km, 255 warm-ups) is
-said as "at least". With the verdict come the monitors that have not run since, and the check-engine light's own
-distance and time (PIDs 21 and 4D) when they are above zero with the light off: the fault stopped by itself and nothing
-was cleared since. Disconnecting the battery, or fitting another engine computer, resets the same counters, so a recent
-clear is a reason to ask, not proof.
+report, the Vehicle page and `vehicle_check` answer that question as far as the vehicle can. The engine computer counts
+three things since its codes were last cleared, all standard values: distance (PID 31), warm-ups (PID 30) and engine
+run time (PID 4E). Disconnecting the battery, or fitting another engine computer, sets the same counters back to zero,
+and nothing read here tells the three apart, so the verdict never states a clear as a fact. Any one counter under its
+threshold (my own: under 100 miles, under 10 warm-ups, under 3 hours of engine running) says "counters recently reset:
+codes cleared, the battery disconnected, or the engine computer replaced", a reason to ask and not proof; all at or
+over say "no sign of a recent clear"; a vehicle that gives none says "cannot tell". Distances are in miles first, a
+counter stopped at its top value (65,535 km, 255 warm-ups) is said as "at least", and an engine time under ten hours is
+not rounded ("2 h 50 min"). With the verdict come the monitors that have not run since, and the check-engine light's
+own distance and time (PIDs 21 and 4D) when they are above zero with the light off: the fault stopped by itself and
+nothing was cleared since.
 
 **Misfire summary.** A report and the window's Scan my vehicle put three things together: Mode 06's misfire counts for
 each cylinder (this or the last drive cycle, and the average of the last ten), the misfire codes P0300-P0312 stored and
 pending, and each bank's long-term fuel trim. A count is judged by itself, not by its limit: the limit is where the
 engine computer sets a code, and a cylinder counting under it is misfiring all the same. It names the cylinders and how
 sure: sure when a cylinder's own code and its counts agree, likely when both counts are above zero with no code yet,
-possible when only one count is, or a code is set with nothing counted now. A bank adding or taking away 10 % or more
-is said as pointing at a lean or a rich misfire. With no misfire tests in Mode 06 (an older vehicle, one not on CAN) it
-says "not enough to tell" and lists any misfire code as what there is. It reuses the health check's reading of Mode 06;
+possible when only one count is, when the counts are tiny (1 or 2: worth watching, not calling), or when a code is set
+with nothing counted now. Each line gives the counts and how many that is in a word (barely any, a few, many, a great
+many: my own steps, since what one count stands for differs by maker), so a count of 1 and a count of 500 do not read
+alike. A bank adding or taking away 10 % or more is said as pointing at a lean or a rich misfire. With no misfire tests
+in Mode 06 (an older vehicle) it says "not enough to tell", and when Mode 06 could not be read at all (a vehicle not on
+CAN) it says that; any misfire code is listed as what there is. It reuses the health check's reading of Mode 06;
 ranking the causes comes later.
 
 Every reading of a vehicle's codes (`obd codes`, connecting in the window) is kept in its folder
@@ -139,14 +147,17 @@ On-board test results (`icarus obd selftests`, Mode 06, CAN vehicles): each emis
 its limits (a catalyst near its limit fails soon) and misfire counts per cylinder; pass or fail compares raw numbers, real
 units only where the scaling is certain.
 
-`icarus obd info`, the report and the Vehicle page also give three smaller things from SAE J1979: the OBD standard the
-vehicle was built to meet (PID 1C: OBD-II as CARB defines it, EPA OBD, EOBD, JOBD, heavy-duty OBD, WWH-OBD and so on; a
-value my table does not list is shown as its number, not guessed); each monitor's state this drive cycle (PID 41)
-beside its state since the codes were cleared (PID 01), so a monitor the engine computer has switched off until the next
-drive is told from one still waiting for its conditions; and the monitors' in-use performance counters (service 09
-PID 08, or 0B on a diesel): the ignition cycles counted, the drives that met the conditions for monitoring, and for each
-monitor (the catalyst, the oxygen sensors, EGR/VVT, secondary air, the evaporative system...) how often it ran to a
-result for the times its conditions were met, with the ratio.
+`icarus obd info`, the report and the Vehicle page also give three smaller things SAE J1979 defines (I checked the
+values against Wikipedia's table of OBD-II PIDs, not against the standard's own text): the OBD standard the vehicle was
+built to meet (PID 1C: OBD-II as CARB defines it, EPA OBD, EOBD, JOBD, heavy-duty OBD, WWH-OBD and so on; a value the
+table leaves reserved or does not have is shown as its number, not guessed); each monitor's state this drive cycle
+(PID 41) beside its state since the codes were cleared (PID 01), so a monitor the engine computer has switched off
+until the next drive is told from one still waiting for its conditions; and the monitors' in-use performance counters
+(service 09 PID 08, or 0B on a diesel): the ignition cycles counted, the drives that met the conditions for monitoring,
+and for each monitor (the catalyst, the oxygen sensors, EGR/VVT, secondary air, the evaporative system...) how often it
+ran to a result and how often the driving conditions set for it were counted, with their ratio. The two are counted by
+different rules, so the first can be the larger and the ratio above 1. A module that sends 28 counters has four pairs
+past the ones the public table names: they are shown by their place ("counters 21 and 22"), not given a monitor's name.
 
 ## Health check
 
