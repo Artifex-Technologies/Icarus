@@ -17,6 +17,11 @@
 //! `--guest` holds for the whole run (`hold`: nothing turns it off). The window's switch (`switch`) can be turned off
 //! again, but only between connections (the worker refuses it while one is open), so a connection made as a guest stays
 //! one to its end.
+//!
+//! What it does not reach: it is this process's session only. Another Icarus running beside it (the `icarus-record`
+//! service, an `icarus mcp` started without `--guest`, an `icarus obd ...` in a terminal) keeps what it always keeps;
+//! and the gate is the whole session's, so nothing is saved for my own vehicles either while it is on (`writes` says so).
+//! The VIN is not sent to NHTSA in one (`sends`).
 
 /// The flag that starts a guest session, on the command line and in the window.
 pub const FLAG: &str = "--guest";
@@ -24,71 +29,103 @@ pub const FLAG: &str = "--guest";
 /// How every refusal and note of a guest session begins.
 pub const SAID: &str = "guest session";
 
-#[cfg(not(any(test, feature = "test-home")))]
-mod state {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    static HELD: AtomicBool = AtomicBool::new(false);
-    static SWITCH: AtomicBool = AtomicBool::new(false);
+/// A guest session's state: held for the run (`--guest`), and the window's switch. One of these for the whole run; the
+/// same type, one a test, in tests.
+#[derive(Debug, Default)]
+struct State {
+    held: std::sync::atomic::AtomicBool,
+    switch: std::sync::atomic::AtomicBool,
+}
 
-    pub fn held() -> bool {
-        HELD.load(SeqCst)
+impl State {
+    const fn new() -> State {
+        State {
+            held: std::sync::atomic::AtomicBool::new(false),
+            switch: std::sync::atomic::AtomicBool::new(false),
+        }
     }
-    pub fn switched() -> bool {
-        SWITCH.load(SeqCst)
+    fn held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
     }
-    pub fn hold() {
-        HELD.store(true, SeqCst)
+    fn hold(&self) {
+        self.held.store(true, std::sync::atomic::Ordering::SeqCst)
     }
-    pub fn switch(on: bool) {
-        SWITCH.store(on, SeqCst)
+    fn set_switch(&self, on: bool) {
+        self.switch.store(on, std::sync::atomic::Ordering::SeqCst)
+    }
+    fn on(&self) -> bool {
+        self.held() || self.switch.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-/// In tests (this crate's, and the window's and the command's through the `test-home` feature): a guest session of the
-/// test's own thread, since tests run side by side in one process and one test's guest must not be another's. (So a
-/// thread a test starts is no guest until it says so itself; the run's own state covers every thread.)
-#[cfg(any(test, feature = "test-home"))]
-mod state {
-    use std::cell::Cell;
-    thread_local! {
-        static HELD: Cell<bool> = const { Cell::new(false) };
-        static SWITCH: Cell<bool> = const { Cell::new(false) };
-    }
+/// The run's guest session: every thread of the process asks this one.
+#[cfg(not(any(test, feature = "test-home")))]
+static RUN: State = State::new();
 
-    pub fn held() -> bool {
-        HELD.with(|s| s.get())
+// In tests (this crate's, and the window's and the command's through the `test-home` feature) tests run side by side in
+// one process, and one test's guest session must not be another's: each thread starts with a state of its own, and a
+// thread a test (or the code under test) starts joins its starter's through `Session::enter`, as every thread of a real
+// run shares the one `RUN`.
+#[cfg(any(test, feature = "test-home"))]
+thread_local! {
+    static MINE: std::cell::RefCell<std::sync::Arc<State>> =
+        std::cell::RefCell::new(std::sync::Arc::new(State::new()));
+}
+
+fn state<T>(f: impl FnOnce(&State) -> T) -> T {
+    #[cfg(not(any(test, feature = "test-home")))]
+    return f(&RUN);
+    #[cfg(any(test, feature = "test-home"))]
+    return MINE.with(|s| f(&s.borrow()));
+}
+
+/// The guest session a thread belongs to, to take into a thread it starts (`enter`): the window's worker, a listening
+/// device's thread. In a real run there is one session for the whole process and this carries nothing; in tests it is
+/// what makes a started thread share its starter's session instead of beginning with its own.
+#[derive(Clone, Debug)]
+pub struct Session {
+    #[cfg(any(test, feature = "test-home"))]
+    of: std::sync::Arc<State>,
+}
+
+/// The guest session of the thread that asks.
+pub fn session() -> Session {
+    Session {
+        #[cfg(any(test, feature = "test-home"))]
+        of: MINE.with(|s| s.borrow().clone()),
     }
-    pub fn switched() -> bool {
-        SWITCH.with(|s| s.get())
-    }
-    pub fn hold() {
-        HELD.with(|s| s.set(true))
-    }
-    pub fn switch(on: bool) {
-        SWITCH.with(|s| s.set(on))
+}
+
+impl Session {
+    /// Makes the thread that calls this part of the session (first thing in a thread started by one that is).
+    pub fn enter(&self) {
+        #[cfg(any(test, feature = "test-home"))]
+        MINE.with(|s| *s.borrow_mut() = self.of.clone());
     }
 }
 
 /// Starts a guest session for the rest of this run (`--guest`). Nothing turns it off.
 pub fn hold() {
-    state::hold();
+    state(State::hold);
 }
 
 /// Whether `--guest` holds this run a guest session (the window's switch cannot turn that off).
 pub fn held() -> bool {
-    state::held()
+    state(State::held)
 }
 
 /// The window's Guest switch, on or off; whether a guest session is on afterwards (a run started with `--guest` stays
 /// one). The window's worker calls it only between connections.
 pub fn switch(on: bool) -> bool {
-    state::switch(on);
-    self::on()
+    state(|s| {
+        s.set_switch(on);
+        s.on()
+    })
 }
 
 /// Whether this is a guest session now.
 pub fn on() -> bool {
-    state::held() || state::switched()
+    state(State::on)
 }
 
 /// Whether a start's line asks for a guest session (`--guest` anywhere on it).
@@ -97,11 +134,13 @@ pub fn asked(args: &[String]) -> bool {
 }
 
 /// Why `what` ("a recording", "the code history") is not written, when this is a guest session; Ok otherwise. Every
-/// place that writes something of a vehicle into the home asks this (or `on`) first.
+/// place that writes something of a vehicle into the home asks this (or `on`) first. The gate is the whole session's,
+/// not one vehicle's, and the reason says so: nothing is saved for my own vehicles either while it is on.
 pub fn writes(what: &str) -> Result<(), String> {
     if on() {
         Err(format!(
-            "{SAID}: {what} is not written (a guest's vehicle leaves nothing on this computer)"
+            "{SAID}: {what} is not written (while a guest session is on, Icarus saves nothing for any vehicle, mine \
+             included)"
         ))
     } else {
         Ok(())
@@ -111,6 +150,18 @@ pub fn writes(what: &str) -> Result<(), String> {
 /// `writes`, for the writers that answer with an I/O error.
 pub fn writes_io(what: &str) -> std::io::Result<()> {
     writes(what).map_err(std::io::Error::other)
+}
+
+/// Why `what` ("the VIN, to NHTSA") is not sent to an outside service, when this is a guest session; Ok otherwise: a
+/// guest's vehicle is named to nobody.
+pub fn sends(what: &str) -> Result<(), String> {
+    if on() {
+        Err(format!(
+            "{SAID}: {what} is not sent (a guest's vehicle is named to no outside service)"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +199,8 @@ mod tests {
         assert!(switch(true));
         let why = writes("a report").unwrap_err();
         assert!(
-            why.starts_with("guest session: a report is not written"),
+            why.starts_with("guest session: a report is not written")
+                && why.contains("nothing for any vehicle, mine included"),
             "{why}"
         );
         assert_eq!(writes_io("a report").unwrap_err().to_string(), why);
@@ -455,22 +507,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&lib);
     }
 
-    /// A learned entry is refused in a guest session before the user's file is looked for.
+    /// A learned entry is refused in a guest session, by the guest session itself and before the entry is even read:
+    /// a good entry and one that would be refused for its own sake get the same answer, and no user file is made.
     #[test]
     fn nothing_learned_is_added_in_a_guest_session() {
-        let (t, _, _) = (
-            crate::sim::tests().remove(0),
-            crate::sim::settings(),
-            crate::sim::services(),
-        );
-        let entry = crate::bus::to_toml(&t);
+        let t = crate::sim::tests().remove(0);
+        let good = crate::bus::to_toml(&t);
+        let said = "guest session: a learned entry is not written";
         switch(true);
-        let why = crate::vehicles::add_test_to_user_file("generic", &entry).unwrap_err();
-        // (an entry refused for another reason first is refused all the same: nothing is written either way)
+        for (make, entry) in [
+            ("generic", good.as_str()),
+            ("toyota", good.as_str()),
+            ("generic", "not an entry at all ["),
+            ("../etc", good.as_str()),
+        ] {
+            let why = crate::vehicles::add_test_to_user_file(make, entry).unwrap_err();
+            assert!(why.starts_with(said), "{make}: {why}");
+        }
+        let why = crate::vehicles::add_setting_to_user_file("generic", &good).unwrap_err();
+        assert!(why.starts_with(said), "{why}");
+        let srv = crate::sim::services().remove(0);
+        let why = crate::vehicles::add_service_to_user_file("generic", &srv).unwrap_err();
+        assert!(why.starts_with(said), "{why}");
+        let why = crate::vehicles::add_test_to_user_file("guest-test-make", &good).unwrap_err();
+        assert!(why.starts_with(said), "{why}");
         assert!(
-            why.starts_with(SAID) || why.starts_with("the new entry"),
+            !crate::vehicles::user_dir().is_some_and(|d| d.join("guest-test-make.toml").exists())
+        );
+        // without the guest session the bad ones are refused for their own sake
+        switch(false);
+        let why = crate::vehicles::add_test_to_user_file("../etc", &good).unwrap_err();
+        assert!(why.starts_with("bad profile name"), "{why}");
+    }
+
+    /// The state a real run keeps (`RUN` is one of these, shared by every thread of the process): held for good, the
+    /// switch on and off, and seen at once from another thread.
+    #[test]
+    fn the_runs_own_state_is_one_for_every_thread() {
+        static OF_A_RUN: State = State::new();
+        assert!(!OF_A_RUN.on() && !OF_A_RUN.held());
+        std::thread::spawn(|| OF_A_RUN.set_switch(true))
+            .join()
+            .unwrap();
+        assert!(
+            OF_A_RUN.on() && !OF_A_RUN.held(),
+            "switched on another thread"
+        );
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(OF_A_RUN.on(), "and seen on a third"));
+        });
+        OF_A_RUN.set_switch(false);
+        assert!(!OF_A_RUN.on());
+        std::thread::spawn(|| OF_A_RUN.hold()).join().unwrap();
+        assert!(OF_A_RUN.held() && OF_A_RUN.on());
+        OF_A_RUN.set_switch(false);
+        assert!(OF_A_RUN.on(), "held: the switch does not end it");
+    }
+
+    /// In tests a thread joins its starter's guest session through `Session::enter`, as the window's worker and a
+    /// listening device's thread do: the switch thrown on one is the other's too, and a thread that did not enter keeps
+    /// a session of its own.
+    #[test]
+    fn a_started_thread_joins_its_starters_session() {
+        let mine = session();
+        let joined = mine.clone();
+        std::thread::spawn(move || {
+            joined.enter();
+            assert!(!on());
+            switch(true);
+        })
+        .join()
+        .unwrap();
+        assert!(on(), "the worker's switch is this thread's too");
+        assert!(writes("a report").is_err());
+        std::thread::spawn(|| assert!(!on(), "a thread that did not enter"))
+            .join()
+            .unwrap();
+        let again = mine.clone();
+        std::thread::spawn(move || {
+            again.enter();
+            assert!(on() && sends("the VIN, to NHTSA").is_err());
+            switch(false);
+        })
+        .join()
+        .unwrap();
+        assert!(!on() && sends("the VIN, to NHTSA").is_ok());
+    }
+
+    /// A guest's VIN is not sent to NHTSA: refused before any request is made.
+    #[test]
+    fn a_guests_vin_is_not_sent_to_nhtsa() {
+        switch(true);
+        let why = crate::nhtsa::decode_vin(FRIEND).unwrap_err();
+        assert!(
+            why.starts_with("guest session: the VIN is not sent"),
             "{why}"
         );
-        assert!(!crate::vehicles::user_dir().is_some_and(|d| d.join("generic.toml").exists()));
     }
 }

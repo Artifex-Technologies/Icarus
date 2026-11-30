@@ -82,8 +82,9 @@ const SIM_VIN: &str = icarus_obd::sim::VIN;
 /// the command or after it), `obd info` says so, the report is shown and not saved; a recording, a learning session, a
 /// vehicle's name and every write are refused, the writes before the adapter is opened. Afterwards the home holds the
 /// action log and nothing else: nothing under Documents (no vehicle folder, no report, no recording), no state folder
-/// of the simulated vehicle's, no config. The log has one line for each run that reached for a vehicle, with no VIN and
-/// no code. The same read without `--guest` then leaves its trail, and the clear goes.
+/// of the simulated vehicle's, no config. The log has one line for each run that reached for a vehicle and one fixed
+/// line for each write refused, with no VIN, no code, no module and no name. The same read without `--guest` then
+/// leaves its trail, and the clear goes.
 #[test]
 fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
     let home = Home::new("session");
@@ -237,23 +238,34 @@ fn a_guest_session_with_the_command_leaves_only_the_action_logs_lines() {
         ["state", "state/icarus", "state/icarus/actions.log"],
         "nothing else was written"
     );
+    // one line for each run that reached for a vehicle, and one fixed line for each of the six writes refused
     let log = std::fs::read_to_string(home.path().join("state/icarus/actions.log")).unwrap();
-    assert_eq!(log.lines().count(), runs, "one line a run: {log}");
+    let session = |l: &str| {
+        l.contains("guest session: icarus ") && l.contains(": nothing of the vehicle is kept")
+    };
+    let refused = |l: &str| l.ends_with("write refused: guest session");
+    assert_eq!(log.lines().filter(|l| session(l)).count(), runs, "{log}");
+    assert_eq!(log.lines().filter(|l| refused(l)).count(), 6, "{log}");
+    assert_eq!(log.lines().count(), runs + 6, "and no other line: {log}");
     for l in log.lines() {
-        assert!(
-            l.contains("guest session: icarus ") && l.contains(" ran as a guest: "),
-            "{l}"
-        );
-        for private in [SIM_VIN, &SIM_VIN[11..], "P0171", "sim"] {
+        for private in [
+            SIM_VIN,
+            &SIM_VIN[11..],
+            "P0171",
+            "sim",
+            "7E0",
+            "Cooling",
+            "chime",
+        ] {
             assert!(!l.contains(private), "{l}");
         }
     }
     assert!(
-        log.contains("guest session: icarus obd codes ran as a guest"),
+        log.contains("guest session: icarus obd codes: nothing of the vehicle is kept"),
         "{log}"
     );
     assert!(
-        log.contains("guest session: icarus record ran as a guest"),
+        log.contains("guest session: icarus record: nothing of the vehicle is kept"),
         "{log}"
     );
     // a report saved by hand goes where it is told, and only there

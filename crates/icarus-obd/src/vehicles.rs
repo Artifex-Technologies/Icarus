@@ -563,6 +563,7 @@ fn add_service_in(
     s: &crate::service::ServiceDef,
     dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, String> {
+    crate::guest::writes("a learned entry")?;
     let s = s.as_learned();
     if s.name.is_empty() {
         return Err("the routine needs a name".into());
@@ -582,6 +583,8 @@ fn add_entry_in(
     entry: &str,
     dir: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, String> {
+    // nothing learned on a guest's vehicle goes into my files (ICA-172): asked first, before the entry is read
+    crate::guest::writes("a learned entry")?;
     if profile_id.is_empty()
         || !profile_id
             .chars()
@@ -620,8 +623,6 @@ fn add_entry_in(
         };
         name_taken(&new, p, &source)?;
     }
-    // nothing learned on a guest's vehicle goes into my files (ICA-172)
-    crate::guest::writes("a learned entry")?;
     let dir = dir().ok_or("no config folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let p = dir.join(format!("{profile_id}.toml"));

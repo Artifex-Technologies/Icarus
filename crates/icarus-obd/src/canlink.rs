@@ -11,12 +11,17 @@
 //! A bus in trouble is not sent on (ICA-107). An interface set to another bit rate than the vehicle's puts an error on the
 //! bus with every frame it sends, and the modules that see it can set lost-communication codes (U0100 and the like). So
 //! before the first frame the link asks the frames for their error reports (`Frames::watch_errors`) and for the
-//! interface's own state (`Frames::link_state`): one already at the error-warning level, error-passive, bus-off or down
-//! is refused with nothing sent. After that, an error report (`Frames::take_trouble`: no acknowledgment, a protocol
-//! error, the controller's state, bus-off) stops the link for good: the connect ends without its second try, a message
-//! being sent ends between two frames, and every later request (a hand-back too) is refused with why and what to check.
-//! Only a SocketCAN socket reports any of this; the Mongoose's frames and the simulated bus report none unless a test
-//! makes them.
+//! interface's own state (`Frames::link_state`). Bus-off and down are refused with nothing sent; so are the warning
+//! level and error-passive, unless the counters show only what a frame nobody acknowledged leaves (no receive errors,
+//! transmit at 128 or under: the ignition was off, or the plug not seated), in which case the one first request goes.
+//! After that, an error report (`Frames::take_trouble`: no acknowledgment, a protocol error, the controller's state
+//! getting worse, bus-off) stops the link for good: the connect ends without its second try, a message being sent ends
+//! between two frames, and every later request (a hand-back too) is refused with why and what to check. A new
+//! connection starts over, so a recording that lost the bus at key-off asks once each time it tries and goes on when
+//! something answers; an interface at the wrong rate is left with receive errors or a transmit counter past 128, and is
+//! refused from then on. A controller only coming back down (error-passive to the warning level to error-active) is not
+//! trouble. Only a SocketCAN socket reports any of this; the Mongoose's frames and the simulated bus report none unless
+//! a test makes them.
 
 use crate::bus::Frame;
 use crate::elm::{Answer, ObdError, Protocol};
@@ -85,11 +90,13 @@ impl<F: Frames + ?Sized> Frames for &mut F {
     }
 }
 
-/// Trouble on the bus as the interface reports it (ICA-107: SocketCAN's error frames, `socketcan::trouble_in`), each a
-/// reason to stop sending: what a wrong bit rate looks like from the interface's side.
+/// What the interface reports of the bus (ICA-107: SocketCAN's error frames, `socketcan::trouble_in`). Each is a
+/// reason to stop sending, but for the controller's state where it is no worse than it was (`level`: a controller
+/// coming back down) and `Recovered`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BusTrouble {
-    /// Nothing on the bus acknowledged the frame Icarus sent.
+    /// Nothing on the bus acknowledged the frame Icarus sent: the ignition off, the plug not seated, or a wrong bit
+    /// rate.
     NoAck,
     /// A protocol error on the bus (a bit, stuffing or form error).
     Protocol,
@@ -99,17 +106,47 @@ pub enum BusTrouble {
     ErrorPassive,
     /// The controller took itself off the bus.
     BusOff,
+    /// The controller is back to error-active: no trouble, and the level a later report is measured against.
+    Recovered,
 }
 
 impl BusTrouble {
     /// What the interface reported, in words.
     pub fn words(self) -> &'static str {
         match self {
-            BusTrouble::NoAck => "that nothing on the bus acknowledged its frame",
+            BusTrouble::NoAck => {
+                "that nothing acknowledged its frame (the ignition is off, the plug is not seated, or the bit rate is \
+                 wrong)"
+            }
             BusTrouble::Protocol => "a protocol error on the bus (a bit, stuffing or form error)",
             BusTrouble::ErrorWarning => "that its controller reached the error-warning level",
             BusTrouble::ErrorPassive => "that its controller went error-passive",
             BusTrouble::BusOff => "that its controller went bus-off",
+            BusTrouble::Recovered => "that its controller is error-active again",
+        }
+    }
+
+    /// The controller's level a state report names: 0 error-active, 1 the warning level, 2 error-passive. None for
+    /// what is no level but an event (and bus-off, which is always trouble).
+    fn level(self) -> Option<u8> {
+        match self {
+            BusTrouble::Recovered => Some(0),
+            BusTrouble::ErrorWarning => Some(1),
+            BusTrouble::ErrorPassive => Some(2),
+            BusTrouble::NoAck | BusTrouble::Protocol | BusTrouble::BusOff => None,
+        }
+    }
+
+    /// What to do about it, for the interface `name`: an unacknowledged frame is first of all the ignition or the
+    /// plug, anything else the bit rate.
+    fn advice(self, name: &str) -> String {
+        match self {
+            BusTrouble::NoAck => format!(
+                "A new connection asks again with one request (a recording tries by itself, and goes on once \
+                 something answers). With the ignition on and the plug seated, check the rate with `ip -details link \
+                 show {name}` (OBD-II vehicles: 500000, a few 250000)"
+            ),
+            _ => check_the_rate(name),
         }
     }
 }
@@ -121,6 +158,15 @@ fn check_the_rate(name: &str) -> String {
          codes (U0100 and the like) in other modules: check the rate with `ip -details link show {name}` (OBD-II \
          vehicles: 500000, a few 250000), set it with the interface down, and connect again"
     )
+}
+
+/// The controller's level (`BusTrouble::level`) an interface starts a connection at, from what the kernel says of it.
+fn level_of(state: &crate::socketcan::LinkState) -> u8 {
+    match state.state {
+        Some(crate::socketcan::CanState::ErrorWarning) => 1,
+        Some(crate::socketcan::CanState::ErrorPassive) => 2,
+        _ => 0,
+    }
 }
 
 /// ISO-TP's waits.
@@ -198,6 +244,9 @@ pub struct CanLink<F: Frames> {
     /// Why this link sends nothing more (ICA-107): the bus reported trouble. Never cleared: a new connection is a new
     /// link, and asks the interface's state before its first frame.
     stopped: Option<String>,
+    /// The controller's level as last known (`BusTrouble::level`): what the interface said before the first frame,
+    /// then each state report. A report of a level no worse than this is the controller coming back down, not trouble.
+    level: u8,
 }
 
 impl<F: Frames> CanLink<F> {
@@ -224,7 +273,8 @@ impl<F: Frames> CanLink<F> {
                  tell a wrong bit rate"
             ))
         })?;
-        if let Some(state) = bus.link_state().filter(|s| s.troubled()) {
+        let state = bus.link_state();
+        if let Some(state) = state.filter(|s| s.troubled()) {
             // down is not a wrong rate: it only needs bringing up
             if state.state == Some(crate::socketcan::CanState::Stopped) {
                 return Err(ObdError::Adapter(format!(
@@ -232,13 +282,30 @@ impl<F: Frames> CanLink<F> {
                      link set {name} up type can bitrate 500000` for most OBD-II vehicles)"
                 )));
             }
-            return Err(ObdError::Adapter(format!(
-                "{name} is {} before Icarus sent anything, so nothing was sent on it. {} (`sudo ip link set {name} down`, \
-                 then up again, clears its state)",
-                state.words(),
-                check_the_rate(name)
-            )));
+            // the warning level or error-passive with only what an unacknowledged frame leaves (the ignition was off,
+            // or the plug not seated): the one first request goes, and the first error report ends the connect as
+            // any does. Refusing here would lock a healthy bus out for good after one key-off: the counter comes
+            // down only with frames that go through
+            if !state.no_ack_only() {
+                let why = match state.errors {
+                    _ if state.state == Some(crate::socketcan::CanState::BusOff) => "",
+                    Some(_) => {
+                        " Receive errors, or transmit errors past 128, are not what an unanswered frame leaves (the \
+                         ignition off stops at 128 transmit errors and no receive errors)."
+                    }
+                    None => {
+                        " The interface gives no error counters to tell an unanswered frame from a wrong bit rate by."
+                    }
+                };
+                return Err(ObdError::Adapter(format!(
+                    "{name} is {} before Icarus sent anything, so nothing was sent on it.{why} {} (`sudo ip link set \
+                     {name} down`, then up again, clears its state)",
+                    state.words(),
+                    check_the_rate(name)
+                )));
+            }
         }
+        let level = state.as_ref().map_or(0, level_of);
         let mut link = CanLink {
             bus,
             name: name.to_string(),
@@ -250,6 +317,7 @@ impl<F: Frames> CanLink<F> {
             bitrate: None,
             label: None,
             stopped: None,
+            level,
         };
         // (trouble reported after the first request ends the connect there: no second try on 29-bit CAN)
         for p in [Protocol::Can11At500, Protocol::Can29At500] {
@@ -321,29 +389,38 @@ impl<F: Frames> CanLink<F> {
     }
 
     /// Whether the bus is fit to send on (ICA-107): trouble the frames reported since last asked stops this link for
-    /// good, with why and what to check; a link once stopped stays so.
-    fn bus_check(&mut self) -> Result<(), ObdError> {
+    /// good, with why and what to do; a link once stopped stays so. A state report no worse than the level the
+    /// controller was at (it is coming back down, after trouble that is over) only moves the level: Ok(true), a report
+    /// taken that is no trouble, so whoever was listening goes on listening.
+    fn bus_check(&mut self) -> Result<bool, ObdError> {
+        let mut eased = false;
         if self.stopped.is_none() {
             if let Some(t) = self.bus.take_trouble() {
-                // what the interface says of itself now, when it can (the counters that tripped)
-                let state = self
-                    .bus
-                    .link_state()
-                    .map(|s| s.words())
-                    .filter(|w| !w.is_empty())
-                    .map(|w| format!(" (the interface is now {w})"))
-                    .unwrap_or_default();
-                self.stopped = Some(format!(
-                    "{} reported {}{state}, so Icarus stopped sending on it and sends nothing more on this connection. {}",
-                    self.name,
-                    t.words(),
-                    check_the_rate(&self.name)
-                ));
+                if let Some(level) = t.level().filter(|l| *l <= self.level) {
+                    self.level = level;
+                    eased = true;
+                } else {
+                    // what the interface says of itself now, when it can (the counters that tripped)
+                    let state = self
+                        .bus
+                        .link_state()
+                        .map(|s| s.words())
+                        .filter(|w| !w.is_empty())
+                        .map(|w| format!(" (the interface is now {w})"))
+                        .unwrap_or_default();
+                    self.stopped = Some(format!(
+                        "{} reported {}{state}, so Icarus stopped sending on it and sends nothing more on this \
+                         connection. {}",
+                        self.name,
+                        t.words(),
+                        t.advice(&self.name)
+                    ));
+                }
             }
         }
         match &self.stopped {
             Some(why) => Err(ObdError::Adapter(why.clone())),
-            None => Ok(()),
+            None => Ok(eased),
         }
     }
 
@@ -351,6 +428,7 @@ impl<F: Frames> CanLink<F> {
     /// reported trouble (`bus_check`).
     fn out(&mut self, id: u32, ext: Option<u8>, payload: &[u8]) -> Result<(), ObdError> {
         self.bus_check()?;
+        // (nothing waits here: whether a report was taken does not matter)
         let mut data: Vec<u8> = ext.into_iter().chain(payload.iter().copied()).collect();
         data.resize(8, PAD);
         self.bus.send(&Frame {
@@ -436,9 +514,13 @@ impl<F: Frames> CanLink<F> {
             } else {
                 self.bus.recv(left)?
             };
-            // trouble on the bus ends the message here: no more of it is sent (ICA-107)
-            self.bus_check()?;
+            // trouble on the bus ends the message here: no more of it is sent (ICA-107); a report that is no trouble
+            // (the controller coming back down) ended the wait early, so the wait goes on
+            let eased = self.bus_check()?;
             let Some(f) = f else {
+                if eased {
+                    continue;
+                }
                 return Err(ObdError::Adapter(format!(
                     "{} sent no flow control in time for a long request",
                     sender(from)
@@ -505,9 +587,13 @@ impl<F: Frames> CanLink<F> {
                 break;
             }
             let f = self.bus.recv(wait)?;
-            // trouble on the bus ends the listening at once, with no flow control sent (ICA-107)
-            self.bus_check()?;
+            // trouble on the bus ends the listening at once, with no flow control sent (ICA-107); a report that is no
+            // trouble ended the wait early, so the listening goes on to its own end
+            let eased = self.bus_check()?;
             let Some(f) = f else {
+                if eased {
+                    continue;
+                }
                 break;
             };
             if !from(f.id) || bad.iter().any(|b| b.0 == sender(f.id)) {
@@ -813,6 +899,11 @@ pub struct SimBus {
 }
 
 impl SimBus {
+    /// A report from the interface (ICA-107), as a test makes one up: taken by the link the next time it asks.
+    pub fn report(&mut self, t: BusTrouble) {
+        self.trouble = Some(t);
+    }
+
     pub fn new(car: SimCar) -> SimBus {
         SimBus {
             car,
@@ -1511,8 +1602,11 @@ mod tests {
         l.frames_mut().failing = Some((n, BusTrouble::NoAck));
         let e = l.request(&[0x01, 0x0C]).unwrap_err().to_string();
         assert!(
-            e.contains("can0 reported that nothing on the bus acknowledged its frame")
-                && e.contains("sends nothing more on this connection"),
+            e.contains(
+                "can0 reported that nothing acknowledged its frame (the ignition is off, the plug is not seated, or \
+                 the bit rate is wrong)"
+            ) && e.contains("sends nothing more on this connection")
+                && e.contains("A new connection asks again with one request"),
             "{e}"
         );
         assert_eq!(
@@ -1558,6 +1652,301 @@ mod tests {
             ),
             "{e}"
         );
+    }
+
+    /// ICA-107, the key turned off and on again under a recording on a CAN interface (the review's lock-out): the
+    /// frame sent into the sleeping bus is acknowledged by nothing, the link stops, and the controller is left
+    /// error-passive at 128 transmit errors with no receive errors. Each new connection (the recording's reopen) may
+    /// ask its one first request, gets the same answer and sends nothing more; with the key on again it connects and
+    /// reads, and the controller's reports on its way back down (the warning level, then error-active) stop nothing.
+    /// From error-active the warning level reached again is trouble as ever.
+    #[test]
+    fn after_key_off_a_new_connection_asks_once_and_goes_on_at_key_on() {
+        let mut bus = SimBus::new(SimCar::new());
+        {
+            let mut l = CanLink::connect(&mut bus, "can0").unwrap();
+            assert!(l.request(&[0x01, 0x0C]).is_ok());
+            let n = l.frames().sent.len();
+            // key off: no module is awake to acknowledge
+            l.frames_mut().failing = Some((n, BusTrouble::NoAck));
+            let e = l.request(&[0x01, 0x0C]).unwrap_err().to_string();
+            assert!(
+                e.contains("the ignition is off, the plug is not seated, or the bit rate is wrong"),
+                "{e}"
+            );
+            assert!(!e.contains("An interface set to another bit rate"), "{e}");
+            assert!(l.request(&[0x01, 0x0C]).is_err());
+            assert_eq!(
+                l.frames().sent.len(),
+                n + 1,
+                "stopped: nothing more on this link"
+            );
+        }
+        // what that leaves, by the kernel's account
+        bus.link = Some(netlink_state(2, 128, 0));
+        for attempt in 0..3 {
+            let before = bus.sent.len();
+            let e = CanLink::connect(&mut bus, "can0")
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("the ignition is off"), "{attempt}: {e}");
+            assert_eq!(
+                bus.sent.len(),
+                before + 1,
+                "{attempt}: one request, no more"
+            );
+        }
+        // key on: the same interface, still error-passive until a frame goes through
+        bus.failing = None;
+        let mut l = CanLink::connect(&mut bus, "can0").expect("connected again by itself");
+        assert_eq!(j1979::vin(&mut l).unwrap().as_deref(), Some(VIN));
+        // its counter comes down with each frame that goes through: 127 is the warning level, then error-active
+        l.frames_mut().report(BusTrouble::ErrorWarning);
+        assert!(
+            l.request(&[0x01, 0x0C]).is_ok(),
+            "coming down is not trouble"
+        );
+        l.frames_mut().report(BusTrouble::ErrorWarning);
+        assert!(
+            l.request(&[0x01, 0x0C]).is_ok(),
+            "nor the same level said again"
+        );
+        l.frames_mut().report(BusTrouble::Recovered);
+        assert!(l.request(&[0x01, 0x0C]).is_ok());
+        l.frames_mut().report(BusTrouble::ErrorWarning);
+        let e = l.request(&[0x01, 0x0C]).unwrap_err().to_string();
+        assert!(e.contains("reached the error-warning level"), "{e}");
+        assert!(l.request(&[0x01, 0x0C]).is_err(), "and for good");
+        drop(l);
+        // the same from the warning level (127 transmit errors after one frame went through, then key off again)
+        bus.link = Some(netlink_state(1, 127, 0));
+        let mut l = CanLink::connect(&mut bus, "can0").unwrap();
+        l.frames_mut().report(BusTrouble::ErrorPassive);
+        assert!(
+            l.request(&[0x01, 0x0C]).is_err(),
+            "worse than it was is trouble"
+        );
+    }
+
+    /// ICA-107 and ICA-112 together, through the recorder itself (`drive::run`, what `icarus record` runs) on a CAN
+    /// interface: the key goes off in the middle of a recording, the frame into the sleeping bus is acknowledged by
+    /// nothing and the link stops; the recorder opens the adapter again, each try asks its one request and is told the
+    /// ignition is off; the key comes back and the same recording goes on by itself, with nobody bringing the interface
+    /// down and up. The phases follow the frames on the bus, not the clock.
+    #[test]
+    fn a_recording_on_a_can_interface_goes_on_by_itself_after_the_key_was_off() {
+        use crate::drive::{run, Config, Driver, Plan};
+        use crate::socketcan::{CanState, LinkState};
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        /// The one simulated bus, as each connection's link reaches it.
+        struct OnBus(Arc<Mutex<SimBus>>);
+        impl Frames for OnBus {
+            fn send(&mut self, f: &Frame) -> io::Result<()> {
+                self.0.lock().unwrap().send(f)
+            }
+            fn recv(&mut self, timeout: Duration) -> io::Result<Option<Frame>> {
+                self.0.lock().unwrap().recv(timeout)
+            }
+            fn take_trouble(&mut self) -> Option<BusTrouble> {
+                self.0.lock().unwrap().take_trouble()
+            }
+            fn link_state(&mut self) -> Option<LinkState> {
+                self.0.lock().unwrap().link_state()
+            }
+        }
+
+        /// 0: recording; 1: the key is off; 2: the key is on again; 3: enough rows since.
+        struct Bench {
+            bus: Arc<Mutex<SimBus>>,
+            dir: std::path::PathBuf,
+            phase: AtomicU8,
+            mark: AtomicUsize,
+            /// The frames each refused try to open sent.
+            tries: Vec<usize>,
+            said: Vec<String>,
+            until: Instant,
+        }
+        impl Driver for Bench {
+            fn open(&mut self) -> Result<Box<dyn Link>, String> {
+                let before = self.bus.lock().unwrap().sent.len();
+                match CanLink::connect(OnBus(self.bus.clone()), "can0") {
+                    Ok(l) => Ok(Box::new(l)),
+                    Err(e) => {
+                        let mut bus = self.bus.lock().unwrap();
+                        self.tries.push(bus.sent.len() - before);
+                        // the third try told so, the key is turned on (the controller still error-passive: its
+                        // counter comes down only with the frames that now get through)
+                        if self.tries.len() == 3 {
+                            bus.failing = None;
+                            self.mark.store(bus.sent.len(), Ordering::SeqCst);
+                            self.phase.store(2, Ordering::SeqCst);
+                        }
+                        Err(e.to_string())
+                    }
+                }
+            }
+            fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
+                let offered = j1979::supported(link)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .flat_map(|s| s.2)
+                    .filter(|p| j1979::pid(*p).is_some())
+                    .collect();
+                Ok(Plan {
+                    offered,
+                    adapter: link.adapter(),
+                    modules: None,
+                    gps: None,
+                    gps_optional: true,
+                    dir: self.dir.clone(),
+                    keep_awake: false,
+                    vin: j1979::vin(link).ok().flatten(),
+                    vehicle: None,
+                    fuel: None,
+                })
+            }
+            fn stop(&self) -> Option<String> {
+                let mut bus = self.bus.lock().unwrap();
+                let sent = bus.sent.len();
+                match self.phase.load(Ordering::SeqCst) {
+                    // some sweeps recorded: the key goes off, and the controller is left as an unanswered frame
+                    // leaves it
+                    0 if sent >= self.mark.load(Ordering::SeqCst) + 60 => {
+                        bus.failing = Some((sent, BusTrouble::NoAck));
+                        bus.link = Some(LinkState {
+                            bitrate: Some(500_000),
+                            state: Some(CanState::ErrorPassive),
+                            errors: Some((128, 0)),
+                        });
+                        self.phase.store(1, Ordering::SeqCst);
+                    }
+                    2 if sent >= self.mark.load(Ordering::SeqCst) + 60 => {
+                        self.phase.store(3, Ordering::SeqCst);
+                        return Some("recorded again".into());
+                    }
+                    _ => {}
+                }
+                (Instant::now() >= self.until).then(|| "too long".into())
+            }
+            fn say(&mut self, line: &str) {
+                self.said.push(line.to_string());
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("icarus-can-key-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bus = Arc::new(Mutex::new(SimBus::new(SimCar::new())));
+        let mut bench = Bench {
+            bus: bus.clone(),
+            dir: dir.clone(),
+            phase: AtomicU8::new(0),
+            mark: AtomicUsize::new(0),
+            tries: Vec::new(),
+            said: Vec::new(),
+            until: Instant::now() + Duration::from_secs(60),
+        };
+        let cfg = Config {
+            retry: Duration::from_millis(1),
+            ..Config::default()
+        };
+        let mut n =
+            crate::notify::Notifier::new(true, Box::new(crate::notify::tests::StandIn::default()));
+        let files = run(&cfg, &mut bench, &mut n).unwrap();
+        let said = bench.said.join("\n");
+        assert_eq!(bench.phase.load(Ordering::SeqCst), 3, "{said}");
+        assert_eq!(bench.tries, [1, 1, 1], "one request each try: {said}");
+        assert!(
+            said.contains("The adapter stopped answering")
+                && said.contains(
+                    "the ignition is off, the plug is not seated, or the bit rate is wrong"
+                ),
+            "{said}"
+        );
+        assert!(said.contains("Waiting for the adapter ("), "{said}");
+        assert_eq!(
+            said.matches("Connected: SocketCAN can0").count(),
+            2,
+            "{said}"
+        );
+        // one recording, gone on in the same file
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(said.matches("Recording stopped").count(), 1, "{said}");
+        let rows = std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .count();
+        assert!(rows > 4, "{rows} rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-107: an interface at the wrong bit rate still stops for good. Its first request brings protocol errors (the
+    /// modules' error flags) and ends the connect; what it leaves is receive errors, or a transmit counter past 128,
+    /// and with either every later connection is refused before anything is sent. So is one whose counters the kernel
+    /// does not give (it cannot be told from an unanswered frame), and bus-off whatever the counters. Even with the
+    /// counters of an unanswered frame, the first error report of any kind ends the connect after its one request.
+    #[test]
+    fn a_wrong_bit_rate_still_stops_for_good() {
+        use crate::socketcan::{CanState, LinkState};
+        let mut bus = SimBus::new(SimCar::new());
+        bus.failing = Some((0, BusTrouble::Protocol));
+        let e = CanLink::connect(&mut bus, "can0")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains("a protocol error on the bus")
+                && e.contains("An interface set to another bit rate"),
+            "{e}"
+        );
+        assert_eq!(bus.sent.len(), 1);
+        let refused = |bus: &mut SimBus, what: &str| {
+            for _ in 0..2 {
+                let before = bus.sent.len();
+                let e = CanLink::connect(&mut *bus, "can0")
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    e.contains("before Icarus sent anything, so nothing was sent on it"),
+                    "{what}: {e}"
+                );
+                assert!(e.contains("`ip -details link show can0`"), "{what}: {e}");
+                assert_eq!(bus.sent.len(), before, "{what}: nothing was sent");
+            }
+        };
+        for (state, tx, rx) in [
+            (1, 104, 17),
+            (2, 128, 130),
+            (2, 136, 0),
+            (1, 96, 1),
+            (2, 255, 0),
+        ] {
+            bus.link = Some(netlink_state(state, tx, rx));
+            refused(&mut bus, &format!("state {state}, tx {tx}, rx {rx}"));
+        }
+        bus.link = Some(LinkState {
+            bitrate: Some(500_000),
+            state: Some(CanState::ErrorPassive),
+            errors: None,
+        });
+        refused(&mut bus, "no counters");
+        for (tx, rx) in [(0, 0), (128, 0), (255, 255)] {
+            bus.link = Some(netlink_state(3, tx, rx));
+            refused(&mut bus, "bus-off");
+        }
+        // the counters of an unanswered frame, but the bus answers with errors: one request, and stopped
+        bus.link = Some(netlink_state(2, 128, 0));
+        let before = bus.sent.len();
+        let e = CanLink::connect(&mut bus, "can0")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("a protocol error on the bus"), "{e}");
+        assert_eq!(bus.sent.len(), before + 1);
     }
 
     /// The same over a real virtual CAN interface, when one exists (it needs root once to make:

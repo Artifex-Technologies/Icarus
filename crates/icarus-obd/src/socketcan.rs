@@ -6,8 +6,13 @@
 //! burst of errors to the modules on the bus, and they can set lost-communication codes. So the diagnostic socket asks
 //! the kernel for its error frames (`watch_errors`: CAN_RAW_ERR_FILTER for no acknowledgment, protocol errors, the
 //! controller's state and bus-off; `trouble_in` reads them), and the interface's own state and error counters are read
-//! over rtnetlink before the first frame (`link_state`). `canlink` stops sending on either and says why. The idea is
-//! from endurodave's OBDII-Adapter-Software ("fast bus get off"), written fresh (docs/REFERENCES.md).
+//! over rtnetlink before the first frame (`link_state`). `canlink` stops sending on either and says why.
+//!
+//! What the states and counters mean is the CAN standard's fault confinement (ISO 11898-1: error-active under 96,
+//! the warning level from 96, error-passive from 128, bus-off past 255; a frame nobody acknowledges raises the
+//! transmit counter only as far as 128 and never the receive counter, which is how an unanswered frame is told from a
+//! wrong bit rate: `LinkState::no_ack_only`). The numbers are the kernel's own, checked against its headers
+//! (linux/can/error.h, can/raw.h, can/netlink.h).
 
 use crate::bus::Frame;
 use std::io;
@@ -32,6 +37,8 @@ pub const ERR_FILTER: u32 = CAN_ERR_ACK | CAN_ERR_PROT | CAN_ERR_CRTL | CAN_ERR_
 // a controller error frame's second data byte: the error-warning and the error-passive level reached (receive, transmit)
 const CAN_ERR_CRTL_WARNING: u8 = 0x04 | 0x08;
 const CAN_ERR_CRTL_PASSIVE: u8 = 0x10 | 0x20;
+/// The controller is back to error-active.
+const CAN_ERR_CRTL_ACTIVE: u8 = 0x40;
 
 #[repr(C)]
 struct SockaddrCan {
@@ -44,13 +51,14 @@ struct SockaddrCan {
 #[derive(Debug)]
 pub struct CanSocket {
     fd: OwnedFd,
-    /// The bus trouble the last error frame read told of, not yet taken (`Frames::take_trouble`).
+    /// What the last error frame read reported of the bus, not yet taken (`Frames::take_trouble`).
     trouble: Option<crate::canlink::BusTrouble>,
 }
 
-/// What a frame from the kernel says is wrong on the bus, when it is an error frame of a class that means Icarus should
-/// stop sending (ICA-107): the worst it names. None for a data frame, and for an error frame that is no reason to stop
-/// (a buffer overflow, the controller back to error-active).
+/// What a frame from the kernel reports of the bus, when it is an error frame of a class the link acts on (ICA-107):
+/// the worst it names, or that the controller is back to error-active (`Recovered`, which the link needs to know to
+/// tell the warning level reached from the warning level come back down to). None for a data frame, and for an error
+/// frame that says neither (a buffer overflow).
 pub fn trouble_in(raw: &[u8; 16]) -> Option<crate::canlink::BusTrouble> {
     use crate::canlink::BusTrouble;
     let id = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
@@ -69,6 +77,8 @@ pub fn trouble_in(raw: &[u8; 16]) -> Option<crate::canlink::BusTrouble> {
         Some(BusTrouble::NoAck)
     } else if id & CAN_ERR_PROT != 0 {
         Some(BusTrouble::Protocol)
+    } else if crtl & CAN_ERR_CRTL_ACTIVE != 0 {
+        Some(BusTrouble::Recovered)
     } else {
         None
     }
@@ -203,7 +213,8 @@ impl crate::canlink::Frames for CanSocket {
             if let Some(f) = decode(&raw, 0.0) {
                 return Ok(Some(f));
             }
-            // an error frame that means stop sending (ICA-107) ends the wait at once: the link asks `take_trouble`
+            // an error frame the link acts on (ICA-107) ends this wait at once: the link asks `take_trouble`, and
+            // either stops or, for a controller only coming back down, goes on listening
             if let Some(t) = trouble_in(&raw) {
                 self.trouble = Some(t);
                 return Ok(None);
@@ -377,8 +388,21 @@ impl LinkState {
         w.join(", ")
     }
 
-    /// Whether nothing should be sent on an interface in this state: its controller already at the error-warning level,
-    /// error-passive or bus-off (a wrong bit rate, or nothing else on the bus), or the interface down.
+    /// Whether this is what a frame nobody acknowledged leaves behind, and nothing worse: the warning level or
+    /// error-passive, with no receive errors and the transmit counter at 128 or under. The ignition off or a plug not
+    /// seated does that (the standard stops counting an unacknowledged frame at 128, and it never touches the receive
+    /// counter); a wrong bit rate gives receive errors (the bus's frames do not read) or takes the transmit counter past
+    /// 128. Without counters it cannot be told, and is not this.
+    pub fn no_ack_only(&self) -> bool {
+        matches!(
+            self.state,
+            Some(CanState::ErrorWarning | CanState::ErrorPassive)
+        ) && self.errors.is_some_and(|(tx, rx)| rx == 0 && tx <= 128)
+    }
+
+    /// Whether the interface's controller is not error-active: already at the error-warning level, error-passive or
+    /// bus-off, or the interface down. The link sends nothing on bus-off or down, and on the other two only when they
+    /// are `no_ack_only`.
     pub fn troubled(&self) -> bool {
         matches!(
             self.state,
@@ -673,6 +697,25 @@ mod tests {
             let s = link_state_in(&link(n, Some((0, 0)))).unwrap();
             assert_eq!((s.state, s.troubled()), (Some(state), troubled), "{n}");
         }
+        // what an unacknowledged frame leaves (the ignition off) against what a wrong bit rate leaves
+        for (n, tx, rx, no_ack) in [
+            (2, 128, 0, true),
+            (1, 127, 0, true),
+            (1, 96, 0, true),
+            (2, 136, 0, false),
+            (2, 128, 1, false),
+            (1, 104, 17, false),
+            (0, 0, 0, false),
+            (3, 128, 0, false),
+            (4, 0, 0, false),
+        ] {
+            let s = link_state_in(&link(n, Some((tx, rx)))).unwrap();
+            assert_eq!(s.no_ack_only(), no_ack, "state {n}, tx {tx}, rx {rx}");
+        }
+        assert!(
+            !link_state_in(&link(2, None)).unwrap().no_ack_only(),
+            "no counters: it cannot be told"
+        );
         // a driver that reports no counters, and a state number from a newer kernel
         let bare = link_state_in(&link(0, None)).unwrap();
         assert_eq!(
@@ -757,8 +800,13 @@ mod tests {
         );
         assert_eq!(
             trouble_in(&frame(CAN_ERR_CRTL, 0x40)),
-            None,
-            "back to error-active"
+            Some(BusTrouble::Recovered),
+            "back to error-active: said, so the link knows where a later warning comes from"
+        );
+        assert_eq!(
+            trouble_in(&frame(CAN_ERR_CRTL | CAN_ERR_ACK, 0x40)),
+            Some(BusTrouble::NoAck),
+            "trouble comes first"
         );
         assert_eq!(
             trouble_in(&frame(0x002, 0)),

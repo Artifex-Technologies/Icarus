@@ -405,6 +405,11 @@ pub fn battery_advice(link: &mut dyn Link) -> Option<String> {
     crate::actuator::battery_advice(link, MIN_VOLTS)
 }
 
+/// `battery_advice` for a reading already taken (the window reads it when a change is about to be confirmed).
+pub fn battery_advice_at(volts: f64) -> Option<String> {
+    crate::actuator::battery_advice_at(volts, MIN_VOLTS)
+}
+
 /// Changes the setting to `value` (bytes): conditions and battery first, the value there before read and written to `log`,
 /// the new one written and read back (the old one written back if it did not take). With a mask, only the setting's bits
 /// are taken from `value`, and the read-back and the put-back look at and touch only them. Returns the change, or None

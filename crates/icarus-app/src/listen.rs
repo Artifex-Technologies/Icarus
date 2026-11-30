@@ -3,6 +3,10 @@
 //! diagnostic IDs (700-7FF: requests and the modules' answers), which is what an ELM327 or STN's serial link carries even on a
 //! busy bus, and keeps every frame in a capture file in the bus-watch format (`icarus bus watch --raw`), which `icarus import
 //! buslog` reads. Frames reach the window a few times a second.
+//!
+//! No capture is written in a guest session (ICA-172): none is started in one, and one being written when a guest session
+//! begins stops being written at the next frame (the window stops the listener too, and says so). A capture holds the
+//! vehicle's answers, its VIN among them.
 
 use icarus_obd::bus::Frame;
 use std::io::Write;
@@ -54,9 +58,15 @@ pub fn start(
 ) -> Listener {
     let (stop_tx, stop_rx) = channel::<()>();
     let (tx, rx) = channel::<Event>();
-    let file = dir.map(|d| d.join(format!("listen-{}.log", crate::logs::stamp())));
+    // no capture in a guest session (ICA-172): what is heard is shown only
+    let file = dir
+        .filter(|_| !icarus_obd::guest::on())
+        .map(|d| d.join(format!("listen-{}.log", crate::logs::stamp())));
     let (spec_t, file_t) = (spec.trim().to_string(), file.clone());
+    // the thread is part of this guest session (in a real run every thread is; in tests it joins the starter's)
+    let session = icarus_obd::guest::session();
     std::thread::spawn(move || {
+        session.enter();
         let send = |e: Event| {
             let _ = tx.send(e);
             repaint();
@@ -91,6 +101,8 @@ fn watch(
     };
     let mut out = match &file {
         None => None,
+        // (a guest session begun since the listener was started: asked again here, before the file is made)
+        Some(_) if icarus_obd::guest::on() => None,
         Some(p) => {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
@@ -119,6 +131,16 @@ fn watch(
     let mut stopped = false;
     let r = elm.monitor_ids(Some((0x700, 0x700)), |line| {
         if let Some(f) = icarus_obd::bus::parse_line(line, proto, t0.elapsed().as_secs_f64()) {
+            // a guest session begun while this capture is written (ICA-172): the file is closed before this frame, and
+            // nothing more goes into it. Asked at every frame: the window stops the listener too, but a frame may
+            // come first
+            if out.is_some() && icarus_obd::guest::on() {
+                out = None;
+                send(Event::Status(format!(
+                    "{}: the capture is no longer written",
+                    icarus_obd::guest::SAID
+                )));
+            }
             if let Some(o) = out.as_mut() {
                 let _ = writeln!(o, "{}", capture_line(&f));
             }
@@ -263,6 +285,73 @@ mod tests {
             text.starts_with("# adapter:") && text.contains("7DF  02 01 0C"),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-172, the listener's own guard (the window stops it too): a capture being written when a guest session
+    /// begins is closed at the next frame, said, and nothing heard after that is in it, though the frames still reach
+    /// the window; a listener started in a guest session makes no file and no folder.
+    #[test]
+    fn a_capture_is_not_written_in_a_guest_session() {
+        let dir = std::env::temp_dir().join(format!("icarus-listen-guest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let l = start("sim:listen", 6, Some(dir.clone()), || {});
+        let file = l.file.clone().unwrap();
+        let mut talker =
+            icarus_obd::elm::connect_target(&icarus_obd::port::Target::parse("sim").unwrap())
+                .unwrap()
+                .0;
+        let asked = |f: &Frame, pid: u8| is_request(f) && request_bytes(f) == [0x01, pid];
+        // talks `pid` until the listener has heard it; what the listener said meanwhile
+        let mut talk = |pid: u8| -> Vec<String> {
+            let until = Instant::now() + Duration::from_secs(30);
+            let (mut heard, mut said) = (false, Vec::new());
+            while !heard {
+                assert!(Instant::now() < until, "01 {pid:02X} not heard");
+                let _ = icarus_obd::j1979::read(&mut talker, pid);
+                while let Ok(e) = l.rx.try_recv() {
+                    match e {
+                        Event::Frames(fs) => heard |= fs.iter().any(|f| asked(f, pid)),
+                        Event::Status(s) => said.push(s),
+                        Event::Ended(why) => panic!("the listener ended: {why}"),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            said
+        };
+        talk(0x0C);
+        // the guest session begins (this thread's, which the listener's thread joined)
+        icarus_obd::guest::switch(true);
+        let said = talk(0x0D);
+        assert!(
+            said.iter()
+                .any(|s| s == "guest session: the capture is no longer written"),
+            "{said:?}"
+        );
+        l.stop();
+        let mut ended = false;
+        for _ in 0..300 {
+            if let Ok(Event::Ended(_)) = l.rx.recv_timeout(Duration::from_millis(100)) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("7DF  02 01 0C"), "written before: {text}");
+        assert!(!text.contains("02 01 0D"), "not after: {text}");
+        // started in a guest session: no file, no folder
+        let other = dir.join("in-a-guest-session");
+        let l = start("sim:listen", 6, Some(other.clone()), || {});
+        assert!(l.file.is_none());
+        l.stop();
+        for _ in 0..300 {
+            if let Ok(Event::Ended(_)) = l.rx.recv_timeout(Duration::from_millis(100)) {
+                break;
+            }
+        }
+        assert!(!other.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,10 +18,10 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Tuning | map viewer, tune diff (XDF) |
 | Vehicle info | VIN decoder, make profiles, named vehicles, vehicle folders, NHTSA model/engine (asks first) and recalls; a fuel log per vehicle (`icarus fuel add/list`, the Garage page's Fuel log card; `fuel.toml` in its folder, ICA-211): each fill-up taken to fill the tank, the blend in it estimated by volume from what was left and the gallons added (the tank's size set once, a 2016-2023 Tacoma's 21.1 without it), the leftover from before the first fill-up said, not guessed (or stated on it, `--before "91 E0"`); a fill-up added to the file as it is on disk, the folder locked; a recording names the tank it ran on and its estimated blend in a `# fuel:` line at the start of each part file, and reading it works the tank out again from the log by its `# vehicle:` and `# began:` lines (a fill-up with a date only: no tank for that day's drives, said) |
 | Bus | monitor (OBDLink monitor mode, Linux SocketCAN): ID table with changing bytes, diagnostics in words, tests learned from another tool; a USB adapter's serial link sped up for the watch and put back after (STBR/ATBRD, ICA-213; tested on the simulated adapter only) |
-| Hardware | ELM327/STN over USB, Bluetooth, Wi-Fi; a Linux CAN interface (SocketCAN), off the bus at once when it reports errors or the kernel says the interface is already in trouble (a wrong bit rate; ICA-107, rule 14 below) |
+| Hardware | ELM327/STN over USB, Bluetooth, Wi-Fi; a Linux CAN interface (SocketCAN), off the bus at once when it reports errors or the kernel says the interface is already in trouble (a wrong bit rate), and back on by itself after the key was off (ICA-107, rule 14 below) |
 | Setup | `icarus doctor` and the window's Check my setup (ICA-216): adapters and who may open them, the serial ports' group, the udev rule, Bluetooth and a paired OBD adapter, rfcomm, who holds an adapter, notices and tones, the installed version, units, the Read-Only list's vehicles by name, where the files are; with `--adapter`, the adapter's ID, chip, device line and serial speed. Each with a verdict and what to do; it changes nothing |
 | Vehicles | 12 makes + generic, addresses from public sources |
-| A friend's vehicle | guest mode (`--guest`, the window's Guest switch; ICA-172): nothing of the vehicle written (no folder, history, record, recording or log; a report shown, or saved where I say), the session read-only, one line in the action log with no VIN (rule 13 below) |
+| A friend's vehicle | guest mode (`--guest`, the window's Guest switch; ICA-172): nothing of the vehicle written (no folder, history, record, recording or log; a report shown, or saved where I say), the session read-only, the VIN sent to nobody, fixed lines in the action log with no VIN; it is one process's and the whole session's, not one vehicle's (rule 13 below) |
 
 ## The foundation (2026-11-07)
 
@@ -139,9 +139,10 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
    that read 12.6 V when it connected and gives no number now is refused, not judged by the old reading. Advice is
    apart from the refusal (ICA-111, `actuator::battery_advice`): a setting change or a service routine at 12.0 V to
    under 12.4 V goes ahead with a note that a charger is safer and that the number is the adapter's own (an ELM327's
-   ATRV, a clone's off by about 1.5 V: a multimeter settles one that close). It is words only, read apart from the
-   check, which measures again and alone decides; under 12.0 V and unmeasured stay refused, with no advice in place of
-   the reason. The charging check says where its voltage came from (`charging::Source`: PID 42, or the adapter's ATRV
+   ATRV, a clone's off by about 1.5 V: a multimeter settles one that close). It is said before the yes: on the
+   command line before the prompt, in the window in the confirmation (`Cmd::Battery`, measured as it opens). It is
+   words only, read apart from the check, which measures again and alone decides; under 12.0 V and unmeasured stay
+   refused, with no advice in place of the reason. The charging check says where its voltage came from (`charging::Source`: PID 42, or the adapter's ATRV
    where the engine computer gives none) and suggests a multimeter for an adapter's reading that is not good or within
    0.3 V of another verdict.
 5. **A wired cable.** Never over Bluetooth or Wi-Fi: a dropped wireless link mid-write is a classic brick. Icarus tells a
@@ -210,31 +211,60 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     the floor or a vehicle's switch off, and no check, fence or caution asks it. The action log is the one judgment
     call: rule 9 logs every write, and a guest session makes none, so `audit::log` is silent while it is on (a refusal's
     line could carry the end of a VIN) and `audit::guest_session` keeps one line that a guest session ran and as
-    what, with no VIN, no adapter address and nothing read. A later start that asks an open window for a guest session
-    must hear that it is one now ("taken read-only guest", `single.rs`), as for the floor; else it ends with an error.
+    what, with no VIN, no adapter address and nothing read; a write refused in one leaves the fixed line "write refused:
+    guest session" (`audit::guest_refused`), with no VIN, module or name. A later start that asks an open window for a
+    guest session must hear that it is one now ("taken read-only guest", `single.rs`), as for the floor; else it ends
+    with an error; the window that takes it writes the session's line then (`handed_guest`), since the vehicle may be
+    connected already. A listening device's capture is not written: none is started in a guest session, turning Guest
+    on stops one being written (and says so, and where it is), and the listener asks `guest::on` at every frame as well
+    (`listen.rs`). The VIN is not sent to NHTSA in one (`guest::sends`, in `nhtsa::decode_vin`; the window's button is
+    off, with the reason).
+    Three things it does not do, each said beside the switch and in the README: it is the whole session's and not one
+    vehicle's, so nothing is saved for my own vehicles either while it is on (`guest::writes` says "mine included");
+    it is one process's (the `icarus-record` service, an `icarus mcp` or a terminal's `icarus` without `--guest` keep
+    what they keep: no cross-process marker yet); and it does not undo what was kept before it was on (the window
+    connects by itself at start and keeps that vehicle: ticking Guest afterwards names its folder, and
+    `icarus-app --guest` is how to be a guest from the first connection).
     Icarus's own settings (the window's level, the devices that only listen, the watched values) are not the vehicle's
-    and are saved as always. `--guest` holds for the run; the
-    window's switch changes only between connections (the worker holds it and refuses a change while one is open), so
+    and are saved as always. `--guest` holds for the run; the window's switch changes only between connections (the worker holds it and refuses a change while one is open), so
     a connection made as a guest stays one to its end. Tests: every writer refused or skipped with the home and a
     library as they were (`guest.rs`), every link read-only, and a whole session through the window's worker on the
     simulated vehicle (connect, scan, report shown, health check, module data, a recording and a learning watch tried,
     every write refused) after which the test home is as it was but for the action log's line, then the switch off
     and a clear going through; the same through the command itself (`crates/icarus/tests/guest.rs`: the built
-    `icarus --guest` in a home of its own, which afterwards holds the action log and nothing else). In tests a guest session is the test thread's own (as the floor is), so a thread a test
-    starts is no guest until it says so; in a real run it is the whole process's.
-14. **Off a bus in trouble, fast** (ICA-107, `canlink.rs`, `socketcan.rs`; done for SocketCAN, tested on the simulated
-    bus and made-up kernel answers only: I own no CAN interface yet). A CAN interface at another bit rate than the
-    vehicle's puts an error on the bus with every frame it sends, and other modules can set lost-communication codes.
-    Before its first frame the link asks the frames to report errors (`Frames::watch_errors`: CAN_RAW_ERR_FILTER for
-    no acknowledgment, protocol errors, the controller's state and bus-off) and reads the interface's state and
-    error counters from the rtnetlink answer the bit rate comes from (`socketcan::link_state_in`: IFLA_CAN_STATE,
-    IFLA_CAN_BERR_COUNTER): error-warning, error-passive or bus-off is refused with nothing sent (an interface that is
-    down too, said as down), and a socket that will not report errors is refused too. An error report after that (`Frames::take_trouble`) stops the
-    link for good: the connect ends without its 29-bit try, a long message ends between two frames, and every later
-    request, a hand-back included, is refused with why and `ip -details link show canX` (a module whose output was
-    being driven takes it back by itself within seconds, as when an adapter is unplugged). A new connection asks the
-    state again first. The Mongoose's frames and an ELM327 report none of this. The idea is endurodave's
-    OBDII-Adapter-Software ("fast bus get off"), written fresh (docs/REFERENCES.md).
+    `icarus --guest` in a home of its own, which afterwards holds the action log and nothing else); and in the window
+    itself (`guest_window` in the window's tests): its own writers (the remembered adapter, a vehicle's folder, a
+    listening capture) under the worker's switch, the capture stopped when Guest goes on, the folder kept before it
+    named. The state is one small type of two atomic flags (`guest::State`): one for the whole run, shared by every
+    thread; in tests one a test, and a thread joins its starter's through `guest::Session::enter` (the worker, the
+    hand-over's thread and a listening device's thread do, as `App::new` and `listen::start` wire them), so the tests'
+    threads share a session as a real run's do.
+14. **Off a bus in trouble, fast, and back on a healthy one** (ICA-107, `canlink.rs`, `socketcan.rs`; done for
+    SocketCAN, tested on the simulated bus and made-up kernel answers only: I own no CAN interface yet). A CAN
+    interface at another bit rate than the vehicle's puts an error on the bus with every frame it sends, and other
+    modules can set lost-communication codes. Before its first frame the link asks the frames to report errors
+    (`Frames::watch_errors`: CAN_RAW_ERR_FILTER for no acknowledgment, protocol errors, the controller's state and
+    bus-off; a socket that will not report them is refused) and reads the interface's state and error counters from
+    the rtnetlink answer the bit rate comes from (`socketcan::link_state_in`: IFLA_CAN_STATE, IFLA_CAN_BERR_COUNTER).
+    An error report after that (`Frames::take_trouble`) stops the link for good: the connect ends without its 29-bit
+    try, a long message ends between two frames, and every later request, a hand-back included, is refused with why
+    and what to do (a module whose output was being driven takes it back by itself within seconds, as when an adapter
+    is unplugged). A frame nobody acknowledged is said as what it most often is: the ignition off or the plug not
+    seated, then the bit rate.
+    The state before the first frame must not lock a healthy bus out. A frame sent with the ignition off is
+    acknowledged by nothing; the standard's fault confinement (ISO 11898-1) then counts transmit errors only as far as
+    128, never a receive error, and the counter comes down only with frames that get through. So bus-off and a down
+    interface are refused with nothing sent, and so are the warning level and error-passive, except with exactly that
+    signature (`LinkState::no_ack_only`: no receive errors, transmit at most 128): then the one first request goes, and
+    its first error report ends the connect as any does. A recording's reopen (ICA-112) after key-off therefore asks
+    once each try and goes on when a module answers; an interface at the wrong rate is left with receive errors or a
+    transmit counter past 128 and is refused from then on, as is one whose counters the kernel does not give. A state
+    report no worse than the level the controller was at (it is coming back down: error-passive, the warning level,
+    error-active, which `trouble_in` reports as `Recovered`) is not trouble; the warning level reached from
+    error-active is. What Icarus cannot do is stop the interface repeating one unacknowledged frame by itself: that is
+    the controller's (one-shot mode is `ip link`'s to set). The Mongoose's frames and an ELM327 report none of this.
+    The error classes and netlink attributes are the kernel's (linux/can/error.h, can/raw.h, can/netlink.h, checked
+    against the installed headers).
 
 ## Writing a module (flash): the conditions
 

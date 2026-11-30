@@ -140,8 +140,9 @@ fn trim_number(s: &str) -> String {
         .unwrap_or_else(|_| s.to_string())
 }
 
-/// Decodes a VIN at NHTSA (sends the VIN).
+/// Decodes a VIN at NHTSA (sends the VIN). Not in a guest session (ICA-172): a guest's vehicle is named to nobody.
 pub fn decode_vin(vin: &str) -> Result<VinDecode, String> {
+    crate::guest::sends("the VIN")?;
     parse_vpic(&fetch(&vpic_url(vin))?)
 }
 

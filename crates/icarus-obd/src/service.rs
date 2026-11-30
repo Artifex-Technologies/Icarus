@@ -176,6 +176,11 @@ pub fn battery_advice(link: &mut dyn Link) -> Option<String> {
     crate::actuator::battery_advice(link, MIN_VOLTS)
 }
 
+/// `battery_advice` for a reading already taken (the window reads it when a routine is about to be confirmed).
+pub fn battery_advice_at(volts: f64) -> Option<String> {
+    crate::actuator::battery_advice_at(volts, MIN_VOLTS)
+}
+
 /// Runs the routine: the definition, the Read-Only switch, the link (`wired` for an entry that needs a cable), the
 /// battery and the conditions first; the session it needs; start; its results when asked for; the default session again
 /// whatever happened. Returns what the module answered (the routine's status bytes, in hex).

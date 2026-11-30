@@ -398,6 +398,31 @@ fn begin(mut args: Vec<String>, env_on: bool, hold: &dyn Fn()) -> Result<Begun, 
     })
 }
 
+/// Beside the Guest switch (ICA-172): what it does, that it is the whole window's and not one vehicle's, and how to be a
+/// guest from the first connection.
+const GUEST_LABEL: &str =
+    "a friend's vehicle: nothing on it is changed, and while Guest is on nothing is saved for any \
+     vehicle, mine included. To be a guest from the first connection: icarus-app --guest";
+
+/// The Guest switch's hover text: the same in full, and what it does not reach.
+const GUEST_HOVER: &str = "While Guest is on, nothing is saved for any vehicle, mine included (no folder, history, \
+     recording, log or name; a report is shown), and nothing is cleared, tested or changed. It covers this window only: \
+     the icarus-record service, an icarus mcp started without --guest and an icarus command in a terminal keep what they \
+     always keep. The window connects to the adapter it used last by itself when it starts, before this can be ticked: \
+     for a friend's vehicle, start it with icarus-app --guest.";
+
+/// A later start's line handed to this open window that asks for a guest session (ICA-172): the window is one for the
+/// rest of its run, and the action log gets its line now, since no connection may follow to write it (the vehicle may be
+/// connected already). Once: a window that is a guest already says nothing more.
+fn handed_guest(args: &[String]) -> bool {
+    let was = icarus_obd::guest::held();
+    let asked = take_guest(args);
+    if asked && !was {
+        icarus_obd::audit::guest_session("the open window was handed --guest");
+    }
+    asked
+}
+
 /// What the window talks through: the worker's two ends, what later starts hand over (single.rs), and the adapter chosen
 /// with whether to connect to it by itself (autoconn.rs).
 struct Wires {
@@ -417,6 +442,12 @@ struct App {
     /// The Guest switch as last set (ICA-172; the worker answers with what holds), and a guest session's report, shown.
     guest: bool,
     shown_report: Option<String>,
+    /// What turning Guest on has to say (ICA-172): a listening capture it stopped, a vehicle's folder kept before it.
+    guest_note: String,
+    /// The folder of the vehicle connected last outside a guest session in this run: kept before Guest could be on.
+    kept_before: Option<std::path::PathBuf>,
+    /// The battery as measured when a confirmation was asked (ICA-111; None: not measured, or not yet).
+    battery_now: Option<f64>,
     /// Each module's own values as last read (Modules page), and whether a reading is under way.
     module_data: Option<Result<icarus_obd::vehicledata::VehicleValues, String>>,
     reading_data: bool,
@@ -577,7 +608,12 @@ impl App {
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let c = ctx.clone();
+        // the worker and the hand-over's thread are part of this window's guest session (ICA-172: in a real run every
+        // thread is; said here so the tests' threads are wired the same way)
+        let session = icarus_obd::guest::session();
+        let of_worker = session.clone();
         let handle = std::thread::spawn(move || {
+            of_worker.enter();
             worker::run(wrx, wtx, icarus_obd::fence::current, move || {
                 c.request_repaint()
             })
@@ -597,11 +633,12 @@ impl App {
         let (handed_tx, handed_rx) = channel::<Vec<String>>();
         let c2 = ctx.clone();
         single::listen(move |args| {
+            session.enter();
             // the session floor first, on this thread and whatever the rest of the line says (ICA-192), so the start that
             // asked for it hears that this window holds it
             take_floor(&args, false, &icarus_obd::lock::hold_session_read_only);
-            // and a guest session (ICA-172): this window is one from now on
-            take_guest(&args);
+            // and a guest session (ICA-172): this window is one from now on, and the action log says so
+            handed_guest(&args);
             let held = icarus_obd::lock::session_read_only();
             let _ = handed_tx.send(args);
             c2.request_repaint();
@@ -639,6 +676,9 @@ impl App {
             last_report: None,
             guest: icarus_obd::guest::on(),
             shown_report: None,
+            guest_note: String::new(),
+            kept_before: None,
+            battery_now: None,
             module_data: None,
             reading_data: false,
             test_values: HashMap::new(),
@@ -1089,9 +1129,13 @@ impl App {
                             .unwrap_or_default();
                         format!("{year} {make} ").trim_start().to_string()
                     });
+                    self.battery_now = None;
                     if let Some(v) = info.vin.as_deref() {
-                        if icarus_obd::garage::ensure(v).is_ok() {
+                        // (refused in a guest session: no folder)
+                        if let Ok(dir) = icarus_obd::garage::ensure(v) {
                             self.garage = icarus_obd::garage::vehicles();
+                            // kept, as any vehicle outside a guest session: Guest turned on later says where
+                            self.kept_before = Some(dir);
                         }
                     }
                     self.info = Some(*info);
@@ -1289,7 +1333,13 @@ impl App {
                     self.status = "Report shown, not saved (guest session).".into();
                     self.shown_report = Some(text);
                 }
-                Event::Guest(on) => self.guest = on,
+                Event::Guest(on) => {
+                    self.guest = on;
+                    if !on {
+                        self.guest_note.clear();
+                    }
+                }
+                Event::Battery(v) => self.battery_now = v,
                 Event::ModuleData(r) => {
                     self.reading_data = false;
                     self.status = match &r {
@@ -1450,7 +1500,7 @@ impl App {
         }
     }
 
-    fn connect_row(&mut self, ui: &mut egui::Ui) {
+    fn connect_row(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         ui.horizontal(|ui| {
             ui.label("Adapter");
             ui.add_enabled(
@@ -1497,6 +1547,7 @@ impl App {
                     self.link == Link::Off && !held,
                     egui::Checkbox::new(&mut guest, "Guest"),
                 )
+                .on_hover_text(GUEST_HOVER)
                 .on_disabled_hover_text(if held {
                     "Started with --guest: a guest session until Icarus is closed"
                 } else {
@@ -1506,14 +1557,11 @@ impl App {
             if changed {
                 self.set_guest(guest);
             }
-            ui.label(
-                RichText::new(
-                    "a friend's vehicle: nothing of it is kept (no folder, history, recording or report; a report is shown) and nothing on it is changed",
-                )
-                .small()
-                .weak(),
-            );
+            ui.label(RichText::new(GUEST_LABEL).small().weak());
         });
+        if self.guest && !self.guest_note.is_empty() {
+            ui.label(RichText::new(&self.guest_note).small().color(pal.amber));
+        }
         // ICA-222: a bench ECU whose VIN reads blank gives no make, so every module write to it would be refused; its
         // make is named here before Connect, for that connection only (never guessed: a profile's own name)
         ui.horizontal(|ui| {
@@ -1557,6 +1605,43 @@ impl App {
     fn set_guest(&mut self, on: bool) {
         self.guest = on;
         let _ = self.tx.send(Cmd::Guest(on));
+        self.guest_note.clear();
+        if !on {
+            return;
+        }
+        let mut note = Vec::new();
+        // a capture a listening device is writing holds the vehicle's answers (its VIN among them): stopped, and said
+        if let Some(l) = &self.listener {
+            l.stop();
+            note.push(match &self.listen_file {
+                Some(f) => format!(
+                    "The listening device's capture was stopped: a guest session keeps none. What it wrote before is in {}.",
+                    f.display()
+                ),
+                None => "The listening device was stopped.".to_string(),
+            });
+        }
+        // the window connects by itself at start, before this switch can be reached: what that kept is said, not hidden
+        if let Some(dir) = &self.kept_before {
+            note.push(format!(
+                "The vehicle connected before Guest was on was kept like any other: its folder is {} (delete it by hand if it was the guest's). To be a guest from the first connection, start with icarus-app --guest.",
+                dir.display()
+            ));
+        }
+        self.guest_note = note.join(" ");
+    }
+
+    /// Asks the worker for the battery now, for the confirmation about to be shown (ICA-111).
+    fn ask_battery(&mut self) {
+        self.battery_now = None;
+        let _ = self.tx.send(Cmd::Battery);
+    }
+
+    /// The battery's advice for a confirmation (ICA-111): under 12.4 V a charger is safer; nothing at 12.4 V or more,
+    /// when it was not measured, and under 12 V (the write is refused then, and says why).
+    fn battery_advice(&self) -> Option<String> {
+        self.battery_now
+            .and_then(icarus_obd::settings::battery_advice_at)
     }
 
     /// Forgets the bench make (ICA-222): the field emptied, and the worker told, so no later connection takes it.
@@ -1575,7 +1660,7 @@ impl App {
     }
 
     fn page_vehicle(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
-        self.connect_row(ui);
+        self.connect_row(ui, pal);
         ui.add_space(12.0);
         card(ui, pal, "Trouble codes", |ui| self.guided_scan(ui, pal));
         // not connected: the card above says how to start
@@ -1661,7 +1746,20 @@ impl App {
                 {
                     save_name = true;
                 }
-                if ui.add_enabled(info.vin.is_some() && !self.asking, egui::Button::new("Fill in from NHTSA")).on_hover_text("Asks NHTSA (US Department of Transportation) for the model, engine and drive: this sends the VIN to NHTSA").clicked() {
+                // not in a guest session (ICA-172): it would send the friend's VIN to an outside service
+                if ui
+                    .add_enabled(
+                        info.vin.is_some() && !self.asking && !self.guest,
+                        egui::Button::new("Fill in from NHTSA"),
+                    )
+                    .on_hover_text("Asks NHTSA (US Department of Transportation) for the model, engine and drive: this sends the VIN to NHTSA")
+                    .on_disabled_hover_text(if self.guest {
+                        "Not in a guest session: it would send this vehicle's VIN to NHTSA"
+                    } else {
+                        "Needs the vehicle's VIN"
+                    })
+                    .clicked()
+                {
                     ask_vin = true;
                 }
                 if let Some(url) = info.vehicle.as_ref().and_then(lookup::parts_catalog) {
@@ -2101,7 +2199,7 @@ impl App {
             self.live_on = false;
             let _ = self.tx.send(Cmd::Report(self.report_all));
         }
-        if ask_vin {
+        if ask_vin && !self.guest {
             if let Some(v) = vin.clone() {
                 self.ask_nhtsa(ui.ctx(), move || {
                     Bg::Vin(icarus_obd::nhtsa::decode_vin(&v).map(Box::new))
@@ -2797,6 +2895,7 @@ impl App {
                                 what: s.clone(),
                                 on: on.clone(),
                             });
+                            self.ask_battery();
                         }
                         ui.label(RichText::new(&s.name).strong());
                         ui.label(
@@ -3658,6 +3757,7 @@ impl App {
         }
         if let Some(a) = ask {
             self.confirms.setting = self.ask(a);
+            self.ask_battery();
         }
     }
 
@@ -5963,6 +6063,10 @@ impl eframe::App for App {
                 if !def.warning.is_empty() {
                     ui.label(&def.warning);
                 }
+                // ICA-111: a battery that passes but is low for a write, said before the yes
+                if let Some(advice) = self.battery_advice() {
+                    ui.colored_label(pal.amber, format!("Battery: {advice}."));
+                }
                 ui.label(RichText::new(format!("Make: {}.", self.make_words())).weak());
                 if !def.conditions.is_empty() {
                     ui.label(
@@ -6080,6 +6184,10 @@ impl eframe::App for App {
                 let conds: Vec<&str> = def.conditions.iter().map(|c| c.describe()).collect();
                 if !conds.is_empty() {
                     ui.label(format!("Needs: {}. Battery at 12 V or more (a charger on it helps).", conds.join(", ")));
+                }
+                // ICA-111: a battery that passes but is low for a write, said before the yes
+                if let Some(advice) = self.battery_advice() {
+                    ui.colored_label(pal.amber, format!("Battery: {advice}."));
                 }
                 ui.label(RichText::new(format!("Make: {}.", self.make_words())).weak());
                 if !def.checked {
@@ -6695,6 +6803,39 @@ mod read_only_start {
         assert_eq!(b.hand, line(&["--page", "live"]));
     }
 
+    /// ICA-172, `--guest` handed to a window already open: the window is a guest from then on, and the action log
+    /// gets the session's line at the hand-over (no connection may follow to write it), once.
+    #[test]
+    fn a_window_handed_guest_says_so_in_the_action_log() {
+        let home = TestHome::new("handed-guest");
+        let log = home.dir.join("state/icarus/actions.log");
+        assert!(!handed_guest(&line(&["--page", "live"])));
+        assert!(!log.exists() && !icarus_obd::guest::on());
+        assert!(handed_guest(&line(&["--guest", "--read-only"])));
+        assert!(icarus_obd::guest::held());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.contains(
+                "guest session: the open window was handed --guest: nothing of the vehicle is kept"
+            ),
+            "{text}"
+        );
+        // a second start with --guest: it is one already
+        assert!(handed_guest(&line(&["--guest"])));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), text);
+        // and a write refused from here on leaves its fixed line
+        assert!(icarus_obd::lock::session_allows_changes().is_err());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with("write refused: guest session"));
+        drop(home);
+    }
+
     /// ICA-172 at start: `icarus-app --guest` is a guest session for the whole run, taken from the whole line like the
     /// floor (which it holds too: a guest session is read-only), and the line a window already open is handed carries
     /// both, so that window becomes a guest and says it is read-only. A line without it starts no guest session.
@@ -6996,6 +7137,222 @@ mod window_writes {
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         assert!(!vehicles.join("gm.toml").exists());
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+}
+
+/// ICA-172 in the window itself: its own writers (the remembered adapter, a vehicle's folder, a listening device's
+/// capture) under the worker's Guest switch, and what turning the switch on says and stops.
+#[cfg(test)]
+mod guest_window {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use worker::tests::{a_friends_vehicle, FRIEND, SECOND};
+
+    /// The window on a worker of the test's own that is part of the window's guest session (as `App::new` wires it),
+    /// with the adapter `parked` (a friend's vehicle, engine off) chosen as a real adapter is: the window connects to
+    /// it by itself at start, before the Guest switch can be reached.
+    fn window() -> (App, std::thread::JoinHandle<()>) {
+        let (tx, wrx) = channel();
+        let (wtx, rx) = channel();
+        let session = icarus_obd::guest::session();
+        let worker = std::thread::spawn(move || {
+            session.enter();
+            worker::run_with(
+                wrx,
+                wtx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &a_friends_vehicle,
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        let (_later, handed) = channel();
+        let app = App::wired(
+            &egui::Context::default(),
+            Start::default(),
+            Wires {
+                tx,
+                rx,
+                handed,
+                chosen: ("parked".into(), true),
+            },
+        );
+        (app, worker)
+    }
+
+    /// The worker's and the listener's events taken as the window takes them each frame, until `ok`; panics after 30 s.
+    fn until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            app.events();
+            if ok(app) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn disconnect(app: &mut App) {
+        app.user_off = true;
+        let _ = app.tx.send(Cmd::Disconnect);
+        until(app, "the disconnect", |a| a.link == Link::Off);
+    }
+
+    /// The window connects by itself at start and keeps that vehicle like any other: its folder, the adapter to start
+    /// with next time. Guest ticked afterwards says so, with the folder (it is not undone, and not hidden). From then
+    /// on the window's own writers keep nothing: the next vehicle gets no folder, the adapter is not remembered, a
+    /// vehicle's folder cannot be made by hand, and a listening device's capture is not started. Guest off again, the
+    /// writers write.
+    #[test]
+    fn the_windows_own_writers_keep_nothing_under_the_guest_switch() {
+        let home = TestHome::new("guest-window");
+        let vehicles = home.dir.join("Documents/Icarus/Vehicles");
+        let (mut app, worker) = window();
+        until(&mut app, "the connection at start", |a| a.link == Link::On);
+        assert!(!app.guest && !icarus_obd::guest::on());
+        assert!(vehicles.join(FRIEND).is_dir(), "kept: no guest yet");
+        assert_eq!(autoconn::remembered().as_deref(), Some("parked"));
+        disconnect(&mut app);
+        // Guest ticked: the worker throws the switch, and it is this thread's too
+        app.set_guest(true);
+        until(&mut app, "the Guest switch", |_| icarus_obd::guest::on());
+        assert!(app.guest);
+        let folder = vehicles.join(FRIEND).display().to_string();
+        assert!(
+            app.guest_note.contains(&folder)
+                && app.guest_note.contains("was kept like any other")
+                && app.guest_note.contains("icarus-app --guest"),
+            "{}",
+            app.guest_note
+        );
+        // another vehicle, as a guest: no folder, and the adapter it came through is not the one for next time
+        app.adapter = "second".into();
+        let _ = app.tx.send(Cmd::Connect("second".into()));
+        until(&mut app, "the guest connection", |a| {
+            a.link == Link::On
+                && a.info
+                    .as_ref()
+                    .is_some_and(|i| i.vin.as_deref() == Some(SECOND))
+        });
+        assert!(!vehicles.join(SECOND).exists(), "no folder for the guest");
+        assert_eq!(
+            autoconn::remembered().as_deref(),
+            Some("parked"),
+            "the guest's adapter is not remembered"
+        );
+        autoconn::remember("bt:AA:BB:CC:DD:EE:FF");
+        assert_eq!(autoconn::remembered().as_deref(), Some("parked"));
+        assert!(icarus_obd::garage::ensure(SECOND).is_err());
+        assert!(!vehicles.join(SECOND).exists());
+        // a listening device started now writes no capture
+        let logs = home.dir.join("Documents/Icarus/logs");
+        let l = listen::start("sim:listen", 6, Some(logs.clone()), || {});
+        assert!(l.file.is_none(), "no capture file in a guest session");
+        l.stop();
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            match l.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(listen::Event::Ended(_)) => break,
+                _ => assert!(Instant::now() < end, "the listener did not end"),
+            }
+        }
+        assert!(!logs.exists(), "nor its folder");
+        // the switch does not go off while connected; after the disconnect it does, and the writers write again
+        app.set_guest(false);
+        until(&mut app, "the switch refused", |a| a.guest);
+        assert!(icarus_obd::guest::on());
+        disconnect(&mut app);
+        app.set_guest(false);
+        until(&mut app, "the switch off", |a| {
+            !a.guest && !icarus_obd::guest::on()
+        });
+        assert!(app.guest_note.is_empty());
+        autoconn::remember("second");
+        assert_eq!(autoconn::remembered().as_deref(), Some("second"));
+        assert!(icarus_obd::garage::ensure(SECOND).is_ok());
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// A listening device's capture running when Guest goes on (the review's finding): the window stops the listener
+    /// and says so, with where the capture written before is; nothing asked on the bus after that is in the file.
+    #[test]
+    fn turning_guest_on_stops_a_listening_capture() {
+        let home = TestHome::new("guest-listen");
+        let logs = home.dir.join("Documents/Icarus/logs");
+        let (mut app, worker) = window();
+        until(&mut app, "the connection at start", |a| a.link == Link::On);
+        disconnect(&mut app);
+        let l = listen::start("sim:listen", 6, Some(logs.clone()), || {});
+        let file = l.file.clone().expect("a capture outside a guest session");
+        app.listen_file = l.file.clone();
+        app.listener = Some(l);
+        let mut talker =
+            icarus_obd::elm::connect_target(&icarus_obd::port::Target::parse("sim").unwrap())
+                .unwrap()
+                .0;
+        // the capture is being written: the talker's request for engine speed gets into it
+        let end = Instant::now() + Duration::from_secs(30);
+        while !std::fs::read_to_string(&file).is_ok_and(|t| t.contains("7DF  02 01 0C")) {
+            let _ = icarus_obd::j1979::read(&mut talker, 0x0C);
+            app.events();
+            assert!(Instant::now() < end, "nothing captured");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        app.set_guest(true);
+        assert!(
+            app.guest_note.contains("capture was stopped")
+                && app.guest_note.contains(&file.display().to_string()),
+            "{}",
+            app.guest_note
+        );
+        until(&mut app, "the listener's end", |a| a.listener.is_none());
+        until(&mut app, "the Guest switch", |_| icarus_obd::guest::on());
+        // the guest's vehicle, asked for its road speed: not in the capture
+        for _ in 0..5 {
+            let _ = icarus_obd::j1979::read(&mut talker, 0x0D);
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("7DF  02 01 0C") && !text.contains("02 01 0D"),
+            "{text}"
+        );
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// ICA-111 in the window: the advice a confirmation shows comes from the battery measured when it was asked, and
+    /// is there before the yes; none at 12.4 V or more, none when not measured, none in place of a refusal.
+    #[test]
+    fn a_confirmation_says_the_batterys_advice_before_the_yes() {
+        let home = TestHome::new("guest-battery");
+        let (mut app, worker) = window();
+        until(&mut app, "the connection at start", |a| a.link == Link::On);
+        assert_eq!(app.battery_advice(), None, "not measured yet");
+        // a confirmation is asked: the worker measures (the simulated adapter reads 12.6 V)
+        app.ask_battery();
+        assert_eq!(app.battery_now, None);
+        until(&mut app, "the battery", |a| a.battery_now.is_some());
+        assert_eq!(app.battery_now, Some(12.6));
+        assert_eq!(app.battery_advice(), None, "nothing to say at 12.6 V");
+        app.battery_now = Some(12.2);
+        let said = app.battery_advice().expect("advice at 12.2 V");
+        assert!(
+            said.contains("12.2 V") && said.contains("a charger on the battery is safer"),
+            "{said}"
+        );
+        app.battery_now = Some(11.9);
+        assert_eq!(
+            app.battery_advice(),
+            None,
+            "the refusal is the write's to say"
+        );
         drop(app);
         worker.join().unwrap();
         drop(home);

@@ -207,7 +207,9 @@ on the battery before acting on it.
 Before a write, the battery is the adapter's reading at that moment. Changing a setting and running a service routine
 are refused under 12.0 V, and when the adapter cannot measure it. From 12.0 V to under 12.4 V they go ahead with a note
 that a charger on the battery is safer (and that a multimeter settles a reading that close); at 12.4 V or more nothing
-is said. The note is words only: it refuses nothing and lets nothing through.
+is said. The note comes before the yes: on the command line before the prompt, in the window in the confirmation (the
+battery is measured as the confirmation opens). It is words only: it refuses nothing and lets nothing through, and the
+write measures again and decides by itself.
 
 ## Vehicle folders
 
@@ -251,28 +253,43 @@ history, reports, recordings. `--guest` on any command (`icarus obd codes --adap
 - **Nothing of the vehicle is written**: no vehicle folder, no code history, no health history, no record of what its
   modules answered, no module-data state, no recording, no fuel or maintenance log, no experiment, no name, details or
   tires, no as-built file, nothing learned (no test, setting, routine or session), no entry in the Read-Only list, and
-  the adapter is not remembered as the one to start with; a listening device's capture (Settings) is shown, not
-  written. A report is **shown** instead of saved (`obd report` prints
-  it; the window shows it in the Report card with a Copy button); `obd report --out FILE` and `obd live --csv FILE`
-  still write the file I name by hand. A recording (`icarus record`, Record drive) and a learning session
-  (`icarus learn`) are refused.
+  the adapter is not remembered as the one to start with. A listening device's capture (Settings) is not written: none
+  is started, and one being written when Guest goes on is stopped, and the window says so and where the capture from
+  before is. A report is **shown** instead of saved (`obd report` prints it; the window shows it in the Report card
+  with a Copy button); `obd report --out FILE` and `obd live --csv FILE` still write the file I name by hand. A
+  recording (`icarus record`, Record drive) and a learning session (`icarus learn`) are refused.
 - **Nothing on the vehicle is changed**: the session is read-only exactly as with `--read-only`, so a clear, an
   actuator test, a setting and a service routine are refused before anything is sent ("session read-only: this is a
   guest session"), by every write path and by the adapter link itself.
+- **The vehicle is named to nobody**: Fill in from NHTSA is off (it would send the VIN to NHTSA), and
+  `icarus vin VIN --nhtsa --guest` is refused.
 
 Every read works as usual: codes, modules, live data, module data, the health check (shown beside nothing, not kept).
 Guest mode only adds a refusal: it lifts no check, no fence, no caution, and it does not turn a Read-Only switch or a
-`--read-only` session off. The one thing kept is a line in the action log (`~/.local/state/icarus/actions.log`) that a
-guest session ran and what ran as one ("a connection in the window", "icarus obd codes"): no VIN, no adapter address, nothing read; and
-nothing else is logged while it is on. Icarus's own settings (Basic or Advanced, which devices only listen, the values
-a recording watches) are not the vehicle's and are saved as always.
+`--read-only` session off. What it leaves in the action log (`~/.local/state/icarus/actions.log`) is two kinds of fixed
+line with nothing of the vehicle in them: that there was a guest session and what was a guest's ("a connection in the
+window", "icarus obd codes", "the open window was handed --guest"), and "write refused: guest session" for each write
+it refused. No VIN, no module, no name, no adapter address; nothing else is logged while it is on. Icarus's own
+settings (Basic or Advanced, which devices only listen, the values a recording watches) are not the vehicle's and are
+saved as always.
+
+What it does not do:
+
+- **It is the whole session's, not one vehicle's.** While Guest is on, nothing is saved for any vehicle, mine
+  included: a fill-up, a service or a name I enter for my own truck on the Garage page is refused too, and the
+  refusal says so. I turn Guest off (disconnected) first.
+- **It covers one process.** The window's switch is the window's; `--guest` is that command's. Another Icarus running
+  beside it keeps what it always keeps: the `icarus-record` service (stop it, or unplug its adapter, before a friend's
+  vehicle), an `icarus mcp` started without `--guest`, an `icarus obd ...` in a terminal without the flag.
+- **It does not undo what was kept before it was on.** The window connects to the adapter it used last by itself when
+  it starts, before the switch can be reached, and keeps that vehicle like any other. Ticking Guest afterwards says so,
+  with the folder, so I can delete it by hand. For a friend's vehicle I start the window with `icarus-app --guest`.
 
 `--guest` holds until Icarus is closed. The window's switch is chosen before connecting and cannot change while
 connected (a connection is a guest's to its end); off again after disconnecting, the next connection is kept like any
-other. The window connects to the adapter it used last by itself when it starts, before the switch can be reached, so
-for a friend's vehicle I start it with `icarus-app --guest`; a window already open that is handed `--guest` by a later
-start becomes a guest (and read-only) for the rest of its run and answers that it is, and when it does not answer so
-(an Icarus from before guest mode) the later start ends with an error, as for `--read-only`.
+other. A window already open that is handed `--guest` by a later start becomes a guest (and read-only) for the rest of
+its run, writes the session's line in the action log then, and answers that it is one; when it does not answer so (an
+Icarus from before guest mode) the later start ends with an error, as for `--read-only`.
 
 A spare ECM on the bench with a blank VIN gives no make, and the airbag caution (a module the make's profile does not
 name could be the airbag module) would then refuse every module write to it. So a bench connection can be given its make:
@@ -1037,15 +1054,27 @@ would change a vehicle switched to Read-Only is refused before any frame is sent
 
 An interface set to another bit rate than the vehicle's must not go on sending: each frame it sends is an error on the
 bus, and the modules that see it can set lost-communication codes (U0100 and the like). So Icarus gets off such a bus
-fast. Before its first frame it asks the kernel (the same rtnetlink answer) for the interface's state and error counters,
-and an interface already at the error-warning level, error-passive, bus-off or down is refused with nothing sent
-("can0 is error-passive, transmit errors 136, receive errors 0 before Icarus sent anything"). It also asks the socket
-for the bus's error frames, and when the first request brings one (nothing acknowledged the frame, a protocol error, the
-controller at the warning level, error-passive or bus-off) the connect ends there, with no second try, and says to
-check the rate with `ip -details link show can0`. The same later in a session stops the link for good: a message being
-sent ends between two frames, and every further request is refused until I connect again. This protects SocketCAN
-only (an ELM327 or OBDLink finds the rate itself), and is tested on the simulated bus and on made-up kernel answers: I
-own no CAN interface yet. Pair a Bluetooth adapter once with `bluetoothctl` (`scan on`, `pair`, `trust`); Icarus
+fast. It asks the socket for the bus's error frames, and when a request brings one (nothing acknowledged the frame, a
+protocol error, the controller reaching the warning level, error-passive or bus-off) that connection is over: the
+connect ends without its second try, a message being sent ends between two frames, and every further request on it is
+refused. A frame nobody acknowledged is first of all the ignition off or the plug not seated, and the message says so
+("the ignition is off, the plug is not seated, or the bit rate is wrong"); anything else points at the rate, to be
+checked with `ip -details link show can0`.
+
+Before the first frame of a connection it also asks the kernel (the rtnetlink answer the bit rate comes from) for the
+interface's state and error counters. Bus-off and a down interface are refused with nothing sent. The warning level
+and error-passive are refused too ("can0 is error-passive, transmit errors 136, receive errors 3 before Icarus sent
+anything"), with one exception: counters that show only what an unacknowledged frame leaves (no receive errors, at
+most 128 transmit errors, which is where the CAN standard stops counting a frame nobody acknowledges). Then the one
+first request goes, since only a frame that gets through brings the counter down again. So after the key was off, a
+new connection (a recording tries by itself) asks once each time and goes on when a module answers, while an interface
+at the wrong rate, left with receive errors or a transmit counter past 128, stays refused until I set it right
+(`sudo ip link set can0 down`, then up at the right rate). The controller coming back down afterwards (error-passive,
+the warning level, error-active) stops nothing. How often the interface itself repeats a frame nobody acknowledged is
+its own (`ip link`'s one-shot setting), not Icarus's. This protects SocketCAN only (an ELM327 or OBDLink finds the
+rate itself), and is tested on the simulated bus and on made-up kernel answers: I own no CAN interface yet.
+
+Pair a Bluetooth adapter once with `bluetoothctl` (`scan on`, `pair`, `trust`); Icarus
 connects to it directly, no `rfcomm bind` needed.
 
 ## Build

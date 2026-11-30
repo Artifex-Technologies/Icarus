@@ -90,9 +90,11 @@ fn floor_held() -> bool {
 
 /// The session floor's answer, asked before anything is sent to a vehicle: the reason when this run is read-only.
 pub fn session_allows_changes() -> Result<(), String> {
-    // a guest session says so itself (and logs nothing: `audit::log` is silent in one); the floor may be held as well
-    // (the window's --guest holds both), and refuses on once the Guest switch is off
+    // a guest session says so itself, and its refusal leaves a fixed line with nothing of the vehicle in it (`audit::log`
+    // is silent in one); the floor may be held as well (the window's --guest holds both), and refuses on once the Guest
+    // switch is off
     if crate::guest::on() {
+        crate::audit::guest_refused();
         return Err(
             "session read-only: this is a guest session (--guest, or the Guest switch), so Icarus clears, tests and \
              changes nothing on the vehicle, and keeps nothing of it"

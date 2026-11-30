@@ -14,16 +14,26 @@ pub fn path() -> Option<std::path::PathBuf> {
 }
 
 pub fn log(line: &str) {
-    // a guest session (ICA-172) logs nothing of the vehicle: only that it ran (`guest_session`)
+    // a guest session (ICA-172) logs nothing of the vehicle: only that it ran (`guest_session`) and that a write was
+    // refused (`guest_refused`), each a fixed line with nothing of the vehicle in it
     if crate::guest::on() {
         return;
     }
     write(line)
 }
 
-/// The one line a guest session leaves (ICA-172): that one ran, and what ran as one (`what`: "a connection in the
-/// window", "icarus obd codes"; letters, digits, spaces and hyphens only are kept, 40 at most). No VIN, no adapter
-/// address, nothing read.
+/// What a refused write leaves in a guest session's action log.
+pub const GUEST_REFUSED: &str = "write refused: guest session";
+
+/// A write refused because this is a guest session (ICA-172): a fixed line, with no VIN, no module and no name, where
+/// the refusal's own line (`log`) is silent.
+pub fn guest_refused() {
+    write(GUEST_REFUSED);
+}
+
+/// The line a guest session leaves (ICA-172): that there was one, and what was a guest's (`what`: "a connection in
+/// the window", "icarus obd codes", "the open window was handed --guest"; letters, digits, spaces and hyphens only are
+/// kept, 40 at most). No VIN, no adapter address, nothing read.
 pub fn guest_session(what: &str) {
     write(&guest_line(what));
 }
@@ -36,8 +46,8 @@ pub fn guest_line(what: &str) -> String {
         .take(40)
         .collect();
     format!(
-        "{}: {} ran as a guest: nothing of the vehicle was kept (no VIN, no codes, no report, no recording) and nothing \
-         on it was changed",
+        "{}: {}: nothing of the vehicle is kept (no VIN, no codes, no report, no recording) and nothing on it is \
+         changed",
         crate::guest::SAID,
         what.trim()
     )

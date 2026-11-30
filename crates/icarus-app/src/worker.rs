@@ -18,6 +18,10 @@ pub enum Cmd {
     /// The make named for a bench ECU (ICA-222; None: none), for the next connection only: it is kept on that connection
     /// when its VIN reads blank (`benchmake::bind`), and goes with it.
     BenchMake(Option<String>),
+    /// Measure the battery now (the adapter's reading at the OBD port), for a confirmation that is about to be asked
+    /// (ICA-111: the advice under 12.4 V is said before the yes). A read: nothing goes onto the bus, and a running test
+    /// is not ended by it. Answered with `Event::Battery`.
+    Battery,
     /// The Guest switch (ICA-172: `icarus_obd::guest`), on or off: taken only between connections (a connection made
     /// as a guest stays one to its end), and answered with `Event::Guest`. A window started with `--guest` stays a guest
     /// whatever this says.
@@ -279,6 +283,8 @@ pub enum Event {
     ReportShown(String),
     /// Whether this is a guest session now (ICA-172), after the Guest switch was asked to change.
     Guest(bool),
+    /// The battery as the adapter measures it now (None: it cannot, or nothing is connected), for `Cmd::Battery`.
+    Battery(Option<f64>),
     /// Each module's own values, or why they could not be read.
     ModuleData(Result<Box<icarus_obd::vehicledata::VehicleValues>, String>),
     SelfTests(Vec<icarus_obd::mode06::TestResult>),
@@ -457,6 +463,12 @@ pub(crate) fn run_with(
             }
             Some(Cmd::TestStop) => {
                 end_test(&mut elm, &mut test, "released", &send);
+                continue;
+            }
+            Some(Cmd::Battery) => {
+                send(Event::Battery(
+                    elm.as_mut().and_then(icarus_obd::elm::Elm::measure_voltage),
+                ));
                 continue;
             }
             // anything else ends a running test first
@@ -785,14 +797,12 @@ pub(crate) fn run_with(
                 live.clear();
                 let wired = e.wired();
                 send(Event::Status(format!("Running {}...", def.name)));
-                // ICA-111: a battery that passes but is low for a write is said with the result, not refused
-                let advice = battery_note(icarus_obd::service::battery_advice(e));
                 send(Event::ServiceDone(
                     icarus_obd::service::run(e, &def, wired).map(|status| {
                         if status.is_empty() {
-                            format!("{}: done.{advice}", def.name)
+                            format!("{}: done.", def.name)
                         } else {
-                            format!("{}: done; the module answered {status}.{advice}", def.name)
+                            format!("{}: done; the module answered {status}.", def.name)
                         }
                     }),
                 ));
@@ -808,8 +818,6 @@ pub(crate) fn run_with(
                 }
                 let Some(e) = elm.as_mut() else { continue };
                 live.clear();
-                // ICA-111: a battery that passes but is low for a write is said with the result, not refused
-                let advice = battery_note(settings::battery_advice(e));
                 // the port opened at connect, judged by its own device: a symlink moved since cannot make it wired
                 let result = if !e.wired() {
                     Err("changing a setting writes the module's memory: connect through a wired adapter (a USB cable); this connection is not one Linux puts on USB (Bluetooth, Wi-Fi and built-in serial ports are not)".to_string())
@@ -822,7 +830,7 @@ pub(crate) fn run_with(
                 let said = result.map(|c| match c {
                     None => format!("{}: already so, nothing written.", def.name),
                     Some(c) => format!(
-                        "{}: {} -> {} (read back from the module). The value before is kept in the vehicle's Logs folder.{advice}",
+                        "{}: {} -> {} (read back from the module). The value before is kept in the vehicle's Logs folder.",
                         def.name,
                         def.show(&c.before),
                         def.show(&c.after)
@@ -945,7 +953,7 @@ pub(crate) fn run_with(
                 }
             }
             Some(Cmd::BusStop) => {}
-            Some(Cmd::TestHold) | Some(Cmd::TestStop) | Some(Cmd::Quit) => {}
+            Some(Cmd::TestHold) | Some(Cmd::TestStop) | Some(Cmd::Battery) | Some(Cmd::Quit) => {}
             None if test.is_some() => {
                 if last_hold.elapsed() > Duration::from_millis(500) {
                     end_test(&mut elm, &mut test, "the button was let go", &send);
@@ -1085,18 +1093,6 @@ pub(crate) fn run_with(
             }
         }
     }
-}
-
-/// The battery's advice (ICA-111: `actuator::battery_advice`) as a sentence after a write's result; nothing when there
-/// is none.
-fn battery_note(advice: Option<String>) -> String {
-    advice
-        .map(|a| {
-            let mut c = a.chars();
-            let first = c.next().map(|f| f.to_uppercase().collect::<String>());
-            format!(" {}{}.", first.unwrap_or_default(), c.as_str())
-        })
-        .unwrap_or_default()
 }
 
 /// Starts a recording on the open connection: the values the vehicle offers, its module data (the set chosen as `icarus obd
@@ -2519,12 +2515,15 @@ pub(crate) mod tests {
 
     /// A friend's vehicle, with a VIN of its own (made up): running (`friend`), or parked with the engine off
     /// (`parked`); and the simulated vehicle itself (`sim`), whose files go to the state folder.
-    const FRIEND: &str = "1ABCDEFGH12345678";
+    pub(crate) const FRIEND: &str = "1ABCDEFGH12345678";
+    /// Another vehicle's VIN, made up (`second`).
+    pub(crate) const SECOND: &str = "2ABCDEFGH12345678";
 
-    fn a_friends_vehicle(spec: &str) -> Result<Elm, String> {
+    pub(crate) fn a_friends_vehicle(spec: &str) -> Result<Elm, String> {
         let car = match spec {
             "friend" => icarus_obd::sim::SimCar::new().with_vin(FRIEND),
             "parked" => icarus_obd::sim::SimCar::engine_off().with_vin(FRIEND),
+            "second" => icarus_obd::sim::SimCar::new().with_vin(SECOND),
             "sim" => icarus_obd::sim::SimCar::new(),
             s => return Err(format!("no adapter {s} in this test")),
         };
@@ -2741,7 +2740,8 @@ pub(crate) mod tests {
                 "{spec}: nothing was carried out"
             );
         }
-        // the home: as it was, but for the action log's one line a guest connection
+        // the home: as it was, but for the action log: one line a guest connection, and one fixed line a refused write
+        // (the clear, the routine, the setting and the test of each connection)
         let log = home.dir.join("state/icarus/actions.log");
         let kept = std::fs::read_to_string(&log).expect("the action log");
         let after: Vec<_> = tree(&home.dir)
@@ -2755,13 +2755,26 @@ pub(crate) mod tests {
             .join(FRIEND)
             .exists());
         assert!(!home.dir.join("state/icarus/sim").exists());
-        assert_eq!(kept.lines().count(), lines, "{kept}");
+        let session = "guest session: a connection in the window: nothing of the vehicle is kept";
+        let count = |what: &str| kept.lines().filter(|l| l.contains(what)).count();
+        assert_eq!(count(session), lines, "{kept}");
+        assert_eq!(
+            kept.lines()
+                .filter(|l| l.ends_with(icarus_obd::audit::GUEST_REFUSED))
+                .count(),
+            4 * lines,
+            "{kept}"
+        );
+        assert_eq!(kept.lines().count(), 5 * lines, "and no other line: {kept}");
         for l in kept.lines() {
-            assert!(
-                l.contains("guest session: a connection in the window ran as a guest: nothing of the vehicle"),
-                "{l}"
-            );
-            for private in [FRIEND, &FRIEND[11..], icarus_obd::sim::VIN, "P0171"] {
+            for private in [
+                FRIEND,
+                &FRIEND[11..],
+                icarus_obd::sim::VIN,
+                "P0171",
+                "7E0",
+                "Cooling",
+            ] {
                 assert!(!l.contains(private), "{l}");
             }
         }
@@ -2803,24 +2816,53 @@ pub(crate) mod tests {
         drop(home);
     }
 
-    /// ICA-111 through the window's worker: the battery's advice becomes a sentence after a write's result, and
-    /// nothing when there is none.
+    /// ICA-111 through the window's worker: the battery is measured when a confirmation is about to be asked (the
+    /// advice is in the confirmation, before the yes), a read that ends nothing and puts nothing on the bus; with
+    /// nothing connected there is no reading.
     #[test]
-    fn the_battery_advice_follows_a_writes_result() {
-        assert_eq!(battery_note(None), "");
-        let said = battery_note(icarus_obd::actuator::battery_advice_at(12.2, 12.0));
+    fn the_battery_is_measured_for_a_confirmation() {
+        let _home = crate::TestHome::new("worker-battery");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &two_vehicles,
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        let battery = |erx: &mpsc::Receiver<Event>| -> (Option<f64>, Vec<Event>) {
+            let seen = until(erx, "the battery", &|e| matches!(e, Event::Battery(_)));
+            match seen.last() {
+                Some(Event::Battery(v)) => (*v, seen),
+                _ => unreachable!(),
+            }
+        };
+        ctx.send(Cmd::Battery).unwrap();
+        assert_eq!(battery(&erx).0, None, "nothing connected");
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        until(&erx, "the connection's requests", &|e| {
+            matches!(e, Event::Sent(_))
+        });
+        ctx.send(Cmd::Battery).unwrap();
+        let (volts, seen) = battery(&erx);
+        assert_eq!(volts, Some(12.6), "the simulated adapter's reading");
         assert!(
-            said.starts_with(" The battery is at 12.2 V") && said.ends_with("this close."),
-            "{said}"
+            !seen.iter().any(|e| matches!(e, Event::Sent(_))),
+            "nothing went onto the bus for it"
         );
-        assert_eq!(
-            battery_note(icarus_obd::actuator::battery_advice_at(12.6, 12.0)),
-            ""
-        );
-        assert_eq!(
-            battery_note(icarus_obd::actuator::battery_advice_at(11.9, 12.0)),
-            "",
-            "a refusal is the write's own to say"
-        );
+        // what the confirmation then says: nothing at 12.6 V, the advice at 12.2 V, nothing in place of a refusal
+        assert_eq!(icarus_obd::settings::battery_advice_at(12.6), None);
+        assert!(icarus_obd::service::battery_advice_at(12.2)
+            .is_some_and(|a| a.contains("a charger on the battery is safer")));
+        assert_eq!(icarus_obd::settings::battery_advice_at(11.9), None);
+        drop(ctx);
+        worker.join().unwrap();
     }
 }

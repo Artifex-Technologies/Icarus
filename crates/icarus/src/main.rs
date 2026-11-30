@@ -3712,14 +3712,14 @@ mod tests {
         // the line itself: the command's words, plain characters only, 40 at most
         assert_eq!(
             icarus_obd::audit::guest_line("icarus obd codes"),
-            "guest session: icarus obd codes ran as a guest: nothing of the vehicle was kept (no VIN, no codes, no \
-             report, no recording) and nothing on it was changed"
+            "guest session: icarus obd codes: nothing of the vehicle is kept (no VIN, no codes, no report, no \
+             recording) and nothing on it is changed"
         );
         let said =
             icarus_obd::audit::guest_line(&format!("icarus\n obd: #codes/{}", "x".repeat(80)));
         assert!(
             said.starts_with(&format!(
-                "guest session: icarus obd codes{} ran as a guest",
+                "guest session: icarus obd codes{}: nothing of the vehicle",
                 "x".repeat(24)
             )),
             "{said}"
