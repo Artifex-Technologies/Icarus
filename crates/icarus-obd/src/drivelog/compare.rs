@@ -414,12 +414,24 @@ fn assemble(parts: Vec<(Recording, Cells, Cells)>, min_rows: usize) -> Compariso
     c
 }
 
+/// One misfire count in one recording.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Count {
+    pub name: String,
+    /// How many readings the column holds. None: the vehicle never answered it, which is not a count of 0.
+    pub readings: usize,
+    /// Every step up between one reading and the next, added.
+    pub rise: f64,
+    /// It went down at least once: a count that starts again, so `rise` is no total.
+    pub fell: bool,
+    /// Its readings above zero, in order, the first reading of the recording too.
+    pub above: Vec<f64>,
+}
+
 /// The misfire counts a recording carries (columns whose name says both misfire and count, such as a module's "Cylinder
-/// #1 misfire count"; a misfire rate, ratio or flag is not a count, and the standard values have none) and how much each
-/// rose over the recording: every step up between one reading
-/// and the next added, so a counter that starts again (a new drive cycle) is still counted. With the recording's length
-/// in seconds. No such column: an empty list.
-pub fn misfires(text: &str) -> Result<(Vec<(String, f64)>, f64), String> {
+/// #1 misfire count"; a misfire rate, ratio or flag is not a count, and the standard values have none), each with what
+/// its readings show, and the recording's length in seconds. No such column: an empty list.
+pub fn misfires(text: &str) -> Result<(Vec<Count>, f64), String> {
     let s = series(text)?;
     let seconds = s.t.last().copied().unwrap_or(0.0) - s.t.first().copied().unwrap_or(0.0);
     let mut out = vec![];
@@ -428,17 +440,27 @@ pub fn misfires(text: &str) -> Result<(Vec<(String, f64)>, f64), String> {
         if !lower.contains("misfire") || !lower.contains("count") || name.ends_with("[hex]") {
             continue;
         }
-        let mut rise = 0.0;
+        let mut c = Count {
+            name: name.clone(),
+            readings: 0,
+            rise: 0.0,
+            fell: false,
+            above: vec![],
+        };
         let mut last: Option<f64> = None;
         for v in col.iter().flatten().filter(|v| v.is_finite()) {
-            if let Some(l) = last {
-                if *v > l {
-                    rise += v - l;
-                }
+            c.readings += 1;
+            if *v > 0.0 {
+                c.above.push(*v);
+            }
+            match last {
+                Some(l) if *v > l => c.rise += v - l,
+                Some(l) if *v < l => c.fell = true,
+                _ => {}
             }
             last = Some(*v);
         }
-        out.push((name.clone(), rise));
+        out.push(c);
     }
     Ok((out, seconds.max(0.0)))
 }
@@ -927,10 +949,46 @@ mod tests {
         let (m, secs) = misfires(rec).unwrap();
         assert_eq!(
             m,
-            [("Cylinder #1 misfire count (7E0 21 01) []".to_string(), 5.0)],
+            [Count {
+                name: "Cylinder #1 misfire count (7E0 21 01) []".into(),
+                readings: 4,
+                rise: 5.0,
+                fell: true,
+                above: vec![2.0, 1.0, 4.0],
+            }],
             "2 up, 1 down (started again), 3 up"
         );
         assert_eq!(secs, 3.0);
+    }
+
+    /// ICA-231, ICA-232: a column the vehicle never answered holds no reading (it is not a count of 0); a count that only
+    /// rises did not fall; one that falls back keeps its readings above zero, the first reading of the drive too.
+    #[test]
+    fn a_count_never_read_one_that_only_rises_and_one_that_falls_back() {
+        let rec = "time_s,\"Cylinder #1 misfire count (7E0 21 45) []\",\"Cylinder #2 misfire count (7E0 21 45) []\",\
+                   \"Misfire count, all cylinders (700 22 10A5) []\"\n\
+                   18,,3,4\n83,,3,0\n148,,5,0\n213,,5,2\n278,,6,0\n";
+        let (m, _) = misfires(rec).unwrap();
+        assert_eq!(
+            (m[0].readings, m[0].rise, m[0].fell),
+            (0, 0.0, false),
+            "never read: {:?}",
+            m[0]
+        );
+        assert!(m[0].above.is_empty());
+        assert_eq!(
+            (m[1].readings, m[1].rise, m[1].fell),
+            (5, 3.0, false),
+            "only rises: {:?}",
+            m[1]
+        );
+        assert_eq!(
+            (m[2].readings, m[2].fell),
+            (5, true),
+            "falls back: {:?}",
+            m[2]
+        );
+        assert_eq!(m[2].above, [4.0, 2.0], "the first reading is one of them");
     }
 
     /// ICA-211: drives pooled by the blend their `# fuel:` line estimates, the highest octane first, those with no known

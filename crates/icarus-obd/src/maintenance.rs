@@ -1156,11 +1156,78 @@ pub fn event(log: &Log, what: &str) -> Result<Event, String> {
 }
 
 /// One misfire count on one side: how much it rose over the drives that carry it, and how long those drives were.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rise {
     pub count: f64,
     pub seconds: f64,
     pub drives: usize,
+    /// How many readings those drives hold.
+    pub readings: usize,
+    /// It fell back in at least one drive (a count that starts again): `count` is then no total.
+    pub fell: bool,
+    /// The readings above zero of the drives in which it fell back.
+    pub above: Vec<f64>,
+}
+
+/// "4", "4 and 2", "4, 2 and 1"; past eight values the rest are counted.
+fn listed(v: &[f64]) -> String {
+    let shown: Vec<String> = v.iter().take(8).map(|x| format!("{x:.0}")).collect();
+    let more = v.len().saturating_sub(shown.len());
+    match (shown.split_last(), more) {
+        (None, _) => "nothing above 0".into(),
+        (Some((last, [])), 0) => last.clone(),
+        (Some((last, rest)), 0) => format!("{} and {last}", rest.join(", ")),
+        (Some(_), n) => format!("{} and {n} more", shown.join(", ")),
+    }
+}
+
+/// The misfire counts before and after, in lines. A count that only rises: how much, over which drives. One that falls
+/// back: its readings above zero among how many readings, and no total. Counts read on neither side: one line at the end.
+pub fn misfire_lines_of(misfires: &[Misfire]) -> Vec<String> {
+    let side = |v: &Option<Rise>| match v {
+        Some(r) if r.fell => format!(
+            "{} among {} readings over {} ({}; it falls back, so no total)",
+            listed(&r.above),
+            r.readings,
+            hours(r.seconds),
+            drives_text(r.drives)
+        ),
+        Some(r) => format!(
+            "{:.0} over {} ({})",
+            r.count,
+            hours(r.seconds),
+            drives_text(r.drives)
+        ),
+        None => "not recorded".into(),
+    };
+    let (unread, read): (Vec<&Misfire>, Vec<&Misfire>) = misfires
+        .iter()
+        .partition(|m| m.before.is_none() && m.after.is_none());
+    let mut lines: Vec<String> = read
+        .iter()
+        .map(|m| {
+            format!(
+                "{}: before {}, after {}",
+                m.name,
+                side(&m.before),
+                side(&m.after)
+            )
+        })
+        .collect();
+    if !unread.is_empty() {
+        let names: Vec<&str> = unread.iter().take(6).map(|m| m.name.as_str()).collect();
+        let more = unread.len() - names.len();
+        lines.push(format!(
+            "Not recorded before or after (the vehicle never answered): {}{}",
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines
 }
 
 /// One misfire count before and after (None: that side's drives do not carry it).
@@ -1288,16 +1355,21 @@ pub fn before_after(
         for (_, _, t) in v {
             let (m, secs) = compare::misfires(t)?;
             seconds[i] += secs;
-            for (name, rise) in m {
-                let slot = &mut counts.entry(name).or_default()[i];
-                let r = slot.get_or_insert(Rise {
-                    count: 0.0,
-                    seconds: 0.0,
-                    drives: 0,
-                });
-                r.count += rise;
+            for c in m {
+                // a column the vehicle never answered is listed, as not recorded (ICA-231)
+                let slot = &mut counts.entry(c.name).or_default()[i];
+                if c.readings == 0 {
+                    continue;
+                }
+                let r = slot.get_or_insert_with(Rise::default);
+                r.count += c.rise;
                 r.seconds += secs;
                 r.drives += 1;
+                r.readings += c.readings;
+                if c.fell {
+                    r.fell = true;
+                    r.above.extend(c.above);
+                }
             }
         }
     }
@@ -1405,26 +1477,7 @@ impl BeforeAfter {
                          vehicle's module data, would be compared here)."
                 .into()];
         }
-        let side = |v: Option<Rise>| match v {
-            Some(r) => format!(
-                "{:.0} over {} ({})",
-                r.count,
-                hours(r.seconds),
-                drives_text(r.drives)
-            ),
-            None => "not recorded".into(),
-        };
-        self.misfires
-            .iter()
-            .map(|m| {
-                format!(
-                    "{}: before {}, after {}",
-                    m.name,
-                    side(m.before),
-                    side(m.after)
-                )
-            })
-            .collect()
+        misfire_lines_of(&self.misfires)
     }
 
     /// The whole of it in words, the table under the event's name; `warm` is the coolant temperature as shown.
@@ -1831,12 +1884,16 @@ mod tests {
                 before: Some(Rise {
                     count: 4.0,
                     seconds: 5.5,
-                    drives: 1
+                    drives: 1,
+                    readings: 12,
+                    ..Rise::default()
                 }),
                 after: Some(Rise {
                     count: 0.0,
                     seconds: 5.5,
-                    drives: 1
+                    drives: 1,
+                    readings: 12,
+                    ..Rise::default()
                 })
             }]
         );
@@ -1875,7 +1932,9 @@ mod tests {
             Some(Rise {
                 count: 10.0,
                 seconds: 11.0,
-                drives: 2
+                drives: 2,
+                readings: 24,
+                ..Rise::default()
             })
         );
         assert!(
@@ -2067,7 +2126,9 @@ mod tests {
             Some(Rise {
                 count: 2.0,
                 seconds: 5.5,
-                drives: 1
+                drives: 1,
+                readings: 12,
+                ..Rise::default()
             })
         );
         assert_eq!(ba.seconds.0, 17.0, "both drives before, 5.5 + 11.5 s");
@@ -2361,5 +2422,61 @@ mod tests {
             Some(mine.clone())
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+    /// ICA-231, ICA-232: what the misfire lines say for a count never read, one read in some drives only, one that only
+    /// rises and one that falls back (no total is claimed for that one).
+    #[test]
+    fn misfire_lines_say_only_what_the_readings_show() {
+        let rise = |count, drives| Rise {
+            count,
+            seconds: 1560.0,
+            drives,
+            readings: 24 * drives,
+            ..Rise::default()
+        };
+        let falls = Rise {
+            fell: true,
+            above: vec![4.0, 2.0],
+            ..rise(2.0, 1)
+        };
+        let m = |name: &str, before, after| Misfire {
+            name: name.into(),
+            before,
+            after,
+        };
+        let lines = misfire_lines_of(&[
+            m("Cylinder #1 misfire count", None, None),
+            m("Cylinder #2 misfire count", None, None),
+            m(
+                "Cylinder #3 misfire count",
+                Some(rise(3.0, 2)),
+                Some(rise(0.0, 1)),
+            ),
+            m("Misfire count, all cylinders", Some(falls), None),
+        ]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Cylinder #3 misfire count: before 3 over ")
+                && lines[0].contains("2 drives"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains("after 0 over "),
+            "a count read as 0 is a 0: {lines:?}"
+        );
+        assert!(
+            lines[1].contains("before 4 and 2 among 24 readings")
+                && lines[1].contains("no total")
+                && lines[1].ends_with("after not recorded"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines[1].contains("before 2 over"),
+            "nothing is called a total: {lines:?}"
+        );
+        assert_eq!(
+            lines[2],
+            "Not recorded before or after (the vehicle never answered): Cylinder #1 misfire count, Cylinder #2 misfire count"
+        );
     }
 }
