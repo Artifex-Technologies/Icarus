@@ -5,6 +5,7 @@
 use crate::parse_args;
 use icarus_obd::drivelog::{self, compare, experiment};
 use icarus_obd::fuel::{self, FillUp, FuelLog};
+use icarus_obd::fuel_correction;
 use icarus_obd::{garage, maintenance, vin};
 use std::path::{Path, PathBuf};
 
@@ -101,11 +102,27 @@ fn add(args: &crate::Args) -> Result<(), String> {
     if let Some(i) = added {
         println!("{}", fill_line(&tanks[i]));
     }
+    if args.opt("date").is_none() {
+        println!(
+            "Logged at {}, now: give --date \"YYYY-MM-DD HH:MM\" for a fill-up made earlier, so a drive between it and now \
+             is counted on the tank it ran on.",
+            fill.date
+        );
+    }
     // a fill-up dated before the last one changes the estimates after it
     if added.is_some_and(|i| i + 1 < tanks.len()) {
         if let Some(last) = tanks.last() {
             println!("The tank now: {}", last.estimate_words());
         }
+    }
+    // the tank this fill-up closes, against the drives recorded on it (ICA-181)
+    match fuel_correction::update(&dir) {
+        Ok(h) => {
+            for l in fuel_correction::words(&h, &log) {
+                println!("{l}");
+            }
+        }
+        Err(e) => println!("The fuel estimate was not checked against this fill-up: {e}"),
     }
     Ok(())
 }
@@ -164,6 +181,22 @@ fn list(args: &crate::Args) -> Result<(), String> {
     println!(
         "Each fill-up is taken to fill the tank; a recording names the tank it ran on (# fuel: at its top)."
     );
+    // the tanks that need it worked out first: fill-ups logged before Icarus kept tanks, recordings copied in later
+    let h = match fuel_correction::update(&dir) {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            println!("The fuel estimate's tanks were not worked out again: {e}");
+            fuel_correction::load(&dir).map(Option::unwrap_or_default)
+        }
+    };
+    match h {
+        Ok(h) => {
+            for l in fuel_correction::words(&h, &log) {
+                println!("{l}");
+            }
+        }
+        Err(e) => println!("The fuel estimate against the pump: {e}"),
+    }
     Ok(())
 }
 

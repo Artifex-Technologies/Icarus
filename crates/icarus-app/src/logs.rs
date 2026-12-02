@@ -7,7 +7,8 @@
 //! `# calibration:` line), a recording's full-throttle stretches are listed with commanded and measured lambda (ICA-114,
 //! drivelog::wot), and its derived values (ICA-119, icarus-obd's `derived`: manifold vacuum, AFR as lambda x 14.7, total
 //! fuel trims, the gear as the transmission reports it and by ratio from the ratios entered for its vehicle) are charted
-//! beside its own.
+//! beside its own. Under the summary, the trip figures (ICA-181, drivelog::trip): distance, fuel, mpg, idling, stops, the
+//! speeds and the hardest acceleration and braking, each marked as the estimate it is.
 
 use eframe::egui::{self, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use icarus_obd::calibration;
@@ -226,6 +227,10 @@ pub struct Logs {
     /// The chosen recording's full-throttle stretches (ICA-114), and why its gear is not worked out when it is not
     /// (ICA-119).
     tuning: Option<(wot::Summary, Option<String>)>,
+    /// The files the chosen recording's trip figures are corrected by (ICA-181: its vehicle's fuel log and fuel
+    /// correction, the saved tires) and when each was last changed as read: a fill-up added or a tire change saved
+    /// meanwhile shows without choosing the recording again.
+    corrected_by: Vec<(PathBuf, Option<std::time::SystemTime>)>,
 }
 
 /// The recordings under the calibration each ran (ICA-113), in the list's order (newest first): a heading per
@@ -457,7 +462,24 @@ impl Logs {
                             drivetrain.and_then(Result::err),
                         )
                     });
-                    (drivelog::summarize(&t), series)
+                    // the trip figures corrected by the vehicle's own tires and fill-ups (ICA-181)
+                    let basis = drivelog::trip::basis_for(Some(p), &t);
+                    self.corrected_by = drivelog::trip::vehicle_dir_of(Some(p), &t)
+                        .map(|d| {
+                            vec![
+                                d.join(icarus_obd::fuel::FILE),
+                                d.join(icarus_obd::fuel_correction::FILE),
+                            ]
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .chain(icarus_obd::garage::tires_path())
+                        .map(|f| {
+                            let at = changed(&f);
+                            (f, at)
+                        })
+                        .collect();
+                    (drivelog::summarize_with(&t, &basis), series)
                 }
                 Err(e) => (Err(e.clone()), Err(e)),
             });
@@ -487,7 +509,9 @@ impl Logs {
                 self.loaded = None;
             }
             if let Some(p) = &self.chosen {
-                if changed(p) != self.stamp {
+                if changed(p) != self.stamp
+                    || self.corrected_by.iter().any(|(f, at)| changed(f) != *at)
+                {
                     self.loaded = None;
                 }
             }
@@ -789,6 +813,14 @@ fn summary_ui(ui: &mut egui::Ui, pal: &theme::Palette, s: &Summary) {
     }
     ui.label(RichText::new(line).color(pal.dim));
     ui.add_space(6.0);
+    if !s.trims {
+        ui.label(
+            RichText::new("No fuel trim columns in this recording: its trims are not summarized.")
+                .color(pal.dim),
+        );
+        trip_ui(ui, s);
+        return;
+    }
     let pct = |v: Option<f64>| {
         v.map(|x| format!("{x:+.1} %"))
             .unwrap_or_else(|| "-".into())
@@ -854,6 +886,18 @@ fn summary_ui(ui: &mut egui::Ui, pal: &theme::Palette, s: &Summary) {
         .small()
         .color(pal.dim),
     );
+    trip_ui(ui, s);
+}
+
+/// The trip figures (ICA-181), each line saying what is an estimate and what it rests on.
+fn trip_ui(ui: &mut egui::Ui, s: &Summary) {
+    if let Some(t) = &s.trip {
+        ui.add_space(10.0);
+        ui.label(RichText::new("Trip (estimates)").strong());
+        for l in drivelog::trip::lines(t) {
+            ui.label(RichText::new(l).small());
+        }
+    }
 }
 
 /// The colours of the lines in one chart, in order.

@@ -216,7 +216,8 @@ write measures again and decides by itself.
 Every vehicle connected (with a VIN) gets a folder in `~/Documents/Icarus/Vehicles/`, named after the name it was given
 (else its VIN; renaming the vehicle renames the folder): **OEM tunes**, **Custom tunes**, **Definitions**, **Reports**
 (the vehicle's reports go here) and **Logs**, and its maintenance log (`maintenance.toml`, below). A stock image imported as OEM is copied in read-only and never replaced: it is
-the way back. Beside them, once made: `fuel.toml` (the fuel log, below) and `experiments.toml` (A/B experiments). A vehicle
+the way back. Beside them, once made: `fuel.toml` (the fuel log, below), `fuel-correction.toml` (the fuel estimate
+against the pump, with the fuel log) and `experiments.toml` (A/B experiments). A vehicle
 connected as a guest gets no folder ("Guest mode", below).
 
 ## The Read-Only switch
@@ -553,6 +554,31 @@ itself holds to a few tenths of a point even then. Fewer than 30 fixes above 19 
 steady speed gives the error but no lag, and says so. The Logs page and `drive_logs` show the same line for a recording
 with GPS.
 
+### Trip figures
+
+Under a recording's summary on the Logs page and in `icarus mcp`'s `drive_logs`: how far, how much fuel, mpg, how long
+idling and its share of the engine's running time, the stops and the longest, the average and top mph, and the hardest
+acceleration and braking (the largest rise and fall of the speed over 3 s, in mph a second). Most of them are
+estimates, and every line says so and what it rests on:
+
+- **Distance** is the speed the vehicle reports integrated over the drive, multiplied by the factor for the tires saved
+  for it (`icarus garage tires`): the reading is right only on the tires and axle ratio it left the factory with. A
+  recording made with GPS has the distance between its fixes beside it.
+- **Fuel** is the engine computer's own fuel rate (PID 5E) where the recording holds it, else mass air flow / (the
+  air/fuel ratio x commanded lambda), with nothing counted in fuel cut or with the engine off. The ratio and the weight
+  of a gallon are the blend's the drive ran on, from the fuel log (below): gasoline is 14.7:1 and about 6.2 lb a gallon,
+  ethanol 9.0:1 and about 6.6 lb; the ratio is mixed by ethanol's share of the mass and the weight of a gallon by its
+  share of the volume; with no blend known it is gasoline, and the line
+  says so. Without commanded lambda it is taken as 1, which reads low under load, and the line says that too. The
+  vehicle's correction from the pump (the fuel log, below) is applied when it has one, else the line says why not.
+- **A stop** is the vehicle at a stand (under 1 mph) for two readings or more after it reached 5 mph; the stand a drive
+  starts from is not one.
+
+The speed is read at the wheels, so wheelspin and a locked wheel read in it, and so does a reading gone wrong: a reading
+that would mean more than 1.2 g speeding up or 1.5 g slowing down from the one before is left out of every speed figure
+and counted in a line of its own. Rows more than 5 s apart (the adapter dropped) are not read across, and the time left
+out is said; a row whose time is not a number or goes back is left out and counted.
+
 ## The fuel log
 
 ```sh
@@ -602,6 +628,37 @@ the Logs page's Compare) works the tank out again from the fuel log as it is the
 with a date and no time names no tank for the drives of that day: it is not known whether they were before or after it,
 and that is said. When every recording is scanned (`--by-fuel` with no files, a tag side of an experiment), one that does
 not read or holds no rows is skipped and named, and each drive is read once (a `-redecoded` copy in place of its original).
+
+**The fuel estimate against the pump.** Since each fill-up fills the tank, its gallons are the fuel used since the one
+before, and the pump's gallons over what the drives recorded between two fill-ups estimated (Trip figures, above) is
+that tank's ratio. A ratio says something only when the recordings hold all the fuel the tank gave, so a tank counts
+toward the correction only when:
+
+- both fill-ups give the odometer (`--odometer`), the second above the first, and the miles the recordings read (by
+  the speed as the vehicle reads it, as its odometer counts) are 90 % to 110 % of the miles between them;
+- every drive in it has an estimate, all from one source (air flow with commanded lambda, air flow without it, or the
+  fuel rate), with no more than 2 % of their time lost to gaps between rows;
+- every drive in it says it is this vehicle's (an older recording in the shared folder with no `# vehicle:` line could
+  be another vehicle's while others are in the garage);
+- no drive began on the day of a fill-up logged with no time, and none ran on past the second fill-up's time;
+- its ratio is within 0.8 to 1.25 (outside that, a fill-up did not fill the tank or a drive was not recorded).
+
+A tank that misses one is listed with why and moves nothing. What it cannot see: the 90 % to 110 % window lets a
+counting tank's recordings miss up to about a tenth of its miles, so a tank can be off by up to about 10 %; and fuel
+burned while nothing was recorded and the vehicle did not move (a warm-up, a remote start) moves no odometer, so it
+reads as the estimate being low. `fuel add` without `--date` logs the fill-up as now, and says so: a fill-up logged
+later than it was made puts the drives in between on the wrong tank.
+
+The correction is worked out apart for each source (they are off in different ways), the counting tanks' ratios
+weighted by the gallons each estimated; with no counting tank an estimate stays as it is (x1.000), and its line says
+what it takes. A tank counts only while its two fill-ups are in a row in the fuel log as it is now, with the gallons and
+odometer readings it was worked out from, so a fill-up added late between two, taken out, or edited by hand ends the
+tank at once. `fuel add`, `fuel list` and the Fuel log card (which does it beside the window, as a fill-up is added and
+when the card opens) work out the tanks that do not count yet, reading only the recordings that began in them, so
+fill-ups logged earlier and recordings copied in later are picked up. The tanks are kept in `fuel-correction.toml` in
+the vehicle's folder (written whole, with the folder locked, as the fuel log is); a counting tank stays there after its
+recordings are deleted. `fuel list` and the Fuel log card show the corrections and each tank, and the Logs page picks up
+a new one, and a tire change, by itself.
 
 ## Maintenance log
 

@@ -204,7 +204,8 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     (`moddata::state_path`, `State::save`) and imported sets (`write_set`, `data name`), reports (`report::save`
     without a path), recordings (`drive`'s part files), the calibration history (`calibration::keep_in`; `keep` and
     `read_and_keep`, which run at every connect, skip quietly), the gearing entered for a vehicle (`derived::update`,
-    and `garage gears` before it makes a folder or removes the file), the fuel log (`FuelLog::save`, `update`), the maintenance log
+    and `garage gears` before it makes a folder or removes the file), the fuel log (`FuelLog::save`, `update`), the fuel
+    estimate's history against the pump (`fuel_correction::keep_in`), the maintenance log
     (`maintenance::save` and its lock), experiments, learning sessions (`learning::save`) and learned entries
     (`vehicles::add_*_to_user_file`, `write_replacing`), as-built files, the settings' change log, the Read-Only list
     (`lock::set_in`), and the window's remembered adapter. Where a refusal would only be noise (the code history at
@@ -404,6 +405,59 @@ the file is read) and each under the summary (`drivelog::notes`: the Logs page, 
   message, never a figure; one steady speed gives the error and says no lag could be timed; a vehicle that reports no
   speed while GPS has it moving is a fault, not an error of 100 %. Positions serve only to tell one fix from the next.
   To time a fix better than a row, a recording would have to keep the fix's own time; it does not yet.
+
+## A drive's trip figures (ICA-181)
+
+`crates/icarus-obd/src/drivelog/trip.rs`, in the summary (`drivelog::Summary::trip`, the Logs page, `drive_logs`), which
+gives them for a recording with no fuel trim columns as well. Only the file is read, and the vehicle's own corrections
+from its folder (`trip::basis_for`). The rules it keeps:
+
+- **An estimate is called one.** Distance, fuel, mpg and the idle fuel are estimates, and each line says so and what it
+  rests on: the speed's factor and where it came from, the fuel's source and blend, the fill-ups' correction or why
+  there is none.
+- **The speed is corrected before anything is worked out from it.** The vehicle's reported speed (PID 0D) times its
+  saved tire factor (`garage::TireSetting::factor`, the one the gear by ratio uses); without saved tires the speed is
+  used as read, and that is said. A recording with GPS has the distance between its fixes beside it (a stand's wander
+  left out), never in its place.
+- **A reading past what a vehicle does is left out** (`trip::plausible`). PID 0D comes from wheel or output-shaft
+  sensors, so wheelspin and a locked wheel read in it, as does a reading gone wrong. A reading that would mean more than
+  1.2 g speeding up or 1.5 g slowing down from the last one kept (one 1 km/h step allowed besides) is left out of every
+  speed figure and counted; after a gap, or three left out in a row, the next is taken as it is. A row whose time is not
+  a number or not after the row before is left out and counted.
+- **Fuel from the engine computer first.** PID 5E (liters an hour) where recorded; else mass air flow / (stoichiometric
+  ratio x commanded lambda) in grams of fuel a second, over the blend's density: physics on the published PID
+  definitions, no one's formula. The blend is the drive's tank by the fuel log (`fuel::line_at_read`, else its own
+  `# fuel:` line): ethanol's share by mass from its share by volume and the two densities (0.789 and 0.745 kg a liter),
+  the ratio 14.7 x (1 - w) + 9.0 x w, the density by volume; with no blend known, gasoline, said. Nothing in fuel cut
+  (commanded lambda under 0.6, ICA-86, or coasting as the summary tells it: `LeftOut`), nothing with the engine off.
+  Commanded lambda not recorded (no column, or a column with nothing in it) is taken as 1, and said.
+- **Each row stands until the next, and no farther than 5 s.** Fuel and idle time count a row's reading until the next
+  row; distance is a straight line between rows. A value read in turn holds its last reading up to 5 s. Rows further
+  apart are not read across, and the time left out is said.
+- **Stops and the hardest moments are counted the same at any row rate.** A stop is a stand (under 1 mph) of two
+  readings or more after 5 mph was reached, never measured across a gap; acceleration and braking are the speed's
+  change over 3 s, the speed at the window's end read between rows, so the window is 3 s whatever the pace of the rows
+  (the tests run at two rows a second).
+- **The pump corrects the fuel, only where the recordings hold all of a tank** (`crates/icarus-obd/src/fuel_correction.rs`).
+  Each fill-up fills the tank (the fuel log's own model), so a fill-up's gallons are the fuel used since the one
+  before. The drives recorded between two fill-ups in a row (a drive belongs where its start falls, as `fuel::tank_at`
+  has it) give the tank's ratio, the pump's gallons over their estimate. A tank counts only when both fill-ups give the
+  odometer, the second above the first (a lower one is said as a typo), and the miles the recordings read are 90 % to
+  110 % of the odometer's (both by the speed as read, so the tire error cancels), every drive in it has an estimate, all
+  from one source (air flow with commanded lambda, air flow without it, the fuel rate), with no more than 2 % of their
+  time in gaps, every drive says it is this vehicle's, no drive began on the day of a fill-up with no time or ran on
+  past the second fill-up's time, and the ratio is 0.8 to 1.25. Any other tank is kept and listed with the first rule it
+  misses, and moves nothing: a tank recorded in part, with no odometer to show it, would otherwise read every drive
+  high. What coverage cannot see is said with it: the window lets a counting tank be off by up to about 10 %, and fuel
+  burned unrecorded without moving (a warm-up, a remote start) reads as the estimate being low. The correction is
+  worked out apart for each source, the counting tanks' ratios weighted by the gallons each estimated; none, and an
+  estimate is x1.000 with what it takes. A tank counts only while the fuel log as it is now has its two fill-ups in a
+  row with the gallons and odometer readings it was worked out from (`Tank::matches`, asked by `History::corrections`
+  each time, so a fill-up added late between two, taken out, or edited by hand ends its tank before the file is written
+  again). `icarus fuel add`, `icarus fuel list` and the Fuel log card (beside the window, as a fill-up is added and when
+  it opens) work out only the tanks that do not count, reading only the recordings that began in them. Kept in `fuel-correction.toml` in the vehicle's folder, written whole with the
+  folder locked like the fuel log; a counting tank stays after its recordings are gone, a tank of fill-ups no longer in
+  a row goes, and a file that does not read is refused, never replaced, and said where the correction would be.
 
 ## A table looked up, and a drive on its axes (ICA-120)
 
@@ -656,6 +710,8 @@ map lists it and one that is locked.
   stays raw; a sample comes from a capture, or is written into the definition by hand. Every record of a code is read
   in one answer (`19 04 <code> FF`), so whatever ends the splitting in one record leaves the records after it raw as
   well. KWP2000's freeze-frame service (12) is not read.
+- A drive's fuel is an estimate until a tank between two fill-ups counts; the correction assumes every fill-up fills the
+  tank, and a tank counts only where both fill-ups give the odometer.
 - The simulated vehicle gives the counters since a clear (PIDs 21, 30, 31, 4D, 4E) only when a test asks for them
   (`SimCar::since_clear`), so on `sim` the "codes recently cleared?" verdict reads "cannot tell".
 - Not supported yet: BMW's gateway (its answers carry the tester's address, not the module's), clearing codes of modules

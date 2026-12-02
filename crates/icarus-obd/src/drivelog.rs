@@ -11,6 +11,7 @@ pub mod experiment;
 pub mod limits;
 pub mod onmap;
 pub mod speedo;
+pub mod trip;
 pub mod wot;
 
 use icarus_core::table::Breakpoints;
@@ -109,6 +110,10 @@ pub struct Summary {
     pub fuel_cut: usize,
     /// Readings while the engine warms up (coolant under `WARM_C`), left out of the bands.
     pub warming: usize,
+    /// The recording has fuel trim columns: without them the trims are not summarized, and the rest still is.
+    pub trims: bool,
+    /// The trip figures (ICA-181): distance, fuel, idling, stops, speeds; None without the vehicle's speed.
+    pub trip: Option<trip::Trip>,
 }
 
 /// Below this coolant temperature (°C; 158 °F) the engine is still warming up: it runs richer on purpose and its trims have
@@ -546,12 +551,19 @@ impl LeftOut {
     }
 }
 
+/// The summary with the speed as read and no fuel correction (`summarize_with` for a recording's own vehicle's).
 pub fn summarize(text: &str) -> Result<Summary, String> {
+    summarize_with(text, &trip::Basis::as_read("no vehicle given"))
+}
+
+/// The summary, its trip figures corrected by `basis` (`trip::basis_for`: the recording's vehicle's tires and fill-ups).
+pub fn summarize_with(text: &str, basis: &trip::Basis) -> Result<Summary, String> {
     let mut lines = data_lines(text);
     let header = split(lines.next().ok_or("the file is empty")?);
     let c = cols(&header);
-    if c.stft1.is_none() && c.ltft1.is_none() {
-        return Err("no fuel trim columns in this log".into());
+    let trims = c.stft1.is_some() || c.ltft1.is_some();
+    if !trims && c.speed.is_none() {
+        return Err("no fuel trim or vehicle speed columns in this log".into());
     }
     let rows: Vec<Vec<Option<f64>>> = lines
         .map(|l| {
@@ -565,6 +577,7 @@ pub fn summarize(text: &str) -> Result<Summary, String> {
     let get = |r: &Vec<Option<f64>>, i: Option<usize>| i.and_then(|i| r.get(i).copied().flatten());
     let mut s = Summary {
         readings: rows.len(),
+        trims,
         ..Default::default()
     };
     if let (Some(a), Some(b)) = (
@@ -619,7 +632,7 @@ pub fn summarize(text: &str) -> Result<Summary, String> {
         ("moderate", |_r, _k, maf, thr| maf >= 15.0 && thr < 50.0),
         ("hard", |_r, _k, _m, thr| thr >= 50.0),
     ];
-    for (name, cond) in conds {
+    for (name, cond) in conds.into_iter().filter(|_| trims) {
         let pick: Vec<&Vec<Option<f64>>> = rows
             .iter()
             .filter(|r| {
@@ -674,6 +687,9 @@ pub fn summarize(text: &str) -> Result<Summary, String> {
         s.ltft_start = (get(f, c.ltft1), get(f, c.ltft2));
         s.ltft_end = (get(l, c.ltft1), get(l, c.ltft2));
     }
+    s.trip = series(text)
+        .ok()
+        .and_then(|series| trip::of_series(&series, basis));
     Ok(s)
 }
 
@@ -720,7 +736,28 @@ pub fn words(name: &str, s: &Summary) -> String {
     if let Some((lo, hi)) = s.volts {
         o.push_str(&format!("Voltage {lo:.2} to {hi:.2} V."));
     }
-    o.push_str("\n\n## Fuel trims by driving condition (short + long term)\n\n| Condition | Readings | Bank 1 | Bank 2 | Bank 1 - bank 2 | Rear O2 bank 1 | Rear O2 bank 2 |\n|---|---:|---:|---:|---:|---:|---:|\n");
+    if !s.trims {
+        o.push_str("\n\nNo fuel trim columns in this recording: its trims are not summarized.\n");
+    } else {
+        o.push_str(&trims_words(s));
+    }
+    o.push_str(&format!(
+        "\nTiming drops of 4 degrees or more under load: {} at the rev limiter or a shift (RPM fell right after), {} others (mostly timing easing as the load rises, the engine's normal map; knock shows as a sudden cut at steady load, and a maker's own knock reading tells for sure).\n",
+        s.limiter_or_shift,
+        s.other_drops
+    ));
+    if let Some(t) = &s.trip {
+        o.push_str("\n## Trip (estimates)\n\n");
+        for l in trip::lines(t) {
+            o.push_str(&format!("- {l}\n"));
+        }
+    }
+    o
+}
+
+/// The fuel trims part of the summary in words: the table by driving condition, what was left out, the long-term trims.
+fn trims_words(s: &Summary) -> String {
+    let mut o = String::from("\n\n## Fuel trims by driving condition (short + long term)\n\n| Condition | Readings | Bank 1 | Bank 2 | Bank 1 - bank 2 | Rear O2 bank 1 | Rear O2 bank 2 |\n|---|---:|---:|---:|---:|---:|---:|\n");
     for b in &s.bands {
         let gap = b.bank1.zip(b.bank2).map(|(a, c)| a - c);
         o.push_str(&format!(
@@ -748,13 +785,11 @@ pub fn words(name: &str, s: &Summary) -> String {
         ));
     }
     o.push_str(&format!(
-        "\nLong-term trims from start to end: bank 1 {} to {}, bank 2 {} to {}.\n\nTiming drops of 4 degrees or more under load: {} at the rev limiter or a shift (RPM fell right after), {} others (mostly timing easing as the load rises, the engine's normal map; knock shows as a sudden cut at steady load, and a maker's own knock reading tells for sure).\n",
+        "\nLong-term trims from start to end: bank 1 {} to {}, bank 2 {} to {}.\n",
         pct(s.ltft_start.0),
         pct(s.ltft_end.0),
         pct(s.ltft_start.1),
         pct(s.ltft_end.1),
-        s.limiter_or_shift,
-        s.other_drops
     ));
     o
 }
@@ -809,7 +844,8 @@ pub fn summarize_file(path: &Path) -> Result<String, String> {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut out = words(&name, &summarize(&text)?);
+    let basis = trip::basis_for(Some(path), &text);
+    let mut out = words(&name, &summarize_with(&text, &basis)?);
     let more = series(&text).map(|s| notes(&s)).unwrap_or_default();
     if !more.is_empty() {
         out = format!("{out}\n{}\n", more.join("\n"));
@@ -1009,7 +1045,16 @@ mod tests {
         assert!(w.contains("56 mph"));
         assert!(
             summarize("time_s,\"Engine speed [rpm]\"\n0,700\n").is_err(),
-            "no trims, no summary"
+            "no trims and no speed, no summary"
+        );
+        // ICA-181: a recording of speed alone still gives its trip figures, and says it has no trims
+        let speed = summarize("time_s,\"Vehicle speed [km/h]\"\n0,0\n1,10\n2,20\n").unwrap();
+        assert!(!speed.trims && speed.bands.is_empty() && speed.trip.is_some());
+        let w = words("speed.csv", &speed);
+        assert!(
+            w.contains("No fuel trim columns in this recording")
+                && w.contains("## Trip (estimates)"),
+            "{w}"
         );
     }
 

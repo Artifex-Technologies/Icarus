@@ -29,6 +29,7 @@ pub mod dtc;
 pub mod elm;
 pub mod fence;
 pub mod fuel;
+pub mod fuel_correction;
 pub mod garage;
 pub mod gps;
 pub mod guest;

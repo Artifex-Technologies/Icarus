@@ -2,10 +2,12 @@
 //! and a form to add one; the same file as `icarus fuel` (icarus-obd's `fuel`: `fuel.toml` in the vehicle's folder). Self-
 //! contained: its own state, read from and written to that file only. A fill-up is added to the log as it is on disk at that
 //! moment, the folder locked (`FuelLog::update`), never to the copy shown, so one added by `icarus fuel add` or by hand
-//! meanwhile is kept.
+//! meanwhile is kept. Under it, the recordings' fuel estimate against the pump (ICA-181, `fuel_correction`), worked out
+//! again beside the window after each fill-up added.
 
 use eframe::egui::{self, vec2, RichText};
 use icarus_obd::fuel::{self, FillUp, FuelLog};
+use icarus_obd::fuel_correction;
 use icarus_obd::garage::Described;
 use std::path::Path;
 use yggdrasil_ui::theme;
@@ -25,6 +27,19 @@ pub struct FuelCard {
     /// What was in the tank before (first fill-up only): "91 E0".
     before: String,
     said: Option<Result<String, String>>,
+    /// The fuel estimate against the pump (ICA-181, icarus-obd's `fuel_correction`), in lines as last read or worked out.
+    correction: Option<Vec<String>>,
+    /// Its working-out after a fill-up was added, beside the window.
+    working: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+}
+
+/// The fuel estimate against the pump in lines: the tanks kept (or worked out after a fill-up) in the vehicle's folder
+/// `dir`, read against its fuel log as it is now.
+fn correction_lines(dir: &Path, r: Result<fuel_correction::History, String>) -> Vec<String> {
+    match (r, FuelLog::load(dir)) {
+        (Ok(h), Ok(log)) => fuel_correction::words(&h, &log),
+        (Err(e), _) | (_, Err(e)) => vec![format!("The fuel estimate against the pump: {e}")],
+    }
 }
 
 /// A number typed in a field: None when empty, an error naming the field when it does not read.
@@ -56,6 +71,13 @@ impl FuelCard {
         }
         if self.log.is_none() {
             self.log = Some(FuelLog::load(dir));
+            self.correction = Some(correction_lines(
+                dir,
+                fuel_correction::load(dir).map(Option::unwrap_or_default),
+            ));
+            // the tanks that need it worked out beside the window (fill-ups logged before Icarus kept tanks,
+            // recordings copied in later)
+            self.work_out(dir);
         }
         crate::card(ui, pal, "Fuel log", |ui| {
             ui.label(
@@ -124,6 +146,11 @@ impl FuelCard {
             ui.horizontal(|ui| {
                 if ui.button("Add fill-up").clicked() {
                     self.said = Some(self.add(dir, described));
+                    // the tank this fill-up closes, against the drives recorded on it (ICA-181): the recordings are
+                    // read beside the window, which never waits on them
+                    if matches!(self.said, Some(Ok(_))) {
+                        self.work_out(dir);
+                    }
                 }
                 if ui
                     .button("Read again")
@@ -144,6 +171,27 @@ impl FuelCard {
                 None => {}
             }
             ui.add_space(6.0);
+            if let Some(rx) = &self.working {
+                match rx.try_recv() {
+                    Ok(lines) => {
+                        self.correction = Some(lines);
+                        self.working = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ui.label(
+                            RichText::new("Checking the fuel estimate against the fill-ups...")
+                                .small()
+                                .weak(),
+                        );
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.working = None,
+                }
+            }
+            for l in self.correction.iter().flatten() {
+                ui.label(RichText::new(l).small().weak());
+            }
             if log.fills.is_empty() {
                 ui.label(RichText::new("No fill-ups logged yet.").weak());
                 return;
@@ -169,6 +217,17 @@ impl FuelCard {
                 );
             }
         });
+    }
+
+    /// Works the tanks that need it out again (`fuel_correction::update`) on a thread of its own; the card shows the
+    /// result when it comes.
+    fn work_out(&mut self, dir: &Path) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(correction_lines(&d, fuel_correction::update(&d)));
+        });
+        self.working = Some(rx);
     }
 
     /// Adds the fill-up typed (and the tank's size, when typed) to the log in `dir` as it is on disk now; what to say.

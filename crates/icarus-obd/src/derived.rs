@@ -445,19 +445,24 @@ pub(crate) fn vehicle_dir(lib: &Path, path: Option<&Path>, text: &str) -> Option
 /// `tires`, the file `garage::tires_path` gives).
 pub fn drivetrain_in(dir: &Path, tires: Option<&Path>) -> Result<Drivetrain, String> {
     let g = load(dir)?;
+    Drivetrain::resolve(&g, tire_setting_in(dir, tires).as_ref())
+}
+
+/// The tires saved for the vehicle whose folder is `dir` (by the VIN its `vehicle.toml` names, in `tires`, the file
+/// `garage::tires_path` gives), when there are any.
+pub fn tire_setting_in(dir: &Path, tires: Option<&Path>) -> Option<TireSetting> {
     let vin = std::fs::read_to_string(dir.join("vehicle.toml"))
         .ok()
         .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
         .and_then(|v| v.get("vin").and_then(|x| x.as_str()).map(str::to_string));
-    let setting = vin.zip(tires).and_then(|(v, f)| {
+    vin.zip(tires).and_then(|(v, f)| {
         std::fs::read_to_string(f)
             .ok()
             .and_then(|t| {
                 toml::from_str::<std::collections::BTreeMap<String, TireSetting>>(&t).ok()
             })
             .and_then(|mut all| all.remove(&v.trim().to_uppercase()))
-    });
-    Drivetrain::resolve(&g, setting.as_ref())
+    })
 }
 
 /// The drivetrain of the vehicle with this VIN (its folder's gearing file, its saved tires).

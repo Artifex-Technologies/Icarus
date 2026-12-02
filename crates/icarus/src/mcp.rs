@@ -58,7 +58,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "drive_logs",
-            "description": "Recorded drives (icarus obd live --csv): without a file, the list and a summary of the newest; with one, that drive's summary: fuel trims for each bank by driving condition (idle, light, moderate, hard) and the gap between the banks, the rear oxygen sensors, coolant and voltage, sudden timing drops (at the rev limiter or a shift, or other), what limited the vehicle while the pedal was held open (what each stretch looks like: the speed limiter, the rev limit, the throttle held back; with its time, speed in mph, the readings that say so and the rules used; none found says how long one would have had to last to show), and for a drive recorded with GPS how far the speed the vehicle reports (PID 0D) is off over the whole drive (percent, lag, spread). Offline: reads files only.",
+            "description": "Recorded drives (icarus obd live --csv): without a file, the list and a summary of the newest; with one, that drive's summary: fuel trims for each bank by driving condition (idle, light, moderate, hard) and the gap between the banks, the rear oxygen sensors, coolant and voltage, sudden timing drops (at the rev limiter or a shift, or other), what limited the vehicle while the pedal was held open (what each stretch looks like: the speed limiter, the rev limit, the throttle held back; with its time, speed in mph, the readings that say so and the rules used; none found says how long one would have had to last to show), and for a drive recorded with GPS how far the speed the vehicle reports (PID 0D) is off over the whole drive (percent, lag, spread); and the trip figures, each marked as an estimate where it is one: miles (the vehicle's speed corrected for its saved tires, and the GPS distance beside it), gallons used (the engine's fuel rate, or mass air flow over the drive's blend's air/fuel ratio, corrected by the vehicle's fill-ups once a tank between two of them was wholly recorded, else said as not corrected and why), gallons idling, mpg, idle time and its share, stops and the longest, average and top mph, the hardest acceleration and braking. Offline: reads files only.",
             "inputSchema": {"type": "object", "properties": {
                 "file": {"type": "string", "description": "optional: a recording's file name from the list, e.g. drive-2026-11-13_132432.csv"}
             }}
@@ -749,7 +749,7 @@ mod tests {
                 "{}.0,{},{},90,1.0,-6.0,0.5,-3.0,{},13.9\n",
                 k,
                 if k < 10 { 650 } else { 1900 },
-                if k < 10 { 0 } else { 70 },
+                if k < 10 { 0 } else { (14 * (k - 9)).min(70) },
                 if k < 10 { 16 } else { 35 }
             ));
         }
@@ -762,6 +762,14 @@ mod tests {
         );
         let one = drive_logs_in(&dirs, Some("drive-2026-11-24_070000.csv")).unwrap();
         assert!(one.contains("drive-2026-11-24_070000.csv"), "{one}");
+        // ICA-181: the trip figures, marked as estimates: 10 s standing, then to 70 km/h (43.5 mph) at 14 km/h a second
+        assert!(
+            one.contains("## Trip (estimates)")
+                && one.contains("- Distance (estimate): 0.09 mi")
+                && one.contains("top 43 mph")
+                && one.contains("Idling: 10 s"),
+            "{one}"
+        );
         assert!(drive_logs_in(&dirs, Some("../x.csv")).is_err());
         assert!(drive_logs_in(&[dir.join("none")], None)
             .unwrap()
