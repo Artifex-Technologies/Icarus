@@ -19,6 +19,7 @@ use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Element, Kind};
 use icarus_core::history::{Entry, History};
 use icarus_core::rom::{self, Rom};
+use icarus_core::sidecar::Favorite;
 use table::element_view;
 use versions::{version_act, VersionAct};
 use yggdrasil_ui::theme;
@@ -69,17 +70,28 @@ pub(crate) struct Maps {
     /// leaves untagged too.
     pub(crate) expert: bool,
     /// The definition's favorite maps, by title, kept in its sidecar (ICA-138), and what reading or writing it said.
-    favorites: Vec<String>,
+    favorites: Vec<Favorite>,
     favorites_note: Option<String>,
     only_favorites: bool,
     /// The vehicle's most recent recording's column units, and whether the list shows only the maps they fit.
     last_log: Option<LastLog>,
     only_last_log: bool,
-    /// The path box whose list of the vehicle folders' files is open.
-    browse: Option<Pick>,
+    /// The path box whose list of the vehicle folders' files is open, and the files, listed when it was opened.
+    browse: Option<(Pick, Vec<(String, std::path::PathBuf)>)>,
+    /// What is edited, worked out again only when the edit history changes (`refresh_edited`).
+    edited: Edited,
     /// The status line's parts worked out when the files were opened: the checksums, and the warnings.
     checksums: Checksums,
     warnings: Vec<String>,
+}
+
+/// The image's edits as the page shows them: the byte ranges changed and how many maps they touch, as of the edit
+/// history's `revision` (None: not worked out yet).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Edited {
+    revision: Option<u64>,
+    changes: Vec<std::ops::Range<usize>>,
+    maps: usize,
 }
 
 /// The checksums of the image as it was read, for the status line.
@@ -148,6 +160,7 @@ impl Maps {
             last_log: None,
             only_last_log: false,
             browse: None,
+            edited: Edited::default(),
             checksums: Checksums::Unknown,
             warnings: Vec::new(),
         }
@@ -157,12 +170,12 @@ impl Maps {
     /// refused for while a check is open, the image's size against the definition's, the favorites' sidecar); and
     /// whether it holds anything to look at before saving.
     pub(crate) fn status(&self) -> (String, bool) {
-        let (Some(def), Some(rom)) = (&self.def, &self.rom) else {
+        if self.def.is_none() || self.rom.is_none() {
             return (
                 "Nothing open: a definition and an image, then Open.".into(),
                 false,
             );
-        };
+        }
         let checksums = match &self.checksums {
             Checksums::Unknown => {
                 "Checksums unknown for this definition (a saved file is for study, not for a module)".to_string()
@@ -171,20 +184,13 @@ impl Maps {
             Checksums::Right(n) => format!("Checksums OK: {n} known, right in the image as read"),
             Checksums::Wrong(bad) => format!("Checksums not right in the image as read: {}", bad.join(", ")),
         };
-        let changes = rom.changes();
+        let changes = &self.edited.changes;
         let edits = if changes.is_empty() {
             "no edits".to_string()
         } else {
-            let mut maps: Vec<&str> = changes
-                .iter()
-                .flat_map(|r| def.covering(r.clone()))
-                .map(|e| e.title.as_str())
-                .collect();
-            maps.sort_unstable();
-            maps.dedup();
             format!(
                 "{} map(s) edited, {} byte(s) in {} place(s)",
-                maps.len(),
+                self.edited.maps,
                 changes.iter().map(|r| r.len()).sum::<usize>(),
                 changes.len()
             )
@@ -200,9 +206,40 @@ impl Maps {
         (format!("{checksums} · {edits} · {warned}"), warn)
     }
 
-    /// The vehicle folders' files for the box `pick`, each a button that puts its path in the box.
-    fn browse_list(&mut self, ui: &mut egui::Ui, pick: Pick) {
-        let files = find::vehicle_files(&icarus_obd::garage::library(), pick);
+    /// The edits worked out again when the edit history has changed since (every change to the image goes through
+    /// it), not at every frame.
+    fn refresh_edited(&mut self) {
+        let (Some(def), Some(rom)) = (&self.def, &self.rom) else {
+            self.edited = Edited::default();
+            return;
+        };
+        let revision = self.history.revision();
+        if self.edited.revision == Some(revision) {
+            return;
+        }
+        let changes = rom.changes();
+        let mut maps: Vec<&str> = changes
+            .iter()
+            .flat_map(|r| def.covering(r.clone()))
+            .map(|e| e.title.as_str())
+            .collect();
+        maps.sort_unstable();
+        maps.dedup();
+        self.edited = Edited {
+            revision: Some(revision),
+            maps: maps.len(),
+            changes,
+        };
+    }
+
+    /// The vehicle folders' files listed when the box `pick`'s list was opened, each a button that puts its path in
+    /// the box.
+    fn browse_list(&mut self, ui: &mut egui::Ui) {
+        let Some((pick, files)) = &self.browse else {
+            return;
+        };
+        let pick = *pick;
+        let mut chosen = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             if files.is_empty() {
                 ui.label(
@@ -218,32 +255,32 @@ impl Maps {
                 .max_height(160.0)
                 .show(ui, |ui| {
                     for (label, path) in files {
-                        if ui.selectable_label(false, label).clicked() {
-                            let p = path.display().to_string();
-                            match pick {
-                                Pick::Definition => self.def_path = p,
-                                Pick::Image => self.bin_path = p,
-                                Pick::Compare => self.cmp_path = p,
-                            }
-                            self.browse = None;
+                        if ui.selectable_label(false, label.as_str()).clicked() {
+                            chosen = Some(path.display().to_string());
                         }
                     }
                 });
         });
+        if let Some(p) = chosen {
+            match pick {
+                Pick::Definition => self.def_path = p,
+                Pick::Image => self.bin_path = p,
+                Pick::Compare => self.cmp_path = p,
+            }
+            self.browse = None;
+        }
     }
 
-    /// Marks the map `title` a favorite, or not, in the definition's sidecar; the favorites as kept, or why not.
-    fn favorite(&mut self, title: &str, on: bool) {
+    /// Marks the map `i` a favorite, or not, in the definition's sidecar; the favorites as kept, or why not.
+    fn favorite(&mut self, i: usize, on: bool) {
+        let Some(e) = self.def.as_ref().and_then(|d| d.elements.get(i)) else {
+            return;
+        };
         let Some(config) = find::config_dir() else {
             self.favorites_note = Some("favorites not kept: no config folder".into());
             return;
         };
-        match find::set_favorite(
-            std::path::Path::new(self.def_path.trim()),
-            &config,
-            title,
-            on,
-        ) {
+        match find::set_favorite(std::path::Path::new(self.def_path.trim()), &config, e, on) {
             Ok(f) => {
                 self.favorites = f;
                 self.favorites_note = None;
@@ -348,16 +385,19 @@ impl Maps {
     pub(crate) fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         let browse = &mut self.browse;
         let mut toggle = |ui: &mut egui::Ui, label: &str, pick: Pick| {
+            let open = browse.as_ref().is_some_and(|b| b.0 == pick);
             if ui
-                .selectable_label(*browse == Some(pick), label)
+                .selectable_label(open, label)
                 .on_hover_text("The files in the garage's vehicle folders, to choose from")
                 .clicked()
             {
-                *browse = if *browse == Some(pick) {
-                    None
-                } else {
-                    Some(pick)
-                };
+                // listed once, as it opens
+                *browse = (!open).then(|| {
+                    (
+                        pick,
+                        find::vehicle_files(&icarus_obd::garage::library(), pick),
+                    )
+                });
             }
         };
         egui::Grid::new("paths")
@@ -383,9 +423,7 @@ impl Maps {
                 toggle(ui, "Images and versions...", Pick::Compare);
                 ui.end_row();
             });
-        if let Some(pick) = self.browse {
-            self.browse_list(ui, pick);
-        }
+        self.browse_list(ui);
         ui.horizontal(|ui| {
             if ui.button("Open").clicked() {
                 self.load();
@@ -393,6 +431,7 @@ impl Maps {
             ui.label(RichText::new(&self.note).weak());
         });
         // always shown: the checksums, the edits, and what to know before saving (ICA-138)
+        self.refresh_edited();
         let (status, warn) = self.status();
         ui.label(
             RichText::new(status)
@@ -445,6 +484,7 @@ impl Maps {
             version_note,
             version_msg,
             version_delete,
+            edited,
             ..
         } = self;
         let (Some(def), Some(rom_mut)) = (def.as_ref(), rom.as_mut()) else {
@@ -452,7 +492,7 @@ impl Maps {
         };
         let rom: &Rom = rom_mut;
         // what has been edited, and saving it
-        let edits = rom.changes();
+        let edits = &edited.changes;
         ui.horizontal(|ui| {
             let bytes: usize = edits.iter().map(|r| r.len()).sum();
             if edits.is_empty() {
@@ -613,7 +653,7 @@ impl Maps {
         // a search or a filter opens every heading; so does a single one
         let narrowed = !q.is_empty() || *only_changed || *only_favorites || *only_last_log;
         let open_all = narrowed || groups.len() == 1;
-        let mut fav_act: Option<(String, bool)> = None;
+        let mut fav_act: Option<(usize, bool)> = None;
         let avail = ui.available_height();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -656,6 +696,12 @@ impl Maps {
                         .small()
                         .weak(),
                 );
+                // nothing to show but what the level holds back: said plainly, not left as an empty list
+                if shown.is_empty() && above > 0 {
+                    ui.label(format!(
+                        "{above} map(s) have no category: choose Expert to see them."
+                    ));
+                }
                 let rh = 22.0;
                 egui::ScrollArea::vertical()
                     .id_salt("elements")
@@ -674,7 +720,7 @@ impl Maps {
                                             title: &e.title,
                                             chosen: *selected == Some(i),
                                             changed: changed.get(i).copied().unwrap_or(false),
-                                            favorite: favorites.contains(&e.title),
+                                            favorite: find::is_favorite(favorites, e),
                                         };
                                         if map_row(ui, pal, rh, &row) {
                                             choose_map(
@@ -698,7 +744,7 @@ impl Maps {
                     return;
                 };
                 let e = &def.elements[i];
-                let mut fav = favorites.contains(&e.title);
+                let mut fav = find::is_favorite(favorites, e);
                 if ui
                     .checkbox(&mut fav, "Favorite")
                     .on_hover_text(
@@ -706,7 +752,7 @@ impl Maps {
                     )
                     .changed()
                 {
-                    fav_act = Some((e.title.clone(), fav));
+                    fav_act = Some((i, fav));
                 }
                 edit_bar(
                     ui,
@@ -749,8 +795,8 @@ impl Maps {
         if let Some(a) = vact {
             self.version_msg = version_act(self, a).unwrap_or_else(|e| e);
         }
-        if let Some((title, on)) = fav_act {
-            self.favorite(&title, on);
+        if let Some((i, on)) = fav_act {
+            self.favorite(i, on);
         }
         // apply what was asked for
         let Some(ed) = edit else { return };

@@ -424,7 +424,8 @@ fn the_image_line_says_whose_calibration_it_is() {
 
 /// ICA-138's done: the status line is on the page before anything is open, and once a definition and an image are open
 /// it says the checksums (none known for this definition), the edits (none, then one map's byte as it is made), and the
-/// warning that one map is shown but not edited while ICA-54 is open (ICA-199).
+/// warning that one map of the definition is not edited while ICA-54 is open (ICA-199). A checksum description that
+/// lists none (comments only) is unknown, not "OK: 0 known".
 #[test]
 fn the_status_line_shows() {
     let home = TestHome::new("maps-status");
@@ -435,7 +436,7 @@ fn the_status_line_shows() {
     h.get_by_label_contains("Checksums unknown for this definition");
     h.get_by_label_contains(" · no edits · ");
     h.get_by_label_contains(
-        "Warnings: 1 map(s) shown but not edited while check ICA-54 is open (ICA-199)",
+        "Warnings: 1 map(s) in the definition not edited while check ICA-54 is open (ICA-199)",
     );
     h.get_by_label("Spark").click();
     h.run();
@@ -444,11 +445,25 @@ fn the_status_line_shows() {
     h.get_by_label("+").click();
     h.run();
     h.get_by_label_contains(" · 1 map(s) edited, 1 byte(s) in 1 place(s) · ");
+    // undone: the summary follows the history
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    h.get_by_label_contains(" · no edits · ");
+
+    std::fs::write(
+        icarus_core::checksum::file_for(&home.dir.join("test.xdf")),
+        "# made up: no checksum described yet\n",
+    )
+    .unwrap();
+    h.get_by_label("Open").click();
+    h.run();
+    assert!(h.query_by_label_contains("Checksums OK").is_none());
+    h.get_by_label_contains("Checksums unknown for this definition");
 }
 
 /// ICA-138 on the page: a definition with a category (Spark under Ignition) shows that heading at the Tuning level
 /// and holds the four untagged maps back, counted; Expert shows them under Other. Spark marked a favorite is kept in
-/// the sidecar beside the definition (in the scratch home) and the favorites filter shows it alone.
+/// the sidecar beside the definition (in the scratch home), by its id, and the favorites filter shows it alone. A
+/// definition with no category at all shows, at Tuning, that its maps are held back and how to see them.
 #[test]
 fn categories_levels_and_favorites_on_the_page() {
     let home = TestHome::new("maps-tree");
@@ -479,9 +494,18 @@ fn categories_levels_and_favorites_on_the_page() {
     h.run();
     h.get_by_label("Favorite").click();
     h.run();
-    assert_eq!(h.state().favorites, ["Spark"]);
+    assert_eq!(
+        h.state().favorites,
+        [icarus_core::sidecar::Favorite {
+            id: Some(1),
+            title: "Spark".into()
+        }]
+    );
     let side = std::fs::read_to_string(home.dir.join("test.xdf.sidecar.toml")).unwrap();
-    assert!(side.contains("favorites = [\"Spark\"]"), "{side}");
+    assert!(
+        side.contains("favorites = [{ id = 1, title = \"Spark\" }]"),
+        "{side}"
+    );
 
     h.get_by_label("Expert").click();
     h.run();
@@ -495,6 +519,15 @@ fn categories_levels_and_favorites_on_the_page() {
     assert!(h.query_by_label("Fuel").is_none());
     assert!(h.query_by_label("Other (1)").is_none() && h.query_by_label("Other (4)").is_none());
     h.get_by_label("Ignition (1)");
+
+    // the test definition as it is, with no category: at Tuning, a plain note, not an empty list alone
+    h.get_by_label("favorites").click();
+    h.run();
+    std::fs::write(&def, DEF).unwrap();
+    h.state_mut().expert = false;
+    h.get_by_label("Open").click();
+    h.run();
+    h.get_by_label("5 map(s) have no category: choose Expert to see them.");
 }
 
 /// A single value opens at its only cell in the frame it is chosen: its value box, never "Click a cell" first.

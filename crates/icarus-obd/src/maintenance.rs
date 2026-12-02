@@ -751,9 +751,14 @@ pub fn odometer_in(text: &str) -> Option<(u32, String)> {
 /// rows of any drive).
 const TAIL_BYTES: u64 = 256 * 1024;
 
-/// A recording's `#` lines and header, and its last `tail` bytes from the first whole line in them: what its start, its
-/// vehicle and its last readings are told from, without reading the rows between.
-fn head_and_tail(p: &Path, tail: u64) -> Option<(Vec<String>, Option<String>, String)> {
+/// How much of a recording's start is read for its `#` lines and header (ICA-138's bound: a file that is not a
+/// recording, one long line, is not read whole).
+const HEAD_BYTES: u64 = 64 * 1024;
+
+/// A recording's `#` lines and header (at most 64 lines, within its first `HEAD_BYTES`; a header cut off there is
+/// none), and its last `tail` bytes from the first whole line in them: what its start, its vehicle, its columns and its
+/// last readings are told from, without reading the rows between.
+pub fn head_and_tail(p: &Path, tail: u64) -> Option<(Vec<String>, Option<String>, String)> {
     use std::io::{BufRead, Read, Seek};
     let f = std::fs::File::open(p).ok()?;
     let len = f.metadata().ok()?.len();
@@ -761,11 +766,15 @@ fn head_and_tail(p: &Path, tail: u64) -> Option<(Vec<String>, Option<String>, St
     let (mut hashes, mut header, mut taken) = (vec![], None, 0u64);
     for _ in 0..64 {
         let mut l = String::new();
-        let n = r.read_line(&mut l).ok()?;
+        let n = (&mut r).take(HEAD_BYTES - taken).read_line(&mut l).ok()?;
         if n == 0 {
             break;
         }
         taken += n as u64;
+        if taken >= HEAD_BYTES && !l.ends_with('\n') {
+            // cut off at the bound: not a whole line
+            break;
+        }
         let l = l.trim_end_matches(['\n', '\r']).to_string();
         if l.starts_with('#') {
             hashes.push(l);

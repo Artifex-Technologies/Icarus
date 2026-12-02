@@ -75,12 +75,14 @@ impl Maps {
             }
             for (check, k) in open {
                 warnings.push(format!(
-                    "{k} map(s) shown but not edited while check {check} is open (ICA-199)"
+                    "{k} map(s) in the definition not edited while check {check} is open (ICA-199)"
                 ));
             }
             let cpath = icarus_core::checksum::file_for(std::path::Path::new(m.def_path.trim()));
             (m.specs, m.specs_note, m.checksums) = match std::fs::read_to_string(&cpath) {
                 Ok(t) => match icarus_core::checksum::parse(&t, bin.len()) {
+                    // a description that lists none (empty, or comments only) says no more than none at all
+                    Ok(v) if v.is_empty() => (v, format!("{}: describes no checksum, so they are unknown: a saved file is for study, not for a module", cpath.display()), Checksums::Unknown),
                     Ok(v) => {
                         let st = icarus_core::checksum::check(&v, &bin, &bin);
                         let bad: Vec<String> = st.iter().filter(|s| !s.trusted).map(|s| s.name.clone()).collect();
@@ -110,6 +112,7 @@ impl Maps {
             m.sel_end = None;
             // a history is of the image open: another image starts with none
             m.history = icarus_core::history::History::default();
+            m.edited = super::Edited::default();
             m.versions = icarus_core::version::list(std::path::Path::new(m.bin_path.trim()), &bin);
             m.version_shown = m.versions.iter().position(|(p, _)| p.as_path() == cmp_path);
             m.version_msg.clear();
@@ -127,7 +130,7 @@ impl Maps {
                 vehicle
                     .as_ref()
                     .and_then(|v| v.as_ref().ok())
-                    .map(|(v, _)| v.vin.as_str()),
+                    .and_then(|(v, _)| v.folder.as_deref()),
             );
             m.only_last_log &= m.last_log.is_some();
             m.def = Some(p.definition);
@@ -148,6 +151,7 @@ impl Maps {
             m.cell = None;
             m.sel_end = None;
             m.history = icarus_core::history::History::default();
+            m.edited = super::Edited::default();
             m.specs.clear();
             m.specs_note.clear();
             m.versions.clear();

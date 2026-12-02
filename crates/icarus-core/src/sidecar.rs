@@ -9,7 +9,9 @@
 //! kind = "sidecar"            # "sidecar" or "recipe"
 //! definition_sha256 = "..."   # the SHA-256 of the definition file's bytes, 64 lowercase hex digits
 //! note = "..."                # optional: what this file is, in my words
-//! favorites = ["Spark", ...]  # optional (version 2, ICA-138): the maps I marked, by title, for the Maps page
+//! favorites = [{ id = 1, title = "Spark" }, { title = "Fuel" }]
+//!                             # optional (version 2, ICA-138, a sidecar's only): the maps I marked on the Maps page,
+//!                             # by the definition's own id where it gives one (an XDF's uniqueid), else by title
 //! ```
 //!
 //! Version 1 is the same without `favorites`. A file is written as the lowest version that holds it (1 with no
@@ -66,8 +68,26 @@ pub struct File {
     /// The SHA-256 of the definition file's bytes, in lowercase hex.
     pub definition_sha256: String,
     pub note: Option<String>,
-    /// The maps marked as favorites, by title, in the order they were marked (version 2).
-    pub favorites: Vec<String>,
+    /// The maps marked as favorites, in the order they were marked (version 2; a sidecar's only).
+    pub favorites: Vec<Favorite>,
+}
+
+/// A map marked as a favorite: by the definition's own id where it gives one (titles can repeat), else by its title.
+/// The title is kept with an id too, so the file reads by hand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Favorite {
+    pub id: Option<u32>,
+    pub title: String,
+}
+
+impl Favorite {
+    /// Whether it marks the element with this id and title.
+    pub fn is(&self, id: Option<u32>, title: &str) -> bool {
+        match self.id {
+            Some(i) => id == Some(i),
+            None => self.title == title,
+        }
+    }
 }
 
 impl File {
@@ -127,14 +147,15 @@ pub fn parse(text: &str) -> Result<File, String> {
     };
     let favorites = match table.get("favorites") {
         None => vec![],
+        Some(_) if kind == Kind::Recipe => {
+            return Err("favorites belong to a definition's sidecar, not to a recipe".into())
+        }
         Some(v) => v
             .as_array()
-            .and_then(|a| {
-                a.iter()
-                    .map(|t| t.as_str().map(str::to_string))
-                    .collect::<Option<Vec<String>>>()
-            })
-            .ok_or("favorites is not a list of map titles")?,
+            .ok_or("favorites is not a list of maps ({ id = N, title = \"...\" })")?
+            .iter()
+            .map(favorite)
+            .collect::<Result<Vec<Favorite>, String>>()?,
     };
     let sha = text_of("definition_sha256")?.ok_or("no definition_sha256")?;
     if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -148,6 +169,34 @@ pub fn parse(text: &str) -> Result<File, String> {
         note: text_of("note")?,
         favorites,
     })
+}
+
+/// One entry of `favorites`: a table with a `title` and, optionally, an `id` (a whole number that fits 32 bits).
+fn favorite(v: &toml::Value) -> Result<Favorite, String> {
+    let t = v
+        .as_table()
+        .ok_or("a favorite is not a table ({ id = N, title = \"...\" })")?;
+    if let Some(key) = t.keys().find(|k| !["id", "title"].contains(&k.as_str())) {
+        return Err(format!(
+            "unknown key {key:?} in a favorite: it has only id and title"
+        ));
+    }
+    let title = t
+        .get("title")
+        .and_then(|x| x.as_str())
+        .ok_or("a favorite has no title")?
+        .to_string();
+    let id = match t.get("id") {
+        None => None,
+        Some(x) => Some(
+            x.as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(format!(
+                    "the favorite {title:?} has an id that is not a whole number of 32 bits"
+                ))?,
+        ),
+    };
+    Ok(Favorite { id, title })
 }
 
 /// The file's text, as `save` writes it: the lowest version that holds it (1 without favorites).
@@ -165,7 +214,14 @@ pub fn render(f: &File) -> String {
         out.push_str(&format!("note = {}\n", quoted(n)));
     }
     if !f.favorites.is_empty() {
-        let list: Vec<String> = f.favorites.iter().map(|t| quoted(t)).collect();
+        let list: Vec<String> = f
+            .favorites
+            .iter()
+            .map(|x| match x.id {
+                Some(id) => format!("{{ id = {id}, title = {} }}", quoted(&x.title)),
+                None => format!("{{ title = {} }}", quoted(&x.title)),
+            })
+            .collect();
         out.push_str(&format!("favorites = [{}]\n", list.join(", ")));
     }
     out
@@ -474,10 +530,10 @@ mod tests {
         }
     }
 
-    /// ICA-138: favorites round-trip through the sidecar beside the definition, in the order marked (titles with
-    /// quotes and other characters kept as they are); a file without favorites is written as version 1, which an
-    /// Icarus reading only version 1 still reads; version 1 has no `favorites` key, and favorites that are not a list
-    /// of titles are refused.
+    /// ICA-138: favorites round-trip through the sidecar beside the definition, in the order marked, by id where there
+    /// is one, else by title (titles with quotes and other characters kept as they are); a file without favorites is
+    /// written as version 1, which an Icarus reading only version 1 still reads; version 1 has no `favorites` key, a
+    /// recipe has none, and favorites that are not tables of an id and a title are refused.
     #[test]
     fn favorites_round_trip_through_the_sidecar() {
         let d = folder("favorites");
@@ -486,7 +542,16 @@ mod tests {
         std::fs::write(&def, b"<XDFFORMAT>made up</XDFFORMAT>").unwrap();
         let mut f = File::new(Kind::Sidecar, &std::fs::read(&def).unwrap());
         assert!(render(&f).contains("format_version = 1\n"));
-        f.favorites = vec!["Spark".into(), "Fuel \"main\" [rpm]".into()];
+        f.favorites = vec![
+            Favorite {
+                id: Some(1),
+                title: "Spark".into(),
+            },
+            Favorite {
+                id: None,
+                title: "Fuel \"main\" [rpm]".into(),
+            },
+        ];
         let text = render(&f);
         assert!(text.contains("format_version = 2\n"), "{text}");
         let at = save(&def, &config, &f).unwrap();
@@ -494,14 +559,36 @@ mod tests {
         let back = load(&def, &config, Kind::Sidecar).unwrap().file.unwrap().0;
         assert_eq!(back.favorites, f.favorites);
         assert_eq!(back, f);
+        // by id where it has one (another map titled Spark is not it), by title where it has none
+        assert!(
+            back.favorites[0].is(Some(1), "Renamed") && !back.favorites[0].is(Some(7), "Spark")
+        );
+        assert!(back.favorites[1].is(None, "Fuel \"main\" [rpm]"));
         let v1 = format!("{}favorites = [\"Spark\"]\n", self::text(""));
         assert!(parse(&v1)
             .unwrap_err()
             .contains("unknown key \"favorites\""));
-        let bad = self::text("favorites = [1]\n").replace("= 1\n", "= 2\n");
-        assert!(parse(&bad)
-            .unwrap_err()
-            .contains("not a list of map titles"));
+        let v2 =
+            |extra: &str| self::text(extra).replace("format_version = 1\n", "format_version = 2\n");
+        for (bad, why) in [
+            ("favorites = [1]\n", "not a table"),
+            ("favorites = \"Spark\"\n", "not a list of maps"),
+            ("favorites = [{ id = 1 }]\n", "has no title"),
+            (
+                "favorites = [{ id = -1, title = \"Spark\" }]\n",
+                "not a whole number of 32 bits",
+            ),
+            (
+                "favorites = [{ title = \"Spark\", page = 2 }]\n",
+                "unknown key \"page\"",
+            ),
+        ] {
+            let got = parse(&v2(bad)).unwrap_err();
+            assert!(got.contains(why), "{bad}: {got}");
+        }
+        let recipe =
+            v2("favorites = [{ title = \"Spark\" }]\n").replace("\"sidecar\"", "\"recipe\"");
+        assert!(parse(&recipe).unwrap_err().contains("not to a recipe"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -82,9 +82,18 @@ impl Entry {
 pub struct History {
     done: Vec<Entry>,
     undone: Vec<Entry>,
+    /// How many times the image has been changed through this history: one more at each edit kept, undo, redo and
+    /// take-back.
+    revision: u64,
 }
 
 impl History {
+    /// A number that changes whenever the image is changed through this history (and only then): what a summary of
+    /// the edits is worked out again by, rather than at every frame.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The edits, oldest first.
     pub fn entries(&self) -> &[Entry] {
         &self.done
@@ -156,6 +165,7 @@ impl History {
             patches,
         });
         self.undone.clear();
+        self.revision += 1;
         Ok(true)
     }
 
@@ -174,6 +184,7 @@ impl History {
         e.put(rom, false)?;
         let e = self.done.pop().expect("checked above");
         self.undone.push(e);
+        self.revision += 1;
         Ok(self.undone.last().expect("pushed"))
     }
 
@@ -192,6 +203,7 @@ impl History {
         e.put(rom, true)?;
         let e = self.undone.pop().expect("checked above");
         self.done.push(e);
+        self.revision += 1;
         Ok(self.done.last().expect("pushed"))
     }
 
@@ -243,6 +255,7 @@ impl History {
         back.put(rom, true)?;
         self.done.push(back);
         self.undone.clear();
+        self.revision += 1;
         Ok(self.done.last().expect("pushed"))
     }
 }
@@ -357,6 +370,8 @@ mod tests {
         h.undo(&mut rom).unwrap();
         assert!(rom.changes().is_empty());
         assert!(h.undo(&mut rom).is_err(), "nothing left to undo");
+        // every change through the history, and only those, moves its revision (2 edits, 2 undos)
+        assert_eq!(h.revision(), 4);
         h.redo(&mut rom).unwrap();
         assert_eq!(&rom.bytes()[..4], &[22, 32, 40, 50]);
         assert_eq!(h.next_redo().unwrap().what, "set to 30.0 deg");
@@ -386,6 +401,11 @@ mod tests {
             .is_err());
         assert_eq!(h.entries().len(), 2, "a refused edit is not kept");
         assert_eq!(&rom.bytes()[..4], &[22, 32, 41, 50]);
+        assert_eq!(
+            h.revision(),
+            6,
+            "a redo and an edit; nothing for an edit not kept or refused"
+        );
     }
 
     /// One edit taken back alone, the later ones kept, as an edit of its own (so it is undone in turn); refused, saying

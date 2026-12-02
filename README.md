@@ -1368,18 +1368,20 @@ of it, and the keys work on the cells chosen while the value box is not being ty
 
 **Finding maps.** The Maps page lists the definition's maps under a heading per category, as the definition names them
 (a map in two categories is under both); the maps it gives no category are under **Other**, shown only at the Expert
-level (the Level choice beside the list, kept with the window's levels): nothing says what they are for. The search
+level (the Level choice beside the list, kept with the window's levels): nothing says what they are for. A definition
+with no categories at all shows none at Tuning, and says so with how many maps are held back. The search
 finds a map by its name, its description or a unit its values or axes are in ("°F", "rpm"). Beside it: **only what
-changed** (with a second image), **favorites** (the Favorite box above a map marks it; kept with the definition in
-its sidecar file, `<definition>.sidecar.toml` beside it, or under `~/.config/icarus/definitions/` when its folder
-cannot be written to), and **used in the last log**: the maps with an axis in a unit that a column of the vehicle's most
-recent recording is in (the unit the definition gives the axis, and the unit in brackets at the end of the column's
-name, the same apart from capitals; the vehicle is the one whose folder holds the image, else the one connected, and
-with neither, the newest recording of all). "Definitions...", "Images..." and "Images and versions..." beside the path
+changed** (with a second image), **favorites** (the Favorite box above a map marks it, by the definition's own id
+where it has one; kept with the definition in its sidecar file, `<definition>.sidecar.toml` beside it, or under
+`~/.config/icarus/definitions/` when its folder cannot be written to), and **used in the last log**: the maps with an
+axis in a unit that a column of the vehicle's most recent recording is in (the unit the definition gives the axis, and
+the unit in brackets at the end of the column's name, the same apart from capitals; the vehicle is the one whose folder
+holds the image, else the one connected; with no vehicle folder, the newest recording of all that was not made on the
+simulated vehicle or a replayed capture, which may be another vehicle's). "Definitions...", "Images..." and "Images and versions..." beside the path
 boxes list the files in the garage's vehicle folders (Definitions, OEM tunes, Custom tunes) to choose from; any other
 file is typed. A line under Open always says the checksums (known and right, not right, or unknown), how many maps and
-bytes are edited, and the warnings: maps shown but not edited while a check is open, an image of another size than the
-definition's, a sidecar that did not read.
+bytes are edited, and the warnings: the maps in the definition not edited while a check is open, an image of another
+size than the definition's, a sidecar that did not read (a checksum description that lists none counts as unknown).
 
 Every edit is listed under "Edit history (this session)" with its time, the map, what was done and the cells' values
 before and after; "Revert #n" takes one edit back alone, the later ones kept, unless a later edit changed the same

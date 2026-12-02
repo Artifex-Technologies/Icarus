@@ -4,7 +4,7 @@
 //! are written to the sidecar.
 
 use icarus_core::def::{Definition, Element, Kind};
-use icarus_core::sidecar;
+use icarus_core::sidecar::{self, Favorite};
 use std::path::{Path, PathBuf};
 
 /// The heading of the maps the definition gives no category.
@@ -148,33 +148,33 @@ impl LastLog {
 
 /// The vehicle's most recent recording, read for its columns' units: for a vehicle with a folder in the garage, the
 /// newest of its drives (its Logs and the shared logs folder, as its maintenance card counts them: another vehicle's and
-/// the simulated vehicle's left out); else (no vehicle, or the simulated one) the newest recording of all. Only its
-/// header is read.
-pub(crate) fn last_log(vin: Option<&str>) -> Option<LastLog> {
-    let folders = icarus_obd::drivelog::folders();
-    let lib = icarus_obd::garage::library();
-    let dir = vin.and_then(|v| {
-        icarus_obd::garage::vehicles_in(&lib)
-            .into_iter()
-            .find(|(x, _, _)| x == v)
-            .map(|(_, _, d)| d)
-    });
-    let newest = match dir {
+/// those made on a stand-in left out); else (no vehicle folder: none named, or the simulated vehicle) the newest
+/// recording of all that was not made on a stand-in (the simulated vehicle, a replayed capture: no vehicle's drive).
+/// Only each recording's `#` lines and header are read (`maintenance::head_and_tail`, within its first 64 KiB).
+pub(crate) fn last_log(folder: Option<&Path>) -> Option<LastLog> {
+    use icarus_obd::{drivelog, maintenance};
+    let folders = drivelog::folders();
+    let head = |p: &Path| maintenance::head_and_tail(p, 0);
+    let (path, header) = match folder {
         Some(d) => {
             let shared = folders.first().cloned().unwrap_or_default();
-            icarus_obd::maintenance::recordings_for(&lib, &d, &shared)
+            let p = maintenance::recordings_for(&icarus_obd::garage::library(), d, &shared)
                 .paths
                 .into_iter()
-                .next()
+                .next()?;
+            let h = head(&p)?.1?;
+            (p, h)
         }
-        None => icarus_obd::drivelog::list(&folders).into_iter().next(),
-    }?;
-    let columns = icarus_obd::drivelog::header(&newest)?;
-    let name = newest
+        None => drivelog::list(&folders).into_iter().find_map(|p| {
+            let (hashes, header, _) = head(&p)?;
+            (!drivelog::made_on_stand_in(&hashes)).then_some((p, header?))
+        })?,
+    };
+    let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some(LastLog::of(&name, &columns))
+    Some(LastLog::of(&name, &drivelog::columns(&header)))
 }
 
 /// What the list shows: the search and the filters.
@@ -195,13 +195,13 @@ pub(crate) fn shown(
     def: &Definition,
     f: &Filter,
     changed: &[bool],
-    favorites: &[String],
+    favorites: &[Favorite],
 ) -> (Vec<usize>, usize) {
     let mut above = 0;
     let mut out = vec![];
     for (i, e) in def.elements.iter().enumerate() {
         let passes = (!f.only_changed || changed.get(i).copied().unwrap_or(false))
-            && (!f.only_favorites || favorites.contains(&e.title))
+            && (!f.only_favorites || is_favorite(favorites, e))
             && f.last_log.is_none_or(|l| l.uses(def, e))
             && matches(def, e, f.query);
         if !passes {
@@ -216,6 +216,11 @@ pub(crate) fn shown(
     (out, above)
 }
 
+/// Whether `e` is among `favorites` (by its id where the definition gives one, else by its title).
+pub(crate) fn is_favorite(favorites: &[Favorite], e: &Element) -> bool {
+    favorites.iter().any(|f| f.is(e.id, &e.title))
+}
+
 /// My config folder (`~/.config/icarus`), where a sidecar goes when the definition's folder cannot be written to.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     icarus_obd::vehicles::user_dir().and_then(|d| d.parent().map(Path::to_path_buf))
@@ -223,7 +228,7 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
 
 /// The favorites kept for the definition at `def` (its sidecar, beside it or in `config`), and anything to say about
 /// the sidecar (one that does not read, or another definition's passed over).
-pub(crate) fn favorites(def: &Path, config: &Path) -> (Vec<String>, Option<String>) {
+pub(crate) fn favorites(def: &Path, config: &Path) -> (Vec<Favorite>, Option<String>) {
     match sidecar::load(def, config, sidecar::Kind::Sidecar) {
         Ok(l) => (
             l.file.map(|(f, _)| f.favorites).unwrap_or_default(),
@@ -233,15 +238,15 @@ pub(crate) fn favorites(def: &Path, config: &Path) -> (Vec<String>, Option<Strin
     }
 }
 
-/// Marks the map `title` as a favorite of the definition at `def`, or not (`on`), in its sidecar (its note kept):
-/// the favorites as kept. A sidecar that does not read, or is another definition's, is left as it is and the change
-/// refused with the reason.
+/// Marks the map `e` as a favorite of the definition at `def`, or not (`on`), in its sidecar (its note kept): by its
+/// id where the definition gives one, else by its title. The favorites as kept. A sidecar that does not read, or is
+/// another definition's, is left as it is and the change refused with the reason.
 pub(crate) fn set_favorite(
     def: &Path,
     config: &Path,
-    title: &str,
+    e: &Element,
     on: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<Favorite>, String> {
     let loaded = sidecar::load(def, config, sidecar::Kind::Sidecar)?;
     let mut f = match loaded.file {
         Some((f, _)) => f,
@@ -250,9 +255,12 @@ pub(crate) fn set_favorite(
             sidecar::File::new(sidecar::Kind::Sidecar, &bytes)
         }
     };
-    f.favorites.retain(|t| t != title);
+    f.favorites.retain(|x| !x.is(e.id, &e.title));
     if on {
-        f.favorites.push(title.to_string());
+        f.favorites.push(Favorite {
+            id: e.id,
+            title: e.title.clone(),
+        });
     }
     sidecar::save(def, config, &f)?;
     Ok(f.favorites)
@@ -448,10 +456,58 @@ mod tests {
             level: Level::Expert,
         };
         let changed = [true, true, false, false, true];
-        let favorites = ["Fuel base".to_string(), "Rev limit".to_string()];
+        let favorites = [
+            Favorite {
+                id: Some(2),
+                title: "Fuel base".into(),
+            },
+            Favorite {
+                id: Some(4),
+                title: "Rev limit".into(),
+            },
+        ];
         assert_eq!(
             titles(&d, &shown(&d, &f, &changed, &favorites).0),
             ["Fuel base"]
+        );
+    }
+
+    /// The newest recording of all, with no vehicle folder, passes over one made on a stand-in (the simulated
+    /// vehicle): its header read, not the drive.
+    #[test]
+    fn the_last_log_with_no_vehicle_folder_is_no_stand_ins() {
+        let home = TestHome::new("maps-lastlog");
+        let logs = home.dir.join("Documents/Icarus/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        assert_eq!(last_log(None), None);
+        let older = logs.join("older.csv");
+        std::fs::write(
+            &older,
+            "# adapter: made up\ntime_s,\"Engine speed [rpm]\"\n0,700\n",
+        )
+        .unwrap();
+        let sim = logs.join("sim.csv");
+        std::fs::write(
+            &sim,
+            format!(
+                "{}\ntime_s,\"Coolant temperature [°C]\"\n0,90\n",
+                icarus_obd::drivelog::stand_in_line(icarus_obd::link::StandIn::Sim)
+            ),
+        )
+        .unwrap();
+        // the stand-in's recording is the newer one
+        let later =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&sim)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let l = last_log(None).unwrap();
+        assert_eq!(
+            (l.name.as_str(), l.units.as_slice()),
+            ("older.csv", &["rpm".to_string()][..])
         );
     }
 
@@ -491,13 +547,31 @@ mod tests {
         let config = config_dir().unwrap();
         assert!(config.starts_with(&home.dir), "{config:?}");
         assert_eq!(favorites(&defp, &config), (vec![], None));
-        set_favorite(&defp, &config, "Rev limit", true).unwrap();
-        let kept = set_favorite(&defp, &config, "Spark base", true).unwrap();
-        assert_eq!(kept, ["Rev limit", "Spark base"]);
-        assert_eq!(favorites(&defp, &config).0, kept);
+        let d = def();
+        let (rev, spark) = (&d.elements[3], &d.elements[0]);
+        set_favorite(&defp, &config, rev, true).unwrap();
+        let kept = set_favorite(&defp, &config, spark, true).unwrap();
+        let titles = |v: &[Favorite]| {
+            v.iter()
+                .map(|f| (f.id, f.title.clone()))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            set_favorite(&defp, &config, "Rev limit", false).unwrap(),
-            ["Spark base"]
+            titles(&kept),
+            [
+                (Some(4), "Rev limit".to_string()),
+                (Some(1), "Spark base".to_string())
+            ]
+        );
+        assert_eq!(favorites(&defp, &config).0, kept);
+        assert!(is_favorite(&kept, spark) && !is_favorite(&kept, &d.elements[1]));
+        // a map titled the same with another id is not it
+        let mut twin = spark.clone();
+        twin.id = Some(9);
+        assert!(!is_favorite(&kept, &twin));
+        assert_eq!(
+            titles(&set_favorite(&defp, &config, rev, false).unwrap()),
+            [(Some(1), "Spark base".to_string())]
         );
         let side = home.dir.join("made-up.xdf.sidecar.toml");
         assert!(side.exists());
@@ -505,7 +579,7 @@ mod tests {
         let before = std::fs::read_to_string(&side).unwrap();
         let (none, why) = favorites(&defp, &config);
         assert!(none.is_empty() && why.is_some_and(|w| w.contains("another definition")));
-        assert!(set_favorite(&defp, &config, "Spark base", true).is_err());
+        assert!(set_favorite(&defp, &config, spark, true).is_err());
         assert_eq!(std::fs::read_to_string(&side).unwrap(), before);
     }
 
