@@ -58,8 +58,8 @@ pub fn take() -> Result<Held, String> {
     take_in(&path().ok_or("no home folder for the recording lock")?)
 }
 
-/// Takes the lock at `p` once, without waiting (a recording asks again on each sweep while it has none).
-pub fn try_take_in(p: &Path) -> Result<Held, String> {
+/// Takes the lock at `p` once, without waiting (`take_in`'s each ask).
+fn try_take_in(p: &Path) -> Result<Held, String> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }

@@ -315,7 +315,8 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   through adapter drops and reopens (`drive::Config::lock`, none on a simulated vehicle; `take_in` asking for
   `TAKE_WAIT` past a look at it), never while it only waits; while another program holds it, `drive::run` sends
   nothing onto the bus (no look at the engine, no sweep), says so once, looks again each `LOCK_LOOK` and starts, taking
-  it, once it is free; the window's own Record drive (`rec_lock`; refused, with the reason, while another holds it);
+  it, once it is free (a recording that could not start lets go of it at once; a lock that cannot be had at all, a
+  state folder that cannot be written, is said once and the drive recorded without it); the window's own Record drive (`rec_lock`; refused, with the reason, while another holds it);
   `icarus obd live --csv` (refused before its adapter is opened, `free_to_record`). While another program holds
   it, the window's automatic connects (start, tries again, switch, going back, plugging in) do not open a real adapter
   and say so, a pick is refused with the reason before the connection open now is ended, and a window on a real
