@@ -76,7 +76,7 @@ const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
 
 /// ICA-142: a speed limit in "kph" at 0x26, one a step, its columns at coolant temperatures stored at 0x2A in "degC"
 /// (the stored number less 40); added to `DEF` only for the test of units (`with_speed_limit`), so the other tests'
-/// counts of maps stay as they are.
+/// counts of maps stay as they are; and a fan temperature at 0x2D in "degC" (less 40), 0 to 119 °C.
 const SPEED_LIMIT: &str = r#"  <XDFTABLE uniqueid="0x6">
     <title>Speed limit</title>
     <XDFAXIS id="x">
@@ -93,6 +93,15 @@ const SPEED_LIMIT: &str = r#"  <XDFTABLE uniqueid="0x6">
       <decimalpl>0</decimalpl>
     </XDFAXIS>
   </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x7">
+    <title>Fan on</title>
+    <EMBEDDEDDATA mmedaddress="0x2D" mmedelementsizebits="8" />
+    <units>degC</units>
+    <decimalpl>1</decimalpl>
+    <min>0</min>
+    <max>119</max>
+    <MATH equation="X-40"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
 "#;
 
 /// The fuel map as stored: 10 13 30 / 25 44 60 / 70 80 98.
@@ -107,7 +116,11 @@ fn opened(home: &TestHome) -> Harness<'static, Maps> {
 fn with_speed_limit(home: &TestHome) -> Harness<'static, Maps> {
     let def = DEF.replace("</XDFFORMAT>", &format!("{SPEED_LIMIT}</XDFFORMAT>"));
     // 100 and 112 km/h at 60 and 90 °C
-    opened_with(home, &def, &[(0x26, &[100, 112]), (0x2A, &[100, 130])])
+    opened_with(
+        home,
+        &def,
+        &[(0x26, &[100, 112]), (0x2A, &[100, 130]), (0x2D, &[110])],
+    )
 }
 
 /// The page on a scratch home's copy of `def` and the made-up image, `more` bytes written into it, opened.
@@ -725,4 +738,64 @@ fn map_values_are_shown_and_typed_in_the_units_chosen() {
     h.get_by_label("113");
     h.get_by_label("60");
     assert_eq!(h.state().value_text, "100");
+}
+
+/// ICA-142 review on the page, Imperial chosen: a value kept in °C (0 to 119) with its maximum as shown, 246.2 °F,
+/// typed back is stored as the maximum, not refused for a float's hair, and so is "119 degC" typed in its own unit;
+/// Scale % is refused while °C are shown as °F; and text pasted with no unit named is refused for a map shown
+/// converted, saying which unit to name.
+#[test]
+fn limits_scale_and_unnamed_paste_on_the_page() {
+    let home = TestHome::new("maps-units-review");
+    let mut h = with_speed_limit(&home);
+    h.state_mut().customary = Some(true);
+    h.get_by_label("Fan on").click();
+    h.run();
+    assert_eq!(h.state().value_text, "158.0");
+    let type_in = |h: &mut Harness<'_, Maps>, was: &str, text: &str| {
+        let value = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some(was));
+        value.focus();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        value.type_text(text);
+        h.key_press(Key::Enter);
+        h.run();
+    };
+    type_in(&mut h, "158.0", "246.2");
+    assert_eq!(stored(&h, 0x2D), 159, "the maximum, 119 °C");
+    assert_eq!(h.state().value_text, "246.2");
+    type_in(&mut h, "246.2", "100 degC");
+    assert_eq!(stored(&h, 0x2D), 140);
+    type_in(&mut h, "212.0", "119 degC");
+    assert_eq!(stored(&h, 0x2D), 159, "119 typed in its own unit");
+    // past the maximum by more than the last digit shown: refused, the limits said in °F too
+    type_in(&mut h, "246.2", "246.4");
+    assert_eq!(stored(&h, 0x2D), 159);
+    h.get_by_label_contains("(the limits in °F: 32.0 to 246.2)");
+    // a percentage of °C shown as °F: 110 typed (not Entered: that would set it), then Scale %
+    assert_eq!(
+        h.state().value_text,
+        "246.2",
+        "the box follows the cell after a refusal"
+    );
+    let value = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("246.2"));
+    value.focus();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    value.type_text("110");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().value_text, "110");
+    let before = h.state().history.entries().len();
+    h.get_by_label("Scale %").click();
+    h.run();
+    h.get_by_label_contains("scale works on the definition's °C values: switch to Metric to scale");
+    assert_eq!(h.state().history.entries().len(), before);
+
+    // a grid pasted with no unit named, for the map in kph shown as mph
+    h.get_by_label("Speed limit").click();
+    h.run();
+    h.key_press(Key::Escape);
+    h.event(Event::Paste("\t60\t90\n0\t60\t70\n".into()));
+    h.run();
+    h.get_by_label_contains("name the unit: kph");
+    assert_eq!(stored(&h, 0x26), 100);
 }

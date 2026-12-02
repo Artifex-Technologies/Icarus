@@ -406,7 +406,8 @@ impl Definition {
     }
 
     /// Reads tab-separated text with axes, as `tsv` writes it: the block of `t` its axes name and its values. The first
-    /// field, the values' unit, is empty or the map's. Its column and row breakpoints must be the table's (numbers
+    /// field, the values' unit, is the map's, or empty for a map in a unit not shown converted (ICA-142,
+    /// `mapunits::converted`). Its column and row breakpoints must be the table's (numbers
     /// compared as numbers, in full), all or a run of them in order that is found in one place only; values must be
     /// numbers a cell can hold. Anything else is refused with the reason.
     pub fn from_tsv(
@@ -429,6 +430,15 @@ impl Definition {
             .1
             .split('\t');
         let unit = first.next().unwrap_or("").trim();
+        // ICA-142: a map whose values can be shown in another unit (°C as °F) takes only text that names its unit,
+        // whatever is shown now: a grid typed as the cells showed it would otherwise be stored in the wrong one
+        if unit.is_empty() && crate::mapunits::converted(&t.z.units) {
+            return Err(DefError::Bad(format!(
+                "the text's first field, its values' unit, is empty, and this map's values can be shown in another \
+                 unit than they are kept in: name the unit: {}",
+                t.z.units.trim()
+            )));
+        }
         if !unit.is_empty() && unit != t.z.units.trim() {
             return Err(DefError::Bad(if t.z.units.trim().is_empty() {
                 format!("the text's values are in {unit:?}; the map gives no unit")

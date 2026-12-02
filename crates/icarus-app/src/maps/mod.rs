@@ -826,7 +826,7 @@ impl Maps {
                         value_text,
                         *value_exact,
                         &Shown::new(&d.units, us),
-                        d.decimals,
+                        d,
                         false,
                     )
                 });
@@ -863,18 +863,20 @@ impl Maps {
             r.map(|_| String::new()).map_err(|x| x.to_string())
         };
         let result: Result<String, String> = match ed {
-            // typed in display units (ICA-142): turned into the definition's once, each cell then stored as the
-            // nearest value it holds; the history keeps what was asked in both units
+            // in the definition's units (ICA-142: the value box reads what was typed into them once), each cell then
+            // stored as the nearest value it holds; the history keeps what was asked in both units. A percentage of a
+            // unit with an offset shown converted is refused (`Shown::check`)
             MapEdit::Cells(op) => match (e, block, e.and_then(data_of)) {
                 (Some(e), Some(b), Some(d)) => {
                     let sh = Shown::new(&d.units, us);
-                    let own = sh.op(&op);
-                    history
-                        .record(def, rom, Some(e), &sh.describe(&op, d), &time, |rom| {
-                            def.edit_cells(rom, e, b, &own).map(|_| ())
-                        })
-                        .map(|_| String::new())
-                        .map_err(|x| sh.refused(&op, d, &x.to_string()))
+                    sh.check(&op).and_then(|()| {
+                        history
+                            .record(def, rom, Some(e), &sh.describe(&op, d), &time, |rom| {
+                                def.edit_cells(rom, e, b, &op).map(|_| ())
+                            })
+                            .map(|_| String::new())
+                            .map_err(|x| sh.refused(&op, d, &x.to_string()))
+                    })
                 }
                 _ => Ok(String::new()),
             },

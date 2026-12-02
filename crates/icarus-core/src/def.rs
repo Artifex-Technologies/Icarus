@@ -582,9 +582,10 @@ impl Definition {
         self.refusal(Some(d), at..at + d.cell.bytes(), done)?;
         if d.min.is_some_and(|m| value < m) || d.max.is_some_and(|m| value > m) {
             return Err(DefError::Bad(format!(
-                "{value} is outside the definition's limits ({} to {})",
-                d.min.map_or("-".into(), |m| m.to_string()),
-                d.max.map_or("-".into(), |m| m.to_string())
+                "{} is outside the definition's limits ({} to {})",
+                said_num(value, d.decimals),
+                d.min.map_or("-".into(), |m| said_num(m, d.decimals)),
+                d.max.map_or("-".into(), |m| said_num(m, d.decimals))
             )));
         }
         let math = self.math(rom, d)?;
@@ -593,7 +594,8 @@ impl Definition {
             // a 32-bit cell holds the nearest 32-bit float: f32::MAX as usually written (3.4028235e38) is one
             if !raw.is_finite() || (d.cell.bits == 32 && !(raw as f32).is_finite()) {
                 return Err(DefError::Bad(format!(
-                    "{value} is past what the cell can store (a {}-bit floating-point number)",
+                    "{} is past what the cell can store (a {}-bit floating-point number)",
+                    said_num(value, d.decimals),
                     d.cell.bits
                 )));
             }
@@ -603,7 +605,8 @@ impl Definition {
             let raw = math.invert_int(value, lo, hi)? as f64;
             if !nearest(&math, raw, value) {
                 return Err(DefError::Bad(format!(
-                    "{value} is past what the cell can store: the nearest value it holds is {}",
+                    "{} is past what the cell can store: the nearest value it holds is {}",
+                    said_num(value, d.decimals),
                     fmt_num(math.eval(raw), d.decimals)
                 )));
             }
@@ -1065,6 +1068,17 @@ fn nearest(math: &Expr, raw: f64, value: f64) -> bool {
         .filter(|step| step.signum() == off.signum() && *step != 0.0)
         .reduce(|a, b| if a.abs() <= b.abs() { a } else { b })
         .is_some_and(|step| step.is_finite() && off.abs() <= step.abs() / 2.0 + slack)
+}
+
+/// `n` for a message (a refusal): to `decimals` and three more, the zeros at the end dropped ("71", "70.278"), never
+/// -0; not a raw float's every digit.
+pub fn said_num(n: f64, decimals: u8) -> String {
+    let s = fmt_num(n, decimals.saturating_add(3));
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
 }
 
 /// `n` with `decimals` decimals; a value that rounds to zero is shown as 0, never -0.

@@ -69,24 +69,27 @@ definition, whose bases are read from the same folder; a regular file of at most
                                              open check (TunerPro would let them be edited), stop it; --partial
                                              writes the XDF without them, listing each
   icarus show IMAGE.bin DEF NAME [--tsv [--rows A-B --cols C-D]]
-                                             one map or value from an image, in real units: mph, °F, psi where those are
-                                             the custom (ICARUS_UNITS=us|metric), else the definition's own; --tsv: a
+                                             one map or value from an image, in real units: mph, °F, psia/psig where
+                                             those are the custom (ICARUS_UNITS=us|metric), with the definition's own
+                                             beside them, else the definition's own; --tsv: a
                                              table (or the rows and columns given, from 0) as tab-separated text with its
                                              axes, always in the definition's own units
   icarus set IMAGE.bin DEF NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]
                                              change one value, table cell (from 0) or switch (on/off) and save a NEW file
                                              (never over one), its checksums corrected where they are known
                                              (<definition>.checksums.toml beside the definition, or --checksums); with
-                                             --version the change is kept as a named version of the image instead. VALUE
-                                             is in the units show gives (70, or 70mph, 21C: either unit of the pair),
-                                             stored as the nearest value the cell holds; both units are said
+                                             --version the change is kept as a named version of the image instead. A
+                                             bare VALUE (and --add N) is in the definition's own units, whatever
+                                             ICARUS_UNITS or the locale says; a unit after it converts (70mph, 158F,
+                                             14.7psia), stored as the nearest value the cell holds. Both units are said
   icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane
                                              the same for a block of a table (the whole table without --rows/--cols):
                                              VALUE in every cell, N added, P % of each value, smoothed, or interpolated
                                              between the ends kept; refused as a whole when any cell is
   icarus set IMAGE.bin DEF NAME --from FILE.tsv
                                              the values in a tab-separated file with axes (as show --tsv writes it), put
-                                             where its axes say; axes that are not the table's are refused
+                                             where its axes say; axes that are not the table's are refused, and so is a
+                                             file whose first field (its unit) is empty for a map shown in mph, °F...
   icarus checksums IMAGE.bin CHECKSUMS.toml  whether an image's checksums are right
   icarus diff ORIGINAL.bin TUNED.bin|VERSION.version.toml [--def DEF]
                                              what a tune (or a version) changed: byte ranges, and with a definition each
@@ -1184,9 +1187,22 @@ fn block_arg(args: &Args, d: &icarus_core::def::Data) -> Result<Block, String> {
 }
 
 /// The operation `icarus set` asks of a block: VALUE, or one of --add, --scale, --smooth, --interpolate. None for a
-/// single cell's VALUE (no block option given). VALUE and --add are in display units (`sh`, ICA-142), with or without a
-/// unit after them; --scale is a percentage, unitless.
-fn block_op(args: &Args, value: Option<&String>, sh: &Shown) -> Result<Option<Op>, String> {
+/// single cell's VALUE (no block option given). VALUE and --add are read into the definition's units (`d`'s, ICA-142):
+/// a bare number is in them whatever the units setting, and a unit after it ("70mph", "9F") converts; --scale is a
+/// percentage, unitless.
+fn block_op(
+    args: &Args,
+    value: Option<&String>,
+    sh: &Shown,
+    d: Option<&icarus_core::def::Data>,
+) -> Result<Option<Op>, String> {
+    let read = |v: &str, delta: bool| match d {
+        Some(d) => sh.read(v, delta, false, d),
+        None => v
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("{:?} is not a number", v.trim())),
+    };
     let number = |k: &str, v: &str| {
         v.trim()
             .trim_end_matches('%')
@@ -1196,9 +1212,7 @@ fn block_op(args: &Args, value: Option<&String>, sh: &Shown) -> Result<Option<Op
     };
     let mut ops = Vec::new();
     if let Some(v) = args.opt("add") {
-        ops.push(Op::Add(
-            sh.typed(v, true).map_err(|x| format!("--add: {x}"))?,
-        ));
+        ops.push(Op::Add(read(v, true).map_err(|x| format!("--add: {x}"))?));
     }
     if let Some(v) = args.opt("scale") {
         ops.push(Op::Scale(number("scale", v)?));
@@ -1223,7 +1237,7 @@ fn block_op(args: &Args, value: Option<&String>, sh: &Shown) -> Result<Option<Op
             Err("a VALUE, or --add, --scale, --smooth or --interpolate: one or the other".into())
         }
         (None, 1) => Ok(ops.pop()),
-        (Some(v), _) if block => Ok(Some(Op::Set(sh.typed(v, false)?))),
+        (Some(v), _) if block => Ok(Some(Op::Set(read(v, false)?))),
         _ => Ok(None),
     }
 }
@@ -1278,14 +1292,18 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let mut rom = Rom::new(load_image(image, Some(&def))?);
     let specs = load_checksums(defp, args.opt("checksums"), rom.len())?;
     let e = def.element(name).map_err(|e| e.to_string())?;
-    // values typed and said in display units (ICA-142), as `icarus show` gives them
-    let sh = match &e.kind {
-        Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => {
-            Shown::new(&d.units, icarus_core::moddata::units::us_customary())
-        }
-        Kind::Flag(_) => Shown::new("", false),
+    // values said in both units (ICA-142), the units setting's first as `icarus show` gives them; a value typed is in
+    // the definition's own units unless a unit follows it (`Shown::read`), so a number means the same whatever the
+    // locale
+    let data = match &e.kind {
+        Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => Some(d),
+        Kind::Flag(_) => None,
     };
-    let op = block_op(&args, value, &sh)?;
+    let sh = Shown::new(
+        data.map_or("", |d| d.units.as_str()),
+        icarus_core::moddata::units::us_customary(),
+    );
+    let op = block_op(&args, value, &sh, data)?;
     if args.opt("from").is_some() && value.is_some() {
         return Err("--from puts the file's values where its axes say: no VALUE with it".into());
     }
@@ -1317,9 +1335,8 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             println!("{}: {}", e.title, if on { "on" } else { "off" });
         }
         Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => {
-            let typed = sh.typed(value, false)?;
-            // converted once into the definition's units; `set` stores the nearest value the cell holds
-            let v = sh.to_own(typed);
+            // in the definition's units (a unit typed converted once); `set` stores the nearest value the cell holds
+            let v = sh.read(value, false, false, d)?;
             let (row, col) = (num("row")?.unwrap_or(0), num("col")?.unwrap_or(0));
             if matches!(e.kind, Kind::Table(_))
                 && (args.opt("row").is_none() || args.opt("col").is_none())
@@ -1330,7 +1347,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
                 [row.min(d.rows.saturating_sub(1))][col.min(d.cols.saturating_sub(1))];
             let stored = def
                 .set(&mut rom, d, row, col, v)
-                .map_err(|x| sh.refused(&Op::Set(typed), d, &x.to_string()))?;
+                .map_err(|x| sh.refused(&Op::Set(v), d, &x.to_string()))?;
             if sh.converts() {
                 println!(
                     "{} [{row}, {col}]: {} -> {}",
@@ -1350,7 +1367,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             if (stored - v).abs() > 1e-9 {
                 // with both units: what was typed, and what it is in the definition's
                 let (as_stored, asked) = if sh.converts() {
-                    let asked = sh.describe(&Op::Set(typed), d);
+                    let asked = sh.describe(&Op::Set(v), d);
                     (
                         sh.both(stored, d.decimals),
                         format!(" to {}", asked.trim_start_matches("set to ")),
@@ -1367,8 +1384,8 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
 
 /// `icarus set` on a block (ICA-137): the operation asked (or the values of `--from`'s file, where its axes say) done to
 /// element `e` through `Definition::edit_cells`, every cell changed said. False when no cell changed (nothing to keep).
-/// `op` is in display units (`sh`, ICA-142), turned into the definition's once; a file's values are in the
-/// definition's units, as `show --tsv` writes them.
+/// `op` is in the definition's units (ICA-142; `sh` says it in both), as a file's values are (`show --tsv` writes
+/// them so, and a file for a map whose values are shown converted must name its unit).
 fn set_block(
     def: &Definition,
     rom: &mut Rom,
@@ -1406,8 +1423,10 @@ fn set_block(
             )
         }
     };
+    sh.check(&op)
+        .map_err(|x| format!("{x} (ICARUS_UNITS=metric for the command)"))?;
     let changes = def
-        .edit_cells(rom, e, block, &sh.op(&op))
+        .edit_cells(rom, e, block, &op)
         .map_err(|x| sh.refused(&op, d, &x.to_string()))?;
     let cells = block.rows() * block.cols();
     let others = if matches!(op, Op::Values(_)) {

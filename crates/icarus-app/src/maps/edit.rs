@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Event, Key, RichText};
 use icarus_core::block::{Block, Line, Op};
-use icarus_core::def::{fmt_num, Definition, Kind};
+use icarus_core::def::{fmt_num, Data, Definition, Kind};
 use icarus_core::mapunits::{self, Shown};
 use icarus_core::rom::Rom;
 use yggdrasil_ui::theme;
@@ -32,7 +32,7 @@ pub(crate) const BIG_STEP: i64 = 10;
 
 /// The row above a map: the chosen cells (one, or a rectangle) and a value to type, step, add, scale or set them to,
 /// interpolating and smoothing a rectangle, a switch, and undoing this map. Values are shown and typed in display units
-/// (ICA-142: `us`, the customary ones chosen), and the edits asked for are in them too (`MapEdit::Cells`).
+/// (ICA-142: `us`, the customary ones chosen); the edits asked for are in the definition's units (`MapEdit::Cells`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn edit_bar(
     ui: &mut egui::Ui,
@@ -113,10 +113,14 @@ pub(crate) fn edit_bar(
                     "As the definition gives it".to_string()
                 });
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let typed = box_value(value_text, *value_exact, &sh, d.decimals, false);
-                // an amount added is a difference (9 °F is 5 °C); a percentage has no unit
-                let added = box_value(value_text, *value_exact, &sh, d.decimals, true);
-                let percent = box_value(value_text, *value_exact, &Shown::new("", false), dec, false);
+                // in the definition's units (ICA-142): an amount added is a difference (9 °F is 5 °C)
+                let typed = box_value(value_text, *value_exact, &sh, d, false);
+                let added = box_value(value_text, *value_exact, &sh, d, true);
+                // a percentage has no unit
+                let percent = match *value_exact {
+                    Some(x) if fmt_num(x, dec) == value_text.trim() => Some(x),
+                    _ => value_text.trim().parse::<f64>().ok().filter(|p| p.is_finite()),
+                };
                 if ui
                     .button("Set")
                     .on_hover_text("every chosen cell to the value typed (Enter, or * with the box not in use)")
@@ -199,20 +203,25 @@ pub(crate) fn show_value(text: &mut String, exact: &mut Option<f64>, v: f64, dec
     *exact = Some(v);
 }
 
-/// The number in the value box, in display units (`sh`, ICA-142; `decimals` the definition's): the value put there in
-/// full (a cell's, as it is stored) while the box still shows it as it was put there, else the number typed, with or
-/// without a unit after it (`Shown::typed`; `delta` for an amount added). So Set, Enter or * with the box untouched
-/// never stores the shown, rounded text (10.75 shown as 11 stays 10.75).
+/// The number in the value box, in the definition's units (ICA-142; `sh` the units it is shown in, `d` the cells): the
+/// value put there in full (a cell's, as it is stored) while the box still shows it as it was put there, else the number
+/// typed, in the unit shown or with a unit after it (`Shown::read`; `delta` for an amount added). So Set, Enter or *
+/// with the box untouched never stores the shown, rounded text (10.75 shown as 11 stays 10.75), and a limit shown is
+/// that limit (`Shown::own_value`).
 pub(crate) fn box_value(
     text: &str,
     exact: Option<f64>,
     sh: &Shown,
-    decimals: u8,
+    d: &Data,
     delta: bool,
 ) -> Option<f64> {
     match exact {
-        Some(x) if fmt_num(x, sh.decimals(decimals)) == text.trim() => Some(x),
-        _ => sh.typed(text, delta).ok(),
+        Some(x) if fmt_num(x, sh.decimals(d.decimals)) == text.trim() => Some(if delta {
+            sh.to_own_delta(x)
+        } else {
+            sh.own_value(x, d)
+        }),
+        _ => sh.read(text, delta, true, d).ok(),
     }
 }
 

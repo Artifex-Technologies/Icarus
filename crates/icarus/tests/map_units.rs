@@ -59,25 +59,48 @@ impl Home {
         self.0.join(name).display().to_string()
     }
 
-    /// The command with the units setting `units` (us or metric).
+    /// The command with the units setting `units`: "us" or "metric" (ICARUS_UNITS), or "LANG=..." (the locale, no
+    /// ICARUS_UNITS). The test's own environment's units and locale are left out either way.
     fn run(&self, units: &str, args: &[&str]) -> (bool, String, String) {
-        let o = Command::new(env!("CARGO_BIN_EXE_icarus"))
-            .args(args)
+        let mut c = Command::new(env!("CARGO_BIN_EXE_icarus"));
+        c.args(args)
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_DATA_HOME", self.0.join("data"))
-            .env("ICARUS_UNITS", units)
+            .env_remove("ICARUS_UNITS")
+            .env_remove("LC_ALL")
+            .env_remove("LC_MEASUREMENT")
+            .env("LANG", "C")
             .env_remove("ICARUS_ADAPTER")
             .env_remove("ICARUS_READ_ONLY")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(std::process::Stdio::null());
+        match units.split_once('=') {
+            Some((k, v)) => c.env(k, v),
+            None => c.env("ICARUS_UNITS", units),
+        };
+        let o = c.output().unwrap();
         (
             o.status.success(),
             String::from_utf8_lossy(&o.stdout).into_owned(),
             String::from_utf8_lossy(&o.stderr).into_owned(),
         )
+    }
+
+    /// `icarus set` on map `name` refused: what it said, and nothing written.
+    fn refused(&self, units: &str, name: &str, args: &[&str]) -> String {
+        let (img, def, out) = (
+            self.path("stock.bin"),
+            self.path("test.xdf"),
+            self.path("refused.bin"),
+        );
+        let mut a = vec!["set", &img, &def, name];
+        a.extend(args);
+        a.extend(["--out", &out]);
+        let (ok, so, se) = self.run(units, &a);
+        assert!(!ok, "{a:?} was not refused: {so}");
+        assert!(!Path::new(&out).exists(), "nothing written");
+        se
     }
 
     /// `icarus set` on stock.bin's map `name`, written to `out`: what it said, and the image written.
@@ -121,17 +144,38 @@ fn a_map_is_shown_in_the_units_chosen() {
     assert!(metric.contains("100") && metric.contains("112"), "{metric}");
 }
 
-/// 70 mph set in a cell kept in km/h stores the nearest km/h it holds (113: 70 mph is 112.65 km/h), and what the
-/// command says gives both units. The same with the unit typed after the value.
+/// ICA-142 review: a bare number is in the definition's own units whatever the setting or the locale: 113 stores 113
+/// km/h with US units chosen by ICARUS_UNITS or by the locale (en_US), as with metric, and 70 is 70 km/h. 70 mph is
+/// typed with its unit and stores the nearest km/h the cell holds (113: 70 mph is 112.65 km/h); what the command says
+/// gives both units. The definition's own unit may be typed too; another unit is refused, nothing written.
 #[test]
-fn seventy_mph_is_stored_as_the_nearest_kmh() {
+fn a_bare_number_is_the_definitions_and_70mph_the_nearest_kmh() {
     let h = Home::new("set");
+    let cell = ["--row", "0", "--col", "1"];
+    let with = |v: &'static str| {
+        let mut a = vec![v];
+        a.extend(cell);
+        a
+    };
+    for (k, units) in ["us", "LANG=en_US.UTF-8", "metric"].iter().enumerate() {
+        let (said, img) = h.set(units, "Speed limit", &format!("bare{k}.bin"), &with("113"));
+        assert_eq!(img[0x01], 113, "{units}: {said}");
+    }
     let (said, img) = h.set(
-        "us",
+        "LANG=en_US.UTF-8",
         "Speed limit",
-        "a.bin",
-        &["70", "--row", "0", "--col", "1"],
+        "seventy.bin",
+        &["70", "--row", "0", "--col", "0"],
     );
+    assert_eq!(img[0x00], 70, "70 is 70 km/h, not mph: {said}");
+    let (_, img) = h.set(
+        "LANG=en_US.UTF-8",
+        "Speed limit",
+        "lang.bin",
+        &with("70mph"),
+    );
+    assert_eq!(img[0x01], 113, "70mph with the locale's US units");
+    let (said, img) = h.set("us", "Speed limit", "a.bin", &with("70mph"));
     assert_eq!(img[0x01], 113, "{said}");
     assert!(
         said.contains("Speed limit [0, 1]: 69.6 mph (112 km/h) -> 70.2 mph (113 km/h)"),
@@ -158,40 +202,36 @@ fn seventy_mph_is_stored_as_the_nearest_kmh() {
     );
     assert_eq!(img[0x01], 113, "the definition's own unit typed");
     // another unit is refused, nothing written
-    let (ok, _, err) = h.run(
-        "us",
-        &[
-            "set",
-            &h.path("stock.bin"),
-            &h.path("test.xdf"),
-            "Speed limit",
-            "70 psi",
-            "--row",
-            "0",
-            "--col",
-            "1",
-            "--out",
-            &h.path("d.bin"),
-        ],
-    );
-    assert!(!ok && err.contains("not this map's unit"), "{err}");
-    assert!(!Path::new(&h.path("d.bin")).exists());
+    let err = h.refused("us", "Speed limit", &with("70 psi"));
+    assert!(err.contains("not this map's unit"), "{err}");
 }
 
-/// A block in °F: 9 °F added is 5 °C in each cell, said in both units; a percentage stays unitless.
+/// A block of °C cells: --add 9F adds 5 °C to each cell (a difference), said in both units, and a bare --add 5 is 5
+/// °C. A percentage of °C shown as °F is refused (110 % of 70 °C is not 110 % of 158 °F); with metric chosen it is
+/// done, and km/h shown as mph scales as it is.
 #[test]
 fn an_amount_added_in_fahrenheit_is_a_difference() {
     let h = Home::new("add");
-    let (said, img) = h.set("us", "Coolant target", "a.bin", &["--add", "9"]);
+    let (said, img) = h.set("us", "Coolant target", "a.bin", &["--add", "9F"]);
     assert_eq!(img[0x08..0x0A], [230, 232], "75.0 and 76.0 °C: {said}");
     assert!(said.contains("add 9.0 °F (5.0 °C)"), "{said}");
     assert!(
         said.contains("158.0 °F (70.0 °C) -> 167.0 °F (75.0 °C)"),
         "{said}"
     );
-    let (_, img) = h.set("us", "Coolant target", "b.bin", &["--scale", "50%"]);
-    // 70.0 and 71.0 °C halved: 35.0 and 35.5 °C, in the definition's units
+    let (_, img) = h.set("us", "Coolant target", "b.bin", &["--add", "5"]);
+    assert_eq!(img[0x08..0x0A], [230, 232], "5 is 5 °C");
+    let err = h.refused("us", "Coolant target", &["--scale", "50%"]);
+    assert!(
+        err.contains("scale works on the definition's °C values: switch to Metric to scale"),
+        "{err}"
+    );
+    // 70.0 and 71.0 °C halved: 35.0 and 35.5 °C
+    let (_, img) = h.set("metric", "Coolant target", "c.bin", &["--scale", "50%"]);
     assert_eq!(img[0x08..0x0A], [150, 151]);
+    // 100 and 112 km/h halved
+    let (_, img) = h.set("us", "Speed limit", "d.bin", &["--scale", "50%"]);
+    assert_eq!(img[0x00..0x02], [50, 56]);
 }
 
 /// The text `show --tsv` writes is in the definition's units whatever the setting, and pasted back with `set --from`
@@ -219,4 +259,12 @@ fn a_tsv_round_trip_under_imperial_changes_no_cell() {
     }
     let (_, text, _) = h.run("us", &["show", &img, &def, "Speed limit", "--tsv"]);
     assert_eq!(text, "kph\t60\t90\n0\t100\t112\n");
+    // ICA-142 review: no unit named in the file, for a map whose values are shown converted: refused whatever the
+    // setting, saying which unit to name
+    let blank = h.path("blank.tsv");
+    std::fs::write(&blank, "\t60\t90\n0\t60\t70\n").unwrap();
+    for units in ["us", "metric"] {
+        let err = h.refused(units, "Speed limit", &["--from", &blank]);
+        assert!(err.contains("name the unit: kph"), "{units}: {err}");
+    }
 }

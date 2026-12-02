@@ -203,31 +203,45 @@ same number). A value that rounds to zero is shown as 0, never -0 (`fmt_num`).
   curve: 1-2-1 along it). No cell is kept as it was: the ends of the choice are smoothed too.
 
 **Map values in display units** (ICA-142, `crates/icarus-core/src/mapunits.rs`). The Maps page and `icarus show` and
-`set` show and take a map's values in the units setting's units: the window's (`logs::us_first`), the command's
+`set` show a map's values in the units setting's units: the window's (`logs::us_first`), the command's
 `ICARUS_UNITS` or the locale (`moddata::units::us_customary`). `mapunits::recognize` reads the definition's unit text
-("C", "°C", "degC", "deg C", "km/h", "kph", "kPa", "bar", and km, L/h, Nm); an angle ("°", "deg"), a percentage and
-every other unit are left as they are. The conversion is `moddata::units::shown`, the table the Live data page uses;
-its inverse is worked out from it, so no factor is written twice. `Shown::decimals` shows enough decimals that the
-value shown, typed back, is the same stored number (km/h at 0 decimals is mph at 1). An edit asked in display units
-is turned into the definition's once (`Shown::op`: a value set through the inverse, an amount added as a difference,
-a percentage, steps, interpolation and smoothing as they are) and then goes through `edit_cells`, `set` and `step`
-unchanged: the limits, ICA-199's refusals and `CHECKS_DONE` hold, and `set` finds the nearest value the cell holds. A
-refusal says what the value typed is in the definition's units, since its numbers are those. The history's cells,
-versions and the image stay in the definition's units and are converted only to be shown; the history's line and the
-command give both ("158 °F (70 °C)"). Stored and linked axes in a known unit are shown the same way. Copied text
-stays in the definition's units (raw is the safer choice: a file read back elsewhere, or by an older build, means
-what it says), and its first field names that unit, so text in °F is refused at a paste. When the setting changes,
-the window fills the value box again from the chosen cell, so a value typed in one unit is never stored as another.
-The Maps page's status line and edit summary (ICA-138) count maps and bytes and give no values, so they have nothing
-to convert; the search finds a map by the unit it is shown in too, while the last-log filter compares the
-definition's units with the recording's, both as kept.
+("C", "°C", "degC", "deg C", "km/h", "kph", and km, L/h, Nm); an angle ("°", "deg"), a percentage and every other unit
+are left as they are. A pressure is converted only when its text says absolute or gauge ("kPa abs", "kPa(a)", "kPaA"
+to psia; "kPa gauge", "kPa(g)", "kPaG" to psig; "bar" the same): a plain "kPa" or "bar" could be either, and 101 kPa
+absolute shown as "14.6 psi" reads as boost. The conversion is `moddata::units::shown`, the table the Live data page
+uses; its inverse is worked out from it, so no factor is written twice. `Shown::decimals` shows enough decimals that
+the value shown, typed back, is the same stored number (km/h at 0 decimals is mph at 1).
+
+A value typed is read into the definition's units once (`Shown::read`). A bare number is in the unit shown in the
+window (its cells show it) and in the definition's own on the command line, whatever `ICARUS_UNITS` or the locale
+says: a script's number must not change meaning with the machine it runs on. A unit after the number converts, either
+one of the pair; one in the definition's own unit is taken as it is, with no trip through the other unit (which could
+land a hair past a limit). A value converted to just past a limit, by less than half the last digit shown, is taken at
+the limit (`Shown::own_value`): I chose snapping over comparing the limits with a tolerance, so `set` and its limits
+stay exactly as they were, and the maximum shown, typed back, is the maximum. Every edit is then made in the
+definition's units through `edit_cells`, `set` and `step` unchanged: the limits, ICA-199's refusals and `CHECKS_DONE`
+hold, and `set` finds the nearest value the cell holds. An amount added is a difference (9 °F is 5 °C). A percentage
+has no unit, and while a unit with an offset is shown converted (°C as °F) it is refused (`Shown::check`), since 110 %
+of 70 °C is not 110 % of 158 °F; km/h shown as mph scales the same either way. A refusal says what was asked in both
+units, gives its numbers in the definition's units (`def::said_num`, not a float's every digit), and the limits in the
+unit shown. The history's cells, versions and the image stay in the definition's units and are converted only to be
+shown; the history's line and the command give both ("158 °F (70 °C)"). Stored and linked axes in a known unit are
+shown the same way. Copied text stays in the definition's units (raw is the safer choice: a file read back elsewhere,
+or by an older build, means what it says), and its first field names that unit, so text in °F is refused at a paste;
+for a map whose unit is converted, text with an empty first field is refused too, in the window and `set --from`
+alike, whatever the setting ("name the unit: kph"). When the setting changes, the window fills the value box again from
+the chosen cell, so a value typed in one unit is never stored as another. The Maps page's status line and edit summary
+(ICA-138) count maps and bytes and give no values, so they have nothing to convert; the search finds a map by the unit
+it is shown in too, while the last-log filter compares the definition's units with the recording's, both as kept.
 
 **Copying and pasting as text.** `Definition::tsv` writes a table, or a block of it, as tab-separated text with its
 axes: the first line the values' unit and then the column breakpoints, each line after it a row's breakpoint and then
 its values. Every value is written in full, as the shortest text that reads back as exactly that number, not at the
 decimals the map is shown with: a map of hundredths shown at one decimal, copied and pasted back, changes no byte.
 Every numeric breakpoint is written as the shortest decimal that is the same breakpoint (below): 0.3 for a stored
-0.30000000000000004. `Definition::from_tsv` reads that back. The first field, the unit, must be empty or the map's. The
+0.30000000000000004. `Definition::from_tsv` reads that back.
+The first field, the unit, must be the map's, or empty for a map whose unit is not converted (ICA-142:
+`mapunits::converted`; for one that is, an empty one is refused whatever the setting, "name the unit: kph"). The
 column and row breakpoints must be the table's, all of them or a run of them in order, and found in one place only: an
 axis that repeats a breakpoint (4000, 4000, 4000, or an unwritten axis of zeros) holds a shorter run in several places,
 and that is refused, naming them, rather than pasted at the first. Breakpoints that are numbers are compared as numbers

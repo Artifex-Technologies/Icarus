@@ -1350,24 +1350,37 @@ each cell the 1-2-1 weighted mean of itself and the cells around it, as they wer
 --tsv` writes: the values' unit and the column breakpoints on the first line, then a line per row with its breakpoint
 first, tab-separated (a spreadsheet opens and saves it as it is). Values are written in full, so pasting a copy back
 changes nothing; a value pasted is written as it is, even where the map shows the cell the same, and the command says
-how many cells changed. Breakpoints match to within what fifteen digits keep. The unit is empty or the map's, and
+how many cells changed. Breakpoints match to within what fifteen digits keep.
+The unit is the map's (or empty, for a map not shown in other units), and
 the breakpoints must be the map's, all or a run of them in order found in one place only (an axis that repeats a
 breakpoint can hold a short run twice: give more of it); a file whose axes are not the map's is refused with both
 lists.
 
-**Units.** Map values follow the units setting, as live data does: the window's Imperial or Metric (gear page), and
-for the command `ICARUS_UNITS=us|metric`, else the system's custom. With Imperial, a map kept in °C, km/h, kPa or bar
-(and km, L/h, Nm) shows °F, mph or psi, and so do its stored axes. The unit comes from the definition's own text: "C",
-"°C", "degC", "deg C", "km/h", "kph", "kPa" and "bar" are known; any other unit is shown as it is. A value typed in
-those units is turned into the definition's once and stored as the nearest value the cell holds, through the same
-edit as always (the limits and refusals hold). A unit may follow the number, either one of the pair: `70mph`, `21C`.
-The edit history and the command say both units, as in "158 °F (70 °C)". Add takes a difference (9 °F adds 5 °C);
-Scale is a percentage and has no unit. The image, the history's cells and versions keep the definition's units, so
-nothing is converted twice. Copied text (Ctrl+C, `show --tsv`) is always in the definition's own units, and its
-first field names that unit: a copy pasted back changes nothing whatever the setting.
+**Units.** Map values are shown in the units setting, as live data is: the window's Imperial or Metric (gear page), and
+for the command `ICARUS_UNITS=us|metric`, else the system's custom. With Imperial, a map kept in °C or km/h (and km,
+L/h, Nm) shows °F or mph, and so do its stored axes. A pressure is converted only when the definition says absolute or
+gauge: "kPa abs", "kPa(a)" or "kPaA" shows psia, "kPa gauge", "kPa(g)" or "kPaG" psig, and "bar" the same way. A
+plain "kPa" or "bar" stays as it is, since 101 kPa absolute shown as 14.6 psi reads as boost. The unit comes from the
+definition's own text ("C", "°C", "degC", "deg C", "km/h", "kph"...); any other unit is shown as it is.
+
+In the window, a number typed is in the unit the cells show. On the command line, a bare number is always in the
+definition's own units, whatever `ICARUS_UNITS` or the locale says, so a script means the same number everywhere. Either
+way a unit may follow the number, either one of the pair (`70mph`, `158F`, `14.7psia`, `119kph`); one typed in the
+definition's own unit is taken as it is. The value is turned into the definition's units once and stored as the nearest
+value the cell holds, through the same edit as always (the limits and refusals hold). A value converted to just past a
+limit, by less than half the last digit shown, is taken at the limit: the maximum shown, typed back, is the maximum. A
+refusal gives its numbers in the definition's units and the limits in the unit shown too. The edit history and the
+command say both units, as in "158 °F (70 °C)". Add takes a difference (9 °F adds 5 °C). Scale is a percentage and has
+no unit; while °C are shown as °F it is refused (110 % of 70 °C is not 110 % of 158 °F): switch to Metric to scale.
+
+The image, the history's cells and versions keep the definition's units, so nothing is converted twice. Copied text
+(Ctrl+C, `show --tsv`) is always in the definition's own units, and its first field names that unit: a copy pasted back
+changes nothing whatever the setting. Text whose first field is empty is refused for a map whose values can be shown in
+another unit, whatever the setting ("name the unit: kph"): a grid typed as the cells showed it would be stored wrong.
 
 ```sh
-ICARUS_UNITS=us icarus set IMAGE.bin FILE.xdf "Speed limit" 70 --row 0 --col 3   # 70 mph, stored as the nearest km/h
+ICARUS_UNITS=us icarus set IMAGE.bin FILE.xdf "Speed limit" 70mph --row 0 --col 3   # stored as the nearest km/h
+icarus set IMAGE.bin FILE.xdf "Speed limit" 113 --row 0 --col 3                     # 113 km/h, whatever the locale
 ```
 
 Every edit is saved as a new file (`IMAGE-edited.bin` beside it, or in the vehicle's Custom tunes folder when the image is in
