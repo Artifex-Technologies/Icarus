@@ -2183,6 +2183,7 @@ impl App {
                 spec: self.origin.clone(),
                 label: self.origin.clone(),
                 sure: true,
+                port: None,
             }]);
         }
     }
@@ -4488,9 +4489,26 @@ impl App {
             }
         }
         let connected_to = (self.link == Link::On).then(|| self.adapter.trim().to_string());
+        // ICA-131: beside each role, which jobs the device is capable of on the vehicle connected (any OBD-II vehicle's
+        // needs without one): advice only
+        let info = self.info.as_ref();
+        let needs = icarus_obd::cables::needs_for(
+            info.and_then(|i| i.profile.as_ref()).map(|p| p.id.as_str()),
+            &icarus_obd::vehicles::VehicleFit::with(
+                info.and_then(|i| i.vin.as_deref()),
+                info.and_then(|i| i.vehicle.as_ref()),
+            ),
+        );
+        let seen: Vec<autoconn::Candidate> = self
+            .seen_usb
+            .iter()
+            .chain(&self.seen_paired)
+            .cloned()
+            .collect();
+        let link_wired = info.map(|i| i.wired);
         let mut change: Option<(String, bool)> = None;
         egui::Grid::new("device-roles")
-            .num_columns(2)
+            .num_columns(3)
             .show(ui, |ui| {
                 for d in &known {
                     ui.label(RichText::new(d).monospace());
@@ -4512,9 +4530,50 @@ impl App {
                     if listen != self.roles.is_listen(d) {
                         change = Some((d.clone(), listen));
                     }
+                    let connected = connected_to.as_deref().zip(link_wired);
+                    match devices::cable_row(d, &seen, connected, needs) {
+                        Some((cap, row)) => {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(cap.name).small().strong())
+                                    .on_hover_text(cap.summary());
+                                for (task, cell) in &row {
+                                    let text = RichText::new(format!(
+                                        "{}: {}",
+                                        task.name(),
+                                        cell.word(*task)
+                                    ))
+                                    .small();
+                                    let text = if cell.capable() {
+                                        text.color(pal.green)
+                                    } else {
+                                        text.weak()
+                                    };
+                                    let l = ui.label(text);
+                                    if !cell.why().is_empty() {
+                                        l.on_hover_text(cell.why().join("; "));
+                                    }
+                                }
+                            });
+                        }
+                        None => {
+                            ui.label(RichText::new("not an adapter Icarus reads").small().weak());
+                        }
+                    }
                     ui.end_row();
                 }
             });
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Which jobs each device is capable of, for {}: advice only. Nothing that writes asks it, and a \
+                     flash's own preflight decides. Hover a job for why; icarus cables lists every adapter Icarus knows.",
+                    needs.name
+                ))
+                .small()
+                .weak(),
+            )
+            .wrap(),
+        );
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_device)
@@ -7850,6 +7909,7 @@ mod adapter_choice {
             spec: spec.into(),
             label: format!("{name} on {}", port.rsplit('/').next().unwrap_or(port)),
             sure: autoconn::obd_name(name),
+            port: Some(port.into()),
         }
     }
 
@@ -7858,6 +7918,7 @@ mod adapter_choice {
             spec: spec.into(),
             label: format!("OBDLink MX+ {} (Bluetooth)", &spec[18..]),
             sure: true,
+            port: None,
         }
     }
 
@@ -8404,6 +8465,7 @@ mod adapter_choice {
                 spec: gps_cable.clone(),
                 label: "a made-up GPS".into(),
                 sure: false,
+                port: Some(gps_cable.clone()),
             },
         ]);
         let (mut app, worker) = window(HELD, &desk);

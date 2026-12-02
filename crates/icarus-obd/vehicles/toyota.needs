@@ -1,0 +1,30 @@
+# Toyota: what each job needs of a cable (ICA-131), from public facts only: the model's bus at the OBD port and that its
+# engine computer is reprogrammed over CAN. Advice for `icarus cables` and the window's device list, never a gate. Built
+# in only: nothing in ~/.config/icarus/vehicles is read for it. The fields are generic.needs's.
+[[vehicle]]
+name = "2016-2023 Toyota Tacoma"
+models = ["Tacoma"]
+years = [[2016, 2023]]
+source = "public: OBD-II on ISO 15765-4 CAN (11-bit IDs, 500 kbit/s) at OBD pins 6 and 14; the engine computer reprogrammed over CAN by Toyota's own software (Techstream through a J2534 cable, docs/INTERFACES.md)"
+
+[vehicle.codes]
+protocol = "ISO 15765-4 CAN, 11-bit, 500 kbit/s"
+bus = "can11"
+
+[vehicle.module_data]
+protocol = "UDS and KWP2000 to each module over CAN, 11-bit"
+bus = "can11"
+
+[vehicle.bus_watch]
+protocol = "ISO 15765-4 CAN at 500 kbit/s, listen only"
+bus = "can11"
+
+[vehicle.ecu_read]
+protocol = "the engine computer's memory over CAN"
+bus = "can11"
+
+[vehicle.ecu_flash]
+protocol = "the engine computer reprogrammed over CAN"
+bus = "can11"
+extra_pins = ["a boot pin or programming voltage, for a recovery from a write that stopped halfway"]
+tools = ["Toyota Techstream (TIS), through a J2534 cable"]

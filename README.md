@@ -1508,6 +1508,33 @@ Every connect attempt and how it ended goes in `~/.local/state/icarus/connection
 dropped past that; the same line again, a sleeping adapter's every try, is one line with a count; no VIN; nothing written
 in a guest session), and Settings shows its last lines.
 
+### Which cable a job needs
+
+```sh
+icarus cables 2018 Toyota Tacoma     # or a VIN in the garage; nothing after it: any OBD-II vehicle
+```
+
+Each adapter Icarus knows has a capability record: its buses and lines (CAN on 11- or 29-bit IDs, Ford's MS-CAN, the
+K-line, J1850), the pins it can drive besides them (a boot pin or programming voltage, for a bench recovery), whether it is
+a J2534 device, wired all the way (the same judgment the write paths make: a device on USB, never Bluetooth or Wi-Fi),
+reads the battery's voltage, can listen only, how Linux reaches it, and whether Icarus drives it, only recognizes it, or
+has a driver for it that has been tried against a stand-in only (untested). `icarus cables` sets each record against
+what each job needs on the vehicle (codes and live data, module data, bus watching, ECU read, ECU flash: the protocol,
+the bus, extra pins, the ECU family and its bit width, tools known to do it outside Icarus), and says "capable" or "not
+capable" with why: on a 2016-2023 Tacoma, an OBDLink MX+ is not capable of a flash (Bluetooth), an OBDLink EX is not
+either (no boot-pin or programming-voltage control, its block-transfer speed unmeasured, no flash family Icarus knows),
+an OpenPort 1.3 has no CAN, and an OpenPort 2.0 is untested. The window's Settings shows the same grid beside each
+device's Talk or Listen only, for the vehicle connected; hover a job for why.
+
+It is advice and nothing more: no write path, no lock and no check reads it. Today every flash cell says "not capable",
+with its reasons: Icarus knows no ECU family's flash yet, and no adapter's block-transfer speed has been measured. If a
+cell ever says "capable", that will mean only that nothing in the cable rules it out (the flash's own preflight decides
+on the day), and none says "yes". A bare USB-serial chip whose product string names no OBD adapter (a CP210x, FT232R,
+CH340 or PL2303, the same chips as in a VF Tuner WiFlash or a microcontroller board) is claimed to be nothing; an ELM327
+adapter's lines are the data sheet's, which a clone may lack. The needs are built into Icarus (`crates/icarus-obd/vehicles/MAKE.needs`) from
+public facts only, a model's buses and how its modules are reprogrammed; they are not a field of a vehicle profile, so
+nothing new is asked of my own profile files.
+
 ## What it does today
 
 Everything below only reads, except the actuator tests, which drive a part for as long as you hold the button, and module

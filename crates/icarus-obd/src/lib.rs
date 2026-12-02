@@ -14,6 +14,7 @@ pub mod asbuilt;
 pub mod audit;
 pub mod benchmake;
 pub mod bus;
+pub mod cables;
 pub mod calibration;
 pub mod canlink;
 pub mod charging;

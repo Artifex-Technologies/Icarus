@@ -1,0 +1,28 @@
+# What each job needs of a cable (ICA-131) on a vehicle no built-in needs file covers: advice for `icarus cables` and the
+# window's device list, never a gate. Built in only: nothing in ~/.config/icarus/vehicles is read for it.
+#
+# bus: "obd" (any OBD-II line), "can" (11- or 29-bit), "can11", "can29", "ms-can", "k-line" or "j1850".
+[[vehicle]]
+name = "any OBD-II vehicle"
+source = "SAE J1979's protocols; Icarus's own rules for a write (docs/DESIGN.md)"
+
+[vehicle.codes]
+protocol = "OBD-II (SAE J1979) on whichever protocol the vehicle uses"
+bus = "obd"
+
+[vehicle.module_data]
+protocol = "UDS or KWP2000 to each module over CAN"
+bus = "can"
+
+[vehicle.bus_watch]
+protocol = "the vehicle's CAN, listen only"
+bus = "can"
+
+[vehicle.ecu_read]
+protocol = "the module's memory read over CAN"
+bus = "can"
+
+[vehicle.ecu_flash]
+protocol = "the module reprogrammed over CAN"
+bus = "can"
+extra_pins = ["a boot pin or programming voltage, for a recovery from a write that stopped halfway"]

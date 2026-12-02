@@ -32,6 +32,10 @@ pub struct Candidate {
     /// It names itself an OBD adapter (`obd_name`): connected to by itself when it is the one there. Otherwise it is
     /// only listed, and opened when I pick it.
     pub sure: bool,
+    /// The port a USB adapter is at, as the scout found it under its USB device (`/dev/ttyUSB0`), whatever name `spec`
+    /// gives it (`/dev/serial/by-id/...`): a device written down by its port is known by this, with no link followed each
+    /// frame. None for a paired Bluetooth adapter.
+    pub port: Option<String>,
 }
 
 /// Whether two adapters as written are one device by their text, or one port through links (`port::same_device`,
@@ -61,6 +65,7 @@ pub fn usb_candidates(found: &[Found], by_id: &dyn Fn(&str) -> Option<String>) -
             Some(Candidate {
                 label: format!("{what} on {port}"),
                 sure: f.names_obd_adapter(),
+                port: Some(format!("/dev/{port}")),
                 spec,
             })
         })
@@ -80,6 +85,7 @@ pub fn paired_candidates(listing: &str) -> Vec<Candidate> {
             spec: format!("bt:{mac}"),
             label: format!("{name} (Bluetooth)"),
             sure: true,
+            port: None,
         })
         .collect()
 }
@@ -361,6 +367,7 @@ mod tests {
             spec: format!("/dev/{port}@115200"),
             label: format!("{name} on {port}"),
             sure: obd_name(name),
+            port: Some(format!("/dev/{port}")),
         }
     }
 
@@ -369,6 +376,7 @@ mod tests {
             spec: format!("bt:{mac}"),
             label: "OBDLink MX+ (Bluetooth)".into(),
             sure: true,
+            port: None,
         }
     }
 
@@ -498,12 +506,14 @@ mod tests {
                     spec: "/dev/serial/by-id/usb-ScanTool.net_LLC_OBDLink_EX_MADEUP0-if00-port0@115200"
                         .into(),
                     label: "OBDLink EX on ttyUSB0".into(),
-                    sure: true
+                    sure: true,
+                    port: Some("/dev/ttyUSB0".into()),
                 },
                 Candidate {
                     spec: "/dev/ttyUSB1@38400".into(),
                     label: "CP2102 USB to UART Bridge Controller on ttyUSB1".into(),
-                    sure: false
+                    sure: false,
+                    port: Some("/dev/ttyUSB1".into()),
                 }
             ]
         );

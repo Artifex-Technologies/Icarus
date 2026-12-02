@@ -214,6 +214,7 @@ mod tests {
             spec: format!("bt:{mac}"),
             label: "OBDLink MX+ (Bluetooth)".into(),
             sure: true,
+            port: None,
         }
     }
 
@@ -231,6 +232,7 @@ mod tests {
             spec: "/dev/ttyUSB0@115200".into(),
             label: "OBDLink EX on ttyUSB0".into(),
             sure: true,
+            port: Some("/dev/ttyUSB0".into()),
         };
         desk.usb.lock().unwrap().push(ex.clone());
         assert_eq!(

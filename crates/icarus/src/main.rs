@@ -311,6 +311,13 @@ Interfaces:
                                              list and where the files are; each with a verdict and what to do. With
                                              --adapter, the adapter's own ID, chip and serial speed (reads only;
                                              refused while a recording or another program has it). Changes nothing
+  icarus cables [VEHICLE]                    which cable each job needs: codes and live data, module data, bus
+                                             watching, ECU read and ECU flash, \"capable\" or \"not capable\" with why
+                                             for each adapter Icarus knows (its buses, pins, J2534, wired, voltage,
+                                             listen-only, how Linux reaches it, driven / recognized / untested).
+                                             VEHICLE: \"2018 Toyota Tacoma\" or a VIN in the garage; none: any OBD-II
+                                             vehicle. Advice only: nothing that writes reads it, and a flash's own
+                                             preflight decides
   icarus doctor --adapter A --reset-protocol sets an ELM327 or OBDLink adapter's stored protocol back to automatic
                                              (ATSP00) and says what it answered: an adapter setting, not a vehicle
                                              write; nothing goes to the vehicle and none needs to be connected. Only
@@ -646,6 +653,13 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("mcp") => mcp::serve(),
         Some("devices") => cmd_devices(),
         Some("doctor") => cmd_doctor(&args[1..]),
+        Some("cables") => {
+            print!(
+                "{}",
+                cables_text(&args[1..], &icarus_obd::vehicles::current())?
+            );
+            Ok(())
+        }
         Some("-h" | "--help" | "help") | None => {
             println!("{HELP}");
             Ok(())
@@ -4541,6 +4555,44 @@ fn doctor_report(
     Ok(report)
 }
 
+/// `icarus cables [VEHICLE]` (ICA-131): which cable each job needs, as a grid of the adapters Icarus knows
+/// (`devices::ADAPTERS`) against the vehicle's needs (`cables::needs_for`): the vehicle described ("2018 Toyota Tacoma",
+/// its make found among `profiles`) or a VIN named in the garage; with none, any OBD-II vehicle's. Advice only: it opens
+/// no adapter and sends nothing.
+fn cables_text(a: &[String], profiles: &[icarus_obd::vehicles::Profile]) -> Result<String, String> {
+    use icarus_obd::{cables, devices, garage, vehicles};
+    let args = parse_args(a, &[])?;
+    let asked = args.pos.join(" ");
+    let asked = asked.trim();
+    let (make, fit) = if asked.is_empty() {
+        (None, vehicles::VehicleFit::with(None, None))
+    } else if asked.len() == 17 && asked.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let named = garage::get(asked).ok_or(format!(
+            "{} is not in the garage: describe the vehicle instead (icarus cables 2018 Toyota Tacoma)",
+            icarus_obd::vin::masked(asked)
+        ))?;
+        (
+            vehicles::for_vin(profiles, asked).map(|p| p.id.clone()),
+            vehicles::VehicleFit::with(Some(asked), Some(&named)),
+        )
+    } else {
+        let d = garage::Described::parse(asked);
+        (
+            vehicles::find(profiles, &d.make).ok().map(|p| p.id.clone()),
+            vehicles::VehicleFit::with(None, Some(&d)),
+        )
+    };
+    let needs = cables::needs_for(make.as_deref(), &fit);
+    let mut out = String::new();
+    if !asked.is_empty() && needs.models.is_empty() {
+        out.push_str(&format!(
+            "No built-in needs for {asked:?}: what any OBD-II vehicle needs instead.\n\n"
+        ));
+    }
+    out.push_str(&cables::text(&devices::ADAPTERS, needs));
+    Ok(out)
+}
+
 /// `icarus doctor --adapter A --reset-protocol` (ICA-236): the adapter's stored protocol set back to automatic
 /// (`doctor::protocol_reset_check`, `ATSP00` through `reset`), on the adapter named (never `ICARUS_ADAPTER`'s default),
 /// with `roles` the devices set to listen only.
@@ -4639,6 +4691,38 @@ mod tests {
         );
         assert!(super::doctor_report(&s(&["extra"]), &tree, &id).is_err());
         assert!(tree.writes().is_empty());
+    }
+
+    /// ICA-131: `icarus cables 2018 Toyota Tacoma` gives the Tacoma's grid (the MX+ not capable of a flash over Bluetooth),
+    /// a vehicle with no built-in needs says so and gets any OBD-II vehicle's, and no vehicle gives those too.
+    #[test]
+    fn cables_gives_the_grid_for_a_vehicle() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let profiles = icarus_obd::vehicles::builtin();
+        let t = super::cables_text(&s(&["2018", "Toyota", "Tacoma", "3.5L"]), &profiles).unwrap();
+        assert!(
+            t.starts_with("What each job needs on 2016-2023 Toyota Tacoma"),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "ECU flash            not capable: Bluetooth: not wired, and a dropped link mid-write can brick the \
+                 module"
+            ),
+            "{t}"
+        );
+        let t = super::cables_text(&s(&["2018", "Toyota", "Corolla"]), &profiles).unwrap();
+        assert!(
+            t.starts_with("No built-in needs for \"2018 Toyota Corolla\"")
+                && t.contains("What each job needs on any OBD-II vehicle"),
+            "{t}"
+        );
+        let t = super::cables_text(&[], &profiles).unwrap();
+        assert!(
+            t.starts_with("What each job needs on any OBD-II vehicle"),
+            "{t}"
+        );
+        assert!(super::cables_text(&s(&["--adapter", "sim"]), &profiles).is_err());
     }
 
     /// ICA-236: `icarus doctor --adapter A --reset-protocol` sets the named adapter's stored protocol back (the simulated

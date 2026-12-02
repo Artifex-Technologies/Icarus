@@ -36,6 +36,10 @@ pub struct Known {
     /// or STN adapter on a USB-serial chip): the speed it is opened at first (a connection tries the other usual speeds
     /// when it does not answer there, `elm::SERIAL_SPEEDS`). None for a device that is no such adapter.
     pub speed: Option<u32>,
+    /// What it can do for a job (ICA-131), when Icarus knows its lines: the Tactrix cables. None for a tuner whose lines
+    /// are not learned, and for an OBD adapter's USB-serial chip, whose record comes from what the device calls itself
+    /// (`Found::capability`): the same chips are in many devices that are no OBD adapter.
+    pub capability: Option<&'static Capability>,
 }
 
 const fn dev(
@@ -54,6 +58,7 @@ const fn dev(
         access,
         note,
         speed: None,
+        capability: None,
     }
 }
 
@@ -61,6 +66,14 @@ const fn dev(
 const fn obd_cable(k: Known, speed: u32) -> Known {
     Known {
         speed: Some(speed),
+        ..k
+    }
+}
+
+/// `k`, which can do what `c` says.
+const fn able(k: Known, c: &'static Capability) -> Known {
+    Known {
+        capability: Some(c),
         ..k
     }
 }
@@ -91,6 +104,7 @@ pub const KNOWN: &[Known] = &[
         access: Access::RawUsb,
         note: "a model Icarus has not seen",
         speed: None,
+        capability: None,
     },
     dev(
         0x1a84,
@@ -148,6 +162,7 @@ pub const KNOWN: &[Known] = &[
         access: Access::RawUsb,
         note: "a model Icarus has not seen",
         speed: None,
+        capability: None,
     },
     dev(
         0x0403,
@@ -165,39 +180,51 @@ pub const KNOWN: &[Known] = &[
         Access::RawUsb,
         "an FTDI chip under HP Tuners' ID; recognised",
     ),
-    dev(
-        0x0403,
-        0xcc4d,
-        "Tactrix",
-        "OpenPort 2.0",
-        Access::Serial,
-        "a J2534 cable (Linux's cdc_acm makes it /dev/ttyACM*): icarus obd --adapter openport",
+    able(
+        dev(
+            0x0403,
+            0xcc4d,
+            "Tactrix",
+            "OpenPort 2.0",
+            Access::Serial,
+            "a J2534 cable (Linux's cdc_acm makes it /dev/ttyACM*): icarus obd --adapter openport",
+        ),
+        &OPENPORT_20,
     ),
     // the OpenPort 1.3: FTDI chips under Tactrix's own IDs, which Linux's ftdi_sio binds (the kernel's ftdi_sio_ids.h,
     // FTDI_TACTRIX_OPENPORT_13M_PID, _13S_PID and _13U_PID, listed in ftdi_sio.c's id_table)
-    dev(
-        0x0403,
-        0xcc48,
-        "Tactrix",
-        "OpenPort 1.3 (Mitsubishi)",
-        Access::Serial,
-        OPENPORT_13,
+    able(
+        dev(
+            0x0403,
+            0xcc48,
+            "Tactrix",
+            "OpenPort 1.3 (Mitsubishi)",
+            Access::Serial,
+            OPENPORT_13,
+        ),
+        &OPENPORT_13_CABLE,
     ),
-    dev(
-        0x0403,
-        0xcc49,
-        "Tactrix",
-        "OpenPort 1.3 (Subaru)",
-        Access::Serial,
-        OPENPORT_13,
+    able(
+        dev(
+            0x0403,
+            0xcc49,
+            "Tactrix",
+            "OpenPort 1.3 (Subaru)",
+            Access::Serial,
+            OPENPORT_13,
+        ),
+        &OPENPORT_13_CABLE,
     ),
-    dev(
-        0x0403,
-        0xcc4a,
-        "Tactrix",
-        "OpenPort 1.3 (Universal)",
-        Access::Serial,
-        OPENPORT_13,
+    able(
+        dev(
+            0x0403,
+            0xcc4a,
+            "Tactrix",
+            "OpenPort 1.3 (Universal)",
+            Access::Serial,
+            OPENPORT_13,
+        ),
+        &OPENPORT_13_CABLE,
     ),
     obd_cable(
     dev(
@@ -288,6 +315,376 @@ const OPENPORT_13: &str =
 
 /// What a generic USB-serial chip is: a serial port, opened as an OBD adapter when named or picked.
 const GENERIC_SERIAL: &str = "a serial port: icarus obd --adapter /dev/ttyUSB0";
+
+/// How far Icarus has gone with a device (ICA-131).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Support {
+    /// Driven: Icarus speaks its language (the ELM327 and STN commands) and uses it.
+    Driven,
+    /// Icarus has a driver for it, tried against a stand-in only, never with one in hand.
+    Untested,
+    /// Recognized by its USB IDs; Icarus has no driver for it.
+    Recognized,
+    /// No adapter at all: the simulated vehicle or a capture played back.
+    StandIn,
+}
+
+impl Support {
+    pub fn word(self) -> &'static str {
+        match self {
+            Support::Driven => "driven",
+            Support::Untested => "untested",
+            Support::Recognized => "recognized",
+            Support::StandIn => "a stand-in",
+        }
+    }
+}
+
+/// The pins a device can drive besides the bus it talks on (ICA-131): a boot pin, or programming voltage on a pin, what
+/// a bench recovery of a module needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pins {
+    /// None: it only talks on its buses (an ELM327 or STN adapter, a CAN interface).
+    None,
+    /// Not learned: SAE J2534 has a call for programming voltage, and Icarus's driver for the device makes none.
+    NotLearned,
+}
+
+/// What a device can do for a job (ICA-131): the lines it has, the pins it drives, whether it is a J2534 device, wired,
+/// measures the battery, can listen only, how Linux reaches it, and how far Icarus has gone with it. Advice for the
+/// cables grid (`cables`, `icarus cables`, the window's device list), never a gate: no write path reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capability {
+    pub name: &'static str,
+    /// The CAN Icarus reaches through it (`link::Reach`: 11- and 29-bit IDs, Ford's medium-speed CAN on pins 3 and 11).
+    pub reach: crate::link::Reach,
+    /// The K-line (ISO 9141-2, ISO 14230-4) and SAE J1850 (PWM or VPW), as its maker or its data sheet lists them.
+    pub k_line: bool,
+    pub j1850: bool,
+    pub pins: Pins,
+    pub j2534: bool,
+    /// A cable all the way, as `port::Target::wired` judges a port (a device on USB); never Bluetooth or Wi-Fi.
+    pub wired: bool,
+    /// How it is attached, in a word ("USB", "Bluetooth", "Wi-Fi").
+    pub link: &'static str,
+    /// It gives the battery's voltage at the OBD port (ATRV, J2534's READ_VBATT).
+    pub voltage: bool,
+    /// Icarus asks the vehicle through it; and can watch the bus through it without a request (listen only).
+    pub talk: bool,
+    pub listen_only: bool,
+    /// How Linux reaches it.
+    pub linux: &'static str,
+    pub support: Support,
+    /// Its lines are the ones a chip's data sheet lists, which a clone may not all have (an ELM327 adapter).
+    pub clone_lines: bool,
+}
+
+impl Capability {
+    /// The buses and lines it has, in words ("CAN (11- and 29-bit), MS-CAN, K-line, J1850"; "no CAN, K-line").
+    pub fn lines(&self) -> String {
+        let r = self.reach;
+        let mut w = vec![match (r.can11, r.can29) {
+            (true, true) => "CAN (11- and 29-bit)",
+            (true, false) => "CAN (11-bit)",
+            (false, true) => "CAN (29-bit)",
+            (false, false) => "no CAN",
+        }];
+        for (has, name) in [
+            (r.ms_can, "MS-CAN"),
+            (self.k_line, "K-line"),
+            (self.j1850, "J1850"),
+        ] {
+            if has {
+                w.push(name);
+            }
+        }
+        w.join(", ")
+    }
+
+    /// Every field in one line: the lines, the pins, J2534, wired, the voltage, listen-only, how Linux reaches it and
+    /// how far Icarus has gone with it.
+    pub fn summary(&self) -> String {
+        [
+            if self.clone_lines {
+                format!("{} (a clone may lack some lines)", self.lines())
+            } else {
+                self.lines()
+            },
+            match self.pins {
+                Pins::None => "no boot-pin or programming-voltage control".into(),
+                Pins::NotLearned => "boot-pin and programming-voltage control not learned".into(),
+            },
+            if self.j2534 { "J2534" } else { "not J2534" }.into(),
+            format!(
+                "{} ({})",
+                if self.wired { "wired" } else { "not wired" },
+                self.link
+            ),
+            if self.voltage {
+                "reads the battery's voltage"
+            } else {
+                "no voltage reading"
+            }
+            .into(),
+            match (self.talk, self.listen_only) {
+                (true, true) => "talks or listens only",
+                (true, false) => "talks; Icarus does not watch the bus through it",
+                (false, true) => "listens only",
+                (false, false) => "Icarus neither talks nor listens through it",
+            }
+            .into(),
+            format!("Linux: {}", self.linux),
+            self.support.word().into(),
+        ]
+        .join("; ")
+    }
+}
+
+/// Every CAN Icarus asks on: 11- and 29-bit IDs, the vehicle's own bus.
+const CAN: crate::link::Reach = crate::link::Reach {
+    can11: true,
+    can29: true,
+    ms_can: false,
+};
+
+/// No CAN at all.
+const NO_CAN: crate::link::Reach = crate::link::Reach {
+    can11: false,
+    can29: false,
+    ms_can: false,
+};
+
+/// An OBDLink MX+ (STN chip, Bluetooth): every legislated OBD-II protocol, Ford's MS-CAN and GM's single-wire CAN, as
+/// OBDLink's product page lists them (the STN's MS-CAN switch is `elm::STN_UNVERIFIED`'s).
+pub const OBDLINK_MX_PLUS: Capability = Capability {
+    name: "OBDLink MX+",
+    reach: crate::link::Reach {
+        ms_can: true,
+        ..CAN
+    },
+    k_line: true,
+    j1850: true,
+    pins: Pins::None,
+    j2534: false,
+    wired: false,
+    link: "Bluetooth",
+    voltage: true,
+    talk: true,
+    listen_only: true,
+    linux: "Bluetooth RFCOMM (bt:ADDRESS, no rfcomm binding)",
+    support: Support::Driven,
+    clone_lines: false,
+};
+
+/// An OBDLink EX (STN chip, USB): HS-CAN, MS-CAN, ISO 9141-2, ISO 14230-4 and SAE J1850, as OBDLink's product page lists
+/// them; no J2534 and no boot pin.
+pub const OBDLINK_EX: Capability = Capability {
+    name: "OBDLink EX",
+    wired: true,
+    link: "USB",
+    linux: "serial (ftdi_sio, /dev/ttyUSB*; 0403:6015)",
+    ..OBDLINK_MX_PLUS
+};
+
+/// An ELM327 adapter or clone on a USB-serial chip: every protocol the ELM327 data sheet lists (a clone may lack some),
+/// no MS-CAN switch.
+pub const ELM327_USB: Capability = Capability {
+    name: "ELM327 adapter (USB)",
+    reach: CAN,
+    k_line: true,
+    j1850: true,
+    pins: Pins::None,
+    j2534: false,
+    wired: true,
+    link: "USB",
+    voltage: true,
+    talk: true,
+    listen_only: true,
+    linux: "serial (ftdi_sio, cp210x, ch341 or pl2303: /dev/ttyUSB*)",
+    support: Support::Driven,
+    clone_lines: true,
+};
+
+/// An ELM327 adapter or clone over Bluetooth.
+pub const ELM327_BLUETOOTH: Capability = Capability {
+    name: "ELM327 adapter (Bluetooth)",
+    wired: false,
+    link: "Bluetooth",
+    linux: "Bluetooth RFCOMM (bt:ADDRESS)",
+    ..ELM327_USB
+};
+
+/// An ELM327 adapter or clone over Wi-Fi.
+pub const ELM327_WIFI: Capability = Capability {
+    name: "ELM327 adapter (Wi-Fi)",
+    wired: false,
+    link: "Wi-Fi",
+    linux: "TCP (tcp:HOST:PORT)",
+    ..ELM327_USB
+};
+
+/// A Tactrix OpenPort 2.0: a J2534 cable, as Icarus's driver uses it (ISO 15765 on 11-bit IDs, the battery at pin 16;
+/// `openport.rs`); its J2534 channels include the K-line. Tried against a stand-in cable only.
+pub const OPENPORT_20: Capability = Capability {
+    name: "Tactrix OpenPort 2.0",
+    reach: crate::link::Reach {
+        can29: false,
+        ..CAN
+    },
+    k_line: true,
+    j1850: false,
+    pins: Pins::NotLearned,
+    j2534: true,
+    wired: true,
+    link: "USB",
+    voltage: true,
+    talk: true,
+    listen_only: false,
+    linux: "serial (cdc_acm, /dev/ttyACM*; 0403:cc4d): --adapter openport",
+    support: Support::Untested,
+    clone_lines: false,
+};
+
+/// A Tactrix OpenPort 1.3 (Mitsubishi, Subaru or Universal): a K-line cable with no CAN, recognized only.
+pub const OPENPORT_13_CABLE: Capability = Capability {
+    name: "Tactrix OpenPort 1.3",
+    reach: NO_CAN,
+    k_line: true,
+    j1850: false,
+    pins: Pins::None,
+    j2534: false,
+    wired: true,
+    link: "USB",
+    voltage: false,
+    talk: false,
+    listen_only: false,
+    linux: "serial (ftdi_sio, /dev/ttyUSB*; 0403:cc48, cc49, cc4a), not opened as an adapter",
+    support: Support::Recognized,
+    clone_lines: false,
+};
+
+/// A Drewtech Mongoose Pro: a J2534 cable, as Icarus's driver uses it (raw CAN at 500 kbit/s, 11-bit only; no battery
+/// reading; `mongoose.rs`). Tried against a stand-in cable only.
+pub const MONGOOSE: Capability = Capability {
+    name: "Drewtech Mongoose Pro",
+    reach: crate::link::Reach {
+        can29: false,
+        ..CAN
+    },
+    voltage: false,
+    linux: "serial (/dev/ttyACM*; its USB IDs not learned): --adapter mongoose:PORT",
+    k_line: false,
+    ..OPENPORT_20
+};
+
+/// What a device is attached by when Icarus cannot tell (`capability_of` with no judgment made): wired only where Linux
+/// shows it on USB (`port::Target::wired`), which a PCI card, a vcan interface or a port not seen is not.
+const NOT_SEEN: &str = "not seen on USB";
+
+/// A Linux CAN interface (SocketCAN, `can0`): diagnostics through `canlink` and watching the bus. Tested on the simulated
+/// bus only. Wired only where Linux shows the interface on USB: a PCI card or a vcan interface is not.
+pub const SOCKETCAN: Capability = Capability {
+    name: "CAN interface (SocketCAN)",
+    reach: CAN,
+    k_line: false,
+    j1850: false,
+    pins: Pins::None,
+    j2534: false,
+    wired: false,
+    link: NOT_SEEN,
+    voltage: false,
+    talk: true,
+    listen_only: true,
+    linux: "SocketCAN (can:can0), on USB, PCI or virtual (vcan), as Linux has it",
+    support: Support::Untested,
+    clone_lines: false,
+};
+
+/// An SLCAN adapter (a CANable on slcan firmware, a Lawicel CANUSB): watching only, opened listen-only (`slcan.rs`).
+pub const SLCAN: Capability = Capability {
+    name: "SLCAN adapter",
+    talk: false,
+    linux: "serial (/dev/ttyACM*): --adapter slcan:PORT",
+    ..SOCKETCAN
+};
+
+/// The simulated vehicle (every `sim` form): no adapter and no vehicle.
+pub const STAND_IN: Capability = Capability {
+    name: "the simulated vehicle (a stand-in)",
+    reach: crate::link::Reach {
+        ms_can: true,
+        ..CAN
+    },
+    k_line: true,
+    j1850: true,
+    pins: Pins::None,
+    j2534: false,
+    wired: true,
+    link: "none",
+    voltage: true,
+    talk: true,
+    listen_only: true,
+    linux: "nothing to reach: --adapter sim",
+    support: Support::StandIn,
+    clone_lines: false,
+};
+
+/// A capture played back (`replay:FILE`): no adapter and no vehicle.
+pub const REPLAY: Capability = Capability {
+    name: "a capture played back (a stand-in)",
+    linux: "nothing to reach: --adapter replay:FILE",
+    ..STAND_IN
+};
+
+/// The devices the cables grid lists (`icarus cables`): the adapters and interfaces whose lines Icarus knows.
+pub const ADAPTERS: [&Capability; 10] = [
+    &OBDLINK_MX_PLUS,
+    &OBDLINK_EX,
+    &ELM327_USB,
+    &ELM327_BLUETOOTH,
+    &ELM327_WIFI,
+    &OPENPORT_20,
+    &OPENPORT_13_CABLE,
+    &MONGOOSE,
+    &SOCKETCAN,
+    &SLCAN,
+];
+
+/// What the adapter `spec` (as `port::Target::parse` reads it) can do (ICA-131), by its kind and by what it calls itself
+/// (`label`: a USB product string or a Bluetooth name, "OBDLink EX", "OBDLink MX+ 29999"). `wired` is the wired judgment
+/// made of it (`Link::wired` for the adapter connected, a USB device seen at a serial port), None to keep its kind's.
+/// None for an adapter that does not parse.
+pub fn capability_of(spec: &str, label: Option<&str>, wired: Option<bool>) -> Option<Capability> {
+    use crate::port::{J2534Device, Target};
+    let named = |words: &str| label.is_some_and(|l| l.to_ascii_lowercase().contains(words));
+    let mut c = match Target::parse(spec.trim()).ok()? {
+        Target::Sim { .. }
+        | Target::SimReplay(_)
+        | Target::SimBench(_)
+        | Target::J2534(J2534Device::Sim) => STAND_IN,
+        Target::Replay(_) => REPLAY,
+        Target::Bluetooth { .. } if named("obdlink mx") => OBDLINK_MX_PLUS,
+        Target::Bluetooth { .. } => ELM327_BLUETOOTH,
+        Target::Tcp(_) => ELM327_WIFI,
+        Target::Serial { .. } if named("obdlink ex") => OBDLINK_EX,
+        Target::Serial { .. } => ELM327_USB,
+        Target::J2534(J2534Device::OpenPort(_)) => OPENPORT_20,
+        Target::J2534(J2534Device::Mongoose(_)) => MONGOOSE,
+        Target::Can(_) => SOCKETCAN,
+        Target::Slcan { .. } => SLCAN,
+    };
+    if c.support != Support::StandIn {
+        if let Some(w) = wired {
+            c.wired = w;
+            if w && c.link == NOT_SEEN {
+                c.link = "USB";
+            } else if !w && c.link == "USB" {
+                c.link = NOT_SEEN;
+            }
+        }
+    }
+    Some(c)
+}
 
 /// What one plugged-in device is, by its IDs.
 pub fn identify(vendor: u16, product: u16) -> Option<&'static Known> {
@@ -506,6 +903,19 @@ pub fn listing_in(tree: &dyn SystemTree, usb_root: &Path) -> String {
         ));
         out.push(format!("    {}", f.status(|p| tree.may_open(p))));
         out.push(format!("    {}", f.known.note));
+        match f.capability() {
+            Some(c) => out.push(format!(
+                "    as {}: {} (which jobs it is capable of: icarus cables)",
+                c.name,
+                c.summary()
+            )),
+            None if f.known.speed.is_some() => out.push(
+                "    if it is an ELM327 cable, icarus cables says what one can do; its USB product string names no OBD \
+                 adapter, so nothing is claimed for it"
+                    .into(),
+            ),
+            None => {}
+        }
     }
     for (addr, name) in paired_in(tree) {
         let note = match maker_locked(&name) {
@@ -622,6 +1032,23 @@ impl Found {
     /// "ScanTool.net LLC").
     pub fn names_obd_adapter(&self) -> bool {
         obd_name(&self.product_name)
+    }
+
+    /// What it can do (ICA-131): its kind's (`Known::capability`); on an OBD adapter's USB-serial chip, only when its
+    /// product string names an OBD adapter (`names_obd_adapter`), an OBDLink EX's when it names one, else an ELM327
+    /// cable's. A bare chip (a CP210x in a VF Tuner WiFlash, an FT232R on a microcontroller board) gets none.
+    pub fn capability(&self) -> Option<&'static Capability> {
+        if self.known.speed.is_none() {
+            return self.known.capability;
+        }
+        if !self.names_obd_adapter() {
+            return None;
+        }
+        Some(if self.product_name.starts_with("OBDLink EX") {
+            &OBDLINK_EX
+        } else {
+            &ELM327_USB
+        })
     }
 
     /// The adapter as Icarus opens it (`/dev/ttyUSB0@115200`: `Target::parse`'s form), when this device is an OBD
@@ -960,6 +1387,91 @@ mod tests {
         }
         assert!(!t.contains("Pixel Buds"), "{t}");
         assert!(tree.writes().is_empty());
+        // ICA-131: each device whose lines Icarus knows says what it can do; a bare USB-serial chip (the CH340 saying
+        // "USB Serial") is claimed to be nothing
+        for want in [
+            "    as Tactrix OpenPort 1.3: no CAN, K-line; ",
+            "; recognized (which jobs it is capable of: icarus cables)",
+            "    if it is an ELM327 cable, icarus cables says what one can do; its USB product string names no OBD \
+             adapter, so nothing is claimed for it",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        assert!(!t.contains("as ELM327 adapter (USB)"), "{t}");
+    }
+
+    /// ICA-131: a device's capability record by its kind and what it calls itself, the wired judgment made of it taking
+    /// the place of its kind's; an OBDLink EX on its FTDI chip by its product string; a tuner whose lines are not learned
+    /// has none.
+    #[test]
+    fn a_device_is_known_by_what_it_can_do() {
+        let cap = |spec: &str, label: Option<&str>, wired: Option<bool>| {
+            capability_of(spec, label, wired).unwrap()
+        };
+        assert_eq!(
+            cap("bt:AA:BB:CC:DD:EE:01", Some("OBDLink MX+ 00000"), None),
+            OBDLINK_MX_PLUS
+        );
+        assert_eq!(
+            cap("bt:AA:BB:CC:DD:EE:01", Some("OBDII"), None),
+            ELM327_BLUETOOTH
+        );
+        assert_eq!(
+            cap("/dev/ttyUSB0@115200", Some("OBDLink EX"), Some(true)),
+            OBDLINK_EX
+        );
+        let off_usb = cap("/dev/ttyUSB0", None, Some(false));
+        assert_eq!(off_usb.name, ELM327_USB.name);
+        assert!(
+            !off_usb.wired && off_usb.link == "not seen on USB",
+            "{off_usb:?}"
+        );
+        assert_eq!(cap("tcp:192.0.2.10:35000", None, None), ELM327_WIFI);
+        assert_eq!(cap("openport", None, None), OPENPORT_20);
+        assert_eq!(cap("mongoose:/dev/ttyACM0", None, None), MONGOOSE);
+        // a CAN interface is wired only where Linux shows it on USB: a PCI card or vcan is not
+        let can = cap("can0", None, None);
+        assert_eq!(can, SOCKETCAN);
+        assert!(
+            !can.wired && can.summary().contains("not wired (not seen on USB)"),
+            "{can:?}"
+        );
+        let usb_can = cap("can0", None, Some(true));
+        assert!(usb_can.wired && usb_can.link == "USB", "{usb_can:?}");
+        assert_eq!(cap("replay:/nonexistent/capture.txt", None, None), REPLAY);
+        assert!(!REPLAY.name.contains("simulated"));
+        assert_eq!(cap("slcan:/dev/ttyACM0", None, None), SLCAN);
+        // a stand-in stays one, whatever is said of its link
+        for s in ["sim", "sim:j2534", "sim:bench"] {
+            assert_eq!(cap(s, None, Some(false)), STAND_IN, "{s}");
+        }
+        assert!(capability_of("bt:nonsense", None, None).is_none());
+        // by the USB IDs: the OBDLink EX by its product string on FTDI's chip, a tuner with no record
+        let ex = |product: &str| Found {
+            known: identify(0x0403, 0x6015).unwrap(),
+            vendor: 0x0403,
+            product: 0x6015,
+            label: String::new(),
+            product_name: product.into(),
+            node: PathBuf::new(),
+            ports: vec![],
+        };
+        assert_eq!(ex("OBDLink EX").capability(), Some(&OBDLINK_EX));
+        assert_eq!(ex("OBDLink SX").capability(), Some(&ELM327_USB));
+        // a bare chip names no adapter: nothing is claimed for it
+        assert_eq!(ex("FT231X USB UART").capability(), None);
+        assert!(ELM327_USB
+            .summary()
+            .contains("(a clone may lack some lines)"));
+        assert!(ELM327_BLUETOOTH
+            .summary()
+            .contains("(a clone may lack some lines)"));
+        assert!(!OBDLINK_EX.summary().contains("clone"));
+        assert!(identify(0x5059, 0x4040).unwrap().capability.is_none());
+        assert_eq!(
+            identify(0x0403, 0xcc4d).unwrap().capability,
+            Some(&OPENPORT_20)
+        );
     }
 
     /// ICA-130: a Bluetooth connection that fails says so of a maker-locked adapter by its paired name, and adds nothing

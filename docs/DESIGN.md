@@ -448,6 +448,42 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   free name when taken, up to 100, never over a file). Rows are flushed as written and a file synced when it closes; a file that
   cannot be written ends the run with why, after the module-data state is saved.
 
+## Which cable a job needs (ICA-131)
+
+`crates/icarus-obd/src/cables.rs` sets each device's capability record (`devices::Capability`) against a vehicle's
+needs. The rules it keeps:
+
+- **One record per kind of device**, in `devices.rs` beside the USB IDs it grew from (`Known::capability` for the
+  Tactrix cables; `Found::capability` gives an OBD adapter's USB-serial chip a record only when its product string names
+  an OBD adapter, an OBDLink EX's when it names one: a bare CP210x or FT232R, in a VF Tuner WiFlash or a microcontroller
+  board as often as in an ELM327 cable, is claimed to be nothing): the CAN it reaches (`link::Reach`'s 11- and 29-bit
+  IDs and MS-CAN), the K-line and J1850 (an ELM327's as its data sheet lists them, which a clone may lack), the pins it
+  drives (`Pins`), J2534, wired (as `port::Target::wired` judges a port; the window uses the connected adapter's own
+  `Link::wired`, and for another serial port whether the scout sees a USB adapter at it, by its by-id name or the port
+  it found it at, `Candidate::port`; a CAN interface is wired only where Linux shows it on USB, a PCI card or vcan
+  never), the voltage, talk and listen-only, how Linux reaches it, and `Support` (driven, recognized, untested, a
+  stand-in: the simulated vehicle or a capture played back, each named as what it is). `devices::capability_of` finds
+  the record for an adapter as written and what it calls itself.
+- **Needs per job, built in only.** `vehicles/MAKE.needs` (TOML, compiled in with `include_str!`, `deny_unknown_fields`):
+  each `[[vehicle]]` names the models and years it fits (matched as a maker's code meaning is, `CodeMeaning::fits`) and
+  gives each job (`codes`, `module_data`, `bus_watch`, `ecu_read`, `ecu_flash`) its protocol, bus, extra pins, ECU
+  family and bit width, and outside tools. A vehicle no entry fits gets `generic.needs`. They are never a field of a
+  `Profile`, so a user's profile file is asked for nothing new (an older Icarus refuses a field it does not know and
+  would lose that file's key-module fence), and no file in the home is read for them. Public facts only: the Tacoma's
+  entry holds its bus at the OBD port and that its engine computer is reprogrammed over CAN, nothing read off a truck.
+- **Reasons as `ModuleAddr::unreachable` words them**: one that rules a device out is said alone (a stand-in for the
+  ECU's memory, the bus, no driver, talking or listening, for a flash not wired and a driver never tried with one in
+  hand); for the ECU's memory every gap after that at once (pins, a block-transfer speed never measured, no ECU family
+  known).
+- **Advice, never a gate.** No write path, no lock and no check reads it: a test reads, by file name in every crate,
+  `lock.rs`, the links that hold the floor under it (`elm.rs`, `link.rs`, `passthru.rs`, `canlink.rs`), `fence.rs`, the
+  write modules and their allow-lists (`actuator.rs`, `clear.rs`, `settings.rs`, `service.rs`, `asbuilt.rs`, `uds.rs`),
+  discovery and module data (`discover.rs`, `moddata.rs`), the window's `worker.rs` and `confirm.rs`, and any preflight,
+  memory-read or flash source, and finds none of it there. Today every flash cell says "not capable", with its
+  reasons (Icarus knows no ECU family's flash, and no adapter's block-transfer speed has been measured); one that ever
+  says "capable" will point to the flash's own preflight, and none says "yes". Shown by `icarus cables [VEHICLE]` and
+  beside each device's role in the window's Settings.
+
 ## GPS in recordings (ICA-234)
 
 - **A setting, not a session's choice.** The GPS source and "record GPS" are kept in `~/.config/icarus/recording.toml`

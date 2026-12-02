@@ -62,6 +62,15 @@ DBScar) are made for their makers' own apps, and Icarus cannot use them. Only a 
 serial number, as Launch's manual gives it); a failed connection to one says what it is. It sends nothing to any device.
 Of these, Icarus speaks one device's own protocol so far: the OpenPort 2.0's (below).
 
+Each adapter whose lines Icarus knows (the OBDLink MX+ and EX, ELM327 cables over USB, Bluetooth and Wi-Fi, the OpenPort
+2.0 and 1.3, the Mongoose, a SocketCAN interface, an SLCAN adapter) has a capability record (`devices::Capability`):
+`icarus devices` says it beside each device plugged in (a bare USB-serial chip only when its product string names an
+OBD adapter: the same chips are in many other devices), and `icarus cables [VEHICLE]` sets it against what each job needs
+on a vehicle, "capable" or "not capable" with why. The OBDLink pages list the MX+'s protocols as every legislated OBD-II
+protocol plus MS-CAN and GM's single-wire CAN, and the EX's as HS-CAN, MS-CAN, ISO 9141-2, ISO 14230-4 and SAE J1850 PWM
+and VPW, over USB 2.0; neither page names J2534, a boot pin or programming voltage. The tuners (SCT, COBB, HP Tuners)
+have no record: their lines are not learned.
+
 ## SCT X4 (7015) — Ford
 
 | | |
