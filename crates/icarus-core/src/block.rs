@@ -122,8 +122,8 @@ type Targets = Vec<((usize, usize), Target)>;
 impl Definition {
     /// Does `op` to the cells of `block` in element `e` (a table, or a single value as a block of one cell); returns
     /// the cells that changed. Every cell goes through `set` or `step` (the definition's limits, ICA-199's refusals, the
-    /// nearest storable value); a value past what the cell's type can store is refused as well, not held at its end. When
-    /// any cell is refused, every cell written before it is put back: nothing is changed.
+    /// nearest storable value, and a value no cell of its type can store refused, not held at its end). When any cell is
+    /// refused, every cell written before it is put back: nothing is changed.
     pub fn edit_cells(
         &self,
         rom: &mut Rom,
@@ -160,27 +160,17 @@ impl Definition {
             )));
         }
         let before = self.values(rom, d)?;
-        let targets = self.targets(rom, table, &before, block, op)?;
+        let targets = self.targets(rom, table, d, &before, block, op)?;
         // the bytes of every cell, to put back if one is refused
         let mut kept = Vec::new();
         for &((r, c), _) in &targets {
             let at = self.cell_offset(d, r, c)?;
             kept.push((at, rom.bytes()[at..at + d.cell.bytes()].to_vec()));
         }
-        let ends = storable(self, rom, d)?;
         let several = block.rows() * block.cols() > 1;
         for ((r, c), t) in &targets {
             let done_here = match t {
-                Target::Value(v) => match &ends {
-                    Some(e) if *v < e.lo - e.slack_lo || *v > e.hi + e.slack_hi => {
-                        Err(DefError::Bad(format!(
-                            "{v} is past what the cell can store ({} to {})",
-                            fmt_num(e.lo, d.decimals),
-                            fmt_num(e.hi, d.decimals)
-                        )))
-                    }
-                    _ => self.set_with_checks(rom, d, *r, *c, *v, done),
-                },
+                Target::Value(v) => self.set_with_checks(rom, d, *r, *c, *v, done),
                 Target::Steps(n) => self.step_with_checks(rom, d, *r, *c, *n, done),
             };
             if let Err(x) = done_here {
@@ -223,6 +213,7 @@ impl Definition {
         &self,
         rom: &Rom,
         table: Option<&Table>,
+        d: &Data,
         before: &[Vec<f64>],
         block: Block,
         op: &Op,
@@ -246,9 +237,19 @@ impl Definition {
                         block.cols()
                     )));
                 }
+                // a cell pasted as it is now, or as the map shows it (its decimals), is left as it is: text copied
+                // at the shown decimals changes no cell nobody touched
+                let unchanged = |p: f64, now: f64| {
+                    p == now
+                        || fmt_num(now, d.decimals)
+                            .parse::<f64>()
+                            .is_ok_and(|s| s == p)
+                };
                 block
                     .cells()
-                    .map(|(r, c)| ((r, c), Target::Value(v[r - block.top][c - block.left])))
+                    .map(|(r, c)| ((r, c), v[r - block.top][c - block.left]))
+                    .filter(|&((r, c), p)| !unchanged(p, before[r][c]))
+                    .map(|(rc, p)| (rc, Target::Value(p)))
                     .collect()
             }
             Op::Smooth => block
@@ -342,12 +343,7 @@ impl Definition {
         from: usize,
         to: usize,
     ) -> Result<Vec<f64>, DefError> {
-        let numbers = match (self.axis_numbers(rom, axis)?, axis) {
-            (Some((v, _)), _) => Some(v),
-            (None, Axis::Labels(l)) => l.iter().map(|s| s.trim().parse::<f64>().ok()).collect(),
-            (None, _) => None,
-        };
-        if let Some(p) = numbers.filter(|p| p.len() == count) {
+        if let Some(p) = self.axis_points(rom, axis, count)?.1 {
             let span = p[to] - p[from];
             let w: Vec<f64> = (from..=to).map(|i| (p[i] - p[from]) / span).collect();
             if span != 0.0 && w.iter().all(|x| x.is_finite()) && w.windows(2).all(|x| x[0] < x[1]) {
@@ -359,8 +355,37 @@ impl Definition {
             .collect())
     }
 
+    /// An axis of `count` positions as text and as numbers: each breakpoint as the shortest text that reads back as
+    /// exactly the number (stored or linked breakpoints, labels that are all numbers, positions 0, 1, 2...), with the
+    /// numbers; labels that are not all numbers as they are written, with none. A list of numbers of another length
+    /// than `count` is none.
+    fn axis_points(
+        &self,
+        rom: &Rom,
+        axis: &Axis,
+        count: usize,
+    ) -> Result<(Vec<String>, Option<Vec<f64>>), DefError> {
+        let numbers = |v: Vec<f64>| {
+            let text = v.iter().map(|n| n.to_string()).collect();
+            (text, Some(v).filter(|v| v.len() == count))
+        };
+        Ok(match (self.axis_numbers(rom, axis)?, axis) {
+            (Some((v, _)), _) => numbers(v),
+            (None, Axis::Labels(l)) => match l
+                .iter()
+                .map(|s| s.trim().parse::<f64>().ok())
+                .collect::<Option<Vec<f64>>>()
+            {
+                Some(v) => numbers(v),
+                None => (l.clone(), None),
+            },
+            (None, _) => numbers((0..count).map(|i| i as f64).collect()),
+        })
+    }
+
     /// Table `t`, or the block `b` of it, as tab-separated text with its axes: the first line the values' unit then the
-    /// column breakpoints, each line after a row's breakpoint then its values, as the definition shows them.
+    /// column breakpoints, each line after a row's breakpoint then its values. Every number is written in full, the
+    /// shortest text that reads back as exactly that number, so the text pasted back changes nothing.
     pub fn tsv(&self, rom: &Rom, t: &Table, b: Block) -> Result<String, DefError> {
         if b.bottom >= t.z.rows || b.right >= t.z.cols {
             return Err(DefError::Bad(format!(
@@ -368,60 +393,78 @@ impl Definition {
                 b.top, b.bottom, b.left, b.right, t.z.rows, t.z.cols
             )));
         }
-        let v = self.table(rom, t)?;
+        let (x, _) = self.axis_points(rom, &t.x, t.z.cols)?;
+        let (y, _) = self.axis_points(rom, &t.y, t.z.rows)?;
+        let z = self.values(rom, &t.z)?;
         let mut s = t.z.units.clone();
-        for x in &v.x[b.left..=b.right] {
+        for c in b.left..=b.right {
             s.push('\t');
-            s.push_str(x);
+            s.push_str(x.get(c).map_or("", String::as_str));
         }
         s.push('\n');
-        for r in b.top..=b.bottom {
-            s.push_str(&v.y[r]);
-            for n in &v.z[r][b.left..=b.right] {
+        for (r, row) in z.iter().enumerate().take(b.bottom + 1).skip(b.top) {
+            s.push_str(y.get(r).map_or("", String::as_str));
+            for n in &row[b.left..=b.right] {
                 s.push('\t');
-                s.push_str(&fmt_num(*n, t.z.decimals));
+                s.push_str(&n.to_string());
             }
             s.push('\n');
         }
         Ok(s)
     }
 
-    /// Reads tab-separated text with axes, as `tsv` writes it (the first field is not read): the block of `t` its axes
-    /// name and its values. Its column and row breakpoints must be the table's, all or a run of them in order; a
-    /// mismatch is refused with the reason.
+    /// Reads tab-separated text with axes, as `tsv` writes it: the block of `t` its axes name and its values. The first
+    /// field, the values' unit, is empty or the map's. Its column and row breakpoints must be the table's (numbers
+    /// compared as numbers, in full), all or a run of them in order that is found in one place only; values must be
+    /// numbers a cell can hold. Anything else is refused with the reason.
     pub fn from_tsv(
         &self,
         rom: &Rom,
         t: &Table,
         text: &str,
     ) -> Result<(Block, Vec<Vec<f64>>), DefError> {
-        let v = self.table(rom, t)?;
+        let (x, xn) = self.axis_points(rom, &t.x, t.z.cols)?;
+        let (y, yn) = self.axis_points(rom, &t.y, t.z.rows)?;
+        // each line with its number in the text, blank ones left out
         let mut lines = text
             .lines()
-            .map(|l| l.trim_end_matches('\r'))
-            .filter(|l| !l.trim().is_empty());
-        let head: Vec<&str> = lines
+            .enumerate()
+            .map(|(n, l)| (n + 1, l.trim_end_matches('\r')))
+            .filter(|(_, l)| !l.trim().is_empty());
+        let mut first = lines
             .next()
             .ok_or_else(|| DefError::Bad("the text is empty".into()))?
-            .split('\t')
-            .skip(1)
-            .collect();
+            .1
+            .split('\t');
+        let unit = first.next().unwrap_or("").trim();
+        if !unit.is_empty() && unit != t.z.units.trim() {
+            return Err(DefError::Bad(if t.z.units.trim().is_empty() {
+                format!("the text's values are in {unit:?}; the map gives no unit")
+            } else {
+                format!(
+                    "the text's values are in {unit:?}; the map's are in {:?}",
+                    t.z.units.trim()
+                )
+            }));
+        }
+        let head: Vec<&str> = first.collect();
         let mut ys = Vec::new();
         let mut values = Vec::new();
-        for (n, l) in lines.enumerate() {
+        for (n, l) in lines {
             let mut f = l.split('\t');
             ys.push(f.next().unwrap_or(""));
             let row = f
-                .map(|x| {
-                    x.trim().parse::<f64>().map_err(|_| {
-                        DefError::Bad(format!("line {}: {x:?} is not a number", n + 2))
-                    })
+                .map(|v| match v.trim().parse::<f64>() {
+                    Ok(p) if p.is_finite() => Ok(p),
+                    Ok(_) => Err(DefError::Bad(format!(
+                        "line {n}: {v:?} is not a number a cell can hold"
+                    ))),
+                    Err(_) => Err(DefError::Bad(format!("line {n}: {v:?} is not a number"))),
                 })
                 .collect::<Result<Vec<f64>, DefError>>()?;
             if row.len() != head.len() {
                 return Err(DefError::Bad(format!(
-                    "line {} has {} values; the first line names {} columns",
-                    n + 2,
+                    "line {n} has {} values; the first line names {} columns",
                     row.len(),
                     head.len()
                 )));
@@ -435,35 +478,64 @@ impl Definition {
                     .into(),
             ));
         }
-        let left = place(&head, &v.x, "columns")?;
-        let top = place(&ys, &v.y, "rows")?;
+        let left = place(&head, &x, xn.as_deref(), "columns")?;
+        let top = place(&ys, &y, yn.as_deref(), "rows")?;
         let b = Block::new((top, left), (top + values.len() - 1, left + head.len() - 1));
         Ok((b, values))
     }
 }
 
-/// Where `given` (a file's breakpoints) begins in `axis` (the table's), all of them following in order; refused with
-/// both lists otherwise.
-fn place(given: &[&str], axis: &[String], what: &str) -> Result<usize, DefError> {
-    let same = |a: &str, b: &str| {
-        let (a, b) = (a.trim(), b.trim());
-        a == b
-            || a.parse::<f64>()
-                .ok()
-                .zip(b.parse::<f64>().ok())
-                .is_some_and(|(x, y)| x == y)
+/// Where `given` (a text's breakpoints) begins in an axis: `text` as written, `numbers` when it has them (then each given
+/// breakpoint is read as a number and compared in full). All of them must follow in order, and in one place only: an
+/// axis that repeats breakpoints can hold a run in two places, and the values would go to whichever was taken first.
+/// Refused with both lists otherwise.
+fn place(
+    given: &[&str],
+    text: &[String],
+    numbers: Option<&[f64]>,
+    what: &str,
+) -> Result<usize, DefError> {
+    let same = |g: &str, i: usize| match numbers {
+        Some(n) => g.trim().parse::<f64>().is_ok_and(|g| g == n[i]),
+        None => g.trim() == text[i].trim(),
     };
-    (0..=axis.len().saturating_sub(given.len()))
-        .find(|&s| {
-            given.len() <= axis.len() && given.iter().zip(&axis[s..]).all(|(g, a)| same(g, a))
-        })
-        .ok_or_else(|| {
-            DefError::Bad(format!(
-                "the {what} in the text ({}) are not the map's ({}), nor a run of them in order",
-                given.join(", "),
-                axis.join(", ")
-            ))
-        })
+    let starts: Vec<usize> = if given.len() > text.len() {
+        Vec::new()
+    } else {
+        (0..=text.len() - given.len())
+            .filter(|&s| given.iter().enumerate().all(|(k, g)| same(g, s + k)))
+            .collect()
+    };
+    match starts.as_slice() {
+        [s] => Ok(*s),
+        [] => Err(DefError::Bad(format!(
+            "the {what} in the text ({}) are not the map's ({}), nor a run of them in order",
+            listed(given),
+            listed(text)
+        ))),
+        more => Err(DefError::Bad(format!(
+            "the {what} in the text ({}) are found in the map's ({}) in {} places (starting at {what} {}, counted \
+             from 0), so where the values go is not clear: give more of them, or all",
+            listed(given),
+            listed(text),
+            more.len(),
+            more.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
+/// A list of breakpoints for a message: the first eight, then how many in all.
+fn listed<S: AsRef<str>>(items: &[S]) -> String {
+    let mut s = items
+        .iter()
+        .take(8)
+        .map(|i| i.as_ref().trim())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > 8 {
+        s += &format!(", ... ({} in all)", items.len());
+    }
+    s
 }
 
 /// The value of cell (r, c) smoothed: a weighted mean of it and the eight around it, weights 1-2-1 each way (4 the cell
@@ -480,52 +552,6 @@ fn smoothed(v: &[Vec<f64>], r: usize, c: usize) -> f64 {
         }
     }
     sum / weight
-}
-
-/// The lowest and highest value an integer cell can store (its type's ends through its formula), and half a step at
-/// each (a value that rounds to an end is storable).
-struct Ends {
-    lo: f64,
-    hi: f64,
-    slack_lo: f64,
-    slack_hi: f64,
-}
-
-/// `Ends` of `d`'s cells; None for a float cell.
-fn storable(def: &Definition, rom: &Rom, d: &Data) -> Result<Option<Ends>, DefError> {
-    if d.cell.float {
-        return Ok(None);
-    }
-    let math = def.math(rom, d)?;
-    let (lo, hi) = d.cell.range();
-    let (lo, hi) = (lo as f64, hi as f64);
-    let (a, a1, z, z1) = (
-        math.eval(lo),
-        math.eval(lo + 1.0),
-        math.eval(hi),
-        math.eval(hi - 1.0),
-    );
-    let (ha, hz) = ((a1 - a).abs() / 2.0, (z - z1).abs() / 2.0);
-    let ends = if a <= z {
-        Ends {
-            lo: a,
-            hi: z,
-            slack_lo: ha,
-            slack_hi: hz,
-        }
-    } else {
-        Ends {
-            lo: z,
-            hi: a,
-            slack_lo: hz,
-            slack_hi: ha,
-        }
-    };
-    Ok(Some(ends).filter(|e| {
-        [e.lo, e.hi, e.slack_lo, e.slack_hi]
-            .iter()
-            .all(|x| x.is_finite())
-    }))
 }
 
 #[cfg(test)]
@@ -753,7 +779,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("past what the cell can store (0.0 to 127.5)"),
+            err.contains(
+                "140 is past what the cell can store: the nearest value it holds is 127.5"
+            ),
             "{err}"
         );
         assert!(rom.changes().is_empty());
@@ -824,8 +852,10 @@ mod tests {
             panic!()
         };
         let text = def.tsv(&rom, t, Block::new((1, 1), (2, 2))).unwrap();
-        assert_eq!(text, "deg\t2000\t4000\n1\t25.0\t35.0\n2\t30.0\t50.0\n");
-        let (b, v) = def.from_tsv(&rom, t, &text.replace("35.0", "36")).unwrap();
+        assert_eq!(text, "deg\t2000\t4000\n1\t25\t35\n2\t30\t50\n");
+        let (b, v) = def
+            .from_tsv(&rom, t, &text.replace("\t35\n", "\t36\n"))
+            .unwrap();
         assert_eq!(b, Block::new((1, 1), (2, 2)));
         assert_eq!(v, vec![vec![25.0, 36.0], vec![30.0, 50.0]]);
         // numbers the same as the axis's, written another way (a spreadsheet's 2000.0), still match
@@ -846,9 +876,211 @@ mod tests {
             .to_string()
             .contains("line 2 has 2 values"));
         let mut rom = rom;
-        let (b, v) = def.from_tsv(&rom, t, &text.replace("35.0", "36")).unwrap();
+        let (b, v) = def
+            .from_tsv(&rom, t, &text.replace("\t35\n", "\t36\n"))
+            .unwrap();
         run(&def, &mut rom, b, Op::Values(v)).unwrap();
         assert_eq!(rom.changes(), vec![5..6]);
         assert_eq!(rom.bytes()[5], 72);
+        // the unit in the first field is the map's or none; blank lines keep the text's line numbers
+        let err = def
+            .from_tsv(&rom, t, "rpm\t2000\n1\t25\n")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "the text's values are in \"rpm\"; the map's are in \"deg\""
+        );
+        assert!(def.from_tsv(&rom, t, "\t2000\n1\t25\n").is_ok());
+        assert!(def
+            .from_tsv(&rom, t, "deg\t1000\n\n1\t25\t35\n")
+            .unwrap_err()
+            .to_string()
+            .starts_with("line 3 has 2 values"));
+    }
+
+    /// A map of 3 x 3 hundredths shown at one decimal (X/100): copied and pasted back as it is, not one byte changes,
+    /// nor when the text has the shown values (0.1 for 0.07, a spreadsheet's copy of the window's cells).
+    #[test]
+    fn a_copy_pasted_back_changes_nothing() {
+        let mut d = data(0, 3, 3);
+        d.math = Expr::parse("X/100").unwrap();
+        let def = Definition {
+            elements: vec![el(
+                "Trim",
+                Kind::Table(Table {
+                    x: Axis::Labels(vec!["1000".into(), "2000".into(), "4000".into()]),
+                    y: Axis::Index(3),
+                    z: d,
+                }),
+            )],
+            ..Default::default()
+        };
+        let mut img = vec![0u8; 0x10];
+        img[..9].copy_from_slice(&[7, 13, 99, 250, 1, 0, 55, 128, 3]);
+        let mut rom = Rom::new(img);
+        let Kind::Table(t) = &def.elements[0].kind else {
+            panic!()
+        };
+        let all = Block::whole(&t.z);
+        let text = def.tsv(&rom, t, all).unwrap();
+        assert!(
+            text.starts_with("deg\t1000\t2000\t4000\n0\t0.07\t0.13\t0.99\n"),
+            "{text}"
+        );
+        let (b, v) = def.from_tsv(&rom, t, &text).unwrap();
+        assert_eq!(run(&def, &mut rom, b, Op::Values(v)).unwrap(), vec![]);
+        assert!(rom.changes().is_empty(), "not one byte changed");
+        let shown: String = def
+            .values(&rom, &t.z)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(r, row)| {
+                let cells: Vec<String> = row.iter().map(|n| fmt_num(*n, 1)).collect();
+                format!("{r}\t{}\n", cells.join("\t"))
+            })
+            .collect();
+        let (b, v) = def
+            .from_tsv(&rom, t, &format!("\t1000\t2000\t4000\n{shown}"))
+            .unwrap();
+        assert_eq!(v[0], vec![0.1, 0.1, 1.0], "as the map shows them");
+        assert_eq!(run(&def, &mut rom, b, Op::Values(v)).unwrap(), vec![]);
+        assert!(rom.changes().is_empty());
+    }
+
+    /// An axis that repeats a breakpoint (4000, 4000, 4000; an all-zero stored axis) holds a shorter run in more than one
+    /// place: refused, saying where, rather than pasted at the first; the whole axis is one place. Breakpoints are
+    /// compared as numbers in full (0.3 is not a stored 1/3 shown at one decimal). A long axis is quoted only in part.
+    #[test]
+    fn a_run_of_breakpoints_found_twice_is_refused() {
+        let table = |x: Axis| {
+            let def = Definition {
+                elements: vec![el(
+                    "Spark",
+                    Kind::Table(Table {
+                        x,
+                        y: Axis::Index(3),
+                        z: data(0, 3, 3),
+                    }),
+                )],
+                ..Default::default()
+            };
+            let mut img = vec![0u8; 0x10];
+            img[..9].copy_from_slice(&[20, 40, 80, 30, 50, 70, 40, 60, 100]);
+            img[0x0C..0x0F].copy_from_slice(&[0, 0, 1]);
+            (def, Rom::new(img))
+        };
+        let get = |def: &Definition, rom: &Rom, text: &str| {
+            let Kind::Table(t) = &def.elements[0].kind else {
+                panic!()
+            };
+            def.from_tsv(rom, t, text).map_err(|e| e.to_string())
+        };
+        let (def, rom) = table(Axis::Labels(vec!["4000".into(); 3]));
+        let err = get(&def, &rom, "deg\t4000\n1\t25\n").unwrap_err();
+        assert_eq!(
+            err,
+            "the columns in the text (4000) are found in the map's (4000, 4000, 4000) in 3 places (starting at \
+             columns 0, 1, 2, counted from 0), so where the values go is not clear: give more of them, or all"
+        );
+        assert!(get(&def, &rom, "deg\t4000\t4000\n1\t25\t35\n").is_err());
+        let (b, _) = get(&def, &rom, "deg\t4000\t4000\t4000\n1\t25\t35\t45\n").unwrap();
+        assert_eq!(b, Block::new((1, 0), (1, 2)));
+
+        // stored breakpoints at 0x0C: 0, 0 and 1/3 (X/3, shown at one decimal)
+        let mut zeros = data(0x0C, 1, 3);
+        zeros.math = Expr::parse("X/3").unwrap();
+        let (def, rom) = table(Axis::Stored(zeros));
+        assert!(get(&def, &rom, "deg\t0\n1\t25\n")
+            .unwrap_err()
+            .contains("in 2 places"));
+        assert!(get(&def, &rom, "deg\t0\t0.3\n1\t25\t35\n")
+            .unwrap_err()
+            .contains("are not the map's (0, 0, 0.3333333333333333)"));
+        let Kind::Table(t) = &def.elements[0].kind else {
+            panic!()
+        };
+        let text = def.tsv(&rom, t, Block::new((1, 1), (1, 2))).unwrap();
+        assert_eq!(text, "deg\t0\t0.3333333333333333\n1\t25\t35\n");
+        assert_eq!(
+            get(&def, &rom, &text).unwrap().0,
+            Block::new((1, 1), (1, 2))
+        );
+
+        let (def, rom) = table(Axis::Index(3));
+        let mut long = def.clone();
+        if let Kind::Table(t) = &mut long.elements[0].kind {
+            t.x = Axis::Index(12);
+            t.z.cols = 12;
+            t.z.rows = 1;
+            t.y = Axis::Index(1);
+        }
+        let err = get(&long, &rom, "\t20\n0\t1\n").unwrap_err();
+        assert!(
+            err.contains("(0, 1, 2, 3, 4, 5, 6, 7, ... (12 in all))"),
+            "{err}"
+        );
+    }
+
+    /// Nothing that is not a number a cell can hold is written: NaN and infinity set, added or pasted, and a sum past the
+    /// largest 32-bit float, into a float cell; every one refused with nothing changed.
+    #[test]
+    fn no_nan_or_infinity_reaches_a_cell() {
+        let mut d = data(0, 1, 2);
+        d.cell = Cell {
+            bits: 32,
+            signed: false,
+            little_endian: false,
+            float: true,
+        };
+        d.math = Expr::identity();
+        let def = Definition {
+            elements: vec![el(
+                "Lambda",
+                Kind::Table(Table {
+                    x: Axis::Index(2),
+                    y: Axis::Index(1),
+                    z: d,
+                }),
+            )],
+            ..Default::default()
+        };
+        let mut img = vec![0u8; 8];
+        img[..4].copy_from_slice(&1.0f32.to_be_bytes());
+        let mut rom = Rom::new(img);
+        let all = Block::new((0, 0), (0, 1));
+        for op in [
+            Op::Set(f64::NAN),
+            Op::Set(f64::INFINITY),
+            Op::Add(1e39),
+            Op::Scale(f64::INFINITY),
+        ] {
+            let err = run(&def, &mut rom, all, op.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("is not a number a cell can hold")
+                    || err
+                        .contains("past what the cell can store (a 32-bit floating-point number)"),
+                "{op:?}: {err}"
+            );
+            assert!(rom.changes().is_empty(), "{op:?}");
+        }
+        let Kind::Table(t) = &def.elements[0].kind else {
+            panic!()
+        };
+        for v in ["NaN", "inf", "-infinity"] {
+            let err = def
+                .from_tsv(&rom, t, &format!("\t0\t1\n0\t1\t{v}\n"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!("line 2: {v:?} is not a number a cell can hold")
+            );
+        }
+        run(&def, &mut rom, all, Op::Add(0.5)).unwrap();
+        assert_eq!(&rom.bytes()[..4], &1.5f32.to_be_bytes());
     }
 }

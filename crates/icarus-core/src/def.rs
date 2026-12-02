@@ -497,6 +497,11 @@ impl Definition {
         value: f64,
         done: &[&str],
     ) -> Result<f64, DefError> {
+        if !value.is_finite() {
+            return Err(DefError::Bad(format!(
+                "{value} is not a number a cell can hold"
+            )));
+        }
         let at = self.cell_offset(d, row, col)?;
         self.refusal(Some(d), at..at + d.cell.bytes(), done)?;
         if d.min.is_some_and(|m| value < m) || d.max.is_some_and(|m| value > m) {
@@ -508,10 +513,29 @@ impl Definition {
         }
         let math = self.math(rom, d)?;
         let raw = if d.cell.float {
-            math.invert_float(value)?
+            let raw = math.invert_float(value)?;
+            let most = if d.cell.bits == 32 {
+                f32::MAX as f64
+            } else {
+                f64::MAX
+            };
+            if !raw.is_finite() || raw.abs() > most {
+                return Err(DefError::Bad(format!(
+                    "{value} is past what the cell can store (a {}-bit floating-point number)",
+                    d.cell.bits
+                )));
+            }
+            raw
         } else {
             let (lo, hi) = d.cell.range();
-            math.invert_int(value, lo, hi)? as f64
+            let raw = math.invert_int(value, lo, hi)? as f64;
+            if !nearest(&math, raw, value) {
+                return Err(DefError::Bad(format!(
+                    "{value} is past what the cell can store: the nearest value it holds is {}",
+                    fmt_num(math.eval(raw), d.decimals)
+                )));
+            }
+            raw
         };
         rom.write(at, d.cell, raw)?;
         Ok(math.eval(rom.read(at, d.cell)?))
@@ -858,6 +882,25 @@ impl Definition {
     }
 }
 
+/// Whether stored number `raw` shows the value nearest `value` that a cell can hold, not one held at the end of the
+/// cell's type (`invert_int` keeps to the type) or stuck at a peak of a formula that turns: `value` lies within half a
+/// step of what `raw` shows, the step taken toward `value` (to the stored number one more or one less, whichever shows a
+/// value on `value`'s side). No such step (a peak), or one the formula does not give a number for (1000/X at 0), and a
+/// value other than the one shown is refused.
+fn nearest(math: &Expr, raw: f64, value: f64) -> bool {
+    let got = math.eval(raw);
+    let off = value - got;
+    if off.abs() <= 1e-9 * got.abs().max(1e-300) {
+        return true;
+    }
+    [raw + 1.0, raw - 1.0]
+        .iter()
+        .map(|r| math.eval(*r) - got)
+        .filter(|step| step.signum() == off.signum() && *step != 0.0)
+        .reduce(|a, b| if a.abs() <= b.abs() { a } else { b })
+        .is_some_and(|step| step.is_finite() && off.abs() <= step.abs() / 2.0 * (1.0 + 1e-9))
+}
+
 pub fn fmt_num(n: f64, decimals: u8) -> String {
     format!("{:.*}", decimals as usize, n)
 }
@@ -1127,6 +1170,57 @@ mod tests {
             "above the definition's maximum"
         );
         assert_eq!(rom.changes(), vec![1..2]);
+    }
+
+    /// `set` itself (the command's single cell, and every cell of a block) stores only a number its cell can hold, as
+    /// near the value asked as the cell allows: NaN and infinity are refused, a float past what 32 bits hold is refused
+    /// (before, NaN went into a float cell as 7F C0 00 00), and an integer cell's number is not held at the end of its
+    /// type or at the turn of a formula: the value must lie within half a step of what is stored, the step taken toward
+    /// the value (1000/X near X = 0 has none).
+    #[test]
+    fn set_stores_only_what_the_cell_can_hold() {
+        let def = Definition::default();
+        let mut half = data(0, 1, 1, "X/2");
+        let mut rom = Rom::new(vec![0; 4]);
+        assert_eq!(def.set(&mut rom, &half, 0, 0, 127.6).unwrap(), 127.5);
+        let err = def
+            .set(&mut rom, &half, 0, 0, 300.0)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "300 is past what the cell can store: the nearest value it holds is 127.5"
+        );
+        assert!(def.set(&mut rom, &half, 0, 0, -1.0).is_err());
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = def.set(&mut rom, &half, 0, 0, v).unwrap_err().to_string();
+            assert!(err.ends_with("is not a number a cell can hold"), "{err}");
+        }
+        half.cell.float = true;
+        half.cell.bits = 32;
+        half.math = Expr::identity();
+        let mut rom = Rom::new(vec![0; 4]);
+        for v in [f64::NAN, f64::INFINITY, 1e39] {
+            assert!(def.set(&mut rom, &half, 0, 0, v).is_err(), "{v}");
+        }
+        assert_eq!(rom.bytes(), &[0, 0, 0, 0], "no NaN or infinity stored");
+        assert_eq!(def.set(&mut rom, &half, 0, 0, 2.5).unwrap(), 2.5);
+
+        // 1000/X: 700 is nearest 500 (X = 2), within half the step up to 1000; 2000 is past 1000 (X = 1), whose step
+        // up (X = 0) gives no number
+        let inv = data(0, 1, 1, "1000/X");
+        let mut rom = Rom::new(vec![0; 4]);
+        assert_eq!(def.set(&mut rom, &inv, 0, 0, 700.0).unwrap(), 500.0);
+        assert!(def.set(&mut rom, &inv, 0, 0, 2000.0).is_err());
+        assert_eq!(rom.bytes()[0], 2);
+        // (X-10)^2 turns at X = 10 (0): -5 is past it on neither side
+        let turn = data(0, 1, 1, "(X-10)*(X-10)");
+        let err = def
+            .set(&mut rom, &turn, 0, 0, -5.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the nearest value it holds is 0.0"), "{err}");
+        assert_eq!(rom.bytes()[0], 2, "nothing stored");
     }
 
     /// ICA-199: a step returns the value as stored, and a step that would change nothing is refused with the reason: one

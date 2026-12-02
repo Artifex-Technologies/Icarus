@@ -993,6 +993,7 @@ fn block_op(args: &Args, value: Option<&String>) -> Result<Option<Op>, String> {
     let number = |k: &str, v: &str| {
         v.trim()
             .trim_end_matches('%')
+            .trim()
             .parse::<f64>()
             .map_err(|_| format!("--{k} takes a number, not {v:?}"))
     };

@@ -1331,13 +1331,17 @@ icarus set IMAGE.bin FILE.xdf "Spark" --from spark.tsv                     # ...
 ```
 
 Each cell goes through the same edit as a single one (the definition's limits, the refusals below, the nearest value
-the cell can store), and a value past what the cell's type can store is refused rather than held at its end. If any
-one cell is refused, the whole edit is, and nothing is written. `--interpolate` keeps the ends (`h`: each row's first
-and last cells, `v`: each column's, `plane`: the four corners) and spaces the rest by the axis's breakpoints (by position
-when the axis has none); `--smooth` makes each cell the 1-2-1 weighted mean of itself and the cells around it, as they
-were before. The text file is what `show --tsv` writes: the values' unit and the column breakpoints on the first line,
-then a line per row with its breakpoint first, tab-separated (a spreadsheet opens and saves it as it is). Its
-breakpoints must be the map's, all or a run of them in order; a file whose axes are not the map's is refused with both
+the cell can store). Every edit, a single cell's too, stores only what its cell can hold: a value past what the cell's
+type can store is refused rather than held at its end (300 in a byte of half degrees), and NaN, infinity or a number too
+large for a 32-bit float never goes into a floating-point value. If any one cell is refused, the whole edit is, and
+nothing is written. `--interpolate` keeps the ends (`h`: each row's first and last cells, `v`: each column's, `plane`:
+the four corners) and spaces the rest by the axis's breakpoints (by position when the axis has none); `--smooth` makes
+each cell the 1-2-1 weighted mean of itself and the cells around it, as they were before. The text file is what `show
+--tsv` writes: the values' unit and the column breakpoints on the first line, then a line per row with its breakpoint
+first, tab-separated (a spreadsheet opens and saves it as it is). Numbers are written in full, so pasting a copy back
+changes nothing; a value equal to the cell's as the map shows it is left alone too. The unit is empty or the map's, and
+the breakpoints must be the map's, all or a run of them in order found in one place only (an axis that repeats a
+breakpoint can hold a short run twice: give more of it); a file whose axes are not the map's is refused with both
 lists.
 
 Every edit is saved as a new file (`IMAGE-edited.bin` beside it, or in the vehicle's Custom tunes folder when the image is in

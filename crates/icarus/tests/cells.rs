@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A 3 x 3 spark map at 0x10, half a degree a step, its columns at the rpm stored at 0x00 (100 rpm a step).
+/// A 3 x 3 spark map at 0x10, half a degree a step, its columns at the rpm stored at 0x00 (100 rpm a step), and a
+/// 32-bit floating-point value at 0x1C.
 const DEF: &str = r#"<XDFFORMAT version="1.70">
   <XDFHEADER><deftitle>Test</deftitle></XDFHEADER>
   <XDFTABLE uniqueid="0x1">
@@ -24,6 +25,10 @@ const DEF: &str = r#"<XDFFORMAT version="1.70">
       <MATH equation="X/2"><VAR id="X" /></MATH>
     </XDFAXIS>
   </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x2">
+    <title>Lambda</title>
+    <EMBEDDEDDATA mmedtypeflags="0x10000" mmedaddress="0x1C" mmedelementsizebits="32" />
+  </XDFCONSTANT>
 </XDFFORMAT>"#;
 
 /// Stored at 0x10: 10 20 40 / 15 25 35 / 20 30 50 deg.
@@ -117,9 +122,9 @@ fn a_block_copied_as_text_goes_back_where_its_axes_say() {
         "show", &img, &def, "Spark", "--tsv", "--rows", "1-2", "--cols", "1-2",
     ]);
     assert!(ok, "{err}");
-    assert_eq!(text, "deg\t2000\t4000\n1\t25.0\t35.0\n2\t30.0\t50.0\n");
+    assert_eq!(text, "deg\t2000\t4000\n1\t25\t35\n2\t30\t50\n");
     let tsv = h.path("block.tsv");
-    std::fs::write(&tsv, text.replace("35.0", "36.0")).unwrap();
+    std::fs::write(&tsv, text.replace("\t35\n", "\t36\n")).unwrap();
     let mut want = MAP;
     want[5] = 72;
     assert_eq!(h.set("pasted.bin", &["--from", &tsv]), want);
@@ -127,7 +132,7 @@ fn a_block_copied_as_text_goes_back_where_its_axes_say() {
     assert!(ok);
     assert_eq!(
         all,
-        "deg\t1000\t2000\t4000\n0\t10.0\t20.0\t40.0\n1\t15.0\t25.0\t36.0\n2\t20.0\t30.0\t50.0\n"
+        "deg\t1000\t2000\t4000\n0\t10\t20\t40\n1\t15\t25\t36\n2\t20\t30\t50\n"
     );
     // the whole map's text back into stock makes the same image
     let whole = h.path("whole.tsv");
@@ -173,7 +178,7 @@ fn a_block_is_edited_on_the_command_line() {
 
     let err = h.refused("past.bin", &["--cols", "2", "--add", "80"]);
     assert!(
-        err.contains("past what the cell can store (0.0 to 127.5)")
+        err.contains("past what the cell can store: the nearest value it holds is 127.5")
             && err.contains("nothing was changed"),
         "{err}"
     );
@@ -181,4 +186,39 @@ fn a_block_is_edited_on_the_command_line() {
     assert!(err.contains("one of --add"), "{err}");
     let err = h.refused("cell.bin", &["--row", "0", "--col", "0", "--add", "1"]);
     assert!(err.contains("a block is --rows"), "{err}");
+    // a percentage written with a space
+    let got = h.set("spaced.bin", &["--rows", "1", "--scale", "110 %"]);
+    assert_eq!(got, [20, 40, 80, 33, 55, 77, 40, 60, 100]);
+}
+
+/// One rule for every edit, a single cell's included: a value its cell cannot hold is refused, not held at the end of
+/// the cell's type (300 deg in a byte of half degrees), and NaN, infinity and a number past what 32 bits hold never go
+/// into a floating-point value (before, `icarus set ... nan` on one wrote 7F C0 00 00). Nothing is written.
+#[test]
+fn a_single_cell_is_refused_what_it_cannot_hold() {
+    let h = Home::new("single");
+    let err = h.refused("big.bin", &["300", "--row", "0", "--col", "0"]);
+    assert!(
+        err.contains("300 is past what the cell can store: the nearest value it holds is 127.5"),
+        "{err}"
+    );
+    let (img, def) = (h.path("stock.bin"), h.path("test.xdf"));
+    for v in ["nan", "inf", "1e39"] {
+        let out = h.path(&format!("lambda-{v}.bin"));
+        let (ok, so, se) = h.run(&["set", &img, &def, "Lambda", v, "--out", &out]);
+        assert!(!ok, "{v}: {so}");
+        assert!(
+            se.contains("is not a number a cell can hold")
+                || se.contains("past what the cell can store (a 32-bit floating-point number)"),
+            "{v}: {se}"
+        );
+        assert!(!Path::new(&out).exists(), "{v}: nothing written");
+    }
+    let out = h.path("lambda.bin");
+    let (ok, _, se) = h.run(&["set", &img, &def, "Lambda", "0.85", "--out", &out]);
+    assert!(ok, "{se}");
+    assert_eq!(
+        std::fs::read(&out).unwrap()[0x1C..0x20],
+        0.85f32.to_be_bytes()
+    );
 }
