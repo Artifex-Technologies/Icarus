@@ -10,6 +10,7 @@ pub mod diag;
 pub mod edit;
 pub mod expr;
 pub mod history;
+pub mod identity;
 pub mod moddata;
 pub mod rom;
 pub mod sidecar;

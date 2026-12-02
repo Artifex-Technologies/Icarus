@@ -6355,7 +6355,11 @@ impl eframe::App for App {
                 }
                 ui.add_space(6.0);
                 match self.page {
-                    Page::Maps => self.maps.page(ui, &pal),
+                    Page::Maps => {
+                        // whose an image opened is, when it is not in a vehicle's folder (ICA-143)
+                        self.maps.vin = self.info.as_ref().and_then(|i| i.vin.clone());
+                        self.maps.page(ui, &pal)
+                    }
                     page => {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])

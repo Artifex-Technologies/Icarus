@@ -1,7 +1,7 @@
 //! Opening the Maps page's files: the definition, the image, the second image or version to compare, and the
 //! definition's checksum descriptions.
 
-use super::{changed_elements, Maps};
+use super::{changed_elements, Identity, Maps};
 use icarus_core::rom::Rom;
 
 impl Maps {
@@ -14,7 +14,9 @@ impl Maps {
         let result = (|| -> Result<(), String> {
             let p = icarus_core::def::load(std::path::Path::new(m.def_path.trim()))
                 .map_err(|e| format!("definition: {e}"))?;
-            let bin = std::fs::read(m.bin_path.trim()).map_err(|e| format!("image: {e}"))?;
+            // a regular file of at most 32 MiB (ICA-143's bounds: never a device)
+            let bin = icarus_core::identity::read(std::path::Path::new(m.bin_path.trim()))
+                .map_err(|e| format!("image: {e}"))?;
             let cmp_path = std::path::Path::new(m.cmp_path.trim());
             let cmp = if m.cmp_path.trim().is_empty() {
                 None
@@ -82,6 +84,11 @@ impl Maps {
             m.versions = icarus_core::version::list(std::path::Path::new(m.bin_path.trim()), &bin);
             m.version_shown = m.versions.iter().position(|(p, _)| p.as_path() == cmp_path);
             m.version_msg.clear();
+            m.identity = Some(identity(
+                &bin,
+                std::path::Path::new(m.bin_path.trim()),
+                m.vin.as_deref(),
+            ));
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
             m.cmp = cmp.map(Rom::new);
@@ -105,8 +112,35 @@ impl Maps {
             m.versions.clear();
             m.version_shown = None;
             m.version_delete = None;
+            m.identity = None;
             m.note = e;
         }
+    }
+}
+
+/// What the image `bin` (at `path`) says it is, and whose calibration it is (ICA-143): the vehicle whose folder holds
+/// it, else the one connected (`connected`), by the calibration IDs kept for it. Only read: nothing is written.
+pub(crate) fn identity(bin: &[u8], path: &std::path::Path, connected: Option<&str>) -> Identity {
+    let id = icarus_core::identity::identify(bin);
+    let mut lines = id.lines().into_iter();
+    let size = lines.next().unwrap_or_default();
+    let runs: Vec<String> = lines.by_ref().take(2).collect();
+    let family = lines.next().unwrap_or_default();
+    let whose = match icarus_obd::imageid::vehicle_of(path)
+        .map(|v| (v, "the vehicle whose folder holds it"))
+        .or_else(|| connected.map(|v| (v.to_string(), "the vehicle connected")))
+    {
+        Some((vin, which)) => match icarus_obd::imageid::for_vehicle(bin, &vin) {
+            Ok(v) => format!("To {which}: {}", v.words()),
+            Err(e) => format!("To {which}: {e}"),
+        },
+        None => "Whose calibration it is: not known here (the image is not in a vehicle's folder and no vehicle \
+                 is connected)"
+            .into(),
+    };
+    Identity {
+        line: format!("Image: {size}; {family}. {whose}"),
+        runs,
     }
 }
 

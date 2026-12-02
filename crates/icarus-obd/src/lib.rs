@@ -38,6 +38,7 @@ pub mod gps;
 pub mod guest;
 pub mod health;
 pub mod history;
+pub mod imageid;
 pub mod j1939;
 pub mod j1979;
 pub mod j1979_2;

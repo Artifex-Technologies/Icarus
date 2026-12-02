@@ -1426,6 +1426,25 @@ right; the format is at the top of `crates/icarus-core/src/checksum.rs`). A desc
 as it was read; one that does not is reported and never "fixes" anything. With no description the checksums are unknown and
 the saved file is for study only. No family's description ships yet: each needs a source and a check on a real image.
 
+**Whose an image is.** An image is only ever for the module it was made for, so Icarus looks at what an image says it
+is and whether it is my vehicle's own calibration:
+
+```sh
+icarus image id STOCK.bin --vehicle VIN    # size, CRC-32, IDs and part numbers in it, and whether it is this vehicle's
+icarus image list [VIN]                    # each vehicle folder's images with the calibration IDs found in them
+```
+
+`image id` gives the image's size and CRC-32, the runs of text in it shaped like calibration IDs (8 to 16 uppercase
+letters, digits and dashes, standing alone between bytes that are not text) and like Toyota part numbers (`8966x`, such
+as `89661-` and five letters or digits), each with its offset, and the ECU family only when markers make it certain;
+no family's markers are listed yet, so it says unknown rather than guess from a part number. With `--vehicle VIN` it
+looks in the file for every calibration ID that vehicle's modules have reported (kept in its folder's
+`calibrations.toml` each time Icarus connects): one found whole is "this vehicle's calibration" (the set last seen, or
+an earlier one), none found is "not this vehicle's", and before any is kept it says so. `image list` does the same for
+every file in each vehicle folder's OEM tunes and Custom tunes (the `.toml` files beside them left out). Both only read:
+a file over 32 MiB, or one that is not a regular file (a device, a pipe), is refused with the reason. The Maps page shows
+the same as a line under Open, for the vehicle whose folder holds the image, else the one connected.
+
 ## Sarina (or another assistant)
 
 `icarus mcp` is a Model Context Protocol server on stdin/stdout with seven read-only tools: `explain_code` (what a code

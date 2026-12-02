@@ -59,6 +59,18 @@ pub(crate) struct Maps {
     version_msg: String,
     /// The version whose deletion is asked and not yet confirmed (ICA-58).
     version_delete: Option<usize>,
+    /// The VIN of the vehicle connected, set by the window: whose an image is, when it is not in a vehicle's folder.
+    pub(crate) vin: Option<String>,
+    /// What the image open says it is, and whose calibration it is (ICA-143), worked out when it was opened.
+    identity: Option<Identity>,
+}
+
+/// What an image says it is and whose it is (ICA-143), as the Maps page shows it.
+pub(crate) struct Identity {
+    /// Size, CRC-32, the family, and whose calibration it is: the line always shown.
+    pub(crate) line: String,
+    /// The runs shaped like calibration IDs and part numbers, with their offsets.
+    pub(crate) runs: Vec<String>,
 }
 
 impl Maps {
@@ -97,6 +109,8 @@ impl Maps {
             version_note: String::new(),
             version_msg: String::new(),
             version_delete: None,
+            vin: None,
+            identity: None,
         }
     }
 }
@@ -176,6 +190,19 @@ impl Maps {
             }
             ui.label(RichText::new(&self.note).weak());
         });
+        if let Some(id) = &self.identity {
+            ui.label(RichText::new(&id.line).small());
+            egui::CollapsingHeader::new(
+                RichText::new("Runs in the image shaped like calibration IDs and part numbers")
+                    .small(),
+            )
+            .id_salt("image runs")
+            .show(ui, |ui| {
+                for r in &id.runs {
+                    ui.label(RichText::new(r).small().weak());
+                }
+            });
+        }
         ui.add_space(6.0);
         let mut edit: Option<MapEdit> = None;
         let mut vact: Option<VersionAct> = None;

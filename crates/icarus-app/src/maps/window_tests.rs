@@ -368,6 +368,50 @@ fn the_history_undoes_and_takes_one_edit_back() {
     assert_eq!(h.state().history.entries().len(), 4);
 }
 
+/// ICA-143 on the page: an image with the simulated vehicle's calibration ID planted in it, opened while that vehicle is
+/// connected, is said to be its calibration, with the offset, size and CRC-32 and the family unknown; another image is
+/// not this vehicle's. The calibrations kept for it are the scratch home's (the state folder's `sim`), made up.
+#[test]
+fn the_image_line_says_whose_calibration_it_is() {
+    let home = TestHome::new("maps-identity");
+    let sim = home.dir.join("state/icarus/sim");
+    std::fs::create_dir_all(&sim).unwrap();
+    std::fs::write(
+        sim.join("calibrations.toml"),
+        "[[calibration]]\nfirst_seen = \"2026-11-29 14:30:05\"\nlast_seen = \"2026-11-30 08:10:41\"\n\n\
+         [[calibration.module]]\nmodule = \"7E8\"\nids = [\"ICARUS-SIM-CAL01\"]\n",
+    )
+    .unwrap();
+    let mut h = opened(&home);
+    h.get_by_label_contains("Image: 48 bytes (0x30), CRC-32 ");
+    h.get_by_label_contains("ECU family: unknown");
+    h.get_by_label_contains(
+        "not known here (the image is not in a vehicle's folder and no vehicle is connected)",
+    );
+    let mut img = vec![0u8; 0x30];
+    img[0x26..0x2E].copy_from_slice(b"MADEUP12");
+    let other = home.dir.join("other.bin");
+    std::fs::write(&other, &img).unwrap();
+    let mut img = std::fs::read(home.dir.join("stock.bin")).unwrap();
+    img.resize(0x40, 0);
+    img[0x2E..0x3E].copy_from_slice(b"ICARUS-SIM-CAL01");
+    let with = home.dir.join("with.bin");
+    std::fs::write(&with, &img).unwrap();
+    h.state_mut().vin = Some(icarus_obd::sim::VIN.into());
+    h.state_mut().bin_path = with.display().to_string();
+    h.get_by_label("Open").click();
+    h.run();
+    h.get_by_label_contains(
+        "To the vehicle connected: this vehicle's calibration: ICARUS-SIM-CAL01 (reported by 7E8) at 0x2E",
+    );
+    h.state_mut().bin_path = other.display().to_string();
+    h.get_by_label("Open").click();
+    h.run();
+    h.get_by_label_contains(
+        "To the vehicle connected: not this vehicle's: none of its calibration IDs",
+    );
+}
+
 /// A single value opens at its only cell in the frame it is chosen: its value box, never "Click a cell" first.
 #[test]
 fn a_single_value_opens_at_its_cell_at_once() {

@@ -16,6 +16,7 @@ mod bench;
 mod data;
 mod fuel;
 mod gps;
+mod image;
 mod maintenance;
 mod mcp;
 mod record;
@@ -84,6 +85,14 @@ Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf or an ASAM .a2l defi
   icarus version rename ORIGINAL.bin VERSION.version.toml NEW_NAME
                                              give a version another name (never over another version)
   icarus version delete VERSION.version.toml remove a version's file (stock, the original, is never one)
+  icarus image id IMAGE.bin [--vehicle VIN]  what an image says it is: its size and CRC-32, the runs in it shaped like
+                                             calibration IDs and Toyota part numbers (8966x) with their offsets, the ECU
+                                             family when markers make it certain (else unknown); with --vehicle, whether
+                                             one of the calibration IDs kept for that vehicle is in it (this vehicle's,
+                                             not this vehicle's, or none kept yet). Read only; a file over 32 MiB, or
+                                             one that is not a regular file, is refused
+  icarus image list [VIN]                    each vehicle folder's images (OEM tunes, Custom tunes) with the calibration
+                                             IDs found in them, and whose calibration each is
 
 Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
   icarus obd info  --adapter A               adapter, protocol, VIN, modules, calibration IDs, check-engine light, monitors
@@ -716,6 +725,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("set") => cmd_set(&args[1..]),
         Some("checksums") => cmd_checksums(&args[1..]),
         Some("version") => cmd_version(&args[1..]),
+        Some("image") => image::cmd_image(&args[1..]),
         Some("obd") => cmd_obd(&args[1..]),
         Some("bench") => bench::cmd_bench(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),

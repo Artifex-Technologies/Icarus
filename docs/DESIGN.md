@@ -275,7 +275,21 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 1. **A verified backup first.** The whole module is read twice and the two reads must match before anything is written;
    the image goes into the vehicle's OEM tunes folder, read-only, never replaced (done: the folder rule).
 2. **Only an image made for this module.** Its identity (part number, hardware and software numbers, calibration ID) must
-   match what the module reports; a file for another module is refused.
+   match what the module reports; a file for another module is refused. The calibration-ID part is built as a check on
+   files (ICA-143; Icarus writes no module yet, so it gates nothing): `icarus_core::identity` reads an image (a regular
+   file only, checked before it is opened and again on the file opened; at most 32 MiB, a larger one refused with the
+   reason) and gives its size, CRC-32, the runs shaped like calibration IDs (8 to 16 of `A-Z 0-9 -`, a digit among
+   them, three different characters at least, standing alone between bytes that are not printable ASCII) and like
+   Toyota part numbers (`8966`, a digit, an optional dash, five uppercase letters or digits, nothing alphanumeric on
+   either side), each with its offset, and the ECU family only when every marker of exactly one family matches
+   (`FAMILY_MARKERS`: the size and bytes at fixed offsets; none listed yet, so every image is "unknown": a family is
+   listed only with markers checked on images of my own). `icarus_obd::imageid` judges the image against a vehicle:
+   each calibration ID its modules have reported (`calibrations.toml`, ICA-113; the set last seen first) is looked for
+   in the file whole (no letter, digit or dash right before or after it); the first found makes it "this vehicle's
+   calibration" (of the set last seen, or an earlier one), none found "not this vehicle's", and with none kept it says
+   so. `icarus image id IMAGE [--vehicle VIN]`, `icarus image list [VIN]` (each vehicle folder's OEM tunes and Custom
+   tunes) and a line on the Maps page (the vehicle whose folder holds the image, else the one connected) say it. Read
+   only: no file is written and no folder made.
 3. **Checksums right.** The image's checksums are corrected and checked for its ECU family before writing.
 4. **Steady power.** A battery charger or maintainer on (the battery above 12.5 V and holding steady, sampled during the
    write too); the computer kept awake (done: power_guard blocks sleep, lid switch and power keys). The computer's own
