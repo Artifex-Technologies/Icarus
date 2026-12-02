@@ -84,17 +84,24 @@ pub fn level(pid: u8, v: f64) -> Level {
 /// overheating is said within seconds.
 pub const RED_FOR: f64 = 5.0;
 
+/// The longest gap between two readings of a gauge that still counts as its value staying red: a value not read for
+/// longer may have been anything meanwhile (ICA-183).
+pub const RED_GAP_MOST: f64 = 30.0;
+
 /// Which gauges are red and since when, and which were said (ICA-183). A gauge is said once when its value has stayed
-/// red for `RED_FOR` (every reading since the first red one red as well, none more than `RED_FOR` after the one before:
-/// a value not read for that long may have been anything meanwhile, so its red time starts again), and said again only
-/// after a reading back in its normal band: amber is not enough, so a value going back and forth at the red line says
-/// nothing more.
+/// red for `RED_FOR`, read red at least twice, every reading since the first red one red as well and none longer after
+/// the one before than three times that gauge's usual time between readings (no less than `RED_FOR`, no more than
+/// `RED_GAP_MOST`): a recording reads the slower values in turn, seconds apart, and a longer gap than usual leaves the
+/// value unknown, so its red time starts again. Said again only after a reading back in its normal band: amber is not
+/// enough, so a value going back and forth at the red line says nothing more.
 #[derive(Default)]
 pub struct RedWatch {
-    /// The gauges whose last reading was red: since when.
-    since: std::collections::BTreeMap<u8, f64>,
-    /// When each gauge was last read.
+    /// The gauges whose readings are red: since when, and how many red readings.
+    since: std::collections::BTreeMap<u8, (f64, u32)>,
+    /// When each gauge was last read, and its usual time between readings (an average of the gaps up to
+    /// `RED_GAP_MOST`).
     last: std::collections::BTreeMap<u8, f64>,
+    every: std::collections::BTreeMap<u8, f64>,
     /// The gauges said and not back in their normal band since.
     said: std::collections::BTreeSet<u8>,
 }
@@ -103,12 +110,19 @@ impl RedWatch {
     /// `pid` read `v` (the vehicle's units) at `t` (seconds on any clock the caller keeps): true when it is to be said
     /// now.
     pub fn see(&mut self, pid: u8, v: f64, t: f64) -> bool {
-        if self
-            .last
-            .insert(pid, t)
-            .is_some_and(|before| t - before > RED_FOR)
-        {
-            self.since.remove(&pid);
+        if let Some(before) = self.last.insert(pid, t) {
+            let gap = t - before;
+            let most = self
+                .every
+                .get(&pid)
+                .map_or(RED_GAP_MOST, |e| (3.0 * e).clamp(RED_FOR, RED_GAP_MOST));
+            if gap > most {
+                self.since.remove(&pid);
+            }
+            if gap <= RED_GAP_MOST {
+                let e = self.every.entry(pid).or_insert(gap);
+                *e = 0.75 * *e + 0.25 * gap;
+            }
         }
         match level(pid, v) {
             Level::Fine => {
@@ -124,8 +138,9 @@ impl RedWatch {
                 if self.said.contains(&pid) {
                     return false;
                 }
-                let since = *self.since.entry(pid).or_insert(t);
-                if t - since >= RED_FOR {
+                let red = self.since.entry(pid).or_insert((t, 0));
+                red.1 += 1;
+                if red.1 >= 2 && t - red.0 >= RED_FOR {
                     self.since.remove(&pid);
                     self.said.insert(pid);
                     true
@@ -136,7 +151,14 @@ impl RedWatch {
         }
     }
 
-    /// Everything forgotten: another connection, or the vehicle parked (its next readings start afresh).
+    /// The timing forgotten, what was said kept: the same vehicle read again after a pause (parked, or the adapter
+    /// opened again), so a gauge still red is not said again until it has been back in its normal band.
+    pub fn restart(&mut self) {
+        self.since.clear();
+        self.last.clear();
+    }
+
+    /// Everything forgotten: another connection.
     pub fn clear(&mut self) {
         *self = RedWatch::default();
     }
@@ -243,38 +265,69 @@ mod tests {
                 (14.9, 123.0),
                 (15.0, 123.0),
                 (16.0, 124.0),
-                (40.0, 125.0),
+                (20.0, 125.0),
             ],
         );
         // amber, then red again for long: not said, as it never came back to its normal band
-        feed(&mut w, 0x05, &[(41.0, 112.0), (42.0, 119.0), (50.0, 119.0)]);
+        feed(
+            &mut w,
+            0x05,
+            &[(21.0, 112.0), (22.0, 119.0), (24.0, 119.0), (28.0, 119.0)],
+        );
         // back to normal: said again once red for long enough, its time starting again after the amber reading
         feed(
             &mut w,
             0x05,
             &[
-                (60.0, 90.0),
-                (61.0, 118.0),
-                (64.0, 111.0),
-                (65.0, 118.0),
-                (70.0, 119.0),
+                (30.0, 90.0),
+                (31.0, 118.0),
+                (34.0, 111.0),
+                (35.0, 118.0),
+                (38.0, 119.0),
+                (40.0, 119.0),
             ],
         );
         // another gauge on its own: the battery under 11.5 V
         feed(&mut w, 0x42, &[(70.0, 11.2), (73.0, 11.1), (75.0, 11.0)]);
-        // red at two readings far apart (not read in between) is no stretch of red: its time starts again
-        feed(
-            &mut w,
-            0x5C,
-            &[(80.0, 140.0), (90.0, 140.0), (94.0, 141.0), (95.0, 141.0)],
-        );
-        assert_eq!(
-            said,
-            [(0x05, 15.0), (0x05, 70.0), (0x42, 75.0), (0x5C, 95.0)]
-        );
+        assert_eq!(said, [(0x05, 15.0), (0x05, 40.0), (0x42, 75.0)]);
         // forgotten (another connection): a value red already starts its time again
         w.clear();
         assert!(!w.see(0x05, 125.0, 100.0) && w.see(0x05, 125.0, 105.0));
+        // the same vehicle read again (parked, opened again): what was said stays said
+        w.restart();
+        assert!(!w.see(0x05, 125.0, 200.0) && !w.see(0x05, 125.0, 210.0));
+    }
+
+    /// ICA-183 (second review): a recording reads the slower values in turn, about 5.5 s apart: oil red at that spacing
+    /// is said at its second red reading; read once red and next 40 s later (longer than three times its usual spacing,
+    /// and than `RED_GAP_MOST`), its red time starts again and nothing is said then. One red reading alone says nothing.
+    #[test]
+    fn red_read_in_turn_is_said_and_red_after_a_long_gap_is_not() {
+        let mut w = RedWatch::default();
+        let fine = [(0.0, 100.0), (5.5, 101.0), (11.0, 102.0), (16.5, 103.0)];
+        for (t, v) in fine {
+            assert!(!w.see(0x5C, v, t));
+        }
+        assert!(!w.see(0x5C, 140.0, 22.0));
+        assert!(
+            w.see(0x5C, 141.0, 27.5),
+            "said at the second red reading, 5.5 s on"
+        );
+        // intake air read every second, red once, then not read for 40 s
+        let mut w = RedWatch::default();
+        for k in 0..4 {
+            assert!(!w.see(0x0F, 30.0, f64::from(k)));
+        }
+        assert!(!w.see(0x0F, 80.0, 4.0));
+        assert!(
+            !w.see(0x0F, 80.0, 44.0),
+            "40 s unread: its red time starts again"
+        );
+        assert!(!w.see(0x0F, 80.0, 45.0));
+        assert!(w.see(0x0F, 80.0, 49.0));
+        // nothing known of its spacing: two red readings 40 s apart are no stretch of red either
+        let mut w = RedWatch::default();
+        assert!(!w.see(0x05, 125.0, 0.0) && !w.see(0x05, 125.0, 40.0));
     }
 
     #[test]

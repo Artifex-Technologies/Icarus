@@ -194,8 +194,11 @@ pub struct Info {
     pub fuel_system: Option<&'static str>,
     /// Live values the engine offers that Icarus can read.
     pub live: Vec<u8>,
-    /// (kind, module, codes).
+    /// (kind, module, codes), each module with any.
     pub codes: Vec<(&'static str, String, Vec<String>)>,
+    /// The code read as it came, every module that answered it with its codes, none included (ICA-183: the drive's
+    /// code check learns which modules answered).
+    pub codes_read: crate::codecheck::Codes,
     pub freeze: Vec<FreezeFrame>,
     /// The name given to this vehicle (garage), for searches and parts links.
     pub vehicle: Option<Described>,
@@ -823,7 +826,7 @@ pub(crate) fn run_paced(
                         }
                         answered = now();
                         // ICA-183: the codes it reads now are not new during the drive; the gauges start afresh
-                        codes = crate::codecheck::CodeWatch::new(&info.codes, now());
+                        codes = crate::codecheck::CodeWatch::new(&info.codes_read, now());
                         reds.clear();
                         // the one line a guest session leaves (ICA-172): that it ran, with no VIN
                         if icarus_obd::guest::on() {
@@ -1055,7 +1058,7 @@ pub(crate) fn run_paced(
                 match gather(e, &profiles) {
                     // ICA-183: the codes as read after the clear are the drive's start: one that comes back is new
                     Ok(mut info) => {
-                        codes = crate::codecheck::CodeWatch::new(&info.codes, now());
+                        codes = crate::codecheck::CodeWatch::new(&info.codes_read, now());
                         info.connection = on;
                         send(Event::Cleared(
                             format!("{msg}. The report from before is {}.", saved.display()),
@@ -1360,8 +1363,8 @@ pub(crate) fn run_paced(
                 low_seen = false;
                 charger_said = false;
                 answers_seen = elm.as_ref().map_or(0, |e| e.answered);
-                // the gauges' next readings start afresh (ICA-183)
-                reds.clear();
+                // the gauges' next readings start afresh, what was said kept (ICA-183)
+                reds.restart();
                 send(Event::Parked(true));
                 let said = recorder
                     .as_ref()
@@ -1543,7 +1546,7 @@ pub(crate) fn run_paced(
                         continue;
                     }
                 };
-                let new = codes.read(crate::codecheck::each(&found), t);
+                let new = codes.read(&found, t);
                 let profile = vin.as_deref().and_then(|v| vehicles::for_vin(&profiles, v));
                 codes_said(new, profile, &mut notifier, &send);
             }
@@ -1602,12 +1605,16 @@ pub(crate) fn run_paced(
                         if recorder.as_ref().is_some_and(|r| r.vin != info.vin) {
                             stop_recording(&mut recorder, &mut notifier, &send);
                         }
-                        // ICA-183: the same vehicle keeps the codes seen; one its connection read that was not seen
-                        // (set while the adapter was gone) is said now, as the drive's check would
-                        let new_codes = if vin.is_some() && vin == info.vin {
-                            codes.read(crate::codecheck::each(&info.codes), now())
+                        // ICA-183: the same vehicle (its VIN, or no VIN read either time on this same adapter) keeps
+                        // the codes seen and the gauges said; a code its connection read that was not seen (set while
+                        // the adapter was gone) is said now, as the drive's check would
+                        let same = vin == info.vin;
+                        let new_codes = if same {
+                            reds.restart();
+                            codes.read(&info.codes_read, now())
                         } else {
-                            codes = crate::codecheck::CodeWatch::new(&info.codes, now());
+                            reds.clear();
+                            codes = crate::codecheck::CodeWatch::new(&info.codes_read, now());
                             Vec::new()
                         };
                         offered = info.live.clone();
@@ -1635,7 +1642,6 @@ pub(crate) fn run_paced(
                         quiet = false;
                         lost = false;
                         answered = now();
-                        reds.clear();
                         if std::mem::take(&mut parked) {
                             send(Event::Parked(false));
                         }
@@ -2222,14 +2228,13 @@ const CODE_KINDS: [(DtcKind, &str); 3] = [
 ];
 
 /// The codes the modules report, stored, pending and permanent (services 03, 07 and 0A, reads only): (kind, module,
-/// codes) for each module that gave any. The Vehicle page's read, and the drive's code check (ICA-183).
+/// codes) for each module that answered, those with none included. The Vehicle page's read, and the drive's code check
+/// (ICA-183).
 fn read_codes(elm: &mut Elm) -> Result<crate::codecheck::Codes, ObdError> {
     let mut codes = Vec::new();
     for (kind, label) in CODE_KINDS {
         for (from, module, list) in j1979::dtcs(elm, kind)? {
-            if !list.is_empty() {
-                codes.push((label, format!("{module} ({from})"), list));
-            }
+            codes.push((label, format!("{module} ({from})"), list));
         }
     }
     Ok(codes)
@@ -2273,7 +2278,12 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
         .collect();
     live.sort();
     live.dedup();
-    let codes = read_codes(elm).map_err(e)?;
+    let codes_read = read_codes(elm).map_err(e)?;
+    let codes: Vec<_> = codes_read
+        .iter()
+        .filter(|(_, _, list)| !list.is_empty())
+        .cloned()
+        .collect();
     let readings: Vec<icarus_obd::history::Reading> = CODE_KINDS
         .iter()
         .map(|(_, label)| {
@@ -2322,6 +2332,7 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
         fuel_system,
         live,
         codes,
+        codes_read,
         freeze,
         tests,
         settings,
@@ -2843,10 +2854,12 @@ pub(crate) mod tests {
         /// pauses, times its length (1 from `new`).
         step: std::sync::Arc<std::sync::Mutex<f64>>,
         pauses: std::sync::Arc<std::sync::Mutex<f64>>,
-        /// Awake, the engine reports a code pending (`pending`: P0301 from `new`) besides its own P0171 stored (ICA-183's
-        /// new code).
+        /// Awake, service 07 is answered `pending` (the adapter's lines; P0301 from the engine from `new`) besides the
+        /// engine's own P0171 stored (ICA-183's new code).
         new_code: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        pending: std::sync::Arc<std::sync::Mutex<&'static str>>,
+        pending: std::sync::Arc<std::sync::Mutex<String>>,
+        /// No module gives a VIN (09 02 answered NO DATA).
+        no_vin: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// The vehicle connected to from now on has its engine off (`SimCar::engine_off`), so codes can be cleared.
         engine_off: std::sync::Arc<std::sync::atomic::AtomicBool>,
         sent: std::sync::Arc<std::sync::Mutex<Vec<(f64, String)>>>,
@@ -2942,9 +2955,12 @@ pub(crate) mod tests {
             }
             // service 07 from the engine (headers and spaces on, as the worker sets the adapter): the code pending
             if awake && line == "07" && n.new_code.load(Ordering::SeqCst) {
-                let code = *n.pending.lock().unwrap();
-                self.said
-                    .extend(format!("7E8 04 47 01 {code}\r\r>").bytes());
+                let lines = n.pending.lock().unwrap().clone();
+                self.said.extend(format!("{lines}\r\r>").bytes());
+                return Ok(());
+            }
+            if line == "0902" && n.no_vin.load(Ordering::SeqCst) {
+                self.said.extend(b"NO DATA\r\r>".iter());
                 return Ok(());
             }
             if !awake || (line == "010C" && n.rpm_quiet.load(Ordering::SeqCst)) {
@@ -2976,7 +2992,7 @@ pub(crate) mod tests {
             *n.volts.lock().unwrap() = 12.6;
             *n.step.lock().unwrap() = 0.05;
             *n.pauses.lock().unwrap() = 1.0;
-            *n.pending.lock().unwrap() = "03 01";
+            *n.pending.lock().unwrap() = "7E8 04 47 01 03 01".into();
             n
         }
 
@@ -3854,6 +3870,73 @@ pub(crate) mod tests {
         worker.join().unwrap();
     }
 
+    /// ICA-183 (second review): a vehicle that gives no VIN is the same vehicle when the worker opens its adapter again
+    /// (the same adapter): a code set while the adapter was gone is said as it comes back, the old one not.
+    #[test]
+    fn a_vehicle_with_no_vin_keeps_its_codes_through_a_reopen() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-code-no-vin");
+        let nap = Nap::new();
+        nap.no_vin.store(true, SeqCst);
+        nap.can_error.store(true, SeqCst);
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        let seen = until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        let Some(Event::Connected(info)) = seen.last() else {
+            unreachable!()
+        };
+        assert!(info.vin.is_none());
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        until(&erx, "a value", &|e| matches!(e, Event::Reading { .. }));
+        nap.set(false, 14.1);
+        until(
+            &erx,
+            "the adapter let go",
+            &|e| matches!(e, Event::Status(s) if s.contains("opening the adapter again")),
+        );
+        nap.new_code.store(true, SeqCst);
+        nap.set(true, 14.1);
+        until(
+            &erx,
+            "the new code said",
+            &|e| matches!(e, Event::Status(s) if s.starts_with("A new trouble code")),
+        );
+        let shown = nap.desk.shown();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].1.starts_with("P0301 (pending, "), "{shown:?}");
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-183 (second review): a module that did not answer the connection's code read (asleep then) is learned from
+    /// its first answer to a check, what it already had said as nothing new; a code it gives after that is said.
+    #[test]
+    fn a_module_first_heard_at_a_check_is_learned_not_said() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-code-late-module");
+        let nap = Nap::new();
+        *nap.step.lock().unwrap() = 5.0;
+        *nap.pauses.lock().unwrap() = 20.0;
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        let from = nap.mark();
+        *nap.pending.lock().unwrap() = "7E8 02 47 00\r7EA 04 47 01 07 00".into();
+        nap.new_code.store(true, SeqCst);
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        nap.looks(from, "07", 1);
+        let first = nap.mark();
+        *nap.pending.lock().unwrap() = "7E8 02 47 00\r7EA 06 47 02 07 00 07 01".into();
+        nap.looks(first, "07", 1);
+        let t = *nap.clock.lock().unwrap();
+        clock_past(&nap, t + 20.0);
+        let shown = nap.desk.shown();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].1.starts_with("P0701 (pending, "), "{shown:?}");
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
     /// ICA-183 (review): after a clear the codes read again are the drive's start, so a cleared code that comes back
     /// (P0171, pending now) is said at the next check.
     #[test]
@@ -3892,7 +3975,7 @@ pub(crate) mod tests {
             matches!(seen.last(), Some(Event::Cleared(..))),
             "not cleared"
         );
-        *nap.pending.lock().unwrap() = "01 71";
+        *nap.pending.lock().unwrap() = "7E8 04 47 01 01 71".into();
         nap.new_code.store(true, SeqCst);
         ctx.send(Cmd::Live(vec![0x0D])).unwrap();
         let seen = until(
