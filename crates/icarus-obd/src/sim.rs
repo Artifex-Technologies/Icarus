@@ -420,8 +420,9 @@ pub struct SimCar {
     memory: bool,
     /// The protocol kept in the adapter's memory as its default (its EEPROM): "0", the automatic search, from the
     /// factory; a number set by `ATSP n` whatever the memory function says, or tried by `ATTP n` and found valid with it
-    /// on (an answer, on the protocol the simulated vehicle is on); "A" and a number when a search found that protocol with it on (the search stays on). `ATSP 0` (`A0`, `0A`)
-    /// writes nothing; `ATSP 00` writes "0". A reset starts on it.
+    /// on (an answer, on the protocol the simulated vehicle is on); "A" and a number when a search found that protocol
+    /// with it on (the search stays on). `ATSP 0` (`A0`, `0A`) writes nothing; `ATSP 00` writes "0". A reset starts on
+    /// it.
     stored: String,
     /// The protocol set or tried by its number, not by a search (None while searching): what a try found valid stores.
     tried: Option<String>,
@@ -451,6 +452,16 @@ const SIM_SPEEDS: [u32; 11] = [
     9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 500_000, 921_600, 1_000_000,
     2_000_000,
 ];
+
+/// Whether protocol `p`, as an `ATSP`/`ATTP` command gives it, is protocol number `digit` (ICA-238): "6" is 6, and so
+/// is "A6" (6 tried first, then a search); "A" alone is protocol A, J1939, not an empty number.
+fn on_protocol(p: &str, digit: &str) -> bool {
+    let n = match p.strip_prefix('A') {
+        Some(rest) if rest.len() == 1 && rest.chars().all(|c| c.is_ascii_hexdigit()) => rest,
+        _ => p,
+    };
+    n == digit
+}
 
 /// Two ends of a serial line understand each other when their speeds are within 3% (an ELM327's `ATBRD 23` makes
 /// 114.3 kbps against the computer's 115200).
@@ -2816,7 +2827,7 @@ impl SimCar {
                     // which a real vehicle would not: a Honda tried on 6 stores nothing)
                     if std::mem::take(&mut self.unproven) && self.memory {
                         match &self.tried {
-                            Some(p) if p.trim_matches('A') == self.protocol_digit() => {
+                            Some(p) if on_protocol(p, self.protocol_digit()) => {
                                 self.stored = p.clone()
                             }
                             Some(_) => {}
@@ -3213,6 +3224,20 @@ mod tests {
         assert_eq!(honda.stored, "0", "not the vehicle's protocol");
         send(&mut honda, "ATTP7\r0100\r");
         assert_eq!(honda.stored, "7");
+        // J1939's protocol A is not an empty number: tried and answered, it is not the vehicle's 6 and stores nothing
+        let mut s = SimCar::new();
+        send(&mut s, "ATTPA\r0100\r");
+        assert_eq!(s.stored, "0", "protocol A is not 6");
+    }
+
+    /// ICA-238 review: a protocol as a command gives it is a number only after a leading "A" that is followed by one
+    /// digit: "A6" is 6, "A" alone is J1939's protocol A, never "".
+    #[test]
+    fn a_protocol_a_is_not_an_empty_number() {
+        assert!(on_protocol("6", "6") && on_protocol("A6", "6") && on_protocol("A7", "7"));
+        assert!(!on_protocol("A", "6") && !on_protocol("A", ""));
+        assert!(on_protocol("A", "A"));
+        assert!(!on_protocol("7", "6") && !on_protocol("AA6", "6"));
     }
 
     /// ICA-80: a second simulated adapter listening on the same bus sees another adapter's requests and their answers, and
