@@ -20,8 +20,7 @@ name = "transmission (ECT)"
 source = "public sources"
 
 # The engine and transmission computers' own diagnostic addresses (UDS), beside OBD-II's 7E0/7E1: where their own values
-# (a dealer tool's data list) are read. Seen answering on a 2017 Tacoma, left unchecked until the owner decides
-# (docs/plans/, private).
+# (a dealer tool's data list) are read.
 [[module]]
 tx = 0x700
 name = "engine (UDS)"

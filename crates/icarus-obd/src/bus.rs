@@ -1092,9 +1092,6 @@ pub fn to_toml(t: &TestDef) -> String {
         s += &format!("watch = 0x{w:02X}\n");
     }
     s += &format!("checked = {}\n", t.checked);
-    if !t.source.is_empty() {
-        s += &format!("source = {}\n", crate::vehicles::toml_string(&t.source));
-    }
     s
 }
 

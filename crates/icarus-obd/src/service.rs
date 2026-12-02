@@ -311,9 +311,6 @@ pub fn to_toml(s: &ServiceDef) -> String {
         t += &format!("warning = {}\n", crate::vehicles::toml_string(&s.warning));
     }
     t += &format!("checked = {}\n", s.checked);
-    if !s.source.is_empty() {
-        t += &format!("source = {}\n", crate::vehicles::toml_string(&s.source));
-    }
     t
 }
 

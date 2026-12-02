@@ -568,9 +568,6 @@ pub fn to_toml(s: &SettingDef) -> String {
         t += &format!("note = {}\n", crate::vehicles::toml_string(&s.note));
     }
     t += &format!("checked = {}\n", s.checked);
-    if !s.source.is_empty() {
-        t += &format!("source = {}\n", crate::vehicles::toml_string(&s.source));
-    }
     t
 }
 

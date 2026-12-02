@@ -943,8 +943,8 @@ Or the **Learning** page: Start learning, type what you are about to do and pres
   page's log.
 - **Naming and adding.** On the Learning page each learned setting gets a name and names for its values ("was"/"set"
   become "on"/"off"), and one button adds it to the vehicle's file (`~/.config/icarus/vehicles/MAKE.toml`); the Module settings
-  and Tests pages then offer it, and a learned output test is named and added the same way. Each entry added (and each
-  one `icarus learn` prints) names the session it was learned in as its `source`. A learned routine is shown
+  and Tests pages then offer it, and a learned output test is named and added the same way. Each entry added names the session it was
+  learned in as its `source`, kept in `MAKE.more` beside the file (below), and `icarus learn` prints it. A learned routine is shown
   by its module, routine ID and parameters, named after what it does (a relearn, a reset) and added the same way, as an
   unchecked `[[service]]` entry that keeps the learner's conditions (engine off, parked, 30 s at most, the extended
   session, over a cable); the Tests page then offers it under Service routines. `icarus learn` lists each routine it
@@ -1638,9 +1638,21 @@ URL pinned to a version, or, for an entry learned on the Learning page or with `
 another tool on DATE, session learning-DATE-TIME.md" (the session's file in the vehicle's Logs folder, filled in by
 itself). The Modules, Tests and Module settings pages show it beside whether the entry was checked on a vehicle. A maker's
 code in `[codes]` is its meaning as text, as before, or a meaning with the vehicles it fits and its own source, or several
-such meanings, of which the vehicle picks its own:
+such meanings, of which the vehicle picks its own.
+
+The built-in profiles carry these in place. My own files never do: an older Icarus (the build I roll back to) reads
+`~/.config/icarus/vehicles/MAKE.toml` refusing any field it does not know, and would lose the whole file, the key modules
+it fences among it. So they go in `MAKE.more` beside it, which an older Icarus never reads; the Learning page writes a
+learned entry to `MAKE.toml` and the session it came from to `MAKE.more`, and refuses to put a source or a code with fits
+in `MAKE.toml` itself. A `MAKE.more` that does not read is said and left out, and `MAKE.toml` loads all the same:
 
 ```toml
+# toyota.more
+[[source]]
+of = "test"                 # "module" (by tx, and ext behind a gateway), "test", "setting" or "service" (by name)
+name = "Radiator fan"
+source = "learned by watching another tool on 2026-12-01, session learning-2026-12-01-1940.md"
+
 [codes]
 P1A00 = "brake light switch"
 P1A01 = [
@@ -1649,12 +1661,17 @@ P1A01 = [
 ]
 ```
 
-`years` are model years (from the VIN, else from the vehicle's name in the garage), `models` and `engines` are matched as
-whole words in the name I gave the vehicle (`icarus garage VIN "2019 Kart Racer 1.0L ICR-2"`). A meaning with a limit
-fits only a vehicle known to be inside it: with the engine not named, no engine-limited meaning is taken, and the code is
-said to be the maker's own with no meaning rather than given another engine's. Where both a limited meaning and one for
-every vehicle fit, the limited one is taken. A profile without these fields loads as it did; a field Icarus does not
-know is refused, as before.
+`years` are model years: the VIN's, with the year I named the vehicle by settling which 30-year cycle its code means (a
+digit in position 7 otherwise reads a 2017 as a 1987). `models` and `engines` go by the name I gave the vehicle in the
+garage, written as year, make, model, engine (`icarus garage VIN "2022 Toyota Corolla Cross 2.0L"`, the trim in its own
+field): the model is the words after the make up to the first word with a digit in it, the first word aside ("RAV4"), and
+the engine is the rest. A model in a fit must be the whole model, so "Corolla" does not fit a Corolla Cross; an engine
+need only be whole words in the engine ("3.5L" or "V6" fit "3.5L V6"). A meaning with a limit fits only a vehicle known
+to be inside it: with the engine not named, no engine-limited meaning is taken, and the code is said to be the maker's
+own with no meaning rather than given another engine's. Where both a limited meaning and one for every vehicle fit, the
+limited one is taken. Every place a code is explained (the Vehicle and Modules pages, `icarus obd codes`, a report,
+`icarus mcp`) chooses by the same vehicle. A profile without these fields loads as it did; a field Icarus does not know is
+refused, as before.
 
 ```sh
 icarus vin VIN       # where it was built, maker, model year, check digit

@@ -214,8 +214,14 @@ fn adapter_for(
     Ok(spec)
 }
 
-fn code_line(code: &str, extra: &str, profile: Option<&vehicles::Profile>) -> String {
-    match dtc::explain(code, profile) {
+/// One code in words, a maker's code by its meaning for the vehicle `fit` (ICA-177).
+fn code_line(
+    code: &str,
+    extra: &str,
+    profile: Option<&vehicles::Profile>,
+    fit: &vehicles::VehicleFit,
+) -> String {
+    match dtc::explain_for(code, profile, fit) {
         Ok(i) => {
             let text = i.text.clone().unwrap_or_else(|| {
                 if i.standard {
@@ -331,9 +337,10 @@ fn check_text(d: &report::Diagnosis, notes: &str, show_vin: bool) -> String {
         o += "No OBD-II trouble codes stored, pending or permanent.\n";
     } else {
         o += "Trouble codes:\n";
+        let fit = vehicles::VehicleFit::with(d.vin.as_deref(), d.vehicle.as_ref());
         for (kind, module, codes) in &d.codes {
             for c in codes {
-                o += &code_line(c, &format!(" ({kind}, {module})"), d.profile.as_ref());
+                o += &code_line(c, &format!(" ({kind}, {module})"), d.profile.as_ref(), &fit);
                 o += "\n";
             }
         }
@@ -400,6 +407,7 @@ fn vehicle_modules_on(
 ) -> Result<String, String> {
     let e = |x: icarus_obd::elm::ObdError| x.to_string();
     let vin = j1979::vin(elm).map_err(e)?;
+    let fit = vehicles::VehicleFit::of(vin.as_deref());
     let profile = vin
         .as_deref()
         .and_then(|v| vehicles::for_vin(all, v))
@@ -453,6 +461,7 @@ fn vehicle_modules_on(
                             &c.code,
                             &format!(" ({})", c.states.join(", ")),
                             profile.as_ref(),
+                            &fit,
                         );
                         o += "\n";
                     }
@@ -495,11 +504,12 @@ fn call(name: &str, args: &Value) -> Result<String, String> {
             let profile = vehicle
                 .as_ref()
                 .and_then(|v| vehicles::find(&all, &v.make).ok());
-            let i = dtc::explain(&code, profile).map_err(|e| e.to_string())?;
+            let fit = vehicles::VehicleFit::with(None, vehicle.as_ref());
+            let i = dtc::explain_for(&code, profile, &fit).map_err(|e| e.to_string())?;
             Ok(format!(
                 "{}\n{}",
                 dtc::anatomy(&i),
-                code_line(&i.code, "", profile)
+                code_line(&i.code, "", profile, &fit)
             ))
         }
         "vehicle_check" => vehicle_check(show_vin(args)),

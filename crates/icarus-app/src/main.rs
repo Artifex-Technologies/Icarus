@@ -1714,7 +1714,11 @@ impl App {
                 }
             }
         }
-        let rows = guided_rows(&found, profile.as_ref());
+        let fit = icarus_obd::vehicles::VehicleFit::with(
+            self.info.as_ref().and_then(|i| i.vin.as_deref()),
+            self.info.as_ref().and_then(|i| i.vehicle.as_ref()),
+        );
+        let rows = guided_rows(&found, profile.as_ref(), &fit);
         ui.add_space(6.0);
         if rows.is_empty() {
             ui.label(
@@ -2753,6 +2757,7 @@ impl App {
                         col,
                         info.profile.as_ref(),
                         info.vehicle.as_ref(),
+                        info.vin.as_deref(),
                         &mut links,
                     );
                 }
@@ -3452,6 +3457,7 @@ impl App {
                                 if confirmed { pal.red } else { pal.amber },
                                 profile,
                                 vehicle,
+                                self.info.as_ref().and_then(|i| i.vin.as_deref()),
                                 &mut links,
                             );
                             // the module's own freeze frame for this code, beside it (ICA-176)
@@ -5123,10 +5129,8 @@ impl App {
             let id = profile.as_ref().map(|p| p.0.clone()).unwrap_or_default();
             match self.learn_settings[i].named() {
                 Err(e) => self.error = Some(e),
-                Ok(d) => match icarus_obd::vehicles::add_setting_to_user_file(
-                    &id,
-                    &icarus_obd::settings::to_toml(&d),
-                ) {
+                // the entry in my file, the session it was learned in beside it (ICA-177)
+                Ok(d) => match icarus_obd::vehicles::add_learned_setting(&id, &d) {
                     Ok(p) => {
                         self.status = format!("Added to {}.", p.display());
                         self.error = None;
@@ -5144,7 +5148,7 @@ impl App {
             let id = profile.as_ref().map(|p| p.0.clone()).unwrap_or_default();
             let mut t = self.learn_tests[i].0.clone();
             t.name = t.name.trim().to_string();
-            match icarus_obd::vehicles::add_test_to_user_file(&id, &icarus_obd::bus::to_toml(&t)) {
+            match icarus_obd::vehicles::add_learned_test(&id, &t) {
                 Ok(p) => {
                     self.status = format!("Added to {}: it is on the Tests page now.", p.display());
                     self.error = None;
@@ -6693,10 +6697,11 @@ fn code_row(
     col: Color32,
     profile: Option<&Profile>,
     vehicle: Option<&Described>,
+    vin: Option<&str>,
     links: &mut Vec<String>,
 ) {
-    // a maker's code by its meaning for this vehicle, as far as its name tells it (ICA-177)
-    let fit = icarus_obd::vehicles::VehicleFit::with(None, vehicle);
+    // a maker's code by its meaning for this vehicle (ICA-177)
+    let fit = icarus_obd::vehicles::VehicleFit::with(vin, vehicle);
     let info = dtc::explain_for(code, profile, &fit).ok();
     let text = info.as_ref().and_then(|i| i.text.clone());
     ui.horizontal_wrapped(|ui| {
@@ -7044,7 +7049,11 @@ type GuidedRow = (
 
 /// The guided scan's lines from (code, module) pairs: each code once with every module that has it, in plain words, most
 /// urgent first (then by code).
-fn guided_rows(found: &[(String, String)], profile: Option<&Profile>) -> Vec<GuidedRow> {
+fn guided_rows(
+    found: &[(String, String)],
+    profile: Option<&Profile>,
+    fit: &icarus_obd::vehicles::VehicleFit,
+) -> Vec<GuidedRow> {
     let mut codes: Vec<(String, Vec<String>)> = Vec::new();
     for (c, m) in found {
         match codes.iter_mut().find(|(x, _)| x == c) {
@@ -7056,7 +7065,7 @@ fn guided_rows(found: &[(String, String)], profile: Option<&Profile>) -> Vec<Gui
     let mut rows: Vec<GuidedRow> = codes
         .iter()
         .map(|(c, ms)| {
-            let info = dtc::explain(c, profile);
+            let info = dtc::explain_for(c, profile, fit);
             let (u, why) = info
                 .as_ref()
                 .map(dtc::urgency)
@@ -7786,7 +7795,7 @@ mod guided {
         .iter()
         .map(|(c, m)| (c.to_string(), m.to_string()))
         .collect();
-        let rows = super::guided_rows(&found, None);
+        let rows = super::guided_rows(&found, None, &Default::default());
         let order: Vec<(&str, &str)> = rows.iter().map(|r| (r.1.as_str(), r.5.as_str())).collect();
         assert_eq!(
             order,
@@ -7801,7 +7810,7 @@ mod guided {
             rows[0].4.as_deref().unwrap_or("").contains("coil"),
             "what to check first"
         );
-        assert!(super::guided_rows(&[], None).is_empty());
+        assert!(super::guided_rows(&[], None, &Default::default()).is_empty());
     }
 }
 

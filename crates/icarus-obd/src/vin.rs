@@ -142,9 +142,37 @@ pub fn masked(vin: &str) -> String {
         .collect()
 }
 
+/// The model year of `vin`, with the year I named the vehicle by (`named`, the garage's) settling position 10's 30-year
+/// cycle: its code stands for one year in each cycle (H is 1987 and 2017), and position 7's rule (`decode`: a letter there
+/// since 2010) is only a fallback, since some makers put a digit there in later years too. Of the years the code can
+/// stand for, the one nearest the named year; without a named year, `decode`'s; with no readable VIN, the named year.
+pub fn model_year(vin: Option<&str>, named: Option<u16>) -> Option<u16> {
+    let decoded = vin.and_then(|v| decode(v).ok()).and_then(|d| d.year);
+    match (decoded, named) {
+        (Some(y), Some(n)) => [y.saturating_sub(30), y, y.saturating_add(30)]
+            .into_iter()
+            .min_by_key(|c| c.abs_diff(n)),
+        (y, n) => y.or(n),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ICA-177 review: a digit in position 7 reads H as 1987; a vehicle named as a 2017 settles it as 2017.
+    #[test]
+    fn the_named_year_settles_the_model_year_cycle() {
+        let vin = "5TFAZ59N1HX000000";
+        assert_eq!(decode(vin).unwrap().year, Some(1987));
+        assert_eq!(model_year(Some(vin), Some(2017)), Some(2017));
+        assert_eq!(model_year(Some(vin), None), Some(1987));
+        assert_eq!(model_year(None, Some(2017)), Some(2017));
+        assert_eq!(
+            model_year(Some("1G1JC1240Y7000000"), Some(2000)),
+            Some(2000)
+        );
+    }
 
     #[test]
     fn a_vin_is_masked_after_position_11() {

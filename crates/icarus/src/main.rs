@@ -2298,10 +2298,11 @@ fn print_code(
     states: &str,
     profile: Option<&vehicles::Profile>,
     vehicle: Option<&garage::Described>,
+    fit: &vehicles::VehicleFit,
     indent: &str,
 ) {
-    // a maker's code by its meaning for this vehicle, as far as its name tells it (ICA-177)
-    match dtc::explain_for(code, profile, &vehicles::VehicleFit::with(None, vehicle)) {
+    // a maker's code by its meaning for this vehicle (ICA-177)
+    match dtc::explain_for(code, profile, fit) {
         Err(e) => println!("{indent}{code}: {e}"),
         Ok(i) => {
             let text = i.text.clone().unwrap_or_else(|| {
@@ -2351,6 +2352,7 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
     let vin = j1979::vin(elm).map_err(e)?;
     let profile = vin.as_deref().and_then(|v| vehicles::for_vin(&all, v));
     let vehicle = vin.as_deref().and_then(garage::get);
+    let fit = vehicles::VehicleFit::with(vin.as_deref(), vehicle.as_ref());
     if vehicle.is_none() {
         if let Some(v) = &vin {
             println!("(Name this vehicle once for better searches and parts links: icarus garage {v} \"2017 Toyota Tacoma 3.5L V6\")\n");
@@ -2378,7 +2380,7 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
         for (from, module, codes) in list.iter().filter(|l| !l.2.is_empty()) {
             println!("  {module} ({from}):");
             for c in codes {
-                print_code(c, "", profile, vehicle.as_ref(), "    ");
+                print_code(c, "", profile, vehicle.as_ref(), &fit, "    ");
             }
         }
     }
@@ -3055,7 +3057,7 @@ fn cmd_dtc(a: &[String]) -> Result<(), String> {
         let fit = vehicles::VehicleFit::with(None, vehicle.as_ref());
         let i = dtc::explain_for(code, profile, &fit).map_err(|x| x.to_string())?;
         println!("{}", dtc::anatomy(&i));
-        print_code(code, "", profile, vehicle.as_ref(), "");
+        print_code(code, "", profile, vehicle.as_ref(), &fit, "");
         if let Some(url) = vehicle.as_ref().and_then(lookup::parts_catalog) {
             println!("    parts catalog: {url}");
         }
@@ -3561,6 +3563,21 @@ fn learn_summary(an: &bus::Analyzer, saved: &std::path::Path) -> String {
     }
     for n in &an.notes {
         let _ = writeln!(t, "not learned: {n}");
+    }
+    // where they came from (ICA-177): kept apart from MAKE.toml, which an older Icarus must still read
+    let source = an
+        .settings
+        .iter()
+        .map(|s| &s.source)
+        .chain(an.learned.iter().map(|t| &t.source))
+        .chain(an.services.iter().map(|s| &s.source))
+        .find(|s| !s.is_empty());
+    if let Some(source) = source {
+        let _ = writeln!(
+            t,
+            "\nTheir source: {source}. The Learning page keeps it beside the entry, in ~/.config/icarus/vehicles/MAKE.more \
+             (a [[source]] with of, name and source); never in MAKE.toml, which an older Icarus must still read."
+        );
     }
     if !an.settings.is_empty() || !an.learned.is_empty() {
         let _ = writeln!(t, "\nRename them (and the values \"was\" and \"set\") as you like, then add them to ~/.config/icarus/vehicles/MAKE.toml, or use the Learning page, which does both.");

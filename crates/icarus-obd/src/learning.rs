@@ -307,8 +307,8 @@ mod tests {
     }
 
     /// ICA-177: a setting learned in a session names that session's file as its `source` once the session is saved
-    /// (`name_session`), and keeps it through the entry written for a vehicle's file and read back from one; so do a test
-    /// and a routine. The file's name only, never its folder.
+    /// (`name_session`), and so do a test and a routine; the file's name only, never its folder. The entry text written
+    /// for my vehicles file carries none of it (the source is kept beside it: `vehicles`' side file test).
     #[test]
     fn an_entry_learned_in_a_session_names_its_file() {
         let mut a = Analyzer::default();
@@ -348,21 +348,19 @@ mod tests {
         );
         assert_eq!(source_of(&saved), source);
         assert!(!source.contains(&dir.display().to_string()));
-        let entries = format!(
-            "name = \"t\"\n{}\n{}\n{}",
+        assert!(
+            a.settings[0].source == source
+                && tests[0].source == source
+                && services[0].source == source
+        );
+        // the entries as written for my file carry no source: it goes beside it (`vehicles::add_learned_test`)
+        for text in [
             settings::to_toml(&a.settings[0]),
             bus::to_toml(&tests[0]),
-            crate::service::to_toml(&services[0])
-        );
-        let p = crate::vehicles::parse("t", "test", &entries).unwrap();
-        assert_eq!(
-            (
-                p.settings[0].source.as_str(),
-                p.tests[0].source.as_str(),
-                p.services[0].source.as_str()
-            ),
-            (source.as_str(), source.as_str(), source.as_str())
-        );
+            crate::service::to_toml(&services[0]),
+        ] {
+            assert!(!text.contains("source"), "{text}");
+        }
         // a file named otherwise: today's date
         let other = source_of(Path::new("elsewhere.md"));
         assert!(
