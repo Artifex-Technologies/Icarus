@@ -929,6 +929,31 @@ map lists it and one that is locked.
    bytes, or a line it cannot read, is counted and passed over, never a panic, and a named span starting past byte 4095
    is dropped. Only an answer's first 128 bytes are compared, one field at a time, so memory stays bounded.
 
+## A definition's sidecar and recipe files (ICA-139)
+
+`crates/icarus-core/src/sidecar.rs`: the schema for the small files that belong to one definition file (an `.xdf`, a
+checksum description), with its reader and writer: a sidecar (`kind = "sidecar"`) for what belongs to the
+definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the definition is for. The rules it keeps:
+
+1. **Versioned.** Every file starts `format_version = 1`. A file of a newer version is refused with the reason
+   (written by a newer Icarus, nothing in it read), before anything else in it is looked at.
+2. **Keyed to the definition's bytes.** `definition_sha256` is the SHA-256 of the definition file (lowercase hex). A
+   file whose hash is not the definition's is refused as another definition's, so a sidecar is never read for a
+   definition that was edited or replaced since it was written.
+3. **Every key known.** Version 1 has `format_version`, `kind` (`"sidecar"` or `"recipe"`), `definition_sha256` and an
+   optional `note`; any other key is refused by name.
+4. **Where it lives.** Beside the definition (`<file>.sidecar.toml`, `<file>.recipe.toml`), or, when the definition's
+   folder cannot be written to, in my config folder under `definitions/<sha256>/` (`~/.config/icarus/definitions/`),
+   which is read when there is none beside it. The caller passes the config folder, as `icarus-obd` finds it.
+5. **Never lost.** A file is written whole or not at all: into a new file beside it, flushed to the disk with its
+   folder, renamed over it and the folder flushed again; the new file is taken away on any error. One that is there and
+   does not read is left as it is and the write refused, and so is another definition's in a folder that can be written
+   to (it is mine to move), and a write to the config folder while this definition's file beside it in a read-only
+   folder would hide it.
+6. **A stale file does not hide a good one.** Another definition's file beside a definition in a read-only folder
+   cannot be moved or replaced, so it is passed over, and said (`Loaded::passed_over`): the write goes to the config
+   folder and the read takes it from there.
+
 ## Known limitations
 
 - The window's choice of adapter (ICA-233) is tested on a made-up computer only; a USB adapter is recognized by its

@@ -1,0 +1,605 @@
+//! A definition's sidecar and recipe files (ICA-139): small TOML files that belong to one definition file (an `.xdf`, a
+//! checksum description), keyed to it by the SHA-256 of its bytes, so a file made for one definition is never read for
+//! another, or for the same definition after it was edited.
+//!
+//! The schema, `format_version = 1`:
+//!
+//! ```toml
+//! format_version = 1          # the schema's version: an Icarus reads only the versions it knows
+//! kind = "sidecar"            # "sidecar" or "recipe"
+//! definition_sha256 = "..."   # the SHA-256 of the definition file's bytes, 64 lowercase hex digits
+//! note = "..."                # optional: what this file is, in my words
+//! ```
+//!
+//! Every key is checked: a newer `format_version` is refused with the reason (written by a newer Icarus, nothing in it
+//! read), and so is a key this version does not have, a kind other than the one asked for, or a `definition_sha256`
+//! that is not this definition's.
+//!
+//! Where one lives: beside the definition, as `<definition file name>.sidecar.toml` or `.recipe.toml`; when the
+//! definition's folder cannot be written to (a read-only share, a folder of someone else's), in my config folder, under
+//! `definitions/<sha256>/sidecar.toml` or `recipe.toml` (`~/.config/icarus/definitions/<sha256>/`; the caller passes
+//! the config folder, as `icarus-obd` finds it). A file is written whole or not at all, and one that is there and does
+//! not read, or is another definition's, is left as it is, never replaced; another definition's beside a definition in a
+//! read-only folder is passed over (said), so it does not hide the config folder's.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// The newest schema this Icarus reads, and the one it writes.
+pub const FORMAT_VERSION: i64 = 1;
+
+/// The keys of `FORMAT_VERSION`'s schema.
+const KEYS: [&str; 4] = ["format_version", "kind", "definition_sha256", "note"];
+
+/// Which file of a definition's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// What belongs to the definition itself.
+    Sidecar,
+    /// The steps for a family of ECUs the definition is for.
+    Recipe,
+}
+
+impl Kind {
+    /// As the file writes it (`kind = "sidecar"`) and names itself.
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Sidecar => "sidecar",
+            Kind::Recipe => "recipe",
+        }
+    }
+}
+
+/// A sidecar or recipe file as read or to be written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub kind: Kind,
+    /// The SHA-256 of the definition file's bytes, in lowercase hex.
+    pub definition_sha256: String,
+    pub note: Option<String>,
+}
+
+impl File {
+    /// A new file of `kind` for the definition whose bytes are `definition`.
+    pub fn new(kind: Kind, definition: &[u8]) -> File {
+        File {
+            kind,
+            definition_sha256: crate::moddata::sha256_hex(definition),
+            note: None,
+        }
+    }
+}
+
+/// Reads a sidecar or recipe file's text, or says why it is refused.
+pub fn parse(text: &str) -> Result<File, String> {
+    let table: toml::Table = text.parse().map_err(|e| format!("not TOML: {e}"))?;
+    let version = match table.get("format_version") {
+        None => return Err("no format_version: not a sidecar or recipe file Icarus wrote".into()),
+        Some(v) => v
+            .as_integer()
+            .ok_or("format_version is not a whole number")?,
+    };
+    if version > FORMAT_VERSION {
+        return Err(format!(
+            "format_version {version} is newer than this Icarus reads (up to {FORMAT_VERSION}): it was written by a \
+             newer Icarus, so nothing in it was read; update Icarus to use it"
+        ));
+    }
+    if version < 1 {
+        return Err(format!(
+            "format_version {version} is no version Icarus writes (1 is the first)"
+        ));
+    }
+    if let Some(key) = table.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(format!(
+            "unknown key {key:?}: format_version {version} has only {}",
+            KEYS.join(", ")
+        ));
+    }
+    let text_of = |key: &str| -> Result<Option<String>, String> {
+        table
+            .get(key)
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or(format!("{key} is not text"))
+            })
+            .transpose()
+    };
+    let kind = match text_of("kind")?.as_deref() {
+        Some("sidecar") => Kind::Sidecar,
+        Some("recipe") => Kind::Recipe,
+        Some(k) => return Err(format!("kind {k:?} is neither \"sidecar\" nor \"recipe\"")),
+        None => return Err("no kind (\"sidecar\" or \"recipe\")".into()),
+    };
+    let sha = text_of("definition_sha256")?.ok_or("no definition_sha256")?;
+    if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!(
+            "definition_sha256 {sha:?} is not a SHA-256 (64 lowercase hex digits)"
+        ));
+    }
+    Ok(File {
+        kind,
+        definition_sha256: sha,
+        note: text_of("note")?,
+    })
+}
+
+/// The file's text, as `save` writes it.
+pub fn render(f: &File) -> String {
+    let quoted = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let mut out = format!(
+        "# Icarus: a definition's {kind} file (docs/DESIGN.md, \"A definition's sidecar and recipe files\").\n\
+         format_version = {FORMAT_VERSION}\nkind = {}\ndefinition_sha256 = {}\n",
+        quoted(f.kind.word()),
+        quoted(&f.definition_sha256),
+        kind = f.kind.word(),
+    );
+    if let Some(n) = &f.note {
+        out.push_str(&format!("note = {}\n", quoted(n)));
+    }
+    out
+}
+
+/// Where a `kind` file of the definition at `definition` goes beside it.
+fn beside(definition: &Path, kind: Kind) -> Result<PathBuf, String> {
+    let name = definition
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", definition.display()))?;
+    let mut name = name.to_os_string();
+    name.push(format!(".{}.toml", kind.word()));
+    Ok(definition.with_file_name(name))
+}
+
+/// Where it goes in the config folder `config` when the definition's folder cannot be written to.
+fn fallback(config: &Path, sha: &str, kind: Kind) -> PathBuf {
+    config
+        .join("definitions")
+        .join(sha)
+        .join(format!("{}.toml", kind.word()))
+}
+
+/// The definition's SHA-256.
+fn definition_sha(definition: &Path) -> Result<String, String> {
+    std::fs::read(definition)
+        .map(|b| crate::moddata::sha256_hex(&b))
+        .map_err(|e| format!("{}: {e}", definition.display()))
+}
+
+/// What is at a sidecar's or recipe's place, checked against the definition (`read_checked`).
+enum There {
+    /// Nothing.
+    Nothing,
+    /// This definition's file.
+    Mine(File),
+    /// A file of this kind made for another definition (the definition was edited or replaced since): why it is not
+    /// this one's.
+    Other(String),
+}
+
+/// The file at `path`, read and checked against the definition (`kind`, `sha`). An error, with the reason, for one that
+/// does not read or is of another kind.
+fn read_checked(path: &Path, kind: Kind, sha: &str) -> Result<There, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(There::Nothing),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let f = parse(&text).map_err(|why| format!("{}: {why}", path.display()))?;
+    if f.kind != kind {
+        return Err(format!(
+            "{}: a {} file, not a {}",
+            path.display(),
+            f.kind.word(),
+            kind.word()
+        ));
+    }
+    if f.definition_sha256 != sha {
+        return Ok(There::Other(format!(
+            "{}: made for another definition (SHA-256 {}...), not this one ({}...): the definition was changed or \
+             replaced since",
+            path.display(),
+            &f.definition_sha256[..12],
+            &sha[..12]
+        )));
+    }
+    Ok(There::Mine(f))
+}
+
+/// Whether a file can be made in the folder `dir`: a probe file is made there and taken away again.
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".icarus-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The folder a definition lies in.
+fn folder_of(definition: &Path) -> &Path {
+    definition
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// What `load` found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    /// The definition's file and where it was; None when there is none.
+    pub file: Option<(File, PathBuf)>,
+    /// A file beside the definition that was passed over, and why: another definition's, in a folder that cannot be
+    /// written to (so it cannot be replaced, and the config folder's file is the one that counts).
+    pub passed_over: Option<String>,
+}
+
+/// The `kind` file of the definition at `definition`, and where it was: beside the definition, else in the config
+/// folder `config` (`definitions/<sha256>/`). An error, with the reason, for one that does not read, and for another
+/// definition's beside it in a folder that can be written to (it is to be moved or removed by hand); in a folder that
+/// cannot, that one is passed over, said in `passed_over`, and the config folder's file read.
+pub fn load(definition: &Path, config: &Path, kind: Kind) -> Result<Loaded, String> {
+    let sha = definition_sha(definition)?;
+    let mut passed_over = None;
+    match read_checked(&beside(definition, kind)?, kind, &sha)? {
+        There::Mine(f) => {
+            return Ok(Loaded {
+                file: Some((f, beside(definition, kind)?)),
+                passed_over,
+            })
+        }
+        There::Other(why) if writable(folder_of(definition)) => return Err(why),
+        There::Other(why) => {
+            passed_over = Some(format!(
+                "{why}; the folder is read-only, so it is passed over and the config folder's file counts"
+            ))
+        }
+        There::Nothing => {}
+    }
+    let far = fallback(config, &sha, kind);
+    let file = match read_checked(&far, kind, &sha)? {
+        There::Mine(f) => Some((f, far)),
+        There::Nothing => None,
+        There::Other(why) => return Err(why),
+    };
+    Ok(Loaded { file, passed_over })
+}
+
+/// Writes `f` for the definition at `definition`: beside it, or, when its folder cannot be written to, in the config
+/// folder `config` (`definitions/<sha256>/`, made if needed). Returns where it went. Refused when `f` is not this
+/// definition's; when a file there does not read, or (in a folder that can be written to) is another definition's: left
+/// as it is, since it may be a newer Icarus's or hold what belonged to the definition before it was edited; and when
+/// the folder is read-only with this definition's file beside it already (one in the config folder would be hidden by
+/// it). Another definition's file beside the definition in a read-only folder does not hide the config folder's
+/// (`load` passes it over), so the file goes there.
+pub fn save(definition: &Path, config: &Path, f: &File) -> Result<PathBuf, String> {
+    let sha = definition_sha(definition)?;
+    if f.definition_sha256 != sha {
+        return Err(format!(
+            "this {} file is for another definition (SHA-256 {}...), not {}",
+            f.kind.word(),
+            f.definition_sha256
+                .get(..12)
+                .unwrap_or(&f.definition_sha256),
+            definition.display()
+        ));
+    }
+    let text = render(f);
+    let near = beside(definition, f.kind)?;
+    match read_checked(&near, f.kind, &sha)? {
+        There::Other(why) if writable(folder_of(definition)) => return Err(why),
+        There::Other(_) => {}
+        There::Mine(_) | There::Nothing => match write_whole(&near, &text) {
+            Ok(()) => return Ok(near),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                if near.exists() {
+                    return Err(format!(
+                        "{}: the definition's folder is read-only and this definition's file is there already; one \
+                         written in the config folder would be hidden by it",
+                        near.display()
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", near.display())),
+        },
+    }
+    let far = fallback(config, &sha, f.kind);
+    if let There::Other(why) = read_checked(&far, f.kind, &sha)? {
+        return Err(why);
+    }
+    if let Some(dir) = far.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    write_whole(&far, &text).map_err(|e| format!("{}: {e}", far.display()))?;
+    Ok(far)
+}
+
+/// Writes `text` to `path` whole or not at all: into a new file of this process in the same folder, flushed to the
+/// disk, the folder flushed too, then renamed over `path` and the folder flushed again, so a crash or a full disk
+/// midway leaves the file there before as it was. The new file is taken away on any error, a write cut short included.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.new-{}", std::process::id()));
+    let sync_folder = || match path.parent().map(std::fs::File::open) {
+        Some(Ok(d)) => d.sync_all(),
+        _ => Ok(()),
+    };
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        sync_folder()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        // nothing of ours is left: a new file made before the error is taken away (one that could not be made is not
+        // there, and another program's of the same name is not ours: create_new would have refused it)
+        if e.kind() != ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
+    sync_folder()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn text(extra: &str) -> String {
+        format!("format_version = 1\nkind = \"sidecar\"\ndefinition_sha256 = \"{SHA}\"\n{extra}")
+    }
+
+    /// A temporary folder of the test's own, empty.
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("icarus-sidecar-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The schema as documented reads, with and without its note, and what is written reads back the same.
+    #[test]
+    fn a_file_of_the_schema_reads_and_writes_back() {
+        let f = parse(&text("note = \"made up for the test\"\n")).unwrap();
+        assert_eq!(
+            f,
+            File {
+                kind: Kind::Sidecar,
+                definition_sha256: SHA.into(),
+                note: Some("made up for the test".into()),
+            }
+        );
+        assert_eq!(parse(&render(&f)).unwrap(), f);
+        let r = File {
+            kind: Kind::Recipe,
+            note: Some("quotes \" and\nlines".into()),
+            ..f
+        };
+        assert_eq!(parse(&render(&r)).unwrap(), r);
+        assert_eq!(parse(&text("")).unwrap().note, None);
+        assert_eq!(File::new(Kind::Sidecar, b"abc").definition_sha256.len(), 64);
+    }
+
+    /// Each refusal with its reason: a newer version (nothing read), an unknown key, a missing or wrong field.
+    #[test]
+    fn what_is_refused_says_why() {
+        let newer =
+            parse(&text("").replace("format_version = 1", "format_version = 2")).unwrap_err();
+        assert!(
+            newer.contains("format_version 2 is newer") && newer.contains("update Icarus"),
+            "{newer}"
+        );
+        // a newer file's own keys are not what it is refused for: its version is
+        let newer = parse(&format!(
+            "{}guard = 1\n",
+            text("").replace("= 1\n", "= 3\n")
+        ))
+        .unwrap_err();
+        assert!(newer.contains("format_version 3 is newer"), "{newer}");
+        let unknown = parse(&text("guard = 1\n")).unwrap_err();
+        assert!(unknown.contains("unknown key \"guard\""), "{unknown}");
+        for (bad, why) in [
+            (
+                text("").replace("format_version = 1\n", ""),
+                "no format_version",
+            ),
+            (text("").replace("= 1\n", "= \"1\"\n"), "not a whole number"),
+            (
+                text("").replace("= 1\n", "= 0\n"),
+                "no version Icarus writes",
+            ),
+            (text("").replace("\"sidecar\"", "\"tune\""), "neither"),
+            (text("").replace(SHA, "ABC"), "not a SHA-256"),
+            (
+                text("").replace(&format!("definition_sha256 = \"{SHA}\"\n"), ""),
+                "no definition_sha256",
+            ),
+            (text("note = 5\n"), "note is not text"),
+            ("format_version = [".into(), "not TOML"),
+        ] {
+            let got = parse(&bad).unwrap_err();
+            assert!(got.contains(why), "{bad:?}: {got}");
+        }
+    }
+
+    /// What `load` gives with nothing passed over.
+    fn found(f: &File, at: &Path) -> Result<Loaded, String> {
+        Ok(Loaded {
+            file: Some((f.clone(), at.to_path_buf())),
+            passed_over: None,
+        })
+    }
+
+    const NONE: Result<Loaded, String> = Ok(Loaded {
+        file: None,
+        passed_over: None,
+    });
+
+    /// Beside the definition when its folder can be written to; read back only for that definition: once the definition
+    /// changes, the file is refused as another definition's. A file there that does not read is left as it is. The new
+    /// file a write goes through is never left behind.
+    #[test]
+    fn a_file_goes_beside_its_definition_and_belongs_to_it() {
+        let d = folder("beside");
+        let config = d.join("config");
+        let def = d.join("made-up.xdf");
+        std::fs::write(&def, b"<XDFFORMAT>made up</XDFFORMAT>").unwrap();
+        assert_eq!(load(&def, &config, Kind::Sidecar), NONE);
+        let f = File::new(Kind::Sidecar, &std::fs::read(&def).unwrap());
+        let at = save(&def, &config, &f).unwrap();
+        assert_eq!(at, d.join("made-up.xdf.sidecar.toml"));
+        assert_eq!(load(&def, &config, Kind::Sidecar), found(&f, &at));
+        assert_eq!(load(&def, &config, Kind::Recipe), NONE);
+        assert!(!config.exists());
+        // written again over itself: still one file, nothing else left in the folder
+        save(&def, &config, &f).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["made-up.xdf", "made-up.xdf.sidecar.toml"]);
+        // another definition's file is not written for this one
+        let other = File::new(Kind::Sidecar, b"another definition");
+        assert!(save(&def, &config, &other)
+            .unwrap_err()
+            .contains("another definition"));
+        // the definition edited: its old sidecar is refused, with the reason, and not replaced (the folder can be
+        // written to, so it is mine to move)
+        std::fs::write(&def, b"<XDFFORMAT>edited</XDFFORMAT>").unwrap();
+        let why = load(&def, &config, Kind::Sidecar).unwrap_err();
+        assert!(why.contains("made for another definition"), "{why}");
+        let edited = File::new(Kind::Sidecar, &std::fs::read(&def).unwrap());
+        assert!(save(&def, &config, &edited)
+            .unwrap_err()
+            .contains("made for another definition"));
+        // a newer Icarus's file there: refused, and left as it is
+        let newer = text("").replace("= 1\n", "= 2\n");
+        std::fs::write(&at, &newer).unwrap();
+        assert!(save(&def, &config, &edited).unwrap_err().contains("newer"));
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `shelf` made read-only (0555); false, with the reason said, when this user can write there anyway
+    /// (root), so the test has nothing to show.
+    fn read_only(shelf: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(shelf, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if writable(shelf) {
+            eprintln!(
+                "skipped: {} can be written to though it is 0555 (root?)",
+                shelf.display()
+            );
+            return false;
+        }
+        true
+    }
+
+    fn writable_again(shelf: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(shelf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A definition in a folder that cannot be written to: the file goes to the config folder's
+    /// `definitions/<sha256>/`, and is read from there; nothing is left in the read-only folder.
+    #[test]
+    fn a_read_only_definition_folder_uses_the_config_folder() {
+        let d = folder("read-only");
+        let shelf = d.join("shelf");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let def = shelf.join("made-up.xdf");
+        std::fs::write(&def, b"<XDFFORMAT>made up</XDFFORMAT>").unwrap();
+        let config = d.join("config/icarus");
+        let f = File::new(Kind::Recipe, &std::fs::read(&def).unwrap());
+        if !read_only(&shelf) {
+            writable_again(&shelf);
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let at = save(&def, &config, &f);
+        let read = load(&def, &config, Kind::Recipe);
+        let left: Vec<_> = std::fs::read_dir(&shelf)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        writable_again(&shelf);
+        let want = config
+            .join("definitions")
+            .join(&f.definition_sha256)
+            .join("recipe.toml");
+        assert_eq!(at, Ok(want.clone()));
+        assert_eq!(read, found(&f, &want));
+        assert_eq!(
+            left,
+            ["made-up.xdf"],
+            "nothing was left in the read-only folder"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another definition's file beside a definition in a read-only folder (the definition replaced since) does not
+    /// hide the config folder's: the write goes there, the read passes the old one over and says so, and the old one is
+    /// left as it is.
+    #[test]
+    fn a_stale_file_beside_a_read_only_definition_is_passed_over() {
+        let d = folder("stale");
+        let shelf = d.join("shelf");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let def = shelf.join("made-up.xdf");
+        let config = d.join("config/icarus");
+        std::fs::write(&def, b"<XDFFORMAT>before</XDFFORMAT>").unwrap();
+        let old = File::new(Kind::Sidecar, &std::fs::read(&def).unwrap());
+        let stale = save(&def, &config, &old).unwrap();
+        std::fs::write(&def, b"<XDFFORMAT>after</XDFFORMAT>").unwrap();
+        let f = File::new(Kind::Sidecar, &std::fs::read(&def).unwrap());
+        if !read_only(&shelf) {
+            writable_again(&shelf);
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let before = load(&def, &config, Kind::Sidecar);
+        let at = save(&def, &config, &f);
+        let after = load(&def, &config, Kind::Sidecar);
+        let kept = std::fs::read_to_string(&stale);
+        writable_again(&shelf);
+        let before = before.unwrap();
+        assert_eq!(before.file, None);
+        assert!(before.passed_over.as_deref().is_some_and(|w| w
+            .contains("made for another definition")
+            && w.contains("passed over")));
+        let want = config
+            .join("definitions")
+            .join(&f.definition_sha256)
+            .join("sidecar.toml");
+        assert_eq!(at, Ok(want.clone()));
+        let after = after.unwrap();
+        assert_eq!(after.file, Some((f, want)));
+        assert!(after.passed_over.is_some());
+        assert_eq!(kept.unwrap(), render(&old), "the old file is left as it is");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

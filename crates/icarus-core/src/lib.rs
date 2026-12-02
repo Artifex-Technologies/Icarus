@@ -10,6 +10,7 @@ pub mod edit;
 pub mod expr;
 pub mod moddata;
 pub mod rom;
+pub mod sidecar;
 pub mod table;
 pub mod tires;
 pub mod version;
