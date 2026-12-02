@@ -933,15 +933,18 @@ tethered"). Icarus only reads the stream: it sends the phone nothing. A GPS at `
 said as a GPS (is the device sharing its GPS reachable, on that port?).
 
 **My phone connecting to the laptop (`listen`).** My iPhone's GPS app works only as a client: it connects to a host
-and port. So `listen` waits for it. Icarus finds the tether interface the same way `phone` does, then listens on the
-laptop's own address there, port 10110 (or `listen:PORT`). It never listens on any other interface. The app's setup:
+and port. So `listen` waits for it. Icarus finds the iPhone's USB tether (the `ipheth` driver only: a dock or a USB
+Ethernet adapter is never listened on), then listens on the laptop's own address there, port 10110 (or
+`listen:PORT`), with the socket tied to that interface. It never listens on any other interface. The app's setup:
 client mode, the laptop's tether address (shown on the Tools page), port 10110. On the Tools page, the choice is "Phone
-connects to this laptop (USB tether)". Icarus takes a connection only from the tether's own network, holds one at a
-time, and only reads it. It takes NMEA lines only (`$` or `!`, at most 256 bytes, checksums checked). With nothing
-valid for 5 s, it drops the connection and waits again. With no tether, it says so and looks again every 5 s, so it
-starts listening once the phone is plugged in. The Tools page, `icarus gps` and a recording say whether it is waiting,
-connected (and from where), or has a fix. Icarus never touches the firewall: letting the phone in is my own step
-(incoming TCP 10110 on the tether, from the tether's network only).
+connects to this laptop (USB tether)". Icarus lets in only the phone itself (the tether's gateway): an iPhone's
+hotspot puts its Wi-Fi and Bluetooth clients on the same network, and they are refused. It holds one connection at a
+time and only reads it. It takes NMEA lines only (`$` or `!`, at most 256 bytes, checksums of exactly two hex digits).
+With nothing valid for 5 s, it drops the connection and waits again. With no tether, it says so and looks again every
+5 s, so it starts listening once the phone is plugged in. The Tools page, `icarus gps` and a recording say whether it
+is waiting, connected (and from where), or has a fix. If a recording already listens on the port, the Tools page says
+so. Icarus never touches the firewall: letting the phone in is my own step (incoming TCP 10110 on the tether, from the
+tether's network only).
 
 `icarus gps` diagnoses the receiver and its antenna: no sentences (wrong device or baud rate), garbled ones (a loose cable),
 no satellites heard after a minute (the antenna disconnected, its cable damaged, or no view of the sky), only weak signals

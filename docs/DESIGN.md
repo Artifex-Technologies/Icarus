@@ -802,16 +802,24 @@ needs. The rules it keeps:
   port, not tethered). The stream is only read: Icarus sends the phone nothing, and positions go only into the recording
   on this computer.
 - **The phone connecting in** (`listen[:PORT]`, ICA-242, `gps/listen.rs`): for a phone app that only works as a
-  client. The tether is found as for `phone` (`tether_in`), then the laptop's own IPv4 address on that interface
-  (`iface_v4`, the one whose network holds the phone; a network wider than /16 is refused). It binds only there, never
-  0.0.0.0. No tether: it says so and looks again every `gps::RETRY` (5 s, the source's own limit); a new address means
-  a new bind. A peer outside the interface's own network is closed at once and logged once. One connection at a time:
-  a new one replaces the held one only once that has gone quiet (`gps::REPLACE_AFTER`, 2 s). Lines are NMEA only (`$`
-  or `!`, printable, at most `gps::MAX_LINE` = 256 bytes, checksums checked when present), read through a bounded
-  buffer; nothing valid for `gps::IDLE` (5 s) drops the connection. Nothing is ever sent to the peer. The state
-  (waiting, connected and from where, with a fix) is said on the Tools page, by `icarus gps`, at a recording's start
-  and when it changes during one. Icarus never touches the firewall: Heimdall's firewall drops incoming by default,
-  and the rule letting the phone in (TCP 10110 on the tether, from its network) is my own step.
+  client. The tether is found as for `phone`, but only on the iPhone's driver (`gps::listen_tether_in`,
+  `gps::LISTEN_DRIVERS` = ipheth: the other tether drivers also drive docks and USB Ethernet adapters, which would put
+  the listener on a home network). Then the laptop's own IPv4 address on that interface (`iface_v4`, the one whose
+  network holds the phone; a network wider than /16 is refused). It binds only there, never 0.0.0.0, and ties the
+  socket to the interface (SO_BINDTODEVICE; an older kernel without CAP_NET_RAW refuses that, and it goes on bound to
+  the address only, said once). No tether: it says so and looks again every `gps::RETRY` (5 s, the source's own
+  limit). A new address closes the old socket, then binds again. Before it takes a connection, it checks the address
+  is still on the interface; if not, it closes the socket and looks again at once. Only the phone itself is let in: a
+  peer whose address is the tether's gateway (`Here::admits`; an iPhone's hotspot clients share its /28). Anyone else
+  is closed at once, unread, and logged once. One connection at a time: a new one replaces the held one only once
+  that has gone quiet (`gps::REPLACE_AFTER`, 2 s). Lines are NMEA only (`$` or `!`, printable, at most
+  `gps::MAX_LINE` = 256 bytes, a checksum of exactly two hex digits when present), read through a bounded buffer;
+  nothing valid for `gps::IDLE` (5 s) drops the connection. Nothing is ever sent to the peer. The state (waiting,
+  connected and from where, with a fix) is said on the Tools page, by `icarus gps`, at a recording's start, and in a
+  recording's notes when a change has held 2 s (at most one such note every 10 s, `drive::GPS_NOTE_GAP`). A port
+  another listener holds is said as "a recording (or another Icarus) is already listening for the phone". Icarus never
+  touches the firewall: Heimdall's firewall drops incoming by default, and the rule letting the phone in (TCP 10110 on
+  the tether, from its network) is my own step.
 - **Guest mode**: the GPS choice made in a guest session holds for that session only and is not kept, so a later
   recording (the service's included) never opens a source a guest named; a guest's drive is not recorded, so no
   position is written.

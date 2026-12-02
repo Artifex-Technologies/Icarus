@@ -13,7 +13,7 @@
 //! read from it over TCP on `PHONE_PORT` unless another port is named.
 //!
 //! `listen[:PORT]` turns that around (ICA-242, `listen.rs`): for a phone app that only connects out, Icarus waits on this
-//! laptop's own address on the tether, takes the phone only from the tether's network, and reads it the same way.
+//! laptop's own address on the iPhone's USB tether, lets in only the phone itself, and reads it the same way.
 //!
 //! Written for Icarus from the published sentence layouts; Knio/pynmea2 (MIT) was the reference for which fields each
 //! sentence has. Every sentence's checksum is checked; one that does not add up is dropped, never half-read. Talker IDs
@@ -21,8 +21,9 @@
 
 mod listen;
 pub use listen::{
-    here_in, iface_v4, listen_port, listen_said, nmea_line, tether_here, Here, Listener, Lookup,
-    State as ListenState, IDLE, LISTEN_PORT, MAX_LINE, REPLACE_AFTER, RETRY,
+    here_in, iface_v4, listen_port, listen_said, listen_tether_in, nmea_line, still_on_iface,
+    tether_here, Here, Listener, Lookup, State as ListenState, StillThere, IDLE, LISTEN_DRIVERS,
+    LISTEN_PORT, MAX_LINE, REPLACE_AFTER, RETRY,
 };
 
 use crate::port::{Port, Target};
@@ -91,7 +92,11 @@ pub fn split(line: &str) -> Result<(String, String, Vec<String>), String> {
         .or_else(|| line.strip_prefix('!'))
         .ok_or("not an NMEA sentence")?;
     let (data, sum) = body.rsplit_once('*').ok_or("no checksum")?;
-    let want = u8::from_str_radix(sum.trim(), 16).map_err(|_| "bad checksum digits")?;
+    // exactly two hex digits: from_str_radix alone would take a sign ("+5"), and a trim a space ("* 5")
+    if sum.len() != 2 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad checksum digits".into());
+    }
+    let want = u8::from_str_radix(sum, 16).map_err(|_| "bad checksum digits")?;
     let got = data.bytes().fold(0u8, |a, b| a ^ b);
     if got != want {
         return Err(format!("checksum {got:02X}, sentence says {want:02X}"));
@@ -333,7 +338,7 @@ impl Source {
         }
         if let Some(port) = listen_port(spec) {
             // ICA-242: opens even with no tether yet: it says it waits, and looks again on its schedule
-            let mut l = Listener::new(port?, Box::new(tether_here));
+            let mut l = Listener::new(port?, Box::new(tether_here), Box::new(still_on_iface));
             l.tick();
             let said = listen_said(&l.state());
             return Ok((Source::Listen(Box::new(l)), said));
@@ -611,14 +616,24 @@ pub struct Follower {
 impl Follower {
     /// Opens `spec` (as `Source::open`) on a thread of its own; an error opening it comes back here.
     pub fn start(spec: &str) -> Result<Follower, String> {
+        let open = spec.to_string();
+        Self::start_with(spec, move || Source::open_said(&open))
+    }
+
+    /// Follows the source `open` gives, opened on the follower's own thread (`spec` names it when it does not open in
+    /// time).
+    pub fn start_with(
+        spec: &str,
+        open: impl FnOnce() -> Result<(Source, String), String> + Send + 'static,
+    ) -> Result<Follower, String> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         let latest = Arc::new(Mutex::new((Fix::default(), None)));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (l, s, open) = (latest.clone(), stop.clone(), spec.to_string());
+        let (l, s) = (latest.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
-            let mut src = match Source::open_said(&open) {
+            let mut src = match open() {
                 Ok((src, said)) => {
                     let _ = tx.send(Ok((said, src.listening())));
                     src
@@ -788,6 +803,17 @@ mod tests {
         assert!(split(&bad).unwrap_err().contains("checksum"));
         assert!(split("GPRMC,1,2").is_err(), "no $");
         assert!(split("$GPRMC,1,2").is_err(), "no checksum");
+        // ICA-242 review: exactly two hex digits ("$A*41" adds up), never a sign or a space
+        assert!(split("$AAAAA*41").is_ok());
+        for bad in [
+            "$AAAAA*+41",
+            "$AAAAA* 41",
+            "$AAAAA*+1",
+            "$AAAAA* 1",
+            "$AAAAA*041",
+        ] {
+            assert!(split(bad).unwrap_err().contains("checksum"), "{bad}");
+        }
     }
 
     #[test]
@@ -880,6 +906,57 @@ mod tests {
             [cell_text(0, 1.5), cell_text(2, 75.6), cell_text(3, 1234.56)],
             ["1.500000", "75.60", "1234.6"]
         );
+    }
+
+    /// ICA-242 review: a follower on a listening source lives through the phone coming, going and coming back: Waiting,
+    /// Connected with a fix, Waiting again (no fix: the cells empty), then Connected with a fix again, on one thread.
+    #[test]
+    fn a_follower_lives_through_the_phone_coming_and_going() {
+        use super::listen::tests::{bound, sent_to_peer, sim_set};
+        use std::io::Write;
+        let (l, at) = bound(Ipv4Addr::LOCALHOST);
+        let f = Follower::start_with("listen", move || {
+            let said = listen_said(&l.state());
+            Ok((Source::Listen(Box::new(l)), said))
+        })
+        .unwrap();
+        assert_eq!(f.listen_connected(), Some(false));
+        assert!(
+            f.said_now().contains("waiting for the phone"),
+            "{}",
+            f.said_now()
+        );
+        let end = Instant::now() + Duration::from_secs(60);
+        for round in 0..2 {
+            let mut phone = std::net::TcpStream::connect(at).unwrap();
+            // a set of sentences a second, until the follower has a fix with elevation (GGA comes after the RMC that
+            // gives the fix)
+            while f.cells()[3].is_none() {
+                assert!(Instant::now() < end, "round {round}: no fix");
+                phone.write_all(sim_set().as_bytes()).unwrap();
+                f.fix_within(Duration::from_millis(500));
+            }
+            assert_eq!(f.listen_connected(), Some(true));
+            assert!(
+                f.said_now().contains("connected: the phone at 127.0.0.1"),
+                "{}",
+                f.said_now()
+            );
+            assert_eq!(f.cells()[3], Some(10.0));
+            // the phone goes: the follower waits again, and its fix goes stale
+            phone.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(sent_to_peer(phone), 0, "nothing sent to the phone");
+            while f.listen_connected() != Some(false) || f.fixed() {
+                assert!(Instant::now() < end, "round {round}: still connected");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                f.said_now().contains("waiting for the phone"),
+                "{}",
+                f.said_now()
+            );
+            assert_eq!(f.cells(), [None; 4]);
+        }
     }
 
     /// A routing table's text as /proc/net/route writes it, for the made-up routes given as (interface, destination,

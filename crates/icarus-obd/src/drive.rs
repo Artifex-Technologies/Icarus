@@ -1100,6 +1100,52 @@ pub enum Ended {
     Moved,
 }
 
+/// A listening GPS source's state is said in a recording's notes only once a change has held `GPS_NOTE_HOLD`, and at
+/// most once each `GPS_NOTE_GAP` (ICA-242 review: a peer connecting and dropping over and over would fill the notes).
+pub const GPS_NOTE_HOLD: Duration = Duration::from_secs(2);
+pub const GPS_NOTE_GAP: Duration = Duration::from_secs(10);
+
+/// What a recording last said about a listening GPS source (connected, with a fix), the change waiting to hold, and
+/// when the last note went out.
+#[derive(Debug, Default)]
+struct GpsNews {
+    said: Option<(bool, bool)>,
+    pending: Option<((bool, bool), Instant)>,
+    noted: Option<Instant>,
+}
+
+impl GpsNews {
+    /// The state is `now` at `at`: whether to say it now. The first state seen is the one the start already said.
+    fn see(&mut self, now: (bool, bool), at: Instant) -> bool {
+        let Some(said) = self.said else {
+            self.said = Some(now);
+            return false;
+        };
+        if now == said {
+            self.pending = None;
+            return false;
+        }
+        let since = match self.pending {
+            Some((p, t)) if p == now => t,
+            _ => {
+                self.pending = Some((now, at));
+                at
+            }
+        };
+        if at.duration_since(since) < GPS_NOTE_HOLD
+            || self
+                .noted
+                .is_some_and(|n| at.duration_since(n) < GPS_NOTE_GAP)
+        {
+            return false;
+        }
+        self.said = Some(now);
+        self.pending = None;
+        self.noted = Some(at);
+        true
+    }
+}
+
 /// A drive being recorded.
 pub struct Recorder {
     /// Read every sweep, and the rest two at a time in turn.
@@ -1135,8 +1181,8 @@ pub struct Recorder {
     /// Why the GPS asked for is not followed, when it is not (it did not open), or why none could be chosen (the
     /// recording settings did not read, `Plan::settings_error`).
     pub gps_missing: Option<String>,
-    /// A listening GPS source's last state (connected, with a fix), so a change is said once (ICA-242).
-    gps_heard: Option<(bool, bool)>,
+    /// A listening GPS source's changes, said sparingly (ICA-242).
+    gps_heard: GpsNews,
     /// The first row's time and the rows before it, and whether the rows-per-second line was said (ICA-218).
     rate_from: Option<(f64, usize)>,
     rate_said: bool,
@@ -1303,7 +1349,7 @@ impl Recorder {
             _awake: awake,
             awake_missing,
             gps_missing,
-            gps_heard: None,
+            gps_heard: GpsNews::default(),
             rate_from: None,
             rate_said: false,
             rate_after: RATE_AFTER_S,
@@ -1351,8 +1397,7 @@ impl Recorder {
     fn gps_news(&mut self) -> Option<String> {
         let g = self.gps.as_ref()?;
         let now = (g.listen_connected()?, g.fixed());
-        let was = self.gps_heard.replace(now);
-        (was.is_some_and(|w| w != now)).then(|| {
+        self.gps_heard.see(now, Instant::now()).then(|| {
             format!(
                 "GPS: {}, {}.",
                 g.said_now(),
@@ -4268,6 +4313,47 @@ mod tests {
             "{text}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ICA-242 review: a listening GPS source's changes are said only once they have held 2 s, and at most once every
+    /// 10 s, so a phone connecting and dropping over and over does not fill a recording's notes.
+    #[test]
+    fn gps_changes_are_said_sparingly() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (waiting, connected, fixed) = ((false, false), (true, false), (true, true));
+        let mut n = GpsNews::default();
+        assert!(
+            !n.see(waiting, at(0)),
+            "the first state is the start's, already said"
+        );
+        // a peer flapping every half second for a minute: nothing held 2 s, nothing said
+        for i in 1..=120 {
+            let s = if i % 2 == 1 { connected } else { waiting };
+            assert!(!n.see(s, at(i * 500)), "flap {i}");
+        }
+        // connected and held: said after 2 s, once
+        assert!(!n.see(connected, at(60_000)));
+        assert!(!n.see(connected, at(61_999)));
+        assert!(n.see(connected, at(62_000)));
+        assert!(!n.see(connected, at(63_000)));
+        // a fix held 2 s, but within 10 s of the last note: waits for the gap, then said once
+        assert!(!n.see(fixed, at(63_000)));
+        assert!(
+            !n.see(fixed, at(65_000)),
+            "held, but the last note was 3 s ago"
+        );
+        assert!(n.see(fixed, at(72_000)));
+        assert!(!n.see(fixed, at(80_000)));
+        // a change that goes back before it holds is never said
+        assert!(!n.see(waiting, at(90_000)));
+        assert!(!n.see(fixed, at(91_000)));
+        assert!(
+            !n.see(waiting, at(95_000)),
+            "a new change starts its own 2 s"
+        );
+        assert!(!n.see(waiting, at(96_999)));
+        assert!(n.see(waiting, at(97_000)));
     }
 
     /// ICA-234: the `# gps:` line says what a recording holds, in every part: a GPS with a fix (its four columns,

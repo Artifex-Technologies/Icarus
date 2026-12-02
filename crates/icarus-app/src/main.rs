@@ -5751,7 +5751,7 @@ impl App {
                 }
                 if ui
                     .button("Phone connects to this laptop (USB tether)")
-                    .on_hover_text("For a phone app that only connects out (client mode): Icarus waits for it on this laptop's tether address, port 10110, and takes it only from the tether's network")
+                    .on_hover_text("For a phone app that only connects out (client mode): Icarus waits for it on this laptop's tether address, port 10110, and lets in only the phone itself (the tether's gateway), no one else on its network")
                     .clicked()
                 {
                     self.gps_src = "listen".into();
@@ -5886,12 +5886,19 @@ impl App {
                     .strong(),
                 );
                 ui.label(format!(
+                    "Only the phone itself ({}) is let in; anyone else on its network (its hotspot's clients) is refused.",
+                    h.phone
+                ));
+                ui.label(format!(
                     "In the phone's GPS app: client mode, the laptop's tether address {}, port {port}.",
                     h.addr
                 ));
             }
             Err(why) => {
                 ui.label(RichText::new(format!("No USB tether yet: {why}.")).color(pal.amber));
+                ui.label(
+                    "Only the iPhone's USB tether is listened on, and only the phone itself is let in.",
+                );
                 ui.label(format!(
                     "In the phone's GPS app: client mode, the laptop's tether address (shown here once tethered), port {port}."
                 ));
