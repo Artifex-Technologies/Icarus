@@ -57,14 +57,16 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              AFR as lambda x 14.7 (44, 24/34, 28/38), each bank's total fuel trim
                                              (06+07, 08+09) and the gear by ratio (0C and 0D, with the vehicle's garage
                                              gears: named once the ratio has held for 3 readings)
-  icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules] [--watch NAME]...
+  icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules]
+                [--watch-list NAME] [--watch NAME]...
                                              record a drive (~/Documents/Icarus/logs, as the window's Record drive):
                                              every value the vehicle offers, the fast ones every sweep, and each
                                              module's own values (the set obd data would choose) in turn, their answers
-                                             kept. The module values named by --watch (whole words of a name, again for each;
-                                             none alone: nothing) are read every sweep, two requests a sweep; without it,
-                                             the window's setting (Settings, Recording a drive), else knock feedback,
-                                             gear, lock-up, shift lever and sport mode. Said at the start,
+                                             kept. The module values on a watch list are read every sweep, two requests
+                                             a sweep: the list --watch-list names (everyday, hills, snow or one of mine
+                                             in the window's Settings), else the one marked for every recording; --watch
+                                             adds a name to it (whole words of a name, again for each), or alone
+                                             watches only the names given (none alone: nothing). Said at the start,
                                              with the rows a second after 10 s. From now until Ctrl+C or SIGTERM;
                                              --auto waits for the adapter and for the engine to run, and ends each
                                              drive once the engine has been off

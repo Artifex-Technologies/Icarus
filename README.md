@@ -271,7 +271,7 @@ Guest mode only adds a refusal: it lifts no check, no fence, no caution, and it 
 line with nothing of the vehicle in them: that there was a guest session and what was a guest's ("a connection in the
 window", "icarus obd codes", "the open window was handed --guest"), and "write refused: guest session" for each write
 it refused. No VIN, no module, no name, no adapter address; nothing else is logged while it is on. Icarus's own
-settings (Basic or Advanced, which devices only listen, the values a recording watches, the GPS setting) are not the vehicle's and are
+settings (Basic or Advanced, which devices only listen, the watch lists, the GPS setting) are not the vehicle's and are
 saved as always.
 
 What it does not do:
@@ -1372,6 +1372,7 @@ values are read at different moments).
 ```sh
 icarus record --adapter /dev/ttyUSB0@115200    # record now, until Ctrl+C (or SIGTERM)
 icarus record --auto                           # wait for the adapter and the engine; one recording per drive
+icarus record --auto --watch-list snow         # the same, watching the "snow" list on this run
 systemctl --user enable --now icarus-record    # the same as a user service (installed off)
 icarus record redecode ~/Documents/Icarus/logs/drive-2026-11-27_183005.csv   # module values decoded again
 ```
@@ -1393,6 +1394,25 @@ and after a few the adapter is opened again and the same file goes on. A tone an
 recording starts, stalls (no rows for 10 s), resumes and stops (with its row count); `--quiet` or `ICARUS_QUIET=1` silences
 them for `icarus record`, and the window's Settings for the window. `sim:drive` is a simulated drive (engine off, running,
 then off) for trying it.
+
+**Watch lists.** Most module values are read in turn, each about once a minute on a large set; the ones on the watch list
+are read every sweep, so knock, a shift or wheel slip can be tied to a moment. The lists are named and kept with the
+GPS setting (`~/.config/icarus/recording.toml`), and one is marked for every recording:
+
+| List | Watches |
+| --- | --- |
+| everyday | knock feedback, the gear, lock-up, the shift lever's switches, sport mode and sport shift, and the all-cylinders misfire count |
+| hills | everyday's, and the transmission fluid temperature |
+| snow | everyday's, the four wheel speeds and the four-wheel-drive state |
+
+Settings (Watch lists) shows each list, edits it (a built-in list I change is my version of it, until Back to its
+built-in values), makes a new list from the one shown, deletes my own, and marks the one for every recording; Live data
+picks the list for the next recording. `icarus record --watch-list NAME` picks one for a run; `--watch NAME` adds names
+to it, or alone watches only those names (as before watch lists). Each entry is matched against the vehicle's
+module-data set as whole words of a value's name; an entry the set does not have is named when the recording starts,
+not dropped silently, and the start says which list it reads. Every value on a list slows the others on it: the
+requests carrying them take turns, two a sweep, and each costs the rows a second a little. The values I watched before
+watch lists, when they were not the defaults, are kept as "my list" and marked for every recording.
 
 ### How fast an adapter logs
 

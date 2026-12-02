@@ -20,8 +20,8 @@
 //! (`redecode`). Values stay in the vehicle's own metric units in the file; screens convert them.
 //!
 //! In turn, each module value comes only every half minute or so on a set of a hundred values, too seldom to tie knock or
-//! a shift to a moment. So the requests carrying a watched value (ICA-218: `WATCH_DEFAULT`, `--watch NAME`, the window's
-//! setting in `watch_path`) are read every sweep besides the one in turn, at most `PRIORITY_PER_SWEEP` of them a sweep,
+//! a shift to a moment. So the requests carrying a watched value (ICA-218: a watch list, `recsettings::WatchSettings`,
+//! the one for every recording or `--watch-list NAME`; `--watch NAME`) are read every sweep besides the one in turn, at most `PRIORITY_PER_SWEEP` of them a sweep,
 //! through the same gates and pacer; what is watched is said at the start, and the rows a second after `RATE_AFTER_S`.
 //!
 //! When the engine stops and starts again during one recording (a stop for fuel), the next rows go into a new part file
@@ -113,9 +113,9 @@ pub fn began_now() -> String {
 // ---------------------------------------------------------------------------------------------------------------------
 // Module data in the rotation (ICA-44)
 
-/// The module values a recording reads every sweep unless told otherwise (ICA-218): knock feedback, the gear, lock-up,
-/// the shift lever's switches (on a Toyota they carry neutral and sport mode too) and sport mode, what has to be tied to a
-/// moment of the drive. A learned value (knock correction, learned) changes slowly and stays in turn. Each name is
+/// The module values a recording reads every sweep unless told otherwise (ICA-218), and what every built-in watch list
+/// starts from (`recsettings::built_in`): knock feedback, the gear, lock-up, the shift lever's switches (on a Toyota they
+/// carry neutral and sport mode too) and sport mode, what has to be tied to a moment of the drive. A learned value (knock correction, learned) changes slowly and stays in turn. Each name is
 /// matched against a value's name as whole words (`watched`).
 pub const WATCH_DEFAULT: &[&str] = &[
     "knock feedback",
@@ -1615,8 +1615,9 @@ pub fn remembered_adapter() -> Option<String> {
     (!a.is_empty() && !crate::port::stands_in(&a)).then_some(a)
 }
 
-/// Where the window keeps the module values a recording watches (ICA-218): `$XDG_CONFIG_HOME/icarus/record-watch`, else
-/// `~/.config/icarus/record-watch`. `icarus record` without `--watch` takes it too, so both record the same way.
+/// Where the window kept the module values a recording watched before watch lists (ICA-218):
+/// `$XDG_CONFIG_HOME/icarus/record-watch`, else `~/.config/icarus/record-watch`. Read only, into `recsettings::MY_LIST`
+/// while no watch list is kept (`RecSettings::load`).
 pub fn watch_path() -> Option<PathBuf> {
     let base = crate::env("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -1639,36 +1640,6 @@ pub fn parse_watch(text: &str) -> Vec<String> {
         return WATCH_DEFAULT.iter().map(|w| w.to_string()).collect();
     }
     watch_names(names)
-}
-
-/// A `record-watch` file's text for `names` (an empty list is written as `none`).
-pub fn watch_text(names: &[String]) -> String {
-    let mut t = String::from(
-        "# Module values a recording reads every sweep (part of a value's name, one a line; none: nothing watched)\n",
-    );
-    if names.is_empty() {
-        t.push_str("none\n");
-    }
-    for n in names {
-        t.push_str(n.trim());
-        t.push('\n');
-    }
-    t
-}
-
-/// The watched names in the file at `path`; the defaults when there is none.
-pub fn load_watch(path: Option<&Path>) -> Vec<String> {
-    path.and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse_watch(&t))
-        .unwrap_or_else(|| WATCH_DEFAULT.iter().map(|w| w.to_string()).collect())
-}
-
-/// Keeps the watched names in the file at `path` (its folder made if needed).
-pub fn save_watch(path: &Path, names: &[String]) -> Result<(), String> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-    }
-    std::fs::write(path, watch_text(names)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -2952,27 +2923,22 @@ mod tests {
             .any(|x| x.0 == watched[0]));
     }
 
-    /// The window's setting and `icarus record`'s default: a name a line, a line beginning with # a comment (a # inside
-    /// a name is part of it), `none` alone for nothing, the defaults when empty.
+    /// The window's file from before watch lists: a name a line, a line beginning with # a comment (a # inside a name
+    /// is part of it), `none` alone for nothing, the defaults when empty.
     #[test]
     fn the_watch_file_reads_back() {
-        let dir = scratch("watch");
-        let path = dir.join("icarus/record-watch");
         let all: Vec<String> = WATCH_DEFAULT.iter().map(|w| w.to_string()).collect();
-        assert_eq!(load_watch(Some(&path)), all, "no file: the defaults");
-        let mine = vec!["Knock feedback".to_string(), "gear".to_string()];
-        save_watch(&path, &mine).unwrap();
-        assert_eq!(load_watch(Some(&path)), mine);
-        save_watch(&path, &[]).unwrap();
-        assert!(load_watch(Some(&path)).is_empty(), "none: nothing watched");
         assert_eq!(parse_watch("# only a comment\n\n"), all);
+        assert_eq!(
+            parse_watch("Knock feedback\ngear\n"),
+            ["Knock feedback", "gear"]
+        );
         assert_eq!(
             parse_watch("Cylinder #1 misfire count\n   # a comment\nnone\ngear\n"),
             vec!["Cylinder #1 misfire count", "none", "gear"],
             "none among names is kept (and said ignored)"
         );
         assert!(parse_watch("none\n# nothing watched\nNONE\n").is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

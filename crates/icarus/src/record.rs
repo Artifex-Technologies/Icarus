@@ -10,19 +10,19 @@ use icarus_obd::link::Link;
 use icarus_obd::moddata::{self, Pacer};
 use icarus_obd::notify::{self, Notifier};
 use icarus_obd::port::Target;
-use icarus_obd::recsettings::{self, RecSettings};
+use icarus_obd::recsettings::{self, RecSettings, WatchSettings};
 use icarus_obd::{actuator, drivelog, j1979, vehicledata, vehicles};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules] [--watch NAME]...\n       \
+pub const USAGE: &str = "usage: icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules] [--watch-list NAME] [--watch NAME]...\n       \
 icarus record redecode FILE.csv [--set SET] [--year YYYY] [--out NEW.csv]";
 
 pub fn cmd_record(a: &[String]) -> Result<(), String> {
     if a.first().map(String::as_str) == Some("redecode") {
         return redecode(&parse_args(&a[1..], &["set", "year", "out"])?);
     }
-    let args = parse_args(a, &["adapter", "off-after", "gps", "watch"])?;
+    let args = parse_args(a, &["adapter", "off-after", "gps", "watch", "watch-list"])?;
     if !args.pos.is_empty() {
         return Err(USAGE.into());
     }
@@ -60,6 +60,8 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         RecSettings::default()
     });
     let gps = recsettings::gps_for_run(args.opt("gps"), &saved);
+    // the watch list (--watch-list, else the one marked for every recording), and --watch's names besides
+    let (watch, watching) = watch_of(&args, &saved.watch)?;
     let dir = drivelog::folders()
         .into_iter()
         .next()
@@ -70,7 +72,7 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         target,
         gps,
         modules: args.opt("no-modules").is_none(),
-        watch: watch_of(&args),
+        watch,
         profiles: vehicles::load(vehicles::user_dir().as_deref()).0,
         dir,
         pending: Vec::new(),
@@ -86,6 +88,7 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         },
         if quiet { " (silent)" } else { "" }
     ));
+    cli.say(&watching);
     let r = drive::run(&cfg, &mut cli, &mut n);
     cli.keep_outcomes();
     let files = r?;
@@ -129,20 +132,61 @@ impl Cli {
     }
 }
 
-/// The module values to watch (ICA-218): every `--watch NAME` given (`none` alone: nothing), else the window's setting
-/// (`drive::watch_path`), else the defaults.
-fn watch_of(args: &Args) -> Vec<String> {
+/// The module values to watch (ICA-218), and what they are in words: the watch list `--watch-list NAME` names (one there
+/// is, or an error naming the lists), with every `--watch NAME` given besides; `--watch` alone, its names alone (`none`
+/// alone: nothing); neither, the list marked for every recording (the window's Settings, else everyday).
+fn watch_of(args: &Args, lists: &WatchSettings) -> Result<(Vec<String>, String), String> {
+    // as given: no comment stripping (a name may hold a #)
     let given: Vec<String> = args
         .opts
         .iter()
         .filter(|o| o.0 == "watch")
         .map(|o| o.1.trim().to_string())
         .collect();
-    if given.is_empty() {
-        return drive::load_watch(drive::watch_path().as_deref());
-    }
-    // as given: no comment stripping (a name may hold a #)
-    drive::watch_names(given)
+    let named = match args.opt("watch-list") {
+        Some(n) => Some(lists.find(n).ok_or_else(|| {
+            format!(
+                "--watch-list: no watch list named \"{n}\" (there are {})",
+                lists.names()
+            )
+        })?),
+        None => None,
+    };
+    let words = |what: String, values: &[String]| {
+        format!(
+            "Module values watched: {what}: {}.",
+            if values.is_empty() {
+                "none".to_string()
+            } else {
+                values.join(", ")
+            }
+        )
+    };
+    Ok(match (named, given.is_empty()) {
+        (Some(l), true) => {
+            let said = words(format!("the list \"{}\"", l.name), &l.values);
+            (l.values, said)
+        }
+        (Some(l), false) => {
+            let mut values = l.values;
+            values.extend(given);
+            let said = words(format!("the list \"{}\" and --watch", l.name), &values);
+            (values, said)
+        }
+        (None, false) => {
+            let values = drive::watch_names(given);
+            let said = words("--watch".into(), &values);
+            (values, said)
+        }
+        (None, true) => {
+            let l = lists.default_list();
+            let said = words(
+                format!("the list \"{}\" (the one for every recording)", l.name),
+                &l.values,
+            );
+            (l.values, said)
+        }
+    })
 }
 
 /// Module data's pacer, stopping on Ctrl+C or SIGTERM only (a recording owns the adapter: it is this one).
@@ -327,33 +371,77 @@ mod tests {
 
     fn line(a: &[&str]) -> Args {
         let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
-        parse_args(&a, &["adapter", "off-after", "gps", "watch"]).unwrap()
+        parse_args(&a, &["adapter", "off-after", "gps", "watch", "watch-list"]).unwrap()
     }
 
-    /// ICA-218: `--watch` again for each name, `none` for nothing (given names never read the window's file).
+    fn watched(a: &[&str], lists: &WatchSettings) -> Result<Vec<String>, String> {
+        watch_of(&line(a), lists).map(|w| w.0)
+    }
+
+    /// ICA-218: `--watch` again for each name, `none` for nothing (given names never take the saved list).
     #[test]
     fn watch_names_come_from_the_line() {
+        let lists = WatchSettings::default();
         assert_eq!(
-            watch_of(&line(&[
-                "--watch",
-                "Knock feedback",
-                "--adapter",
-                "sim",
-                "--watch",
-                "gear"
-            ])),
+            watched(
+                &[
+                    "--watch",
+                    "Knock feedback",
+                    "--adapter",
+                    "sim",
+                    "--watch",
+                    "gear"
+                ],
+                &lists
+            )
+            .unwrap(),
             vec!["Knock feedback", "gear"]
         );
-        assert!(watch_of(&line(&["--watch", "none"])).is_empty());
+        assert!(watched(&["--watch", "none"], &lists).unwrap().is_empty());
         // a # is part of a name on the line, and none among names is kept (watching says it was ignored)
         assert_eq!(
-            watch_of(&line(&[
-                "--watch",
-                "Cylinder #1 misfire count",
-                "--watch",
-                "none"
-            ])),
+            watched(
+                &["--watch", "Cylinder #1 misfire count", "--watch", "none"],
+                &lists
+            )
+            .unwrap(),
             vec!["Cylinder #1 misfire count", "none"]
+        );
+    }
+
+    /// Watch lists: none named, the one marked for every recording (everyday when none is); `--watch-list` picks one
+    /// for the run (any case), `--watch` adds to it, and a list there is not is an error naming the lists; what is
+    /// watched is said.
+    #[test]
+    fn a_watch_list_is_picked_for_a_run() {
+        let mut lists = WatchSettings::default();
+        let everyday = lists.find(recsettings::EVERYDAY).unwrap().values;
+        let (values, said) = watch_of(&line(&[]), &lists).unwrap();
+        assert_eq!(values, everyday);
+        assert!(
+            said.starts_with(
+                "Module values watched: the list \"everyday\" (the one for every recording): knock feedback"
+            ),
+            "{said}"
+        );
+        lists.set_default(recsettings::HILLS).unwrap();
+        assert_eq!(
+            watch_of(&line(&[]), &lists)
+                .unwrap()
+                .0
+                .last()
+                .map(String::as_str),
+            Some("transmission fluid temperature")
+        );
+        let snow = watched(&["--watch-list", "SNOW"], &lists).unwrap();
+        assert!(snow.contains(&"4wd".to_string()));
+        let more = watched(&["--watch-list", "snow", "--watch", "oil pressure"], &lists).unwrap();
+        assert_eq!(more.len(), snow.len() + 1);
+        assert_eq!(more.last().map(String::as_str), Some("oil pressure"));
+        let e = watched(&["--watch-list", "towing"], &lists).unwrap_err();
+        assert!(
+            e.contains("no watch list named \"towing\" (there are everyday, hills, snow)"),
+            "{e}"
         );
     }
 }

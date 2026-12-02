@@ -572,8 +572,14 @@ struct App {
     gps_busy: bool,
     /// Record drives with the GPS's columns too (opted into on the Live data page).
     record_gps: bool,
-    /// The module values a recording reads every sweep, one a line (Settings; `drive::watch_path`, ICA-218).
-    record_watch: String,
+    /// The watch lists (`recsettings::WatchSettings`, ICA-218's watched values by name): the list shown in Settings and
+    /// its values being edited (a name a line), a new list's name, and the list the next recording watches (Live data;
+    /// the one marked for every recording, at first).
+    watch: icarus_obd::recsettings::WatchSettings,
+    watch_edit: String,
+    watch_text: String,
+    watch_new: String,
+    record_list: String,
     /// `--gps`: listen once the Tools page is drawn.
     gps_now: bool,
     s_obd: String,
@@ -827,9 +833,11 @@ impl App {
             gps_fix: None,
             gps_busy: false,
             record_gps: saved.gps.record,
-            record_watch: watch_field(&icarus_obd::drive::load_watch(
-                icarus_obd::drive::watch_path().as_deref(),
-            )),
+            watch_edit: saved.watch.default_list().name,
+            watch_text: watch_field(&saved.watch.default_list().values),
+            watch_new: String::new(),
+            record_list: saved.watch.default_list().name,
+            watch: saved.watch.clone(),
             gps_now: start.gps.is_some(),
             s_obd: String::new(),
             // a start page the levels do not show (--page tests on Basic) is the vehicle's
@@ -959,7 +967,11 @@ impl App {
         let _ = self.tx.send(Cmd::Record(Some(worker::RecordStart {
             gps,
             quiet: self.levels.record_quiet,
-            watch: icarus_obd::drive::parse_watch(&self.record_watch),
+            watch: self
+                .watch
+                .find(&self.record_list)
+                .unwrap_or_else(|| self.watch.default_list())
+                .values,
         })));
         self.status = "Starting the recording...".into();
         self.live_on = true;
@@ -981,11 +993,12 @@ impl App {
         };
         match r {
             worker::Rec::Started { path, values } => {
-                // a new part keeps the rows counted so far
+                // a new part keeps the rows counted so far; a new recording says which watch list it reads
+                let list = format!("Watch list: {}.", self.record_list);
                 let (rows, said) = self
                     .recording
                     .take()
-                    .map_or((0, Vec::new()), |r| (r.rows, r.said));
+                    .map_or((0, vec![list]), |r| (r.rows, r.said));
                 self.status = format!(
                     "Recording {values} values to {} (the Logs page shows it as it comes in).",
                     name(&path)
@@ -1717,6 +1730,136 @@ impl App {
         let m = Some(self.bench_make.clone()).filter(|m| !m.is_empty());
         let _ = self.tx.send(Cmd::BenchMake(m));
         self.connect_to("Connect pressed");
+    }
+
+    /// Settings' watch lists (ICA-218's watched values, by name): the list shown, whether every recording watches it,
+    /// its values (edited as typed: a built-in one becomes my version of it), a new list from the one shown, and mine
+    /// deleted (a built-in one back to its own values). Kept as changed, so `icarus record` and its service take the
+    /// latest at their next drive.
+    fn watch_lists(&mut self, ui: &mut egui::Ui) {
+        use icarus_obd::recsettings::WatchList;
+        ui.label(RichText::new("Watch lists").strong());
+        ui.add(egui::Label::new(RichText::new(format!(
+            "The module values a recording reads every sweep, not only in their turn: whole words of a value's name, one a line (none alone: every value in turn; # starts a comment line). Every value on a list slows the others on it: the requests carrying them take turns, up to {} a sweep, and each costs the rows a second a little. A name the vehicle's set does not have is said when a recording starts. The list for every recording is used by Record drive and icarus record (--watch-list NAME picks another for a run).",
+            icarus_obd::drive::PRIORITY_PER_SWEEP
+        )).weak()).wrap());
+        let listed = self.watch.lists();
+        let default = self.watch.default_list().name;
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("watch-edit")
+                .selected_text(&self.watch_edit)
+                .show_ui(ui, |ui| {
+                    for l in &listed {
+                        let mut words = l.list.name.clone();
+                        if l.list.name == default {
+                            words.push_str(" (every recording)");
+                        }
+                        if l.changed {
+                            words.push_str(" (changed)");
+                        }
+                        if ui
+                            .selectable_label(l.list.name == self.watch_edit, words)
+                            .clicked()
+                        {
+                            pick = Some(l.list.clone());
+                        }
+                    }
+                });
+            if self.watch_edit == default {
+                ui.label(RichText::new("every recording watches this one").weak());
+            } else if ui.button("Use for every recording").clicked() {
+                let name = self.watch_edit.clone();
+                if self.watch.set_default(&name).is_ok() {
+                    self.record_list = name;
+                    self.save_watch_lists();
+                }
+            }
+        });
+        if let Some(l) = pick {
+            self.watch_edit = l.name;
+            self.watch_text = watch_field(&l.values);
+        }
+        let edit = ui.add(
+            egui::TextEdit::multiline(&mut self.watch_text)
+                .desired_rows(5)
+                .desired_width(320.0),
+        );
+        // kept as it is typed, so `icarus record --auto` (the service) reads the latest whenever it starts a drive
+        if edit.changed() {
+            let list = WatchList {
+                name: self.watch_edit.clone(),
+                values: icarus_obd::recsettings::values_of(&self.watch_text),
+            };
+            if self.watch.keep(list).is_ok() {
+                self.save_watch_lists();
+            }
+        }
+        let shown = listed.iter().find(|l| l.list.name == self.watch_edit);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.watch_new)
+                    .hint_text("a new list's name")
+                    .desired_width(160.0),
+            );
+            let name = self.watch_new.trim().to_string();
+            let taken = self.watch.find(&name).is_some();
+            if ui
+                .add_enabled(
+                    !name.is_empty() && !taken,
+                    egui::Button::new("New list from this one"),
+                )
+                .on_disabled_hover_text(if taken {
+                    "A list has that name"
+                } else {
+                    "Type its name first"
+                })
+                .clicked()
+            {
+                let list = WatchList {
+                    name: name.clone(),
+                    values: icarus_obd::recsettings::values_of(&self.watch_text),
+                };
+                if self.watch.keep(list).is_ok() {
+                    self.watch_edit = name;
+                    self.watch_new.clear();
+                    self.save_watch_lists();
+                }
+            }
+            let changed_built_in = shown.is_some_and(|l| l.built_in && l.changed);
+            let mine = shown.is_some_and(|l| !l.built_in);
+            if changed_built_in && ui.button("Back to its built-in values").clicked() {
+                let name = self.watch_edit.clone();
+                self.watch.remove(&name);
+                if let Some(l) = self.watch.find(&name) {
+                    self.watch_text = watch_field(&l.values);
+                }
+                self.save_watch_lists();
+            }
+            if mine && ui.button("Delete this list").clicked() {
+                let name = self.watch_edit.clone();
+                self.watch.remove(&name);
+                let d = self.watch.default_list();
+                if self.watch.find(&self.record_list).is_none() {
+                    self.record_list = d.name.clone();
+                }
+                self.watch_edit = d.name;
+                self.watch_text = watch_field(&d.values);
+                self.save_watch_lists();
+            }
+        });
+    }
+
+    /// Keeps the watch lists (`recsettings`), the GPS setting kept as it is. A file that does not read is not replaced:
+    /// said instead.
+    fn save_watch_lists(&mut self) {
+        let kept = icarus_obd::recsettings::RecSettings::load().and_then(|mut s| {
+            s.watch = self.watch.clone();
+            s.save()
+        });
+        if let Err(e) = kept {
+            self.error = Some(format!("The watch lists were not kept: {e}"));
+        }
     }
 
     /// Keeps the GPS source and "with GPS positions" (ICA-234: `recsettings`), so every recording follows them, the
@@ -3015,13 +3158,27 @@ impl App {
                 .on_hover_text(
                     "Record every value the vehicle offers (fuel trims, timing, air flow, throttle and mixture every sweep, \
                      the rest every few seconds) and each module's own values (transmission temperature, knock...: the \
-                     vehicle's module-data set, answers kept; knock, gear and lock-up every sweep, Settings changes \
-                     which) until stopped, keeping the laptop awake and going on through adapter drops; a tone and a \
+                     vehicle's module-data set, answers kept; the watch list's values every sweep, the list beside this \
+                     button, the lists in Settings) until stopped, keeping the laptop awake and going on through adapter drops; a tone and a \
                      notice when it starts, stalls, resumes and stops (Settings); see it on the Logs page",
                 )
                 .clicked()
             {
                 self.start_recording();
+            }
+            // the watch list this recording reads (the one for every recording, at first)
+            if self.recording.is_none() {
+                let mut list = self.record_list.clone();
+                egui::ComboBox::from_id_salt("record-list")
+                    .selected_text(format!("watch: {list}"))
+                    .show_ui(ui, |ui| {
+                        for l in self.watch.lists() {
+                            ui.selectable_value(&mut list, l.list.name.clone(), l.list.name);
+                        }
+                    })
+                    .response
+                    .on_hover_text("The module values this recording reads every sweep (Settings: Watch lists)");
+                self.record_list = list;
             }
             if self.recording.is_none() && !self.gps_src.trim().is_empty() {
                 // ICA-234: kept, so every recording (icarus record too) follows it until it is unticked
@@ -3880,38 +4037,9 @@ impl App {
             self.save_levels();
             let _ = self.tx.send(Cmd::RecordQuiet(self.levels.record_quiet));
         }
-        // ICA-218: the module values read every sweep, not only in their turn
+        // ICA-218: the module values read every sweep, not only in their turn, in named lists
         ui.add_space(8.0);
-        ui.label("Module values read every sweep");
-        ui.add(egui::Label::new(RichText::new(format!(
-            "Whole words of a value's name, one a line (empty: the defaults; none alone: every value in turn; # starts a comment line). The requests carrying them are read every sweep, up to {} a sweep (more take turns); each costs the rows a second a little, the rest stay in turn. icarus record takes this too, unless given --watch.",
-            icarus_obd::drive::PRIORITY_PER_SWEEP
-        )).weak()).wrap());
-        let edit = ui.add(
-            egui::TextEdit::multiline(&mut self.record_watch)
-                .desired_rows(4)
-                .desired_width(320.0),
-        );
-        let defaults = ui.button("Defaults").on_hover_text(
-            "Knock feedback, gear, lock-up, the shift lever's switches and sport mode",
-        );
-        if defaults.clicked() {
-            self.record_watch = watch_field(
-                &icarus_obd::drive::WATCH_DEFAULT
-                    .iter()
-                    .map(|w| w.to_string())
-                    .collect::<Vec<_>>(),
-            );
-        }
-        // kept as it is typed, so `icarus record --auto` (the service) reads the latest whenever it starts a drive
-        if edit.changed() || defaults.clicked() {
-            let names = icarus_obd::drive::parse_watch(&self.record_watch);
-            if let Some(p) = icarus_obd::drive::watch_path() {
-                if let Err(e) = icarus_obd::drive::save_watch(&p, &names) {
-                    self.status = format!("The watched module values were not kept: {e}");
-                }
-            }
-        }
+        self.watch_lists(ui);
         ui.add_space(18.0);
         self.setup_check(ui, pal);
         ui.add_space(18.0);
@@ -8263,6 +8391,44 @@ mod adapter_choice {
             ("/dev/ttyUSB1", true)
         );
         drop(again);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// Watch lists in the window: the list picked on Live data is the one the recording watches (the simulated vehicle's
+    /// transmission fluid temperature for "hills"), said in its lines, and an entry the vehicle's set does not have is
+    /// named, not dropped; the recording also says it has no GPS.
+    #[test]
+    fn a_recording_watches_the_list_picked() {
+        let home = TestHome::new("watch-lists");
+        let desk = scout::made_up::Desk::default();
+        desk.usb.lock().unwrap().push(usb(EX, "OBDLink EX"));
+        let (mut app, worker) = window(EX, &desk);
+        until(&mut app, "the connection", |a| connected_to(a, EX));
+        app.record_list = icarus_obd::recsettings::HILLS.into();
+        app.start_recording();
+        until(&mut app, "the watched values said", |a| {
+            a.recording.as_ref().is_some_and(|r| {
+                r.said
+                    .iter()
+                    .any(|l| l.contains("transmission fluid temperature"))
+                    && r.said.iter().any(|l| l.starts_with("GPS: "))
+            })
+        });
+        let said = app.recording.as_ref().unwrap().said.clone();
+        assert_eq!(said[0], "Watch list: hills.", "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("\"all cylinders misfire count\"")),
+            "an entry the set does not have is named: {said:?}"
+        );
+        assert!(
+            said.iter().any(|l| l.starts_with("GPS: none chosen")),
+            "{said:?}"
+        );
+        app.stop_recording();
+        until(&mut app, "the recording's end", |a| a.recording.is_none());
+        drop(app);
         worker.join().unwrap();
         drop(home);
     }
