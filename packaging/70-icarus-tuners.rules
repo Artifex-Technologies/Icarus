@@ -27,3 +27,10 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0403", ATTR{idPro
 # ID_MM_DEVICE_IGNORE is ModemManager's own way to be told a port is not one (its "Port and device detection"
 # documentation, modemmanager.org, under the generic ignoring rules)
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="cc4d", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Tactrix OpenPort 1.3 (0403:cc48 Mitsubishi, cc49 Subaru, cc4a Universal; K-line cables): FTDI chips under Tactrix's own
+# IDs, which Linux's ftdi_sio binds (the kernel's ftdi_sio_ids.h), making each /dev/ttyUSB*. Icarus recognizes them and has
+# no driver for them; this gives the person at the seat the port without the uucp group. Each is a plain serial bridge to
+# the vehicle's K-line, so ModemManager is told to leave it alone as for the OpenPort 2.0 (ID_MM_DEVICE_IGNORE, above):
+# a modem probe's AT commands would go onto the K-line
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="cc48|cc49|cc4a", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"

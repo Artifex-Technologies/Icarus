@@ -1325,9 +1325,16 @@ switch"), `--guest` (a friend's vehicle: nothing kept, nothing changed: "Guest m
 The window starts with the adapter I name (`--adapter`, `ICARUS_ADAPTER`), else the remembered one, else the one OBD
 adapter plugged in on USB, else a paired Bluetooth OBD adapter. Only an adapter that names itself one is ever connected
 to by itself: a USB device whose product string names an OBD adapter ("OBDLink EX"), opened at the speed its kind comes
-set to (115200 for an OBDLink cable), or a paired Bluetooth device whose name does. A bare USB-serial cable (a CP210x or
-FT232R chip with no such name: the same chips are in J2534 flashers, microcontroller boards, GPS receivers and radio
-sticks) is listed and opened only when I pick it.
+set to (115200 for an OBDLink cable), or a paired Bluetooth device whose name does (as whole words, a hyphen inside
+one allowed: "V-LINK" and "vLinker MC-Android" do, a phone or headset does not; a maker's name for iPhones such as
+"IOS-Vlink", and "vLinker MC+" and "vLinker BM+", which Vgate's pages say not to pair on Android, are Bluetooth Low
+Energy, which Icarus does not speak, and are passed over). A bare USB-serial cable (a CP210x, FT232R,
+CH340/CH341 or PL2303 chip with no such name: the same chips are in J2534 flashers, microcontroller boards, GPS receivers
+and radio sticks) is listed and opened only when I pick it. Some adapters are made for their makers' apps alone
+(ThinkDiag/ThinkCar, BlueDriver, Launch's X431, EasyDiag, golo and DBScar): Icarus cannot use them, `icarus devices`
+says so, and a DBScar paired under its serial-number name is named as one when a connection to it fails. A Tactrix
+OpenPort 1.3 is recognized, and Icarus has no driver for it: named by its port (`--adapter /dev/ttyUSB0`), it is refused
+rather than opened as an ELM327 adapter, whose search would send `ATZ` onto its K-line at several speeds.
 
 When the adapter a round of tries starts with does not answer (my Bluetooth adapter powered off with the engine), the
 window does not just wait: the one other OBD adapter plugged in on USB is connected to two seconds later, and the status

@@ -45,14 +45,22 @@ commands. A serial port Icarus opens is its own until it lets go: a second progr
 | HP Tuners MPVI2, MPVI Pro, MPVI3, MPVI4 | not in the installers | named in VCM Suite / VCM Live | to read when one is plugged in | VCM Suite 2024, VCM Live beta |
 | VF Tuner WiFlash | `10c4:ea60` (generic CP210x) | ESP32 behind CP210x serial; Wi-Fi 192.168.4.1 | serial (`cp210x`) | VF Tuner 4.5 |
 | Tactrix OpenPort 2.0 | `0403:cc4d` | CDC ACM serial, its own J2534 command language | serial (`cdc_acm`, `/dev/ttyACM*`) | the j2534 library for Linux (BSD); not yet seen here |
+| Tactrix OpenPort 1.3 (Mitsubishi, Subaru, Universal) | `0403:cc48`, `0403:cc49`, `0403:cc4a` | FTDI, Tactrix's IDs; K-line, no CAN | serial (`ftdi_sio`, `/dev/ttyUSB*`): recognized; Icarus has no driver for it, and refuses its port when it is named as an adapter | the kernel's `ftdi_sio_ids.h` |
 | FTDI and CP210x cables (ELM327, OBDLink SX/EX) | `0403:6001`, `0403:6015`, `10c4:ea60` | serial | serial | standard IDs |
+| CH340/CH341 cables (many ELM327 clones) | `1a86:7523`, `1a86:5523` | serial | serial (`ch341`) | the kernel's `ch341.c` |
+| PL2303 cables | `067b:2303`, `067b:23a3` (PL2303GC) | serial | serial (`pl2303`) | the kernel's `pl2303.h` |
 
 `icarus devices` lists what of this is plugged in and whether this user may open it, and if not, what to do (the udev
-rule in `packaging/70-icarus-tuners.rules` gives the person at the seat each of these but FTDI's own `0403:6001` and a
-`0403:6015` that is not an OBDLink, both on too many other devices; the icarus-git package installs it, and
-`bash scripts/install-local.sh --udev` does for a checkout). For those two, or with the rule installed already, a serial
-port opens to the uucp group: `sudo usermod -aG uucp $USER`, then log in again. It
-sends nothing to any device. Of these, Icarus speaks one device's own protocol so far: the OpenPort 2.0's (below).
+rule in `packaging/70-icarus-tuners.rules` gives the person at the seat each of these but FTDI's own `0403:6001`, a
+`0403:6015` that is not an OBDLink, and the CH340/CH341 and PL2303 chips, all on too many other devices; the
+icarus-git package installs it, and `bash scripts/install-local.sh --udev` does for a checkout). For those, or with the
+rule installed already, a serial port opens to the uucp group: `sudo usermod -aG uucp $USER`, then log in again. A bare
+CH340, PL2303, FT232R or CP210x is listed and opened only when I name or pick it (`--adapter /dev/ttyUSB0`): the same
+chips are in many devices that are no OBD adapter. It also lists the paired Bluetooth devices whose names name an OBD
+adapter, and says which adapters are maker-locked: ThinkDiag/ThinkCar, BlueDriver and Launch's (X431, EasyDiag, golo,
+DBScar) are made for their makers' own apps, and Icarus cannot use them. Only a DBScar is known by its paired name (its
+serial number, as Launch's manual gives it); a failed connection to one says what it is. It sends nothing to any device.
+Of these, Icarus speaks one device's own protocol so far: the OpenPort 2.0's (below).
 
 ## SCT X4 (7015) — Ford
 

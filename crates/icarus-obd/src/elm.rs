@@ -55,10 +55,23 @@ pub fn connect_target(target: &crate::port::Target) -> Result<(Elm, Option<Strin
                 .map_err(|e| e.to_string())
         }
         t => {
-            let port = t.open().map_err(|e| e.to_string())?;
-            Elm::connect(port)
-                .map(|e| (e, None))
+            let connected = t
+                .open()
                 .map_err(|e| e.to_string())
+                .and_then(|port| Elm::connect(port).map_err(|e| e.to_string()));
+            match (connected, t) {
+                (Ok(elm), _) => Ok((elm, None)),
+                // a paired adapter its maker locked to its own app is said to be one (`devices::maker_locked`), by the
+                // paired list read once in this program (not again at every failed try)
+                (Err(e), Target::Bluetooth { addr, .. }) => {
+                    static PAIRED: std::sync::OnceLock<Vec<(String, String)>> =
+                        std::sync::OnceLock::new();
+                    let paired = PAIRED
+                        .get_or_init(|| crate::devices::paired_in(&crate::systree::ThisSystem));
+                    Err(crate::devices::with_locked_note(paired, *addr, e))
+                }
+                (Err(e), _) => Err(e),
+            }
         }
     }
 }
@@ -200,6 +213,16 @@ fn connect_serial_with(
     open: &mut dyn FnMut(u32) -> io::Result<Box<dyn Port>>,
     how: &dyn Fn(Box<dyn Port>, Reset) -> Result<Elm, ObdError>,
 ) -> Result<(Elm, Option<String>), String> {
+    // a serial port whose USB device is a cable Icarus has no ELM327 language for (the OpenPort 1.3, an OpenPort 2.0
+    // named as a plain port) is not opened as an adapter: the speed search's ATZ at each speed would go onto its K-line.
+    // Tests give no real computer to read: `devices::driverless_port_in` is tested on a made-up one
+    if !crate::test_home_active() {
+        crate::devices::driverless_port_in(
+            &crate::systree::ThisSystem,
+            std::path::Path::new("/sys/bus/usb/devices"),
+            path,
+        )?;
+    }
     let mut tried: Vec<u32> = vec![];
     let mut first_err: Option<ObdError> = None;
     for baud in std::iter::once(first).chain(SERIAL_SPEEDS.into_iter().filter(|b| *b != first)) {

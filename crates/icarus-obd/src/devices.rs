@@ -173,6 +173,32 @@ pub const KNOWN: &[Known] = &[
         Access::Serial,
         "a J2534 cable (Linux's cdc_acm makes it /dev/ttyACM*): icarus obd --adapter openport",
     ),
+    // the OpenPort 1.3: FTDI chips under Tactrix's own IDs, which Linux's ftdi_sio binds (the kernel's ftdi_sio_ids.h,
+    // FTDI_TACTRIX_OPENPORT_13M_PID, _13S_PID and _13U_PID, listed in ftdi_sio.c's id_table)
+    dev(
+        0x0403,
+        0xcc48,
+        "Tactrix",
+        "OpenPort 1.3 (Mitsubishi)",
+        Access::Serial,
+        OPENPORT_13,
+    ),
+    dev(
+        0x0403,
+        0xcc49,
+        "Tactrix",
+        "OpenPort 1.3 (Subaru)",
+        Access::Serial,
+        OPENPORT_13,
+    ),
+    dev(
+        0x0403,
+        0xcc4a,
+        "Tactrix",
+        "OpenPort 1.3 (Universal)",
+        Access::Serial,
+        OPENPORT_13,
+    ),
     obd_cable(
     dev(
             0x10c4,
@@ -206,7 +232,62 @@ pub const KNOWN: &[Known] = &[
         ),
         115200,
     ),
+    // generic USB-serial chips many cheap ELM327 cables are built on: WCH's, which Linux's ch341 driver binds (its
+    // id_table in ch341.c lists 1a86:7523 and 1a86:5523), and Prolific's, which the pl2303 driver binds (pl2303.h's
+    // PL2303_PRODUCT_ID 2303 and PL2303_PRODUCT_ID_GC 23a3, both in pl2303.c's id_table)
+    obd_cable(
+        dev(
+            0x1a86,
+            0x7523,
+            "WCH",
+            "CH340/CH341 USB-serial (many ELM327 cables)",
+            Access::Serial,
+            GENERIC_SERIAL,
+        ),
+        38400,
+    ),
+    obd_cable(
+        dev(
+            0x1a86,
+            0x5523,
+            "WCH",
+            "CH340/CH341 USB-serial (many ELM327 cables)",
+            Access::Serial,
+            GENERIC_SERIAL,
+        ),
+        38400,
+    ),
+    obd_cable(
+        dev(
+            0x067b,
+            0x2303,
+            "Prolific",
+            "PL2303 USB-serial (many ELM327 cables)",
+            Access::Serial,
+            GENERIC_SERIAL,
+        ),
+        38400,
+    ),
+    obd_cable(
+        dev(
+            0x067b,
+            0x23a3,
+            "Prolific",
+            "PL2303GC USB-serial",
+            Access::Serial,
+            GENERIC_SERIAL,
+        ),
+        38400,
+    ),
 ];
+
+/// What a Tactrix OpenPort 1.3 is to Icarus: recognized, nothing more.
+const OPENPORT_13: &str =
+    "a K-line serial cable (Linux's ftdi_sio makes it /dev/ttyUSB*): recognized; Icarus has no \
+                           driver for it, and it has no CAN";
+
+/// What a generic USB-serial chip is: a serial port, opened as an OBD adapter when named or picked.
+const GENERIC_SERIAL: &str = "a serial port: icarus obd --adapter /dev/ttyUSB0";
 
 /// What one plugged-in device is, by its IDs.
 pub fn identify(vendor: u16, product: u16) -> Option<&'static Known> {
@@ -244,7 +325,7 @@ pub fn udev_rule_covers(vendor: u16, product: u16, product_name: &str) -> bool {
     match (vendor, product) {
         (0x5059, _) | (0x1a84, _) => true,
         (0x10c4, 0xea60 | 0xea63 | 0xea70) => true,
-        (0x0403, 0xd018 | 0xd019 | 0xcc4d) => true,
+        (0x0403, 0xd018 | 0xd019 | 0xcc4d | 0xcc48 | 0xcc49 | 0xcc4a) => true,
         (0x0403, 0x6015) => product_name.starts_with("OBDLink"),
         _ => false,
     }
@@ -255,17 +336,195 @@ pub const UUCP: &str = "join the uucp group (sudo usermod -aG uucp $USER), then 
 
 /// Words that name an OBD adapter, as an adapter names itself over Bluetooth or in its USB product string: matched as
 /// whole words of the name (letters and digits), so "obd" finds "OBD-II" and "OBDLink" finds "OBDLink MX+", and no word
-/// is found inside another ("icar" is not in "Ricardo").
+/// is found inside another ("icar" is not in "Ricardo"). A word written with a hyphen in it counts as one word too, so
+/// "V-LINK" is "vlink" (Vgate's own pages give its adapters' Bluetooth names, "vLinker MC" and "Android-Vlink").
 const OBD_WORDS: [&str; 14] = [
     "obd", "obd2", "obdii", "obdlink", "elm327", "vlinker", "vlink", "veepeak", "vgate", "bafx",
     "carista", "konnwei", "icar", "stn1110",
 ];
 
+/// The words of `name` in lower case: split at anything but letters and digits, and again split only at what is neither
+/// those nor a hyphen, the hyphens taken out ("V-LINK OBD-II" gives v, link, obd, ii, vlink, obdii).
+fn name_words(name: &str) -> Vec<String> {
+    let lower = name.to_ascii_lowercase();
+    let parts = |keep_hyphens: bool| -> Vec<String> {
+        lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || keep_hyphens && c == '-'))
+            .map(|w| w.replace('-', ""))
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
+    let mut words = parts(false);
+    words.extend(parts(true));
+    words
+}
+
 /// Whether `name` names an OBD adapter (`OBD_WORDS`, as whole words).
 pub fn obd_name(name: &str) -> bool {
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .any(|w| OBD_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+    name_words(name)
+        .iter()
+        .any(|w| OBD_WORDS.contains(&w.as_str()))
+}
+
+/// Whether a Bluetooth name is one an adapter gives only over Bluetooth Low Energy, which Icarus does not speak (it
+/// reaches a Bluetooth adapter over RFCOMM, classic Bluetooth's serial port): the word "ios", and two of Vgate's names
+/// by themselves. Vgate's own pages give its adapters' names for iPhones ("IOS -Vlink", "vLinker MC-IOS", "vLinker
+/// BM-IOS") beside the names to pair on Android ("Android-Vlink", "vLinker MC", "vLinker MC-Android", "vLinker BM"),
+/// and say not to pair "vLinker MC+" or "vLinker BM+" on Android: those two are taken by their whole names (a trailing
+/// "+" alone says nothing: "OBDLink MX+" is a classic adapter's name).
+pub fn low_energy_name(name: &str) -> bool {
+    let n = name.trim();
+    n.eq_ignore_ascii_case("vLinker MC+")
+        || n.eq_ignore_ascii_case("vLinker BM+")
+        || n.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ios")
+}
+
+/// The adapters made to work with their makers' own apps alone, which Icarus cannot use, in words.
+pub const MAKER_LOCKED: &str =
+    "ThinkDiag/ThinkCar, BlueDriver and Launch's (X431, EasyDiag, golo, DBScar)";
+
+/// What a paired Bluetooth device is when its name is a maker-locked adapter's, by a name its maker gives it; None for
+/// any other name. Only a name the maker's own documents give is known: Launch's X431 iDiag manual (on Launch's
+/// x431.com) gives a DBScar's Bluetooth name as its serial number, 96529 and seven more digits for the iPhone dongle,
+/// 96579 and seven more for the Android one. The others in `MAKER_LOCKED` have no name of their makers' that Icarus
+/// could check, so they are named in words only.
+pub fn maker_locked(name: &str) -> Option<&'static str> {
+    let n = name.trim();
+    (n.len() == 12
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && (n.starts_with("96529") || n.starts_with("96579")))
+    .then_some(
+        "a Launch DBScar (X431 iDiag) dongle, made for Launch's own app: maker-locked, so Icarus cannot use it",
+    )
+}
+
+/// The devices `bluetoothctl devices Paired` lists ("Device AA:BB:CC:DD:EE:FF OBDLink MX+"): (address, name), in the
+/// order listed; a line without an address is left out.
+pub fn paired_in_listing(listing: &str) -> Vec<(String, String)> {
+    listing
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next()? == "Device").then_some(())?;
+            let mac = w.next()?;
+            let ok = mac.len() == 17
+                && mac
+                    .split(':')
+                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+            ok.then(|| (mac.to_ascii_uppercase(), w.collect::<Vec<_>>().join(" ")))
+        })
+        .collect()
+}
+
+/// The paired Bluetooth devices, read through `tree` (`bluetoothctl devices Paired`, a listing only); none when
+/// bluetoothctl is not there or does not answer.
+pub fn paired_in(tree: &dyn SystemTree) -> Vec<(String, String)> {
+    tree.which("bluetoothctl")
+        .and_then(|_| tree.output("bluetoothctl", &["devices", "Paired"]))
+        .map(|t| paired_in_listing(&t))
+        .unwrap_or_default()
+}
+
+/// `error`, a connection to the Bluetooth adapter at `addr` that failed, with what the adapter is when its name in
+/// `paired` (`paired_in`, read once by the caller) is a maker-locked adapter's (`maker_locked`).
+pub fn with_locked_note(paired: &[(String, String)], addr: [u8; 6], error: String) -> String {
+    let mac = addr
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    match paired
+        .iter()
+        .find(|(a, _)| *a == mac)
+        .and_then(|(_, name)| maker_locked(name).map(|note| (name, note)))
+    {
+        Some((name, note)) => format!("{error}. {name} is {note}"),
+        None => error,
+    }
+}
+
+/// Whether the serial port `path` may be opened as an ELM327 adapter, read through `tree` (the USB devices at
+/// `usb_root`): not when the device on it is a serial cable `KNOWN` gives no adapter speed (the OpenPort 1.3, which
+/// Icarus has no driver for, or an OpenPort 2.0 named as a plain port), since opening one as an adapter sends ATZ at
+/// several speeds onto it, and so onto a K-line. The refusal says what the device is. Any other port, one Icarus cannot
+/// place on USB included, may be.
+pub fn driverless_port_in(
+    tree: &dyn SystemTree,
+    usb_root: &Path,
+    path: &str,
+) -> Result<(), String> {
+    let Some(tty) = tree
+        .resolve(Path::new(path))
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    else {
+        return Ok(());
+    };
+    match scan_in(tree, usb_root)
+        .into_iter()
+        .find(|f| f.ports.contains(&tty))
+    {
+        Some(f) if f.known.access == Access::Serial && f.known.speed.is_none() => Err(format!(
+            "{path} is {} {}: {}; Icarus does not open it as an OBD adapter",
+            f.known.maker, f.known.name, f.known.note
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What `icarus devices` says, read through `tree` (the USB devices at `usb_root`, and the paired Bluetooth devices):
+/// each recognized device plugged in with what it is, whether this user may open it and what to do if not; each paired
+/// Bluetooth device that names an OBD adapter or is a maker-locked one; and which adapters are maker-locked.
+pub fn listing_in(tree: &dyn SystemTree, usb_root: &Path) -> String {
+    let mut out = Vec::new();
+    let found = scan_in(tree, usb_root);
+    if found.is_empty() {
+        out.push("No tuner or vehicle interface Icarus knows is plugged in on USB.".to_string());
+        out.push(format!(
+            "Known: {}.",
+            KNOWN
+                .iter()
+                .filter(|k| k.product.is_some())
+                .map(|k| format!("{} {}", k.maker, k.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for f in &found {
+        out.push(format!(
+            "{} {}  ({:04x}:{:04x}{})",
+            f.known.maker,
+            f.known.name,
+            f.vendor,
+            f.product,
+            if f.label.is_empty() {
+                String::new()
+            } else {
+                format!(", says \"{}\"", f.label)
+            }
+        ));
+        out.push(format!("    {}", f.status(|p| tree.may_open(p))));
+        out.push(format!("    {}", f.known.note));
+    }
+    for (addr, name) in paired_in(tree) {
+        let note = match maker_locked(&name) {
+            Some(note) => note.to_string(),
+            None if !obd_name(&name) => continue,
+            None if low_energy_name(&name) => {
+                "its maker's name for iPhones (Bluetooth Low Energy), which Icarus does not speak: pair the \
+                 adapter's other name"
+                    .to_string()
+            }
+            None => format!("an OBD adapter by its name: icarus obd --adapter bt:{addr}"),
+        };
+        out.push(format!("{name} ({addr}, paired over Bluetooth)"));
+        out.push(format!("    {note}"));
+    }
+    out.push(format!(
+        "Maker-locked adapters, made for their makers' own apps, which Icarus cannot use: {MAKER_LOCKED}."
+    ));
+    out.join("\n") + "\n"
 }
 
 /// Whether the adapter `spec` may be opened by itself (ICA-233 review: the window's automatic connects and `icarus
@@ -543,6 +802,201 @@ mod tests {
                 "{} {} ({vendor}:{:04x?}) is not in docs/INTERFACES.md's table",
                 k.maker, k.name, k.product
             );
+        }
+    }
+
+    /// ICA-130: each OpenPort 1.3 ID (the kernel's ftdi_sio table) is a Tactrix OpenPort 1.3 of its kind, a serial port
+    /// recognized only (no driver: never opened as an ELM327 adapter) with no CAN; the CH340/CH341 and PL2303 IDs (the
+    /// ch341 and pl2303 drivers' tables) are generic USB-serial chips an OBD cable can be on, with the --adapter hint, and
+    /// a port of theirs that cannot be opened gets the uucp group, not the udev rule.
+    #[test]
+    fn more_cables_are_known_by_the_kernels_ids() {
+        for (product, kind) in [
+            (0xcc48, "Mitsubishi"),
+            (0xcc49, "Subaru"),
+            (0xcc4a, "Universal"),
+        ] {
+            let k = identify(0x0403, product).unwrap();
+            assert_eq!(
+                format!("{} {}", k.maker, k.name),
+                format!("Tactrix OpenPort 1.3 ({kind})")
+            );
+            assert_eq!(k.access, Access::Serial);
+            assert_eq!(
+                k.speed, None,
+                "recognized only: not opened as an OBD adapter"
+            );
+            assert!(
+                k.note.contains("Icarus has no driver for it") && k.note.contains("no CAN"),
+                "{}",
+                k.note
+            );
+            assert!(udev_rule_covers(0x0403, product, ""));
+        }
+        let uucp = "is there but not yours to open: join the uucp group (sudo usermod -aG uucp $USER), then log in again";
+        for (vendor, product) in [
+            (0x1a86, 0x7523),
+            (0x1a86, 0x5523),
+            (0x067b, 0x2303),
+            (0x067b, 0x23a3),
+        ] {
+            let k = identify(vendor, product).unwrap();
+            assert_eq!((k.access, k.speed), (Access::Serial, Some(38400)));
+            assert!(k.note.contains("icarus obd --adapter /dev/ttyUSB0"));
+            assert!(!udev_rule_covers(vendor, product, "USB Serial"));
+            let f = Found {
+                known: k,
+                vendor,
+                product,
+                label: String::new(),
+                product_name: "USB Serial".into(),
+                node: PathBuf::from("/dev/bus/usb/001/002"),
+                ports: vec!["ttyUSB0".into()],
+            };
+            let said = f.status(|_| false);
+            assert!(
+                said == format!("/dev/ttyUSB0 {uucp}") && !said.contains("udev"),
+                "{said}"
+            );
+            // a bare chip names no adapter: listed, opened only when picked
+            assert!(!f.names_obd_adapter());
+            assert_eq!(f.adapter().as_deref(), Some("/dev/ttyUSB0@38400"));
+        }
+    }
+
+    /// A made-up computer (`systree::MadeUp`): an OpenPort 1.3 and a CH340 cable on USB and three paired Bluetooth
+    /// devices (made-up addresses).
+    fn desk() -> crate::systree::MadeUp {
+        let mut t = crate::systree::MadeUp::new();
+        let usb = "/sys/bus/usb/devices";
+        for (dev, vendor, product, maker, name, port) in [
+            (
+                "1-1",
+                "0403",
+                "cc4a",
+                "Tactrix Inc.",
+                "OpenPort 1.3U",
+                "ttyUSB0",
+            ),
+            ("1-2", "1a86", "7523", "", "USB Serial", "ttyUSB1"),
+        ] {
+            for (f, v) in [
+                ("idVendor", vendor),
+                ("idProduct", product),
+                ("manufacturer", maker),
+                ("product", name),
+                ("busnum", "1"),
+                ("devnum", "4"),
+            ] {
+                t.file(&format!("{usb}/{dev}/{f}"), &format!("{v}\n"));
+            }
+            t.dir(&format!("{usb}/{dev}:1.0/{port}"));
+        }
+        t.program("bluetoothctl").answer(
+            "bluetoothctl",
+            &["devices", "Paired"],
+            "Device AA:BB:CC:DD:EE:01 OBDLink MX+ 00000\nDevice AA:BB:CC:DD:EE:02 965790000000\n\
+             Device AA:BB:CC:DD:EE:03 Pixel Buds\nDevice AA:BB:CC:DD:EE:04 IOS-Vlink\n",
+        );
+        t
+    }
+
+    /// ICA-130 review: a port named by hand (`--adapter /dev/ttyUSB0`, or through a by-id link) whose device is the
+    /// OpenPort 1.3 is refused before it is opened as an adapter, with what it is; the CH340 cable's port, a port with
+    /// nothing at it and a path that leads nowhere may be opened.
+    #[test]
+    fn a_cable_icarus_has_no_driver_for_is_not_opened_as_an_adapter() {
+        let mut tree = desk();
+        tree.file("/dev/ttyUSB0", "")
+            .file("/dev/ttyUSB1", "")
+            .file("/dev/ttyUSB5", "")
+            .link(
+                "/dev/serial/by-id/usb-Tactrix_Inc._OpenPort_1.3U-if00-port0",
+                "../../ttyUSB0",
+            );
+        let usb = Path::new("/sys/bus/usb/devices");
+        for path in [
+            "/dev/ttyUSB0",
+            "/dev/serial/by-id/usb-Tactrix_Inc._OpenPort_1.3U-if00-port0",
+        ] {
+            let why = driverless_port_in(&tree, usb, path).unwrap_err();
+            assert!(
+                why.starts_with(&format!(
+                    "{path} is Tactrix OpenPort 1.3 (Universal): a K-line serial cable"
+                )) && why.ends_with("Icarus does not open it as an OBD adapter"),
+                "{why}"
+            );
+        }
+        for path in ["/dev/ttyUSB1", "/dev/ttyUSB5", "/dev/ttyUSB9"] {
+            assert!(driverless_port_in(&tree, usb, path).is_ok(), "{path}");
+        }
+        assert!(tree.writes().is_empty());
+    }
+
+    /// ICA-130: `icarus devices` lists the OpenPort 1.3 with its /dev/ttyUSB port, the CH340 cable with the uucp group's
+    /// advice, a paired OBD adapter by its address, a DBScar's serial-number name as maker-locked, an iPhone-only name
+    /// as one Icarus does not speak, and the maker-locked adapters in words; a headset is not listed.
+    #[test]
+    fn devices_lists_the_cables_ports_and_the_maker_locked_adapters() {
+        let tree = desk();
+        let t = listing_in(&tree, Path::new("/sys/bus/usb/devices"));
+        for want in [
+            "Tactrix OpenPort 1.3 (Universal)  (0403:cc4a, says \"Tactrix Inc. OpenPort 1.3U\")",
+            "    /dev/ttyUSB0 is there but not yours to open: install the icarus-git package (its udev rule)",
+            "    a K-line serial cable (Linux's ftdi_sio makes it /dev/ttyUSB*): recognized; Icarus has no driver for it, \
+             and it has no CAN",
+            "WCH CH340/CH341 USB-serial (many ELM327 cables)  (1a86:7523, says \"USB Serial\")",
+            "    /dev/ttyUSB1 is there but not yours to open: join the uucp group",
+            "    a serial port: icarus obd --adapter /dev/ttyUSB0",
+            "OBDLink MX+ 00000 (AA:BB:CC:DD:EE:01, paired over Bluetooth)\n    an OBD adapter by its name: icarus obd \
+             --adapter bt:AA:BB:CC:DD:EE:01",
+            "965790000000 (AA:BB:CC:DD:EE:02, paired over Bluetooth)\n    a Launch DBScar (X431 iDiag) dongle, made \
+             for Launch's own app: maker-locked, so Icarus cannot use it",
+            "IOS-Vlink (AA:BB:CC:DD:EE:04, paired over Bluetooth)\n    its maker's name for iPhones",
+            "Maker-locked adapters, made for their makers' own apps, which Icarus cannot use: ThinkDiag/ThinkCar, \
+             BlueDriver and Launch's (X431, EasyDiag, golo, DBScar).",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        assert!(!t.contains("Pixel Buds"), "{t}");
+        assert!(tree.writes().is_empty());
+    }
+
+    /// ICA-130: a Bluetooth connection that fails says so of a maker-locked adapter by its paired name, and adds nothing
+    /// for another adapter or an address not paired.
+    #[test]
+    fn a_failed_connection_to_a_maker_locked_adapter_says_it_is_one() {
+        let tree = desk();
+        let paired = paired_in(&tree);
+        let said = with_locked_note(
+            &paired,
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02],
+            "no answer".into(),
+        );
+        assert_eq!(
+            said,
+            "no answer. 965790000000 is a Launch DBScar (X431 iDiag) dongle, made for Launch's own app: maker-locked, \
+             so Icarus cannot use it"
+        );
+        for last in [0x01, 0x09] {
+            assert_eq!(
+                with_locked_note(
+                    &paired,
+                    [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, last],
+                    "no answer".into()
+                ),
+                "no answer"
+            );
+        }
+        assert!(maker_locked("965290000000").is_some());
+        for not in [
+            "96579000000",
+            "9657900000000",
+            "123456789012",
+            "ThinkDiag",
+            "",
+        ] {
+            assert!(maker_locked(not).is_none(), "{not}");
         }
     }
 

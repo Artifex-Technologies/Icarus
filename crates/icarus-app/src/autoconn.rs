@@ -68,24 +68,18 @@ pub fn usb_candidates(found: &[Found], by_id: &dyn Fn(&str) -> Option<String>) -
 }
 
 /// The paired Bluetooth OBD adapters in `bluetoothctl devices Paired` ("Device AA:BB:CC:DD:EE:FF OBDLink MX+ 00000"), as
-/// `bt:` adapters named by what they announce, in the order listed: only those whose name names an OBD adapter.
+/// `bt:` adapters named by what they announce, in the order listed: only those whose name names an OBD adapter
+/// (`obd_name`, whole words: "V-LINK" and "vLinker MC" do), and only by a classic Bluetooth name, since Icarus reaches
+/// an adapter over RFCOMM (a maker's name for iPhones, "IOS-Vlink", and the names Vgate says not to pair on Android,
+/// "vLinker MC+", are Bluetooth Low Energy's: `devices::low_energy_name`).
 pub fn paired_candidates(listing: &str) -> Vec<Candidate> {
-    listing
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            (w.next()? == "Device").then_some(())?;
-            let mac = w.next()?;
-            let name = w.collect::<Vec<_>>().join(" ");
-            let ok_mac = mac.len() == 17
-                && mac
-                    .split(':')
-                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
-            (ok_mac && obd_name(&name)).then(|| Candidate {
-                spec: format!("bt:{mac}"),
-                label: format!("{name} (Bluetooth)"),
-                sure: true,
-            })
+    icarus_obd::devices::paired_in_listing(listing)
+        .into_iter()
+        .filter(|(_, name)| obd_name(name) && !icarus_obd::devices::low_energy_name(name))
+        .map(|(mac, name)| Candidate {
+            spec: format!("bt:{mac}"),
+            label: format!("{name} (Bluetooth)"),
+            sure: true,
         })
         .collect()
 }
@@ -420,6 +414,32 @@ mod tests {
         );
         assert_eq!(found[0].label, "OBDLink MX+ 00000 (Bluetooth)");
         assert!(paired_candidates("").is_empty());
+    }
+
+    /// ICA-130: "V-LINK" alone is a Vgate adapter's name (the word written with a hyphen, as a whole word) and "vLinker
+    /// MC-Android" another's (Vgate's vLinker MC+ page gives it as the name to pair on Android); a phone, a headset and a
+    /// speaker are not adapters, nothing is found inside a word, and the names that page says not to pair, "vLinker MC+"
+    /// and "vLinker MC-IOS" (Bluetooth Low Energy, which RFCOMM does not reach), are not taken, while "OBDLink MX+"
+    /// with its own "+" is. Made-up addresses.
+    #[test]
+    fn vgates_classic_names_are_picked_and_phones_and_headsets_are_not() {
+        let list = "Device AA:BB:CC:DD:EE:01 V-LINK\nDevice AA:BB:CC:DD:EE:02 Pixel 8\n\
+                    Device AA:BB:CC:DD:EE:03 vLinker MC+\nDevice AA:BB:CC:DD:EE:04 WH-1000XM4\n\
+                    Device AA:BB:CC:DD:EE:05 IOS-Vlink\nDevice AA:BB:CC:DD:EE:06 Galaxy Buds2\n\
+                    Device AA:BB:CC:DD:EE:07 Pavlink Speaker\nDevice AA:BB:CC:DD:EE:08 vLinker MC-IOS\n\
+                    Device AA:BB:CC:DD:EE:09 vLinker MC-Android\nDevice AA:BB:CC:DD:EE:0A OBDLink MX+\n";
+        let found = paired_candidates(list);
+        assert_eq!(
+            found.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            [
+                "V-LINK (Bluetooth)",
+                "vLinker MC-Android (Bluetooth)",
+                "OBDLink MX+ (Bluetooth)"
+            ]
+        );
+        assert!(found.iter().all(|c| c.sure));
+        assert!(obd_name("Android-Vlink") && obd_name("v-link"));
+        assert!(!obd_name("Pavlink Speaker") && !obd_name("link") && !obd_name("V LINK"));
     }
 
     /// ICA-233: the USB-serial devices plugged in (a made-up sysfs tree in the temporary folder), each at its kind's
