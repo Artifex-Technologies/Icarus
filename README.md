@@ -1158,10 +1158,18 @@ own, and each module's differ by model and year, so they come from watching a to
 A setting can be a number instead of named values: `number = { bytes = 2, min = 30, max = 180, scale = 1, unit = "km/h" }`
 in place of `values` (one or the other, never both). The number is unsigned and big-endian, and stands for the stored
 number times `scale`, in `unit`. With a `mask`, the number sits in the mask's bits and the other bits stay as they are.
-It reads back in its unit, in mph or °F where the unit converts and US units are the custom here. I type it bare in its
-own unit (`icarus obd setting "speed warning" 72`) or with a unit (`45mph`, `72F`): Icarus writes the stored number
-nearest it, and refuses it, before anything is sent, when that is outside min..max. It goes through the same checks,
-change log, read-back and undo as any setting, and odometer and immobilizer values are never changed this way either.
+It reads back in its unit, in mph or °F where the unit converts and US units are the custom here. I type it with a unit
+(`icarus obd setting "speed warning" 45mph`, or `72kph`, `72F`); where the unit converts, a bare number is refused, since
+it could be read either way ("name the unit"), and where it does not (seconds, a count) a bare number is taken. Icarus
+writes the stored number nearest it, and refuses it, before anything is sent, when that is outside min..max. An undo puts
+back the exact bytes the change log kept, even a module's own value outside the range (00 00 for "off"). It goes through
+the same checks, change log, read-back and undo as any setting. Odometer and immobilizer values are never changed this
+way either: nor a number named for a distance, a total or a trip, nor a distance (km, mi, m) of 3 bytes or more or
+reaching 10,000. A stored number stays at or below 2^53, where it is exact.
+
+A numeric setting goes in the built-in profiles or in my `MAKE.more` beside `MAKE.toml`, never in `MAKE.toml` itself: an
+older Icarus would refuse that whole file (and the key modules it fences with it). One written there by hand is left out,
+with a message saying it goes in `MAKE.more`.
 
 `sim:off` has seven to try: the cluster's seat belt chime (UDS), the ABS module's buzzer (KWP2000), the cluster's auto
 door lock and interior light fade, which share one identifier, and three numbers: the speed warning (km/h), the cabin

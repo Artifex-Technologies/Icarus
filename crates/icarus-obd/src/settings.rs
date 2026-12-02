@@ -26,11 +26,13 @@
 //! **Numeric settings** (ICA-186). A setting may be a number instead of a list of named values:
 //! `number = { bytes = 2, min = 30, max = 180, scale = 1, unit = "km/h" }`, an unsigned big-endian whole number standing
 //! for `raw * scale` in `unit`. It has `values` or `number`, never both and never neither. With a mask, the number sits in
-//! the mask's bits (one unbroken run) and the other bits stay as read. A value is typed in the setting's own unit, or with
-//! a unit ("45mph", "72F") converted from the US unit it is shown in (`moddata::units`); the stored number nearest it is
-//! written, and refused, before anything is sent, when that falls outside min..max. It goes through the same `change` as
-//! any setting: the same checks, change log, audit line, read-back and put-back, and the same refusals (odometer and
-//! immobilizer words, Read-Only, guest).
+//! the mask's bits (one unbroken run) and the other bits stay as read. A value is typed with a unit ("45mph", "72F",
+//! converted from the US unit it is shown in through `moddata::units`); a bare number only where the unit does not
+//! convert. The stored number nearest it is written, and refused, before anything is sent, when that falls outside
+//! min..max; an undo puts back the logged bytes exactly. It goes through the same `change` as any setting: the same
+//! checks, change log, audit line, read-back and put-back, and the same refusals (odometer and immobilizer words, and
+//! for a number a distance, a total or a trip; Read-Only, guest). Numeric settings are taken in the built-in profiles and
+//! a user's `MAKE.more`, never a user's `MAKE.toml` (`vehicles::More`).
 
 use crate::actuator::{battery_holds, conditions_hold, Condition, Protocol};
 use crate::elm::Answer;
@@ -100,6 +102,8 @@ fn parked() -> Vec<Condition> {
 const MIN_VOLTS: f64 = 12.0;
 /// A setting is short: longer data is not a setting.
 const MAX_LEN: usize = 16;
+/// 2^53: whole numbers up to here are exact in an f64, so a numeric setting's stored number stays below it.
+const EXACT: f64 = 9_007_199_254_740_992.0;
 
 impl SettingDef {
     pub fn rx(&self) -> u16 {
@@ -137,6 +141,18 @@ impl SettingDef {
             .any(|w| words.contains(w))
         {
             return Some("odometer values are never changed".into());
+        }
+        // a number could be a distance kept by the module under another name (ICA-186 review): numeric settings only, so
+        // a named value such as "trip computer: on" is not caught
+        if self.number.is_some()
+            && ["distance", "total", "trip"]
+                .iter()
+                .any(|w| words.contains(w))
+        {
+            return Some(
+                "odometer values are never changed: a number named for a distance, a total or a trip could be one"
+                    .into(),
+            );
         }
         if self.protocol == Protocol::Kwp && self.id > 0xFF {
             return Some("a KWP2000 local identifier is one byte".into());
@@ -197,12 +213,28 @@ impl SettingDef {
         if n.unit.chars().count() > 12 || n.unit.chars().any(char::is_control) {
             return Some("a number's unit is a short word (km/h, °C, s)".into());
         }
+        // a distance that could be an odometer: 3 bytes or more, or up to 10,000 or more
+        if ["km", "mi", "m", "mile", "miles"].contains(&unit_key(&n.unit).as_str())
+            && (n.bytes >= 3 || n.max >= 10_000.0)
+        {
+            return Some(
+                "odometer values are never changed: a distance of 3 bytes or more, or reaching 10,000, could be one"
+                    .into(),
+            );
+        }
         let (field, _) = self.field();
         if field.count_ones() != 64 - field.leading_zeros() - field.trailing_zeros() {
             return Some("a number's mask is one unbroken run of bits".into());
         }
+        // whole numbers stay exact in an f64 up to 2^53: past that a value would be rounded without a word
+        if (n.max / n.scale).round() > EXACT {
+            return Some(format!(
+                "a number's max over its scale ({}) is more than 2^53, past what Icarus keeps exact",
+                num(n.max / n.scale)
+            ));
+        }
         let top = field >> field.trailing_zeros();
-        if (n.max / n.scale).round() > top as f64 {
+        if (n.max / n.scale).round() as u64 > top {
             return Some(format!(
                 "a number's max ({}) does not fit its {} bit(s) at a scale of {}",
                 num(n.max),
@@ -258,24 +290,53 @@ impl SettingDef {
             return Err("not a number".into());
         }
         let raw = (x / n.scale).round();
-        let kept = raw * n.scale;
-        // a hair of slack for the scale's rounding (0.1 * 3 is not quite 0.3)
-        let slack = n.scale * 1e-6;
-        if raw < 0.0 || kept < n.min - slack || kept > n.max + slack {
-            return Err(format!(
+        let outside = || {
+            format!(
                 "{} takes {} to {}: {} is outside it",
                 self.name,
                 self.amount(n.min, true),
                 self.amount(n.max, true),
-                self.amount(kept, false)
-            ));
+                self.amount(raw * n.scale, false)
+            )
+        };
+        // compared as whole stored numbers (exact up to 2^53, which `refused` holds max to); a hair of slack for the
+        // scale's rounding (0.1 * 3 is not quite 0.3)
+        let (lo, hi) = self.raw_range(n);
+        if !(0.0..=EXACT).contains(&raw) {
+            return Err(outside());
+        }
+        let raw = raw as u64;
+        if raw < lo || raw > hi {
+            return Err(outside());
         }
         let (field, shift) = self.field();
-        let placed = (raw as u64) << shift;
-        if placed & !field != 0 || (raw as u64) > (field >> shift) {
-            return Err(format!("{} does not fit the setting's bits", num(raw)));
+        let placed = raw << shift;
+        if placed & !field != 0 || raw > (field >> shift) {
+            return Err(format!("{raw} does not fit the setting's bits"));
         }
         Ok(placed.to_be_bytes()[8 - n.bytes..].to_vec())
+    }
+
+    /// The stored numbers min and max allow, as whole numbers: min over the scale rounded up, max rounded down.
+    fn raw_range(&self, n: &NumberDef) -> (u64, u64) {
+        let lo = (n.min / n.scale - 1e-9).ceil().clamp(0.0, EXACT) as u64;
+        let hi = (n.max / n.scale + 1e-9).floor().clamp(0.0, EXACT) as u64;
+        (lo, hi)
+    }
+
+    /// Whether a value's number (its stored whole number) is within min..max.
+    pub fn number_within(&self, value: &[u8]) -> bool {
+        let Some(n) = &self.number else {
+            return true;
+        };
+        if value.len() != n.bytes || n.bytes > 8 {
+            return false;
+        }
+        let whole = value.iter().fold(0u64, |a, b| (a << 8) | *b as u64);
+        let (field, shift) = self.field();
+        let raw = (whole & field) >> shift;
+        let (lo, hi) = self.raw_range(n);
+        (lo..=hi).contains(&raw)
     }
 
     /// `x` (in the setting's own unit) as shown: "44.74 mph (72 km/h)" where its unit converts and `us`, else "72 km/h".
@@ -290,9 +351,10 @@ impl SettingDef {
         }
     }
 
-    /// The bytes for a value as typed: one of the setting's names, or for a numeric setting a number. A bare number is
-    /// in the setting's own unit ("72"); one with a unit ("45mph", "72 °F", "116 km/h") is converted from it, and only
-    /// its own unit or the US unit it is shown in are taken.
+    /// The bytes for a value as typed: one of the setting's names, or for a numeric setting a number. A number with a unit
+    /// ("45mph", "72 °F", "116 km/h") is converted from it, and only its own unit or the US unit it is shown in are taken.
+    /// A bare number is taken only where the unit does not convert ("30" seconds); "72" for a km/h setting is refused,
+    /// since it could be meant in either.
     pub fn parse_value(&self, typed: &str) -> Result<Vec<u8>, String> {
         let Some(n) = &self.number else {
             return self.values.get(typed.trim()).cloned().ok_or_else(|| {
@@ -307,6 +369,9 @@ impl SettingDef {
                 )
             });
         };
+        if let Some(why) = self.refused() {
+            return Err(why);
+        }
         let t = typed.trim();
         let end = t
             .char_indices()
@@ -319,6 +384,18 @@ impl SettingDef {
             .filter(|x: &f64| x.is_finite())
             .ok_or_else(|| format!("{typed:?} is not a number ({})", self.takes()))?;
         let us_unit = icarus_core::moddata::units::shown(&n.unit, 0.0, true).1;
+        // a unit that converts is shown one way and kept the other, so a bare number could be read either way: it is
+        // refused, as a bare number is on the Maps page (ICA-142); a unit that does not convert takes a bare number
+        if unit.is_empty() && us_unit != n.unit {
+            return Err(format!(
+                "{} is shown in {us_unit} and kept in {}: name the unit, as in {}{us_unit} or {} {}",
+                self.name,
+                n.unit,
+                num(x),
+                num(x),
+                n.unit
+            ));
+        }
         let x = if unit.is_empty() || unit_key(unit) == unit_key(&n.unit) {
             x
         } else if us_unit != n.unit && unit_key(unit) == unit_key(us_unit) {
@@ -696,25 +773,33 @@ pub fn change(
     value: &[u8],
     log: &Path,
 ) -> Result<Option<Change>, String> {
+    change_to(link, s, value, log, true)
+}
+
+/// `change`; `new_value` when `value` is a new one (typed or chosen), whose number a numeric setting checks against its
+/// range before anything is sent. An undo puts back the exact bytes the log kept, whatever the range says: a module's
+/// own value before (00 00 for "off") may be outside it, and the way back must stay open (ICA-186 review).
+fn change_to(
+    link: &mut dyn Link,
+    s: &SettingDef,
+    value: &[u8],
+    log: &Path,
+    new_value: bool,
+) -> Result<Option<Change>, String> {
     s.allowed()?;
     crate::lock::writes_allowed(link)?;
     let len = s.value_len();
     if value.len() != len {
         return Err(format!("{} takes {len} byte(s)", s.name));
     }
-    // a numeric setting's number outside its range is refused before anything is sent (ICA-186)
-    if let Some(n) = &s.number {
-        match s.number_in(value) {
-            Some(x) if x >= n.min - n.scale * 1e-6 && x <= n.max + n.scale * 1e-6 => {}
-            _ => {
-                return Err(format!(
-                    "not changed: {} is outside what {} takes ({})",
-                    s.show_in(value, false),
-                    s.name,
-                    s.takes()
-                ))
-            }
-        }
+    // a new numeric value outside its range is refused before anything is sent (ICA-186)
+    if new_value && !s.number_within(value) {
+        return Err(format!(
+            "not changed: {} is outside what {} takes ({})",
+            s.show_in(value, false),
+            s.name,
+            s.takes()
+        ));
     }
     ready(link, s)?;
     // where the vehicle's profile names no airbag module, not on a module it does not name (ICA-200)
@@ -790,7 +875,7 @@ pub fn change(
 pub fn undo(link: &mut dyn Link, s: &SettingDef, log: &Path) -> Result<Option<Change>, String> {
     let last = last_change(log, s)
         .ok_or_else(|| format!("no change of {} in {}", s.name, log.display()))?;
-    change(link, s, &last.before, log)
+    change_to(link, s, &last.before, log, false)
 }
 
 /// A `[[setting]]` entry for a vehicle profile.
@@ -1361,15 +1446,23 @@ mod tests {
         assert_eq!(s.show_in(&v, true), "62.14 mph (100 km/h)");
         assert_eq!(s.show_in(&v, false), "100 km/h");
         assert_eq!(s.takes(), "a number, 30 to 180 km/h (18.64 to 111.85 mph)");
-        // typed: a bare number in its own unit, or with a unit
-        assert_eq!(s.parse_value("72").unwrap(), vec![0x00, 0x48]);
+        // typed with a unit, its own or the one it is shown in
         assert_eq!(s.parse_value("45mph").unwrap(), vec![0x00, 0x48]);
         assert_eq!(s.parse_value(" 45 MPH ").unwrap(), vec![0x00, 0x48]);
         assert_eq!(s.parse_value("72 kph").unwrap(), vec![0x00, 0x48]);
-        assert_eq!(s.parse_value("180").unwrap(), vec![0x00, 0xB4]);
+        assert_eq!(s.parse_value("72km/h").unwrap(), vec![0x00, 0x48]);
+        assert_eq!(s.parse_value("180 km/h").unwrap(), vec![0x00, 0xB4]);
+        // a bare number could be meant in mph or km/h: refused, naming the unit (ICA-186 review, as on the Maps page)
+        let why = s.parse_value("72").unwrap_err();
+        assert!(
+            why.contains("name the unit") && why.contains("72mph") && why.contains("72 km/h"),
+            "{why}"
+        );
         // the stored number nearest it, then the range: 29.6 is 30, 29.4 is 29 and refused
-        assert_eq!(s.parse_value("29.6").unwrap(), vec![0x00, 0x1E]);
-        for bad in ["29.4", "181", "200", "120mph", "-5", "45 psi", "fast", ""] {
+        assert_eq!(s.parse_value("29.6kph").unwrap(), vec![0x00, 0x1E]);
+        for bad in [
+            "29.4kph", "181kph", "200kph", "120mph", "-5kph", "45 psi", "fast", "", "180",
+        ] {
             let why = s.parse_value(bad).unwrap_err();
             assert!(!why.is_empty(), "{bad}");
         }
@@ -1392,25 +1485,49 @@ mod tests {
         let (v, _) = read(&mut elm, &s).unwrap();
         assert_eq!(s.show_in(&v, true), "44.74 mph (72 km/h)");
         assert_eq!(last_change(&log, &s), Some(c), "its way back is kept");
-        // out of range at the write path itself (200 km/h, and 0): refused before anything is sent
+        // a new value out of range at the write path itself (200 km/h): refused before anything is sent
         elm.take_sent();
-        for raw in [[0x00, 0xC8], [0x00, 0x00]] {
-            let why = change(&mut elm, &s, &raw, &log).unwrap_err();
-            assert!(
-                why.starts_with("not changed:") && why.contains("outside"),
-                "{why}"
-            );
-            assert!(elm.take_sent().is_empty(), "nothing sent for {raw:02X?}");
-        }
+        let why = change(&mut elm, &s, &[0x00, 0xC8], &log).unwrap_err();
+        assert!(
+            why.starts_with("not changed:") && why.contains("outside"),
+            "{why}"
+        );
+        assert!(elm.take_sent().is_empty(), "nothing sent");
         undo(&mut elm, &s, &log).unwrap().unwrap();
         assert_eq!(read(&mut elm, &s).unwrap().0, vec![0x00, 0x64]);
+        // ICA-186 review: a module whose own value is outside the range (00 00, the warning off from the factory) is
+        // changed, and its undo puts the exact bytes back, out of range or not: the way back stays open
+        let mut off = Elm::connect(Box::new(SimCar::engine_off().with_setting(
+            0x7C0,
+            0xA003,
+            &[0, 0],
+        )))
+        .unwrap();
+        assert_eq!(
+            s.show_in(&read(&mut off, &s).unwrap().0, false),
+            "0 km/h (outside 30 to 180)"
+        );
+        let c = change(&mut off, &s, &s.parse_value("45mph").unwrap(), &log)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.before, vec![0x00, 0x00]);
+        let u = undo(&mut off, &s, &log).unwrap().unwrap();
+        assert_eq!((u.before, u.after), (vec![0x00, 0x48], vec![0x00, 0x00]));
+        assert_eq!(
+            read(&mut off, &s).unwrap().0,
+            vec![0x00, 0x00],
+            "back to off"
+        );
         // the cabin temperature: °F typed, half degrees C kept, read back in °F
         let t = named("cabin temperature");
         assert_eq!(t.show_in(&[42], true), "69.8 °F (21 °C)");
-        for typed in ["72F", "72 °F", "72 degF", "22C", "22"] {
+        for typed in ["72F", "72 °F", "72 degF", "22C", "22 °C"] {
             assert_eq!(t.parse_value(typed).unwrap(), vec![44], "{typed}");
         }
-        assert!(t.parse_value("100F").is_err() && t.parse_value("15").is_err());
+        assert!(t.parse_value("22").unwrap_err().contains("name the unit"));
+        assert!(t.parse_value("100F").is_err() && t.parse_value("15C").is_err());
+        // a unit that does not convert takes a bare number: the dome lamp delay's seconds
+        assert_eq!(named("dome lamp").parse_value("30").unwrap(), vec![0x60]);
         change(&mut elm, &t, &t.parse_value("72F").unwrap(), &log)
             .unwrap()
             .unwrap();
@@ -1543,6 +1660,42 @@ mod tests {
             ..s.clone()
         };
         assert!(short_mask.refused().unwrap().contains("as long as"));
+        // ICA-186 review: an 8-byte number with no mask is held to 2^53 over its scale, where an f64 stops being exact,
+        // and its stored numbers are compared as whole numbers
+        let eight = |max: f64| SettingDef {
+            number: Some(NumberDef {
+                bytes: 8,
+                min: 0.0,
+                max,
+                scale: 1.0,
+                unit: "s".into(),
+            }),
+            ..s.clone()
+        };
+        let top = 9_007_199_254_740_992.0; // 2^53
+        assert!(
+            eight(18_446_744_073_709_551_616.0)
+                .refused()
+                .unwrap()
+                .contains("2^53"),
+            "2^64"
+        );
+        assert!(eight(top + 2.0).refused().unwrap().contains("2^53"));
+        let e = eight(top);
+        assert_eq!(e.refused(), None);
+        assert_eq!(
+            e.number_bytes(top).unwrap(),
+            vec![0x00, 0x20, 0, 0, 0, 0, 0, 0],
+            "2^53 exactly"
+        );
+        assert_eq!(
+            e.number_bytes(top - 1.0).unwrap(),
+            vec![0x00, 0x1F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        assert!(e.number_bytes(top + 2.0).unwrap_err().contains("outside"));
+        assert!(e.number_bytes(1e300).unwrap_err().contains("outside"));
+        assert!(e.number_within(&[0x00, 0x20, 0, 0, 0, 0, 0, 0]));
+        assert!(!e.number_within(&[0x00, 0x20, 0, 0, 0, 0, 0, 1]));
     }
 
     /// ICA-186: an odometer or immobilizer value is never changed as a number either: refused in the definition, at the
@@ -1594,5 +1747,51 @@ mod tests {
         assert!(!log.exists());
         let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
         assert_eq!(read(&mut elm, &s).unwrap().0, vec![0x00, 0x64], "unchanged");
+    }
+
+    /// ICA-186 review: a number that could be an odometer under another name is refused too: one named for a distance, a
+    /// total or a trip, and one whose unit is a distance (km, mi, m, miles) that is 3 bytes or more or reaches 10,000. A
+    /// short distance is still a setting, and a named value with those words (a value list) is not touched by them.
+    #[test]
+    fn a_number_that_could_be_an_odometer_under_another_name_is_refused() {
+        let s = named("speed warning");
+        let with = |name: &str, unit: &str, bytes: usize, max: f64| SettingDef {
+            name: name.into(),
+            number: Some(NumberDef {
+                bytes,
+                min: 0.0,
+                max,
+                scale: 1.0,
+                unit: unit.into(),
+            }),
+            ..s.clone()
+        };
+        for bad in [
+            with("Cluster: total distance", "s", 2, 100.0),
+            with("Cluster: trip A start", "s", 2, 100.0),
+            with("Cluster: service reminder", "km", 3, 100.0),
+            with("Cluster: service reminder", "km", 2, 10_000.0),
+            with("Cluster: service reminder", "mi", 2, 20_000.0),
+            with("Cluster: service reminder", "miles", 4, 100.0),
+            with("Cluster: service reminder", "m", 2, 65_000.0),
+        ] {
+            let why = bad.refused().unwrap_or_default();
+            assert!(why.contains("odometer"), "{bad:?}: {why}");
+        }
+        assert_eq!(
+            with("Cluster: service reminder", "km", 2, 9_999.0).refused(),
+            None,
+            "a short distance"
+        );
+        assert_eq!(
+            with("Cluster: speed warning", "km/h", 2, 60_000.0).refused(),
+            None
+        );
+        // a value list with those words in its name is as before
+        let listed = SettingDef {
+            name: "Cluster: trip computer total".into(),
+            ..chime()
+        };
+        assert_eq!(listed.refused(), None);
     }
 }

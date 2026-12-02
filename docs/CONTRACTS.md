@@ -45,7 +45,9 @@ or clear; nothing learned from it), and an entry of any profile aimed at it is l
 `[[setting]]`'s optional `mask` (as long as its values) names its bits of an identifier other settings share; a change,
 its read-back and its undo touch only those. A `[[setting]]` has `values` (named byte values) or, since ICA-186,
 `number = { bytes, min, max, scale, unit }` (an unsigned big-endian number in that unit, within the mask when it has one),
-never both and never neither; a file with both or neither is refused. `[bus]` names IDs the modules send unasked, by
+never both and never neither; a file with both or neither is refused. A numeric `[[setting]]` is taken only in the
+built-in profiles and in a user's `MAKE.more`: in a user's `MAKE.toml` it is left out, with a message naming `MAKE.more`,
+since an older Icarus would refuse the whole file for it (and lose the key modules it fences). `[bus]` names IDs the modules send unasked, by
 their hex ID (three digits, or eight for 29-bit): `"0B4" = "wheel speeds"`; the Bus page shows them, with each module's
 request and answer IDs, in its "what" column (a user file adds to the built-in table).
 Every `[[module]]`, `[[test]]`, `[[setting]]` and `[[service]]` may carry `source` (where it came from: a document, a URL
@@ -56,7 +58,8 @@ Files without these fields load as before; an unknown field is refused. A built-
 (the request ID of the module it is, answering at another address), counted once when the modules' VINs are compared.
 Only the built-in profiles carry these fields in
 place: for a user's `MAKE.toml` they go in `MAKE.more` beside it (`[[source]]` with `of`, `name` or `tx`/`ext`, and
-`source`; `[codes]`), which an older Icarus never reads, so `MAKE.toml` stays one it reads.
+`source`; `[codes]`; since ICA-186, `[[setting]]` entries, numeric ones among them), which an older Icarus never reads,
+so `MAKE.toml` stays one it reads.
 Used by: Icarus itself, and anyone writing down a module found on a vehicle.
 
 ## Used by Icarus (provided elsewhere)

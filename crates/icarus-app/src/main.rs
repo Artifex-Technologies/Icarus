@@ -4837,7 +4837,8 @@ impl App {
                     ui.label(RichText::new(&now).strong());
                     ui.add_space(12.0);
                     if d.number.is_some() {
-                        // a numeric setting (ICA-186): a number typed, in its own unit or with one ("45mph")
+                        // a numeric setting (ICA-186): a number typed with its unit ("45mph"), bare only where the
+                        // unit does not convert (`parse_value` says so)
                         ui.add(
                             egui::TextEdit::singleline(pick)
                                 .hint_text(d.takes())

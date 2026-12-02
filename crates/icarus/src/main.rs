@@ -476,8 +476,9 @@ Trouble codes:
                                              and hands control back to the module (sim:off = the simulated engine off)
   icarus obd settings --adapter A            module settings known for this vehicle and their values now (reads only)
   icarus obd setting NAME VALUE --adapter A [--yes]
-                                             change one to one of its named values, or a numeric one to a number (72 in
-                                             its own unit, or 45mph, 72F; refused outside its range): asks first, needs
+                                             change one to one of its named values, or a numeric one to a number with
+                                             its unit (45mph, 72F; bare only where the unit does not convert, such as
+                                             seconds; refused outside its range): asks first, needs
                                              a wired adapter, engine off and parked; the value before is kept in the
                                              vehicle's Logs folder and the new one read back
   icarus obd setting-undo NAME --adapter A [--yes]
@@ -3536,7 +3537,7 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
             return Err(if undo {
                 "usage: icarus obd setting-undo \"NAME\" --adapter A [--yes]"
             } else {
-                "usage: icarus obd setting \"NAME\" VALUE --adapter A [--yes]  (VALUE: one of the names icarus obd settings lists, or for a numeric setting a number: 72 in its own unit, or 45mph, 72F)"
+                "usage: icarus obd setting \"NAME\" VALUE --adapter A [--yes]  (VALUE: one of the names icarus obd settings lists, or for a numeric setting a number with its unit: 45mph, 72F; bare where the unit does not convert)"
             }
             .into())
         }
@@ -3575,8 +3576,8 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
     };
     let log = settings::log_for(vin.as_deref())?;
     let target = match value {
-        // a name, or for a numeric setting a number: bare in its own unit, or with a unit ("45mph"), refused outside
-        // its range before anything is sent (ICA-186)
+        // a name, or for a numeric setting a number with its unit ("45mph"; bare only where the unit does not convert),
+        // refused outside its range before anything is sent (ICA-186)
         Some(v) => s.parse_value(v)?,
         None => {
             settings::last_change(&log, s)
@@ -3617,7 +3618,13 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
             return Err("not changed".into());
         }
     }
-    match settings::change(&mut elm, s, &target, &log)? {
+    // an undo puts back the exact bytes the log kept, without a numeric setting's range check (ICA-186 review)
+    let done = if value.is_some() {
+        settings::change(&mut elm, s, &target, &log)?
+    } else {
+        settings::undo(&mut elm, s, &log)?
+    };
+    match done {
         None => println!("Already so: nothing written."),
         Some(c) => println!(
             "Changed: {} -> {} (read back from the module). The way back: icarus obd setting-undo {:?}",

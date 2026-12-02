@@ -1433,6 +1433,13 @@ impl SimCar {
         }))
     }
 
+    /// The same vehicle with a setting's identifier holding `value` to start (`settings`): the speed warning off
+    /// (A003 00 00), say.
+    pub fn with_setting(mut self, tx: u32, id: u16, value: &[u8]) -> SimCar {
+        self.settings.insert((tx, id), value.to_vec());
+        self
+    }
+
     /// The same vehicle with module `tx` refusing the diagnostic session `session` (10 01 or 10 03) with 7F 10 22
     /// (ICA-189: a module that will not open the extended session, or will not go back to the default one).
     pub fn refusing_session(mut self, tx: u32, session: u8) -> SimCar {
@@ -2238,7 +2245,8 @@ impl SimCar {
                 }
                 let out_of_range = match id {
                     0xA001 => v[0] > 1,
-                    0xA003 => !(30..=180).contains(&u16::from_be_bytes([v[0], v[1]])),
+                    // 00 00 is "off", as the module keeps it from the factory, outside the range a driver sets
+                    0xA003 => !matches!(u16::from_be_bytes([v[0], v[1]]), 0 | 30..=180),
                     0xA004 => !(32..=64).contains(&v[0]),
                     _ => false,
                 };

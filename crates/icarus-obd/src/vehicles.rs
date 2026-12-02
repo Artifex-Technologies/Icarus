@@ -16,7 +16,9 @@
 //! them from Icarus: an older Icarus reads it refusing any field it does not know, and would then lose the whole file,
 //! the key modules it fences among it. Where a user's entries came from and the fits of a user's codes go in a file of
 //! their own beside it, `MAKE.more` (`More`), which an older Icarus never reads (it reads `*.toml` only); a learned entry
-//! is written to the one and its source to the other (`add_learned_test` and its kind).
+//! is written to the one and its source to the other (`add_learned_test` and its kind). A numeric setting (`number`,
+//! ICA-186), which has no `values`, goes in `MAKE.more` too: one in `MAKE.toml` is left out when the profiles load, and
+//! said.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -505,6 +507,10 @@ pub struct More {
     pub sources: Vec<SourceOf>,
     #[serde(default, deserialize_with = "codes_from")]
     pub codes: BTreeMap<String, Vec<CodeMeaning>>,
+    /// Settings an older Icarus would refuse in `MAKE.toml`: a numeric setting (`number`, ICA-186), which has no
+    /// `values`. Added to the make's profile (in place of one of the same name), fenced and checked as any setting.
+    #[serde(default, rename = "setting")]
+    pub settings: Vec<crate::settings::SettingDef>,
 }
 
 /// One `[[source]]` of a `MAKE.more`: the entry (`of` "module" by its `tx` and `ext`, or "test", "setting" or "service"
@@ -548,6 +554,14 @@ pub fn parse_more(source: &str, text: &str) -> Result<More, String> {
             ));
         }
     }
+    for s in &m.settings {
+        if let Some(why) = s.refused() {
+            return Err(format!("{source}: setting \"{}\" refused: {why}", s.name));
+        }
+        if let Some(why) = name_refused(&s.name) {
+            return Err(format!("{source}: setting {:?}: {why}", s.name));
+        }
+    }
     check_codes(source, &m.codes)?;
     m.codes = std::mem::take(&mut m.codes)
         .into_iter()
@@ -560,6 +574,13 @@ pub fn parse_more(source: &str, text: &str) -> Result<More, String> {
 /// said), each code in place of the profile's.
 fn apply_more(p: &mut Profile, more: More, file: &str) -> Vec<String> {
     let mut problems = Vec::new();
+    // its settings first, so a source in the same file can name one
+    for s in more.settings {
+        match p.settings.iter_mut().find(|b| b.name == s.name) {
+            Some(b) => *b = s,
+            None => p.settings.push(s),
+        }
+    }
     for s in more.sources {
         let slots: Vec<&mut String> = match s.of.as_str() {
             "module" => p
@@ -649,6 +670,24 @@ pub fn load(dir: Option<&Path>) -> (Vec<Profile>, Vec<String>) {
         let parsed = std::fs::read_to_string(&f)
             .map_err(|e| format!("{}: {e}", f.display()))
             .and_then(|t| parse(&id, &f.display().to_string(), &t));
+        // a numeric setting (ICA-186) in my MAKE.toml: an older Icarus refuses the whole file for it (an unknown field,
+        // no values), and the key modules it fences with it; it goes in MAKE.more. Left out here, and said, so the
+        // rest of the file (its fence among it) still loads
+        let parsed = parsed.map(|mut p| {
+            p.settings.retain(|s| {
+                let numeric = s.number.is_some() || s.values.is_empty();
+                if numeric {
+                    problems.push(format!(
+                        "{}: setting \"{}\": a numeric setting goes in {id}.more beside {id}.toml, which an older \
+                         Icarus must still read (left out)",
+                        f.display(),
+                        s.name
+                    ));
+                }
+                !numeric
+            });
+            p
+        });
         match parsed {
             Ok(p) => match all.iter_mut().find(|q| q.id == p.id) {
                 Some(q) => merge(q, p),
@@ -1015,6 +1054,10 @@ fn old_shape(text: &str) -> Option<String> {
         for e in entries {
             if let Some(k) = e.keys().find(|k| !fields.contains(&k.as_str())) {
                 return Some(format!("a [[{table}]]'s field {k:?}"));
+            }
+            // an older Icarus needs a setting's values: a numeric one (ICA-186) has none
+            if *table == "setting" && !e.contains_key("values") {
+                return Some("a [[setting]] without values (a numeric setting)".into());
             }
         }
     }
@@ -2717,5 +2760,90 @@ P1A02 = "brake light switch"
             let e = parse("x", "test", &format!("name = \"X\"\n{bad}")).unwrap_err();
             assert!(e.contains(says), "{bad}: {e}");
         }
+    }
+
+    /// ICA-186 review: a numeric setting (`number`, no `values`) in my MAKE.toml would make an older Icarus refuse the
+    /// whole file, and lose the key modules it fences. Written in MAKE.toml by hand, this Icarus leaves that setting out
+    /// and says it goes in MAKE.more, and loads the rest of the file (its fence among it); `add_entry_in` refuses to
+    /// write it there. In MAKE.more it loads, checked and fenced as any setting.
+    #[test]
+    fn a_numeric_setting_goes_in_make_more_never_in_my_make_toml() {
+        let dir = crate::test_home().join("ica186-more/vehicles");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = || Some(dir.clone());
+        let numeric = "[[setting]]\nname = \"Cluster: chime volume\"\nmodule = 0x7C0\nprotocol = \"uds\"\n\
+                       id = 0xA005\nnumber = { bytes = 1, min = 0.0, max = 7.0, scale = 1.0, unit = \"\" }\n";
+        // refused for my file, before it is written
+        let why = add_entry_in("toyota", numeric, folder).unwrap_err();
+        assert!(why.contains("toyota.more"), "{why}");
+        assert!(!dir.join("toyota.toml").exists());
+        assert!(old_shape(numeric).is_some());
+        // written there by hand: an older Icarus would refuse the file; this one leaves the setting out, says where it
+        // goes, and keeps the rest (a key module it fences)
+        let mine = format!(
+            "[[module]]\ntx = 0x7A2\nname = \"made-up key module\"\nkind = \"smart-key\"\n\n{numeric}"
+        );
+        std::fs::write(dir.join("toyota.toml"), &mine).unwrap();
+        assert!(
+            toml::from_str::<OldProfile>(&mine).is_err(),
+            "an older Icarus refuses it"
+        );
+        let (all, problems) = load(Some(&dir));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("Cluster: chime volume") && p.contains("toyota.more")),
+            "{problems:?}"
+        );
+        let p = find(&all, "toyota").unwrap();
+        assert!(!p.settings.iter().any(|s| s.name == "Cluster: chime volume"));
+        assert!(
+            p.modules.iter().any(|m| m.tx == 0x7A2),
+            "the rest of the file loads"
+        );
+        // in MAKE.more: loaded, and checked as any setting
+        std::fs::write(
+            dir.join("toyota.toml"),
+            "[[module]]\ntx = 0x7A2\nname = \"made-up key module\"\nkind = \"smart-key\"\n",
+        )
+        .unwrap();
+        std::fs::write(more_path(&dir, "toyota"), numeric).unwrap();
+        let (all, problems) = load(Some(&dir));
+        assert!(problems.is_empty(), "{problems:?}");
+        let s = find(&all, "toyota")
+            .unwrap()
+            .settings
+            .iter()
+            .find(|s| s.name == "Cluster: chime volume")
+            .unwrap()
+            .clone();
+        assert_eq!(s.number.as_ref().map(|n| n.max), Some(7.0));
+        // an odometer number in MAKE.more is refused there as anywhere
+        std::fs::write(
+            more_path(&dir, "toyota"),
+            numeric.replace("chime volume", "odometer offset"),
+        )
+        .unwrap();
+        let (all, problems) = load(Some(&dir));
+        assert!(
+            problems.iter().any(|p| p.contains("odometer")),
+            "{problems:?}"
+        );
+        assert!(!find(&all, "toyota")
+            .unwrap()
+            .settings
+            .iter()
+            .any(|s| s.name.contains("odometer")));
+        // aimed at the key module my file fences: left out when the profiles load
+        std::fs::write(more_path(&dir, "toyota"), numeric.replace("0x7C0", "0x7A2")).unwrap();
+        let (all, problems) = load(Some(&dir));
+        assert!(!problems.is_empty(), "the fence says so");
+        assert!(!find(&all, "toyota")
+            .unwrap()
+            .settings
+            .iter()
+            .any(|s| s.name == "Cluster: chime volume"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
