@@ -187,6 +187,23 @@ another way, 2000.0 for 2000, is the same number); the block they name is where 
 `edit_cells`. Breakpoints that do not match are refused, naming both lists, and so are a row with too few or too many
 values and a value that is not a number.
 
+**The edit history** (`crates/icarus-core/src/history.rs`). Each edit of an open image is one entry: its time, the
+element, what was done, the element's cells it changed with their values before and after, and the bytes before and
+after. `History::record` makes the edit (through `set`, `step`, `set_flag` or `edit_cells`, with their refusals) and
+keeps it; one that fails leaves the image as it was and nothing kept, and one that changes no byte is not kept either.
+Undo puts the last entry's bytes back as they were before it, redo as they were after; a new edit ends what could be
+redone. One entry is taken back alone, the later ones kept, only when no later entry changed any of its bytes; otherwise
+it is refused, naming the later edit (undo back to it instead). Taking one back is itself an entry, so it is undone in
+turn. Every one of these first checks that the image holds the bytes the entry kept, and refuses when something else
+changed them since, so it never writes over what it did not see. Putting back bytes an edit wrote or found is not an
+edit of a value, so it is not refused while a check is open: the value was editable when the entry was made (`CHECKS_DONE`
+is fixed in the build), and the bytes before it are those that were there.
+
+The history is kept in memory, for the session the image is open, and starts empty each time an image is opened; it is
+never written to a file. What is worth keeping is kept as a version or a saved image, both beside the image, outside the
+repository. A history file beside the image would be one more file of a real vehicle's values to keep out of a
+repository; in memory there is none.
+
 **The Maps page is tested as I use it** (ICA-136, `crates/icarus-app/src/maps/window_tests.rs`). egui_kittest (egui's
 own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process
 (`Maps::page`) and drives it through what the accessibility tree says of its widgets: Open, a map in the list (each row
