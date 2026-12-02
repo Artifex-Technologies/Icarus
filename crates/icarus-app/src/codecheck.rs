@@ -1,7 +1,8 @@
 //! New trouble codes during a drive (ICA-183): while live values are read or a drive is recorded, the worker reads the
 //! codes again every `EVERY` seconds, through the code read the Vehicle page's information uses (stored, pending and
-//! permanent: services 03, 07 and 0A, reads only), and says each code it had not seen on this connection once. Nothing
-//! read here is kept: the code history is written by the connection's own read, as before.
+//! permanent: services 03, 07 and 0A, reads only), and says each code it had not seen since I connected once (kept
+//! through the worker opening the adapter again on the same vehicle, started again after a clear). Nothing read here is
+//! kept: the code history is written by the connection's own read, as before.
 
 /// How often the codes are read again during a drive, in seconds. A code is set by a monitor that runs once or twice a
 /// drive cycle (a misfire's within a few hundred engine turns, a catalyst's or the evaporative system's once a drive), so a
@@ -12,7 +13,17 @@ pub const EVERY: f64 = 300.0;
 /// asleep that has not parked yet.
 pub const FRESH: f64 = 5.0;
 
-/// The codes seen on this connection, and when they were last read.
+/// Each code of a read ((kind, module, codes) for each module), one by one.
+pub fn each(codes: &[(&'static str, String, Vec<String>)]) -> Vec<Found> {
+    codes
+        .iter()
+        .flat_map(|(kind, module, list)| {
+            list.iter().map(move |c| (*kind, module.clone(), c.clone()))
+        })
+        .collect()
+}
+
+/// The codes seen since I connected, and when they were last read.
 pub struct CodeWatch {
     seen: std::collections::BTreeSet<String>,
     last: f64,

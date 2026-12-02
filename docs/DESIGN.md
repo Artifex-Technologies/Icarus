@@ -666,7 +666,8 @@ needs. The rules it keeps:
 
 - **A trail gauge held red** (`crates/icarus-app/src/gauges.rs`, `RedWatch`): the worker hands every value it reads (the
   gauges page's, Live data's, a recording's sweeps) to the watch. A value in its red band for `RED_FOR` (5 s, every
-  reading since the first red one red as well) is said once: the stall's warning tone and a critical desktop notice
+  reading since the first red one red as well, none more than 5 s after the one before: a value not read for longer
+  may have been anything meanwhile, so its time starts again) is said once: the stall's warning tone and a critical desktop notice
   (`Notifier::warning`), and the status line, the value in the units chosen. Five seconds passes over what is red for a
   moment with nothing to stop for (the voltage while the engine cranks, a hot restart's coolant reading, one reading out
   of line) and still says an overheating within seconds. A reading in amber ends the red stretch without re-arming the
@@ -677,9 +678,12 @@ needs. The rules it keeps:
   minutes: a monitor sets a code within its run, once or twice a drive cycle, so a look every five minutes says it within
   minutes, for three requests among a recording's thousands). The read is the Vehicle page's own (`read_codes`: services
   03, 07 and 0A, reads only, through the link's gates); nothing goes out while parked, or when the device was set to
-  listen only since it connected (`Roles::may_talk`, asked at each check). A code not seen on this connection (the
-  connection's own read is the start) is said once, as a notice with no tone (`Notifier::notice`) and in the status line;
-  nothing read is kept (the code history is written by the connection's read, as before), so a guest session or a
+  listen only since it connected (`Roles::may_talk`, asked at each check). A code not seen since I connected (the
+  connection's own read is the start) is said once, as a notice with no tone (`Notifier::notice`) and in the status line.
+  The codes seen are kept through the worker opening the adapter again on the same vehicle, and a code that
+  connection's read finds is said at once (set while the adapter was gone); after a clear the codes read again are the
+  start, so a cleared code that comes back is said; only a connection I make starts afresh.
+  Nothing read is kept (the code history is written by the connection's read, as before), so a guest session or a
   stand-in keeps nothing more than it did.
 - **Silenced** by the same setting as a recording's tones and notices (the window sends it to the worker as it starts,
   not only with a recording). Tests reach no desktop: the worker's notifier is given its desktop (`Outside::desktop`),

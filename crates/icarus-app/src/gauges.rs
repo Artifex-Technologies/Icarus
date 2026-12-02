@@ -85,12 +85,16 @@ pub fn level(pid: u8, v: f64) -> Level {
 pub const RED_FOR: f64 = 5.0;
 
 /// Which gauges are red and since when, and which were said (ICA-183). A gauge is said once when its value has stayed
-/// red for `RED_FOR` (every reading since the first red one red as well), and said again only after a reading back in
-/// its normal band: amber is not enough, so a value going back and forth at the red line says nothing more.
+/// red for `RED_FOR` (every reading since the first red one red as well, none more than `RED_FOR` after the one before:
+/// a value not read for that long may have been anything meanwhile, so its red time starts again), and said again only
+/// after a reading back in its normal band: amber is not enough, so a value going back and forth at the red line says
+/// nothing more.
 #[derive(Default)]
 pub struct RedWatch {
     /// The gauges whose last reading was red: since when.
     since: std::collections::BTreeMap<u8, f64>,
+    /// When each gauge was last read.
+    last: std::collections::BTreeMap<u8, f64>,
     /// The gauges said and not back in their normal band since.
     said: std::collections::BTreeSet<u8>,
 }
@@ -99,6 +103,13 @@ impl RedWatch {
     /// `pid` read `v` (the vehicle's units) at `t` (seconds on any clock the caller keeps): true when it is to be said
     /// now.
     pub fn see(&mut self, pid: u8, v: f64, t: f64) -> bool {
+        if self
+            .last
+            .insert(pid, t)
+            .is_some_and(|before| t - before > RED_FOR)
+        {
+            self.since.remove(&pid);
+        }
         match level(pid, v) {
             Level::Fine => {
                 self.since.remove(&pid);
@@ -250,8 +261,17 @@ mod tests {
             ],
         );
         // another gauge on its own: the battery under 11.5 V
-        feed(&mut w, 0x42, &[(70.0, 11.2), (76.0, 11.1)]);
-        assert_eq!(said, [(0x05, 15.0), (0x05, 70.0), (0x42, 76.0)]);
+        feed(&mut w, 0x42, &[(70.0, 11.2), (73.0, 11.1), (75.0, 11.0)]);
+        // red at two readings far apart (not read in between) is no stretch of red: its time starts again
+        feed(
+            &mut w,
+            0x5C,
+            &[(80.0, 140.0), (90.0, 140.0), (94.0, 141.0), (95.0, 141.0)],
+        );
+        assert_eq!(
+            said,
+            [(0x05, 15.0), (0x05, 70.0), (0x42, 75.0), (0x5C, 95.0)]
+        );
         // forgotten (another connection): a value red already starts its time again
         w.clear();
         assert!(!w.see(0x05, 125.0, 100.0) && w.see(0x05, 125.0, 105.0));
