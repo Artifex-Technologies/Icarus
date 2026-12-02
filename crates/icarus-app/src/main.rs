@@ -4,6 +4,7 @@
 
 mod autoconn;
 mod confirm;
+mod connlog;
 mod devices;
 mod fuel;
 mod gauges;
@@ -11,6 +12,7 @@ mod levels;
 mod listen;
 mod logs;
 mod maintenance;
+mod scout;
 mod single;
 mod surface;
 mod worker;
@@ -423,13 +425,35 @@ fn handed_guest(args: &[String]) -> bool {
     asked
 }
 
-/// What the window talks through: the worker's two ends, what later starts hand over (single.rs), and the adapter chosen
-/// with whether to connect to it by itself (autoconn.rs).
+/// The connection log's lines the window shows (Settings; ICA-233).
+const CONN_LINES: usize = 10;
+
+/// The paired Bluetooth adapters are asked whether they answer at most this often (ICA-233): not on every try of an
+/// adapter that sleeps.
+const PROBE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Several adapters are there and none is chosen (ICA-233): the person picks one.
+fn choose_words(several: &[autoconn::Candidate]) -> String {
+    format!(
+        "{} adapters are plugged in ({}): choose one in the adapter list (beside Settings).",
+        several.len(),
+        several
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    )
+}
+
+/// What the window talks through: the worker's two ends, what later starts hand over (single.rs), the adapter chosen
+/// with whether to connect to it by itself (autoconn.rs), and the scout that sees the adapters plugged in and paired
+/// (scout.rs).
 struct Wires {
     tx: Sender<Cmd>,
     rx: Receiver<Event>,
     handed: Receiver<Vec<String>>,
-    chosen: (String, bool),
+    chosen: autoconn::Chosen,
+    scout: scout::Scout,
 }
 
 struct App {
@@ -578,9 +602,31 @@ struct App {
     rx: Receiver<Event>,
     /// Connect by itself, and again whenever the adapter answers once more (a real adapter is known; autoconn.rs).
     auto: bool,
+    /// The adapter was named (`--adapter`, ICARUS_ADAPTER, typed and Connect pressed, or picked in the adapter list):
+    /// when it does not answer it is tried again, and no other adapter is taken in its place by itself (ICA-233).
+    named: bool,
     /// Disconnect was pressed: no more tries until Connect is.
     user_off: bool,
     last_try: std::time::Instant,
+    /// The adapters seen (ICA-233, scout.rs): the OBD adapters plugged in on USB and the paired Bluetooth ones, and
+    /// whether the first look at USB came (what was plugged in at start is no plugging in).
+    scout: scout::Scout,
+    seen_usb: Vec<autoconn::Candidate>,
+    seen_paired: Vec<autoconn::Candidate>,
+    usb_looked: bool,
+    /// The adapter a connect attempt was sent to and not yet answered (for the connection log and what follows).
+    trying: Option<String>,
+    /// The adapter in use was unplugged and its connection is being ended (said when it has ended).
+    unplugged: Option<String>,
+    /// The last connect attempt that did not answer (not one refused as in use): the adapter and why, until a connection.
+    last_failed: Option<(String, String)>,
+    /// The adapter that did not answer and why, while the paired Bluetooth adapters are asked whether they answer, and
+    /// when they were last asked (not again on every try).
+    missed: Option<(String, String)>,
+    probed_at: Option<std::time::Instant>,
+    /// The adapter remembered for next time (the adapter list marks it), and the connection log's last lines.
+    remembered: Option<String>,
+    conn_lines: Vec<String>,
     /// What a later `icarus-app ...` handed over (single.rs).
     handed: Receiver<Vec<String>>,
     adapter: String,
@@ -628,12 +674,18 @@ impl App {
         if let Ok(mut w) = WORKER.lock() {
             *w = Some((tx.clone(), handle));
         }
-        // the adapter: the one named, the one that last worked, or a paired Bluetooth OBD adapter (autoconn.rs)
-        let chosen = autoconn::choose_here(
+        // the adapter: the one named, the one that last worked, the one plugged in, or a paired Bluetooth OBD adapter
+        // (autoconn.rs)
+        let chosen = autoconn::choose(
             start
                 .adapter
                 .clone()
                 .or_else(|| std::env::var("ICARUS_ADAPTER").ok()),
+            autoconn::remembered(),
+            || {
+                use scout::Look;
+                (scout::ThisComputer.usb(), scout::ThisComputer.paired())
+            },
         );
         // later starts hand their arguments over here (single.rs)
         let (handed_tx, handed_rx) = channel::<Vec<String>>();
@@ -650,6 +702,10 @@ impl App {
             c2.request_repaint();
             held
         });
+        let c3 = ctx.clone();
+        let scout = scout::Scout::start(scout::ThisComputer, scout::EVERY, move || {
+            c3.request_repaint()
+        });
         App::wired(
             ctx,
             start,
@@ -658,6 +714,7 @@ impl App {
                 rx,
                 handed: handed_rx,
                 chosen,
+                scout,
             },
         )
     }
@@ -670,6 +727,7 @@ impl App {
             rx,
             handed: handed_rx,
             chosen,
+            scout,
         } = wires;
         let levels = levels::Levels::load();
         let (bg_tx, bg_rx) = channel::<Bg>();
@@ -787,10 +845,24 @@ impl App {
             welcome: !levels.welcomed && start.page.is_none(),
             tx,
             rx,
-            adapter: chosen.0.clone(),
-            auto: chosen.1,
+            adapter: chosen.spec.clone(),
+            auto: chosen.auto,
+            named: chosen.named,
             user_off: false,
             last_try: std::time::Instant::now(),
+            scout,
+            seen_usb: Vec::new(),
+            seen_paired: Vec::new(),
+            usb_looked: false,
+            trying: None,
+            unplugged: None,
+            last_failed: None,
+            missed: None,
+            probed_at: None,
+            remembered: autoconn::remembered(),
+            conn_lines: connlog::path()
+                .map(|p| connlog::tail_in(&p, CONN_LINES))
+                .unwrap_or_default(),
             handed: handed_rx,
             link: Link::Off,
             status: "Not connected.".into(),
@@ -839,11 +911,14 @@ impl App {
                 }
             }
         }
-        // a real adapter known (named, the last one that worked, or a paired Bluetooth OBD adapter): connect at once
+        // a real adapter known (named, the last one that worked, the one plugged in, or a paired Bluetooth OBD adapter):
+        // connect at once
         if app.start.connect || app.auto {
-            app.link = Link::Busy;
-            app.last_try = std::time::Instant::now();
-            let _ = app.tx.send(Cmd::Connect(app.adapter.trim().to_string()));
+            app.connect_to(if app.named {
+                "at start, as named"
+            } else {
+                "at start"
+            });
         }
         app
     }
@@ -959,8 +1034,7 @@ impl App {
                 self.status = format!("The adapter is recording in the background ({name}): the Logs page shows it as it comes in.");
                 return;
             }
-            self.link = Link::Busy;
-            let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
+            self.connect_to("trying again");
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
@@ -989,13 +1063,12 @@ impl App {
                     .filter(|a| *a != self.adapter && self.link == Link::Off)
                 {
                     self.adapter = a;
+                    self.named = true;
                 }
                 if st.connect && self.link == Link::Off {
                     self.user_off = false;
                     self.auto = !icarus_obd::port::stands_in(&self.adapter);
-                    self.link = Link::Busy;
-                    self.last_try = std::time::Instant::now();
-                    let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
+                    self.connect_to("asked by a later start");
                 }
             }
             single::raise(ctx);
@@ -1110,7 +1183,18 @@ impl App {
                     };
                     // the adapter to start with next time, and to come back to when it answers again
                     autoconn::remember(self.adapter.trim());
+                    self.remembered = autoconn::remembered();
                     self.auto = !icarus_obd::port::stands_in(&self.adapter);
+                    // ICA-233: the attempt's outcome in the connection log (the adapter and protocol, no VIN)
+                    if let Some(s) = self.trying.take() {
+                        self.note_conn(format!(
+                            "connected {s}: {}, {}",
+                            info.adapter, info.protocol
+                        ));
+                    }
+                    self.missed = None;
+                    self.last_failed = None;
+                    self.probed_at = None;
                     self.error = None;
                     self.status = "Connected.".into();
                     if self.guided == Guided::Connecting {
@@ -1201,6 +1285,11 @@ impl App {
                     }
                 }
                 Event::Failed(m) => {
+                    // ICA-233: a connect attempt's outcome in the connection log
+                    let tried = self.trying.take();
+                    if let Some(s) = &tried {
+                        self.note_conn(format!("failed {s}: {m}"));
+                    }
                     if self.link == Link::Busy {
                         self.link = Link::Off;
                     }
@@ -1216,6 +1305,13 @@ impl App {
                              systemctl --user stop icarus-record to use it here."
                         );
                         self.error = None;
+                    } else if let Some(s) =
+                        tried.filter(|_| self.auto && !self.user_off && !self.named)
+                    {
+                        self.last_failed = Some((s.clone(), m.clone()));
+                        // ICA-233: not there; another adapter that is (plugged in, or a paired one that answers) is
+                        // taken in its place, several are offered, none is said with what was tried
+                        self.look_elsewhere(&s, &m);
                     } else if self.auto && !self.user_off {
                         // asleep or out of reach: say so, and try again shortly (keep_trying)
                         self.status = format!(
@@ -1236,7 +1332,12 @@ impl App {
                     // a bench make belongs to the connection it was named for (ICA-222): gone with it
                     self.forget_bench_make();
                     self.live_on = false;
-                    self.status = "Not connected.".into();
+                    self.status = match self.unplugged.take() {
+                        Some(spec) => {
+                            format!("Not connected: the adapter on {spec} was unplugged.")
+                        }
+                        None => "Not connected.".into(),
+                    };
                 }
                 Event::ScanStarted(profile, n) => {
                     self.modules.clear();
@@ -1397,11 +1498,9 @@ impl App {
                     });
                 } else {
                     self.guided = Guided::Connecting;
-                    self.link = Link::Busy;
                     self.user_off = false;
                     self.auto = !icarus_obd::port::stands_in(&self.adapter);
-                    self.last_try = std::time::Instant::now();
-                    let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
+                    self.connect_to("Scan my vehicle pressed");
                 }
             }
             if busy {
@@ -1519,11 +1618,10 @@ impl App {
             match self.link {
                 Link::Off => {
                     if ui.button("Connect").clicked() {
-                        self.link = Link::Busy;
                         self.error = None;
                         self.user_off = false;
+                        self.named = true;
                         self.auto = !icarus_obd::port::stands_in(&self.adapter);
-                        self.last_try = std::time::Instant::now();
                         self.connect_with_bench_make();
                     }
                 }
@@ -1606,7 +1704,248 @@ impl App {
     fn connect_with_bench_make(&mut self) {
         let m = Some(self.bench_make.clone()).filter(|m| !m.is_empty());
         let _ = self.tx.send(Cmd::BenchMake(m));
-        let _ = self.tx.send(Cmd::Connect(self.adapter.trim().to_string()));
+        self.connect_to("Connect pressed");
+    }
+
+    /// Sends a connect attempt to the adapter in the field (`why`, in words, for the connection log; ICA-233).
+    fn connect_to(&mut self, why: &str) {
+        let spec = self.adapter.trim().to_string();
+        self.link = Link::Busy;
+        self.last_try = std::time::Instant::now();
+        self.note_conn(format!("try {spec}: {why}"));
+        self.trying = Some(spec.clone());
+        let _ = self.tx.send(Cmd::Connect(spec));
+    }
+
+    /// A line in the connection log (connlog.rs), and among the last ones shown.
+    fn note_conn(&mut self, what: String) {
+        self.conn_lines.push(connlog::write(&what));
+        let over = self.conn_lines.len().saturating_sub(CONN_LINES);
+        self.conn_lines.drain(..over);
+    }
+
+    /// The adapters of `seen` Icarus may talk through: never one set to listen only (ICA-80).
+    fn talkable(&self, seen: &[autoconn::Candidate]) -> Vec<autoconn::Candidate> {
+        seen.iter()
+            .filter(|c| self.roles.may_talk(&c.spec).is_ok())
+            .cloned()
+            .collect()
+    }
+
+    /// Takes `c` in place of the adapter that was there (ICA-233): connects to it now, saying why.
+    fn switch_to(&mut self, c: autoconn::Candidate, words: String) {
+        self.adapter = c.spec;
+        self.auto = true;
+        self.error = None;
+        self.status = words.clone();
+        self.connect_to(&words);
+    }
+
+    /// `tried` did not answer (`why`): the next step (autoconn::after_failure), taken.
+    fn look_elsewhere(&mut self, tried: &str, why: &str) {
+        let (usb, paired) = (
+            self.talkable(&self.seen_usb),
+            self.talkable(&self.seen_paired),
+        );
+        let probed = self.probed_at.is_some_and(|t| t.elapsed() < PROBE_AGAIN);
+        self.error = None;
+        match autoconn::after_failure(tried, why, &usb, &paired, probed) {
+            autoconn::After::Switch(c, words) => self.switch_to(c, words),
+            autoconn::After::Choose(_, words) | autoconn::After::Nothing(words) => {
+                self.status = words
+            }
+            autoconn::After::Probe(list) => {
+                self.status = format!(
+                    "{} did not answer ({}): asking the other paired Bluetooth adapters whether they answer...",
+                    tried.trim(),
+                    why.trim()
+                );
+                self.missed = Some((tried.to_string(), why.to_string()));
+                self.probed_at = Some(std::time::Instant::now());
+                self.scout.probe(list);
+            }
+        }
+    }
+
+    /// What the scout saw (ICA-233): an adapter plugged in or unplugged, the paired ones, which of them answered.
+    fn sights(&mut self) {
+        while let Ok(s) = self.scout.rx.try_recv() {
+            let free = self.link == Link::Off && !self.user_off && self.trying.is_none();
+            match s {
+                scout::Sight::Usb(now) => {
+                    let before = std::mem::replace(&mut self.seen_usb, now.clone());
+                    let first = !std::mem::replace(&mut self.usb_looked, true);
+                    let talkable = self.talkable(&now);
+                    // the adapter in use unplugged (a recording opens it again by itself when it is back)
+                    if !first
+                        && self.link == Link::On
+                        && self.recording.is_none()
+                        && autoconn::unplugged(&self.adapter, &before, &now)
+                    {
+                        let spec = self.adapter.trim().to_string();
+                        self.note_conn(format!("unplugged {spec}"));
+                        let _ = self.tx.send(Cmd::Disconnect);
+                        self.unplugged = Some(spec);
+                        continue;
+                    }
+                    if !free {
+                        continue;
+                    }
+                    let plugged_now = if first {
+                        Vec::new()
+                    } else {
+                        self.talkable(&autoconn::plugged(&before, &now))
+                    };
+                    // the adapter tried by itself did not answer before this look came (or before this one was
+                    // plugged in): what is plugged in now is taken in its place
+                    if let Some((tried, why)) = self
+                        .last_failed
+                        .clone()
+                        .filter(|_| self.auto && !self.named)
+                    {
+                        if !talkable.is_empty() && (first || !plugged_now.is_empty()) {
+                            self.look_elsewhere(&tried, &why);
+                            continue;
+                        }
+                    }
+                    if first {
+                        // what was plugged in at start: several and nothing chosen, the person chooses
+                        if !self.auto && !self.named && talkable.len() > 1 {
+                            self.status = choose_words(&talkable);
+                        }
+                        continue;
+                    }
+                    if plugged_now.is_empty() {
+                        continue;
+                    }
+                    match talkable.as_slice() {
+                        [one] => {
+                            let words = format!("{} was plugged in: connecting to it.", one.label);
+                            self.named = false;
+                            self.switch_to(one.clone(), words);
+                        }
+                        [] => {}
+                        several => self.status = choose_words(several),
+                    }
+                }
+                scout::Sight::Paired(p) => self.seen_paired = p,
+                scout::Sight::Reached(r) => {
+                    let Some((tried, why)) = self.missed.take() else {
+                        continue;
+                    };
+                    for (c, answer) in &r {
+                        self.note_conn(match answer {
+                            Ok(()) => format!("asked {}: it answers", c.spec),
+                            Err(e) => format!("asked {}: no answer ({e})", c.spec),
+                        });
+                    }
+                    if !free {
+                        continue;
+                    }
+                    match autoconn::after_probe(&tried, &why, &r) {
+                        autoconn::After::Switch(c, words) => self.switch_to(c, words),
+                        autoconn::After::Choose(_, words) | autoconn::After::Nothing(words) => {
+                            self.status = words
+                        }
+                        autoconn::After::Probe(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The adapter list's entries (ICA-233): the OBD adapters plugged in on USB, the paired Bluetooth ones, the
+    /// remembered one marked (listed even when it is not seen), the one in the field, and the simulated vehicle at
+    /// Advanced. Never a device set to listen only. (spec, words).
+    fn adapter_entries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let remembered = self.remembered.clone().unwrap_or_default();
+        let mark = |spec: &str, label: String| {
+            if !remembered.is_empty() && autoconn::same_device(spec, &remembered) {
+                format!("{label} (remembered)")
+            } else {
+                label
+            }
+        };
+        for c in self
+            .talkable(&self.seen_usb)
+            .into_iter()
+            .chain(self.talkable(&self.seen_paired))
+        {
+            out.push((c.spec.clone(), mark(&c.spec, c.label)));
+        }
+        for spec in [remembered.clone(), self.adapter.trim().to_string()] {
+            if spec.is_empty()
+                || icarus_obd::port::stands_in(&spec)
+                || self.roles.is_listen(&spec)
+                || out.iter().any(|e| autoconn::same_device(&e.0, &spec))
+            {
+                continue;
+            }
+            out.push((spec.clone(), mark(&spec, spec.clone())));
+        }
+        if self.levels.advanced {
+            out.push(("sim".into(), "sim (a simulated vehicle)".into()));
+        }
+        out
+    }
+
+    /// The adapter list (ICA-233), between Settings and the connection light: picking one disconnects cleanly, connects
+    /// to it, and keeps it as the adapter to start with. Not while a recording runs or a connection is being made.
+    fn adapter_list(&mut self, ui: &mut egui::Ui) {
+        let entries = self.adapter_entries();
+        let shown = entries
+            .iter()
+            .find(|e| autoconn::same_device(&e.0, &self.adapter))
+            .map(|e| e.1.clone())
+            .unwrap_or_else(|| self.adapter.trim().to_string());
+        let free = self.recording.is_none() && self.link != Link::Busy;
+        let mut pick = None;
+        ui.add_enabled_ui(free, |ui| {
+            egui::ComboBox::from_id_salt("adapter-list")
+                .width(ui.available_width())
+                .selected_text(RichText::new(shown).small())
+                .show_ui(ui, |ui| {
+                    if entries.is_empty() {
+                        ui.label(RichText::new("No adapter seen: plug one in, or pair one").weak());
+                    }
+                    for (spec, label) in &entries {
+                        let on = autoconn::same_device(spec, &self.adapter);
+                        if ui.selectable_label(on, label).clicked() {
+                            pick = Some(spec.clone());
+                        }
+                    }
+                });
+        })
+        .response
+        .on_hover_text("The adapter: the OBD adapters plugged in on USB and the paired Bluetooth ones. Picking one disconnects, connects to it, and keeps it for next time.")
+        .on_disabled_hover_text(if self.recording.is_some() {
+            "Stop the recording first: it holds this adapter"
+        } else {
+            "Connecting: wait for it to answer or fail"
+        });
+        if let Some(spec) = pick {
+            self.pick_adapter(spec);
+        }
+    }
+
+    /// The adapter picked in the list (ICA-233): the connection open now ended cleanly, then this one connected to and
+    /// kept for next time (never the simulated vehicle, nor in a guest session: `autoconn::remember`).
+    fn pick_adapter(&mut self, spec: String) {
+        if self.link == Link::On && autoconn::same_device(&spec, &self.adapter) {
+            return;
+        }
+        if self.link == Link::On {
+            let _ = self.tx.send(Cmd::Disconnect);
+        }
+        self.adapter = spec.clone();
+        self.user_off = false;
+        self.named = true;
+        self.auto = !icarus_obd::port::stands_in(&spec);
+        self.error = None;
+        autoconn::remember(&spec);
+        self.remembered = autoconn::remembered();
+        self.connect_to("picked in the adapter list");
     }
 
     /// The Guest switch (ICA-172), asked of the worker, which holds it and answers with what holds now (it changes only
@@ -3541,6 +3880,20 @@ impl App {
         }
         ui.add_space(18.0);
         self.setup_check(ui, pal);
+        ui.add_space(18.0);
+
+        // ICA-233: why the window connected where it did, or did not
+        ui.label(RichText::new("Connections").strong());
+        ui.add(egui::Label::new(RichText::new(format!(
+            "Every connect attempt and how it ended, newest last{}. No VIN is kept in it, and nothing in a guest session.",
+            connlog::path().map(|p| format!(" (all of them in {})", p.display())).unwrap_or_default()
+        )).weak()).wrap());
+        if self.conn_lines.is_empty() {
+            ui.label(RichText::new("No attempt yet.").small().weak());
+        }
+        for l in &self.conn_lines {
+            ui.add(egui::Label::new(RichText::new(l).small().monospace()).wrap());
+        }
         ui.add_space(18.0);
 
         // the devices and their roles (ICA-80): talk, or listen only (never sent a request)
@@ -6039,6 +6392,7 @@ impl eframe::App for App {
         theme::apply(&ctx, dark, accent);
         let pal = theme::palette_for(dark, accent);
         self.events();
+        self.sights();
         self.take_handed(&ctx);
         self.keep_trying(&ctx);
         if let Some(at) = self.learn_stop_at {
@@ -6100,6 +6454,9 @@ impl eframe::App for App {
                         self.page = Page::App;
                     }
                     ui.add_space(6.0);
+                    // ICA-233: the adapters seen, to pick from
+                    self.adapter_list(ui);
+                    ui.add_space(4.0);
                     let (text, col) = match self.link {
                         Link::On => ("connected", pal.green),
                         Link::Busy => ("connecting", pal.amber),
@@ -6625,6 +6982,22 @@ impl TestHome {
     }
 }
 
+/// A window test's adapter, as one remembered from before is chosen: a real one, connected to by itself (ICA-233).
+#[cfg(test)]
+fn remembered_adapter(spec: &str) -> autoconn::Chosen {
+    autoconn::Chosen {
+        spec: spec.into(),
+        auto: true,
+        named: false,
+    }
+}
+
+/// A window test's scout, looking at the made-up computer `desk` (ICA-233): no test looks at this computer's adapters.
+#[cfg(test)]
+fn scout_on(desk: &scout::made_up::Desk) -> scout::Scout {
+    scout::Scout::start(desk.clone(), std::time::Duration::from_millis(20), || {})
+}
+
 #[cfg(test)]
 impl Drop for TestHome {
     fn drop(&mut self) {
@@ -7077,7 +7450,8 @@ mod window_writes {
                 tx,
                 rx,
                 handed,
-                chosen: ("other".into(), true),
+                chosen: remembered_adapter("other"),
+                scout: scout_on(&scout::made_up::Desk::default()),
             },
         );
         (app, worker)
@@ -7354,7 +7728,8 @@ mod guest_window {
                 tx,
                 rx,
                 handed,
-                chosen: ("parked".into(), true),
+                chosen: remembered_adapter("parked"),
+                scout: scout_on(&scout::made_up::Desk::default()),
             },
         );
         (app, worker)
@@ -7537,6 +7912,293 @@ mod guest_window {
         );
         drop(app);
         worker.join().unwrap();
+        drop(home);
+    }
+}
+
+/// ICA-233 in the window: which adapter it connects to when the one it starts with is not there, the adapter list, an
+/// adapter plugged in and out, and the connection log. On a made-up computer (`scout::made_up::Desk`) and a worker whose
+/// adapters are simulated vehicles: no test looks at this computer's USB or Bluetooth.
+#[cfg(test)]
+mod adapter_choice {
+    use super::*;
+    use autoconn::Candidate;
+    use std::time::{Duration, Instant};
+
+    /// The remembered Bluetooth adapter, powered off.
+    const OFF_BT: &str = "bt:AA:BB:CC:DD:EE:01";
+    /// Another paired Bluetooth adapter, which answers.
+    const ON_BT: &str = "bt:AA:BB:CC:DD:EE:02";
+    const EX: &str = "/dev/ttyUSB0@115200";
+    const SECOND_USB: &str = "/dev/ttyUSB1@115200";
+    /// A USB adapter another program holds.
+    const HELD: &str = "/dev/ttyUSB2@115200";
+
+    /// The made-up adapters: the two USB ones and the Bluetooth one that answers are simulated vehicles (the second USB
+    /// one another vehicle), the one held is refused as `port::open_serial` refuses one in use, the rest do not answer.
+    fn adapters(spec: &str) -> Result<icarus_obd::elm::Elm, String> {
+        let car = match spec {
+            EX | ON_BT => icarus_obd::sim::SimCar::engine_off(),
+            SECOND_USB => icarus_obd::sim::SimCar::engine_off().with_vin(worker::tests::OTHER),
+            HELD => {
+                return Err(format!(
+                    "{spec}: another program has /dev/ttyUSB2 open (icarus, process 4242): one program at a time \
+                     speaks to an adapter, so close that one first"
+                ))
+            }
+            s => return Err(format!("{s}: Bluetooth connect failed (Host is down)")),
+        };
+        icarus_obd::elm::Elm::connect(Box::new(car)).map_err(|e| e.to_string())
+    }
+
+    fn usb(spec: &str, name: &str) -> Candidate {
+        Candidate {
+            spec: spec.into(),
+            label: format!("{name} on {}", &spec[5..12]),
+        }
+    }
+
+    fn bt(spec: &str) -> Candidate {
+        Candidate {
+            spec: spec.into(),
+            label: format!("OBDLink MX+ {} (Bluetooth)", &spec[18..]),
+        }
+    }
+
+    /// The window starting with `remembered` as the adapter that last connected, on the made-up computer `desk`.
+    fn window(remembered: &str, desk: &scout::made_up::Desk) -> (App, std::thread::JoinHandle<()>) {
+        autoconn::remember(remembered);
+        let (tx, wrx) = channel();
+        let (wtx, rx) = channel();
+        let worker = std::thread::spawn(move || {
+            worker::run_with(
+                wrx,
+                wtx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &adapters,
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        let (_later, handed) = channel();
+        let app = App::wired(
+            &egui::Context::default(),
+            Start::default(),
+            Wires {
+                tx,
+                rx,
+                handed,
+                chosen: remembered_adapter(remembered),
+                scout: scout_on(desk),
+            },
+        );
+        (app, worker)
+    }
+
+    /// The worker's events and the scout's sights taken as the window takes them each frame, until `ok`; panics after
+    /// 30 s.
+    fn until(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            app.events();
+            app.sights();
+            if ok(app) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {what}: {}", app.status);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn connected_to(app: &App, spec: &str) -> bool {
+        app.link == Link::On && app.adapter == spec
+    }
+
+    fn log(home: &TestHome) -> String {
+        std::fs::read_to_string(home.dir.join("state/icarus/connections.log")).unwrap_or_default()
+    }
+
+    /// The owner's case: the remembered Bluetooth adapter is off and an OBDLink EX is plugged in. The window connects to
+    /// the EX by itself, says which and why, keeps it for next time, and the connection log holds both attempts.
+    #[test]
+    fn a_remembered_adapter_that_is_off_gives_way_to_the_one_plugged_in() {
+        let home = TestHome::new("ica233-fallback");
+        let desk = scout::made_up::Desk::default();
+        desk.usb.lock().unwrap().push(usb(EX, "OBDLink EX"));
+        let (mut app, worker) = window(OFF_BT, &desk);
+        until(&mut app, "the EX", |a| connected_to(a, EX));
+        assert_eq!(
+            autoconn::remembered().as_deref(),
+            Some(EX),
+            "kept for next time"
+        );
+        let log = log(&home);
+        let lines: Vec<&str> = log.lines().collect();
+        assert!(
+            lines[0].ends_with(&format!("try {OFF_BT}: at start")),
+            "{log}"
+        );
+        assert!(
+            lines[1].contains(&format!("failed {OFF_BT}: ")) && lines[1].contains("Host is down"),
+            "{log}"
+        );
+        assert!(
+            lines[2].contains(&format!("try {EX}: {OFF_BT} did not answer"))
+                && lines[2]
+                    .contains("One adapter is plugged in: connecting to OBDLink EX on ttyUSB0."),
+            "{log}"
+        );
+        assert!(lines[3].contains(&format!("connected {EX}: ")), "{log}");
+        assert_eq!(lines.len(), 4, "{log}");
+        assert_eq!(app.conn_lines.len(), 4, "the window shows them");
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// Two plugged in: offered, not picked. One picked in the adapter list connects and is kept; another picked while
+    /// connected ends that connection first.
+    #[test]
+    fn several_plugged_in_are_offered_and_the_one_picked_connects() {
+        let home = TestHome::new("ica233-choose");
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .extend([usb(EX, "OBDLink EX"), usb(SECOND_USB, "FT232R")]);
+        let (mut app, worker) = window(OFF_BT, &desk);
+        until(&mut app, "the choice", |a| {
+            a.link == Link::Off && a.status.contains("2 adapters are plugged in")
+        });
+        assert!(
+            app.status.contains("choose one in the adapter list"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.adapter, OFF_BT, "none picked for me");
+        let entries = app.adapter_entries();
+        let specs: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(specs, [EX, SECOND_USB, OFF_BT], "{entries:?}");
+        assert!(entries[2].1.ends_with("(remembered)"));
+        app.pick_adapter(SECOND_USB.into());
+        until(&mut app, "the one picked", |a| connected_to(a, SECOND_USB));
+        assert_eq!(
+            app.info.as_ref().and_then(|i| i.vin.as_deref()),
+            Some(worker::tests::OTHER)
+        );
+        assert_eq!(autoconn::remembered().as_deref(), Some(SECOND_USB));
+        let first = app.info.as_ref().unwrap().connection.number;
+        app.pick_adapter(EX.into());
+        until(&mut app, "the other one picked", |a| {
+            connected_to(a, EX) && a.info.as_ref().is_some_and(|i| i.connection.number > first)
+        });
+        assert_eq!(
+            app.info.as_ref().and_then(|i| i.vin.as_deref()),
+            Some(icarus_obd::sim::VIN)
+        );
+        assert_eq!(autoconn::remembered().as_deref(), Some(EX));
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// Nothing there: said with what was tried. An adapter plugged in then is connected to; unplugged, its connection
+    /// ends and that is said.
+    #[test]
+    fn plugging_in_and_out_is_noticed() {
+        let home = TestHome::new("ica233-plug");
+        let desk = scout::made_up::Desk::default();
+        let (mut app, worker) = window(OFF_BT, &desk);
+        until(&mut app, "the words for nothing there", |a| {
+            a.usb_looked && a.status.starts_with("Waiting for the adapter: ")
+        });
+        assert!(
+            app.status.contains("no OBD adapter is plugged in on USB")
+                && app
+                    .status
+                    .contains("no other Bluetooth OBD adapter is paired"),
+            "{}",
+            app.status
+        );
+        desk.usb.lock().unwrap().push(usb(EX, "OBDLink EX"));
+        until(&mut app, "the EX plugged in", |a| connected_to(a, EX));
+        desk.usb.lock().unwrap().clear();
+        until(&mut app, "the EX unplugged", |a| {
+            a.link == Link::Off && a.status.contains("was unplugged")
+        });
+        assert!(log(&home).contains(&format!("unplugged {EX}")));
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// A paired Bluetooth adapter counts only once it answers: the remembered one off, the other paired one asked and
+    /// taken; the answers are in the log.
+    #[test]
+    fn a_paired_adapter_that_answers_is_taken() {
+        let home = TestHome::new("ica233-probe");
+        let desk = scout::made_up::Desk::default();
+        desk.paired.lock().unwrap().extend([bt(OFF_BT), bt(ON_BT)]);
+        desk.answering.lock().unwrap().push(ON_BT.into());
+        let (mut app, worker) = window(OFF_BT, &desk);
+        // the probe needs the paired list, which comes with the scout's first look; when the remembered adapter failed
+        // before that, it is tried again (as the window does every 10 s) once the list is in
+        until(&mut app, "the first look", |a| {
+            a.usb_looked && !a.seen_paired.is_empty() && a.trying.is_none()
+        });
+        if app.link == Link::Off && app.missed.is_none() {
+            app.connect_to("trying again");
+        }
+        until(&mut app, "the paired one that answers", |a| {
+            connected_to(a, ON_BT)
+        });
+        let log = log(&home);
+        assert!(log.contains(&format!("asked {ON_BT}: it answers")), "{log}");
+        assert!(log.contains("answered: connecting to it instead"), "{log}");
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// One program per adapter: the remembered adapter held by another program is said to be in use, and the window
+    /// takes no other adapter in its place.
+    #[test]
+    fn an_adapter_in_use_is_said_and_not_replaced() {
+        let home = TestHome::new("ica233-held");
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .extend([usb(HELD, "OBDLink EX"), usb(EX, "FT232R")]);
+        let (mut app, worker) = window(HELD, &desk);
+        until(&mut app, "the in-use words after the first look", |a| {
+            a.usb_looked && a.trying.is_none() && a.status.starts_with("The adapter is in use")
+        });
+        app.events();
+        app.sights();
+        assert_eq!(app.adapter, HELD, "no other adapter taken in its place");
+        assert!(app.link == Link::Off && app.trying.is_none());
+        assert!(!log(&home).contains(&format!("try {EX}")));
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// Nothing is written to the connection log in a guest session (the adapter may be a friend's); the window still
+    /// shows the line.
+    #[test]
+    fn a_guest_session_writes_no_connection_log() {
+        let home = TestHome::new("ica233-guest");
+        connlog::write("try a made-up adapter: before");
+        icarus_obd::guest::switch(true);
+        let shown = connlog::write("try a made-up adapter: as a guest");
+        icarus_obd::guest::switch(false);
+        assert!(shown.ends_with("as a guest"), "still shown in the window");
+        let log = log(&home);
+        assert!(
+            log.contains("before") && !log.contains("as a guest"),
+            "{log}"
+        );
         drop(home);
     }
 }

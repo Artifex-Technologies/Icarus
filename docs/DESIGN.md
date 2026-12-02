@@ -208,7 +208,7 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     estimate's history against the pump (`fuel_correction::keep_in`), the maintenance log
     (`maintenance::save` and its lock), experiments, learning sessions (`learning::save`) and learned entries
     (`vehicles::add_*_to_user_file`, `write_replacing`), as-built files, the settings' change log, the Read-Only list
-    (`lock::set_in`), and the window's remembered adapter. Where a refusal would only be noise (the code history at
+    (`lock::set_in`), the window's remembered adapter and its connection log (`connlog::write`). Where a refusal would only be noise (the code history at
     each connect, the record every few seconds, module data's state) the writer skips quietly; elsewhere it says
     "guest session: ... is not written". A report is shown instead (`report::markdown`), and a file I name by hand
     (`obd report --out`, `obd live --csv`) is still written. Guest mode adds refusals and lifts none: it does not turn
@@ -278,6 +278,33 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 3. After: read back and compare; a tested way back to the stock image.
 4. Wired interface only: Bluetooth (the MX+) is for reading and logging, never flashing (a dropped link mid-write can brick
    the module).
+
+## Which adapter the window connects to (ICA-233)
+
+`crates/icarus-app/src/autoconn.rs` decides, `scout.rs` looks, `connlog.rs` keeps the record. The rules it keeps:
+
+- **Order at start**: named (`--adapter`, `ICARUS_ADAPTER`), remembered (`~/.config/icarus/adapter`), the one OBD adapter
+  plugged in on USB, a paired Bluetooth OBD adapter, else the simulated vehicle, not connected to by itself.
+- **What counts as there.** A USB adapter is one `devices::KNOWN` marks as an OBD adapter's chip (`Known::speed`) with a
+  serial port, opened at that speed (`Found::adapter`; a connection still tries the other usual speeds). A paired
+  Bluetooth adapter counts only once it answers: an RFCOMM connection opened and closed (`scout::ThisComputer::reach`),
+  nothing sent, asked at most once a minute. A device set to listen only is never a candidate.
+- **When the adapter tried does not answer** (`after_failure`, `after_probe`): one other adapter there is connected to,
+  with the words saying which and why; several are offered in the adapter list, not picked; none is said with what was
+  tried, and the first is tried again every 10 s. An adapter named for the run, typed and connected, or picked in the
+  list is tried again rather than replaced. An adapter another program holds ("one program per adapter", rule 11) is
+  said to be in use, and no other adapter is taken in its place.
+- **Plugging in and out** is seen by reading sysfs every 2 s on the scout's thread (the window never waits): an adapter
+  plugged in while nothing is connected is connected to (one) or offered (several); the adapter in use unplugged ends
+  the connection, unless a recording holds it, which opens it again by itself (ICA-112).
+- **The adapter list** (the sidebar, between Settings and the connection light) disconnects cleanly before it connects
+  to the one picked, keeps it as the remembered one (`autoconn::remember`: never a stand-in, never in a guest session),
+  and is off while a recording runs or a connection is being made.
+- **The connection log** (`$XDG_STATE_HOME/icarus/connections.log`): each attempt, its outcome (the adapter's name and
+  protocol, never the VIN: every run of 17 VIN characters is masked), an unplugging and each probe's answer; 64 KiB at
+  most; not written in a guest session. Settings shows its last lines.
+- **Tests** look at a made-up computer only (`scout::made_up::Desk`, a sysfs tree written into the temporary folder),
+  never at this one's USB, Bluetooth or `bluetoothctl`.
 
 ## Checking the setup (ICA-216)
 

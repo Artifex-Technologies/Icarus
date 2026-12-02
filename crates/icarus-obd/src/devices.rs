@@ -32,6 +32,10 @@ pub struct Known {
     pub access: Access,
     /// What it is for and what Icarus does with it so far.
     pub note: &'static str,
+    /// The serial speed an OBD adapter on this chip is set to out of the box, when it is one Icarus speaks to (an ELM327
+    /// or STN adapter on a USB-serial chip): the speed it is opened at first (a connection tries the other usual speeds
+    /// when it does not answer there, `elm::SERIAL_SPEEDS`). None for a device that is no such adapter.
+    pub speed: Option<u32>,
 }
 
 const fn dev(
@@ -49,6 +53,15 @@ const fn dev(
         name,
         access,
         note,
+        speed: None,
+    }
+}
+
+/// `k`, an OBD adapter's USB-serial chip whose adapters come set to `speed`.
+const fn obd_cable(k: Known, speed: u32) -> Known {
+    Known {
+        speed: Some(speed),
+        ..k
     }
 }
 
@@ -77,6 +90,7 @@ pub const KNOWN: &[Known] = &[
         name: "device",
         access: Access::RawUsb,
         note: "a model Icarus has not seen",
+        speed: None,
     },
     dev(
         0x1a84,
@@ -133,6 +147,7 @@ pub const KNOWN: &[Known] = &[
         name: "device",
         access: Access::RawUsb,
         note: "a model Icarus has not seen",
+        speed: None,
     },
     dev(
         0x0403,
@@ -158,29 +173,38 @@ pub const KNOWN: &[Known] = &[
         Access::Serial,
         "a J2534 cable (Linux's cdc_acm makes it /dev/ttyACM*): icarus obd --adapter openport",
     ),
+    obd_cable(
     dev(
-        0x10c4,
-        0xea60,
-        "Silicon Labs",
-        "CP210x USB-serial (VF Tuner's WiFlash, many OBD cables)",
-        Access::Serial,
-        "a serial port; the WiFlash also answers over Wi-Fi at 192.168.4.1",
+            0x10c4,
+            0xea60,
+            "Silicon Labs",
+            "CP210x USB-serial (VF Tuner's WiFlash, many OBD cables)",
+            Access::Serial,
+            "a serial port; the WiFlash also answers over Wi-Fi at 192.168.4.1",
+        ),
+        38400,
     ),
+    obd_cable(
     dev(
-        0x0403,
-        0x6001,
-        "FTDI",
-        "FT232R USB-serial (many ELM327 cables)",
-        Access::Serial,
-        "a serial port: icarus obd --adapter /dev/ttyUSB0",
+            0x0403,
+            0x6001,
+            "FTDI",
+            "FT232R USB-serial (many ELM327 cables)",
+            Access::Serial,
+            "a serial port: icarus obd --adapter /dev/ttyUSB0",
+        ),
+        38400,
     ),
+    obd_cable(
     dev(
-        0x0403,
-        0x6015,
-        "FTDI",
-        "FT231X USB-serial (OBDLink SX/EX and others)",
-        Access::Serial,
-        "a serial port: icarus obd --adapter /dev/ttyUSB0",
+            0x0403,
+            0x6015,
+            "FTDI",
+            "FT231X USB-serial (OBDLink SX/EX and others)",
+            Access::Serial,
+            "a serial port: icarus obd --adapter /dev/ttyUSB0",
+        ),
+        115200,
     ),
 ];
 
@@ -230,6 +254,15 @@ pub fn udev_rule_covers(vendor: u16, product: u16, product_name: &str) -> bool {
 pub const UUCP: &str = "join the uucp group (sudo usermod -aG uucp $USER), then log in again";
 
 impl Found {
+    /// The adapter as Icarus opens it (`/dev/ttyUSB0@115200`: `Target::parse`'s form), when this device is an OBD
+    /// adapter's USB-serial chip (`Known::speed`) with a serial port: its first port, at the speed its kind is set to out
+    /// of the box. None for anything else (a tuner, a J2534 cable, a chip Linux's driver has not taken yet).
+    pub fn adapter(&self) -> Option<String> {
+        let speed = self.known.speed?;
+        let port = self.ports.first()?;
+        Some(format!("/dev/{port}@{speed}"))
+    }
+
     /// Whether Icarus can use it now, and if not, what to do: the udev rule where it covers the device (and the uucp group
     /// for a serial port when the rule is installed already), the uucp group alone for a serial port it does not cover.
     pub fn status(&self, can_open: impl Fn(&Path) -> bool) -> String {
@@ -444,6 +477,9 @@ mod tests {
         let cp = &found[1];
         assert_eq!(cp.ports, vec!["ttyUSB0"]);
         assert_eq!(cp.status(|_| true), "ready: /dev/ttyUSB0");
+        // ICA-233: an OBD cable's chip is an adapter, at its kind's speed; a tuner is not
+        assert_eq!(cp.adapter().as_deref(), Some("/dev/ttyUSB0@38400"));
+        assert_eq!(sct.adapter(), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -469,6 +505,15 @@ mod tests {
             std::fs::create_dir_all(root.join(format!("{dev}:1.0/ttyUSB{}", num - 2))).unwrap();
         }
         let found = scan(&root);
+        // ICA-233: the OBDLink EX's chip at the speed OBDLink's cables come set to
+        assert_eq!(
+            found
+                .iter()
+                .find(|f| f.product_name == "OBDLink EX")
+                .and_then(Found::adapter)
+                .as_deref(),
+            Some("/dev/ttyUSB0@115200")
+        );
         let said: Vec<(String, String)> = found
             .iter()
             .map(|f| (f.product_name.clone(), f.status(|_| false)))

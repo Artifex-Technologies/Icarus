@@ -1267,6 +1267,27 @@ no map is fetched). Start options:
 [--learn-seconds N]` (a learning watch at start, for demonstrations), `--read-only` (a read-only session: "The Read-Only
 switch"), `--guest` (a friend's vehicle: nothing kept, nothing changed: "Guest mode").
 
+### Which adapter the window connects to
+
+The window starts with the adapter I name (`--adapter`, `ICARUS_ADAPTER`), else the one that connected last, else the one
+OBD adapter plugged in on USB, else a paired Bluetooth OBD adapter. When the one it tries does not answer (my Bluetooth
+adapter powered off with the engine) it does not just wait: one OBD adapter plugged in on USB (a cable Icarus recognizes
+by its USB IDs, opened at the speed its kind comes set to: 115200 for an OBDLink cable, 38400 for an ELM327 cable's chip)
+is connected to instead, and the status line says which and why; with several plugged in it asks me to choose; with none,
+it asks my other paired Bluetooth OBD adapters whether they answer (a connection opened and closed, nothing sent) and takes
+the one that does; with nothing there it says what it tried, and tries the first one again every 10 s. An adapter I named
+or picked is tried again rather than replaced. A device set to listen only (Settings) is never connected to.
+
+The adapter list, beside Settings and above the connection light, shows the OBD adapters plugged in on USB, the paired
+Bluetooth ones and the remembered one (marked; the simulated vehicle too at Advanced). Picking one disconnects cleanly,
+connects to it, and keeps it as the one to start with. Plugging an adapter in is noticed within a couple of seconds and,
+with nothing connected, it is connected to; unplugging the one in use ends the connection (a recording instead goes on
+when it is back, as through any adapter drop). An adapter another program holds (`icarus record` from a terminal, or its
+service) is said to be in use, and the window does not take it or another adapter in its place.
+
+Every connect attempt and how it ended goes in `~/.local/state/icarus/connections.log` (64 KiB at most, the older half
+dropped past that; no VIN; nothing written in a guest session), and Settings shows its last lines.
+
 ## What it does today
 
 Everything below only reads, except the actuator tests, which drive a part for as long as you hold the button, and module

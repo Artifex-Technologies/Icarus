@@ -3025,10 +3025,8 @@ pub(crate) mod tests {
         // nothing of it in the home: no vehicle folder, no record, and it is not remembered as the adapter
         crate::autoconn::remember(&spec);
         assert_eq!(crate::autoconn::remembered(), None);
-        assert_eq!(
-            crate::autoconn::choose(Some(spec.clone()), None, Vec::new),
-            (spec, false)
-        );
+        let chosen = crate::autoconn::choose(Some(spec.clone()), None, || (Vec::new(), Vec::new()));
+        assert_eq!((chosen.spec, chosen.auto), (spec, false));
         assert!(!home.dir.join("Documents/Icarus/Vehicles").exists());
         assert!(!home.dir.join("state/icarus/sim").exists());
     }

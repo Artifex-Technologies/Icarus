@@ -1,0 +1,236 @@
+//! Looking for adapters while the window runs (ICA-233), on a thread of its own so the window never waits: the OBD adapters
+//! plugged in on USB every couple of seconds (a sysfs read, so plugging one in or out is noticed without restarting the
+//! window), the paired Bluetooth OBD adapters now and then (`bluetoothctl devices Paired`), and, when asked, whether
+//! paired Bluetooth adapters answer (an RFCOMM connection opened and closed at once: nothing is sent through it). What
+//! it sees goes to the window (`Sight`); the window decides (`autoconn`). A test gives a `Look` of its own.
+
+use crate::autoconn::{self, Candidate};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+/// How often the USB adapters are looked at.
+pub const EVERY: Duration = Duration::from_secs(2);
+
+/// The paired Bluetooth adapters are listed again every this many looks at USB (about half a minute).
+const PAIRED_EVERY: u32 = 15;
+
+/// Where the adapters are seen: this computer, or one a test makes up.
+pub trait Look: Send + 'static {
+    /// The OBD adapters plugged in on USB (`autoconn::usb_candidates`).
+    fn usb(&mut self) -> Vec<Candidate>;
+    /// The paired Bluetooth OBD adapters (`autoconn::paired_candidates`).
+    fn paired(&mut self) -> Vec<Candidate>;
+    /// Whether a paired Bluetooth adapter answers now (why not, when it does not).
+    fn reach(&mut self, c: &Candidate) -> Result<(), String>;
+}
+
+/// This computer: `/sys/bus/usb/devices`, `bluetoothctl`, and an RFCOMM connection opened and closed.
+pub struct ThisComputer;
+
+impl Look for ThisComputer {
+    fn usb(&mut self) -> Vec<Candidate> {
+        autoconn::usb_candidates(&icarus_obd::devices::scan(std::path::Path::new(
+            "/sys/bus/usb/devices",
+        )))
+    }
+
+    fn paired(&mut self) -> Vec<Candidate> {
+        std::process::Command::new("bluetoothctl")
+            .args(["devices", "Paired"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| autoconn::paired_candidates(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
+    fn reach(&mut self, c: &Candidate) -> Result<(), String> {
+        match icarus_obd::port::Target::parse(&c.spec)? {
+            icarus_obd::port::Target::Bluetooth { addr, channel } => {
+                icarus_obd::port::open_rfcomm(addr, channel)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }
+            _ => Err("not a Bluetooth adapter".into()),
+        }
+    }
+}
+
+/// What the scout saw.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sight {
+    /// The OBD adapters plugged in on USB now (sent first, then whenever it changes).
+    Usb(Vec<Candidate>),
+    /// The paired Bluetooth OBD adapters (sent first, then whenever it changes).
+    Paired(Vec<Candidate>),
+    /// The answer to `Scout::probe`: each adapter asked, and whether it answered.
+    Reached(Vec<(Candidate, Result<(), String>)>),
+}
+
+/// The scout's two ends: what it saw, and the window's requests to probe.
+pub struct Scout {
+    pub rx: Receiver<Sight>,
+    ask: Sender<Vec<Candidate>>,
+}
+
+impl Scout {
+    /// Starts looking through `look`, at USB every `every`; `repaint` wakes the window when there is something new. The
+    /// thread ends when the `Scout` is dropped.
+    pub fn start(
+        mut look: impl Look,
+        every: Duration,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Scout {
+        let (tx, rx) = channel();
+        let (ask, asked) = channel::<Vec<Candidate>>();
+        std::thread::spawn(move || {
+            let send = |s: Sight| {
+                let ok = tx.send(s).is_ok();
+                repaint();
+                ok
+            };
+            let (mut usb, mut paired) = (look.usb(), look.paired());
+            if !send(Sight::Usb(usb.clone())) || !send(Sight::Paired(paired.clone())) {
+                return;
+            }
+            let mut looks = 0u32;
+            loop {
+                match asked.recv_timeout(every) {
+                    Ok(list) => {
+                        let reached = list
+                            .into_iter()
+                            .map(|c| {
+                                let r = look.reach(&c);
+                                (c, r)
+                            })
+                            .collect();
+                        if !send(Sight::Reached(reached)) {
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let now = look.usb();
+                        if now != usb {
+                            usb = now;
+                            if !send(Sight::Usb(usb.clone())) {
+                                return;
+                            }
+                        }
+                        looks += 1;
+                        if looks.is_multiple_of(PAIRED_EVERY) {
+                            let now = look.paired();
+                            if now != paired {
+                                paired = now;
+                                if !send(Sight::Paired(paired.clone())) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        Scout { rx, ask }
+    }
+
+    /// Asks whether each of `list` answers (`Sight::Reached` comes back).
+    pub fn probe(&self, list: Vec<Candidate>) {
+        let _ = self.ask.send(list);
+    }
+}
+
+/// A made-up computer for the tests: the adapters plugged in and paired, and which paired ones answer, each changed by
+/// the test while the scout runs.
+#[cfg(test)]
+pub mod made_up {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub struct Desk {
+        pub usb: Arc<Mutex<Vec<Candidate>>>,
+        pub paired: Arc<Mutex<Vec<Candidate>>>,
+        /// The paired adapters that answer, by spec.
+        pub answering: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Look for Desk {
+        fn usb(&mut self) -> Vec<Candidate> {
+            self.usb.lock().unwrap().clone()
+        }
+        fn paired(&mut self) -> Vec<Candidate> {
+            self.paired.lock().unwrap().clone()
+        }
+        fn reach(&mut self, c: &Candidate) -> Result<(), String> {
+            if self.answering.lock().unwrap().contains(&c.spec) {
+                Ok(())
+            } else {
+                Err("host is down".into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::made_up::Desk;
+    use super::*;
+
+    fn until(s: &Scout, what: &str, ok: impl Fn(&Sight) -> bool) -> Sight {
+        loop {
+            match s.rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(x) if ok(&x) => return x,
+                Ok(_) => {}
+                Err(_) => panic!("no {what}"),
+            }
+        }
+    }
+
+    /// ICA-233: what is plugged in is sent at once and again when it changes (plugged in, unplugged), and a probe says
+    /// which paired adapters answer.
+    #[test]
+    fn the_scout_notices_plugging_and_probes_when_asked() {
+        let desk = Desk::default();
+        let s = Scout::start(desk.clone(), Duration::from_millis(10), || {});
+        assert_eq!(
+            until(&s, "the first look", |x| matches!(x, Sight::Usb(_))),
+            Sight::Usb(vec![])
+        );
+        let ex = Candidate {
+            spec: "/dev/ttyUSB0@115200".into(),
+            label: "OBDLink EX on ttyUSB0".into(),
+        };
+        desk.usb.lock().unwrap().push(ex.clone());
+        assert_eq!(
+            until(
+                &s,
+                "the plug",
+                |x| matches!(x, Sight::Usb(v) if !v.is_empty())
+            ),
+            Sight::Usb(vec![ex])
+        );
+        desk.usb.lock().unwrap().clear();
+        until(
+            &s,
+            "the unplug",
+            |x| matches!(x, Sight::Usb(v) if v.is_empty()),
+        );
+        let bt = |mac: &str| Candidate {
+            spec: format!("bt:{mac}"),
+            label: "OBDLink MX+ (Bluetooth)".into(),
+        };
+        desk.answering
+            .lock()
+            .unwrap()
+            .push("bt:AA:BB:CC:DD:EE:02".into());
+        s.probe(vec![bt("AA:BB:CC:DD:EE:01"), bt("AA:BB:CC:DD:EE:02")]);
+        match until(&s, "the probe", |x| matches!(x, Sight::Reached(_))) {
+            Sight::Reached(r) => {
+                assert_eq!(r.len(), 2);
+                assert_eq!(r[0].1, Err("host is down".to_string()));
+                assert_eq!(r[1].1, Ok(()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
