@@ -311,6 +311,11 @@ Interfaces:
                                              list and where the files are; each with a verdict and what to do. With
                                              --adapter, the adapter's own ID, chip and serial speed (reads only;
                                              refused while a recording or another program has it). Changes nothing
+  icarus doctor --adapter A --reset-protocol sets an ELM327 or OBDLink adapter's stored protocol back to automatic
+                                             (ATSP00) and says what it answered: an adapter setting, not a vehicle
+                                             write; nothing goes to the vehicle and none needs to be connected. Only
+                                             an adapter named here, one that talks (not listen only), never a CAN
+                                             interface or J2534 cable, never in a read-only session
 
 Tools:
   icarus gps [--gps SOURCE] [--seconds 15] [--position]
@@ -716,6 +721,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--high-byte-first",
             "--unsigned",
             "--crank",
+            "--reset-protocol",
         ]
         .contains(&a[i].as_str())
         {
@@ -4485,9 +4491,23 @@ fn cmd_devices() -> Result<(), String> {
 
 /// `icarus doctor [--adapter A]` (ICA-216): every setup check (`icarus_obd::doctor`), read from this computer through its
 /// system tree; with `--adapter` (only when given: never `ICARUS_ADAPTER`'s default), the adapter's own identity too. It
-/// changes nothing; it ends with an error when something is to be fixed.
+/// changes nothing; it ends with an error when something is to be fixed. `--adapter A --reset-protocol` (ICA-236) does
+/// one thing instead: the adapter's stored protocol set back to automatic (`protocol_reset`).
 fn cmd_doctor(a: &[String]) -> Result<(), String> {
     let tree = icarus_obd::systree::ThisSystem;
+    if a.iter().any(|x| x == "--reset-protocol") {
+        let c = protocol_reset(
+            a,
+            &tree,
+            &icarus_obd::roles::Roles::load(),
+            &icarus_obd::elm::reset_stored_protocol,
+        )?;
+        print!("{}", c.text());
+        return match c.verdict {
+            icarus_obd::doctor::Verdict::Ok => Ok(()),
+            _ => Err("the adapter's stored protocol was not set back (above)".into()),
+        };
+    }
     let report = doctor_report(a, &tree, &icarus_obd::elm::identify_target)?;
     print!("{}", report.text());
     match report.count(icarus_obd::doctor::Verdict::Fail) {
@@ -4510,9 +4530,43 @@ fn doctor_report(
     let mut report = doctor::run(tree);
     if let Some(spec) = args.opt("adapter") {
         let target = Target::parse(spec)?;
-        report.push(doctor::adapter_check(tree, spec, &target, identify));
+        report.push(doctor::adapter_check(
+            tree,
+            spec,
+            &target,
+            icarus_obd::reclock::path().as_deref(),
+            identify,
+        ));
     }
     Ok(report)
+}
+
+/// `icarus doctor --adapter A --reset-protocol` (ICA-236): the adapter's stored protocol set back to automatic
+/// (`doctor::protocol_reset_check`, `ATSP00` through `reset`), on the adapter named (never `ICARUS_ADAPTER`'s default),
+/// with `roles` the devices set to listen only.
+fn protocol_reset(
+    a: &[String],
+    tree: &dyn icarus_obd::systree::SystemTree,
+    roles: &icarus_obd::roles::Roles,
+    reset: &dyn Fn(&Target) -> Result<icarus_obd::elm::ProtocolReset, String>,
+) -> Result<icarus_obd::doctor::Check, String> {
+    let args = parse_args(a, &["adapter"])?;
+    let usage = "usage: icarus doctor --adapter A --reset-protocol";
+    if !args.pos.is_empty() {
+        return Err(usage.into());
+    }
+    let spec = args.opt("adapter").ok_or(format!(
+        "{usage} (the adapter is named: the default adapter is never set back by itself)"
+    ))?;
+    let target = Target::parse(spec)?;
+    Ok(icarus_obd::doctor::protocol_reset_check(
+        tree,
+        spec,
+        &target,
+        icarus_obd::reclock::path().as_deref(),
+        roles,
+        reset,
+    ))
 }
 
 #[cfg(test)]
@@ -4584,6 +4638,44 @@ mod tests {
             "{c:?}"
         );
         assert!(super::doctor_report(&s(&["extra"]), &tree, &id).is_err());
+        assert!(tree.writes().is_empty());
+    }
+
+    /// ICA-236: `icarus doctor --adapter A --reset-protocol` sets the named adapter's stored protocol back (the simulated
+    /// one here, said to be a stand-in), needs the adapter named, and refuses a J2534 cable with the reason, nothing sent.
+    #[test]
+    fn doctor_sets_the_named_adapters_stored_protocol_back() {
+        use icarus_obd::systree::MadeUp;
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tree = MadeUp::new();
+        let roles = icarus_obd::roles::Roles::default();
+        let reset = icarus_obd::elm::reset_stored_protocol;
+        let c = super::protocol_reset(
+            &s(&["--adapter", "sim", "--reset-protocol"]),
+            &tree,
+            &roles,
+            &reset,
+        )
+        .unwrap();
+        assert_eq!(c.verdict, icarus_obd::doctor::Verdict::Ok, "{c:?}");
+        let text = c.text();
+        assert!(
+            text.contains("answered: OK")
+                && text.contains("not a vehicle write")
+                && text.contains("a stand-in"),
+            "{text}"
+        );
+        let e =
+            super::protocol_reset(&s(&["--reset-protocol"]), &tree, &roles, &reset).unwrap_err();
+        assert!(e.contains("--adapter A"), "{e}");
+        let c = super::protocol_reset(
+            &s(&["--adapter", "openport", "--reset-protocol"]),
+            &tree,
+            &roles,
+            &|_| panic!("nothing is sent to a J2534 cable"),
+        )
+        .unwrap();
+        assert!(c.found.contains("not an ELM327 or STN adapter"), "{c:?}");
         assert!(tree.writes().is_empty());
     }
 

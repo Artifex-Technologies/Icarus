@@ -417,7 +417,7 @@ fn no_check_writes_anything() {
     for t in &trees {
         let _ = run(t);
         let sim = crate::port::Target::parse("sim").unwrap();
-        let _ = adapter_check(t, "sim", &sim, &crate::elm::identify_target);
+        let _ = adapter_check(t, "sim", &sim, None, &crate::elm::identify_target);
         assert!(t.writes().is_empty(), "{:?}", t.writes());
         for a in t.asked() {
             let mut w = a.split_whitespace();
@@ -462,7 +462,7 @@ fn the_checks_read_only_through_the_system_tree() {
 fn the_adapter_check_reads_who_the_adapter_is() {
     let t = healthy();
     let sim = crate::port::Target::parse("sim").unwrap();
-    let c = adapter_check(&t, "sim", &sim, &crate::elm::identify_target);
+    let c = adapter_check(&t, "sim", &sim, None, &crate::elm::identify_target);
     assert_eq!(c.verdict, Verdict::Ok, "{c:?}");
     assert!(c.lines.contains(&"ID: ELM327 v1.5".to_string()), "{c:?}");
     assert!(
@@ -476,7 +476,9 @@ fn the_adapter_check_reads_who_the_adapter_is() {
     assert_eq!(a.stn.as_deref(), Some("STN2255 v5.10.3"));
     assert_eq!(a.device.as_deref(), Some(crate::sim::STDI));
     // one that does not answer is named with what to do
-    let c = adapter_check(&t, "sim", &sim, &|_| Err("no answer to ATZ in time".into()));
+    let c = adapter_check(&t, "sim", &sim, None, &|_| {
+        Err("no answer to ATZ in time".into())
+    });
     assert_eq!(c.verdict, Verdict::Fail);
     assert!(c.fix.unwrap().contains("plugged into the vehicle"));
 }
@@ -494,7 +496,7 @@ fn the_adapter_is_not_asked_while_another_program_has_it() {
     let mut t = healthy();
     t.file("/proc/5150/comm", "icarus\n")
         .file("/proc/5150/cmdline", "icarus\0record\0--auto\0");
-    let c = adapter_check(&t, "/dev/ttyUSB0", &usb, &id);
+    let c = adapter_check(&t, "/dev/ttyUSB0", &usb, None, &id);
     assert_eq!(c.verdict, Verdict::Warn, "{c:?}");
     assert!(c.found.contains("a recording may have it"), "{c:?}");
     // a recording on another adapter is no reason, but the window holding this port is
@@ -507,7 +509,7 @@ fn the_adapter_is_not_asked_while_another_program_has_it() {
         .file("/proc/4242/comm", "icarus-app\n")
         .file("/proc/4242/cmdline", "icarus-app\0")
         .link("/proc/4242/fd/9", "/dev/ttyUSB0");
-    let c = adapter_check(&t, "/dev/ttyUSB0", &usb, &id);
+    let c = adapter_check(&t, "/dev/ttyUSB0", &usb, None, &id);
     assert_eq!(c.verdict, Verdict::Warn, "{c:?}");
     assert!(c.found.contains("an Icarus window"), "{c:?}");
     // `icarus record redecode` reads files, not the adapter
@@ -515,8 +517,182 @@ fn the_adapter_is_not_asked_while_another_program_has_it() {
     t.file("/proc/5150/comm", "icarus\n")
         .file("/proc/5150/cmdline", "icarus\0record\0redecode\0a.csv\0");
     assert_eq!(asked.get(), 0);
-    let c = adapter_check(&t, "/dev/ttyUSB0", &usb, &id);
+    let c = adapter_check(&t, "/dev/ttyUSB0", &usb, None, &id);
     assert_eq!((c.verdict, asked.get()), (Verdict::Ok, 1), "{c:?}");
+}
+
+/// ICA-236: `--reset-protocol` on the simulated adapter sends ATSP00 and says what it answered, that it is an adapter
+/// setting and not a vehicle write, and that the simulated adapter is a stand-in; the made-up computer is not written.
+/// A CAN interface, an SLCAN adapter, a J2534 cable and a capture played back are refused with the reason, a device set
+/// to listen only and one a recording may have are refused too, none of them sent anything.
+#[test]
+fn the_stored_protocol_is_set_back_only_on_an_elm327_that_may_talk() {
+    let t = healthy();
+    let none = crate::roles::Roles::default();
+    let sim = crate::port::Target::parse("sim").unwrap();
+    let c = protocol_reset_check(
+        &t,
+        "sim",
+        &sim,
+        None,
+        &none,
+        &crate::elm::reset_stored_protocol,
+    );
+    assert_eq!(c.verdict, Verdict::Ok, "{c:?}");
+    assert!(c.found.contains("answered OK"), "{c:?}");
+    for want in [
+        "sent: ATSP00",
+        "answered: OK",
+        "ATSP00 is an adapter setting, not a vehicle write: nothing goes to the vehicle, and none needs to be connected",
+        "the simulated adapter: a stand-in, so no real adapter's memory was written",
+    ] {
+        assert!(c.lines.iter().any(|l| l == want), "{want}: {c:?}");
+    }
+    assert!(t.writes().is_empty(), "{:?}", t.writes());
+    // an STN chip's answer is said with the caveat; a "?" is said as it came
+    let stn = |answer: &str| {
+        let a = answer.to_string();
+        move |_: &crate::port::Target| {
+            Ok(crate::elm::ProtocolReset {
+                id: "ELM327 v1.4b".into(),
+                stn: Some("STN2230 v5.6.19".into()),
+                answer: vec![a.clone()],
+                ..Default::default()
+            })
+        }
+    };
+    let usb = crate::port::Target::parse("/dev/ttyUSB1").unwrap();
+    let c = protocol_reset_check(&t, "/dev/ttyUSB1", &usb, None, &none, &stn("OK"));
+    assert_eq!(c.verdict, Verdict::Ok, "{c:?}");
+    assert!(
+        c.lines
+            .iter()
+            .any(|l| l.contains("STN2230") && l.contains("unverified")),
+        "{c:?}"
+    );
+    let c = protocol_reset_check(&t, "/dev/ttyUSB1", &usb, None, &none, &stn("?"));
+    assert_eq!(c.verdict, Verdict::Warn, "{c:?}");
+    assert!(
+        c.found.contains("answered ?") && c.found.contains("as it was"),
+        "{c:?}"
+    );
+    // refused, with nothing sent
+    let sent = std::cell::Cell::new(0);
+    let counting = |_: &crate::port::Target| {
+        sent.set(sent.get() + 1);
+        Ok(crate::elm::ProtocolReset::default())
+    };
+    for spec in [
+        "can0",
+        "slcan:/dev/ttyACM0",
+        "openport",
+        "mongoose:/dev/ttyACM0",
+        "sim:j2534",
+    ] {
+        let target = crate::port::Target::parse(spec).unwrap();
+        let c = protocol_reset_check(&t, spec, &target, None, &none, &counting);
+        assert_eq!(c.verdict, Verdict::Warn, "{spec}: {c:?}");
+        assert!(
+            c.found.contains("not sent") && c.found.contains("not an ELM327 or STN adapter"),
+            "{spec}: {c:?}"
+        );
+    }
+    let replay = crate::port::Target::parse("replay:/nonexistent/capture.txt").unwrap();
+    let c = protocol_reset_check(
+        &t,
+        "replay:/nonexistent/capture.txt",
+        &replay,
+        None,
+        &none,
+        &counting,
+    );
+    assert!(c.found.contains("capture played back"), "{c:?}");
+    let listening = crate::roles::Roles {
+        listen: vec!["sim".into()],
+    };
+    let c = protocol_reset_check(&t, "sim", &sim, None, &listening, &counting);
+    assert!(c.found.contains("listen only"), "{c:?}");
+    let mut rec = healthy();
+    rec.file("/proc/5150/comm", "icarus\n")
+        .file("/proc/5150/cmdline", "icarus\0record\0--auto\0");
+    let c = protocol_reset_check(&rec, "/dev/ttyUSB1", &usb, None, &none, &counting);
+    assert!(
+        c.found.contains("not sent: a recording may have it"),
+        "{c:?}"
+    );
+    assert_eq!(sent.get(), 0, "nothing was sent to a refused adapter");
+}
+
+/// ICA-236's review: while a recording holds the recording lock (the window's Record drive or `icarus obd live --csv`
+/// over Bluetooth or Wi-Fi, which no /proc look finds), neither the adapter's reset nor its identity check speaks to a
+/// real adapter; the simulated vehicle is never kept off; with the lock let go, both go ahead.
+#[test]
+fn a_held_recording_lock_keeps_the_doctor_off_a_real_adapter() {
+    let d = std::env::temp_dir().join(format!("icarus-doctor-reclock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let lock = d.join("recording.lock");
+    let held = crate::reclock::take_in(&lock).unwrap();
+    let t = healthy();
+    let none = crate::roles::Roles::default();
+    let asked = std::cell::Cell::new(0);
+    let reset = |_: &crate::port::Target| {
+        asked.set(asked.get() + 1);
+        Ok(crate::elm::ProtocolReset {
+            answer: vec!["OK".into()],
+            ..Default::default()
+        })
+    };
+    let id = |_: &crate::port::Target| {
+        asked.set(asked.get() + 1);
+        Ok(crate::elm::AdapterInfo::default())
+    };
+    for spec in [
+        "bt:00:11:22:33:44:55",
+        "tcp:192.0.2.10:35000",
+        "/dev/ttyUSB1",
+    ] {
+        let target = crate::port::Target::parse(spec).unwrap();
+        let c = protocol_reset_check(&t, spec, &target, Some(&lock), &none, &reset);
+        assert!(
+            c.verdict == Verdict::Warn && c.found.contains("not sent: a drive is being recorded"),
+            "{spec}: {c:?}"
+        );
+        let c = adapter_check(&t, spec, &target, Some(&lock), &id);
+        assert!(
+            c.found.contains("not asked: a drive is being recorded"),
+            "{spec}: {c:?}"
+        );
+    }
+    assert_eq!(asked.get(), 0, "nothing was asked of a real adapter");
+    let sim = crate::port::Target::parse("sim").unwrap();
+    let c = protocol_reset_check(&t, "sim", &sim, Some(&lock), &none, &reset);
+    assert_eq!((c.verdict, asked.get()), (Verdict::Ok, 1), "{c:?}");
+    drop(held);
+    let bt = crate::port::Target::parse("bt:00:11:22:33:44:55").unwrap();
+    let c = protocol_reset_check(&t, "bt:00:11:22:33:44:55", &bt, Some(&lock), &none, &reset);
+    assert_eq!((c.verdict, asked.get()), (Verdict::Ok, 2), "{c:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// ICA-236: a read-only session (the floor, as `--read-only` holds it) refuses the adapter's write too, nothing sent.
+#[test]
+fn a_read_only_session_does_not_set_the_stored_protocol_back() {
+    crate::lock::hold_session_read_only();
+    let sent = std::cell::Cell::new(0);
+    let sim = crate::port::Target::parse("sim").unwrap();
+    let c = protocol_reset_check(
+        &healthy(),
+        "sim",
+        &sim,
+        None,
+        &crate::roles::Roles::default(),
+        &|_| {
+            sent.set(sent.get() + 1);
+            Ok(crate::elm::ProtocolReset::default())
+        },
+    );
+    assert_eq!((c.verdict, sent.get()), (Verdict::Warn, 0), "{c:?}");
+    assert!(c.found.contains("session is read-only"), "{c:?}");
 }
 
 #[test]

@@ -76,10 +76,33 @@ advice for me to follow ("sudo usermod -aG uucp $USER, then log in again"). It r
 (`bluetoothctl devices Paired`, `info` and `show`, `rfcomm` with nothing after it, `pacman -Q icarus-git`), and gives each
 a few seconds. `--adapter` is asked only when given (never `ICARUS_ADAPTER`'s default), speaks only to the adapter (a reset,
 then ATI, STI, STDI and ATRV: no protocol is set and nothing goes onto the vehicle's bus), and is refused while a recording
-or another program may have that adapter. A MAC address shows its maker's half only (`00:04:3E:**:**:**`), a VIN its
+or another program may have that adapter: an `icarus record` on it, another program holding its port, or the recording
+lock held at all (the window's Record drive and `icarus obd live --csv` hold it, over Bluetooth and Wi-Fi too; the
+simulated vehicle is never kept off). A MAC address shows its maker's half only (`00:04:3E:**:**:**`), a VIN its
 serial part masked, an MX+'s serial digits in its name as `*`, and a device's serial number is never read. A program of
 another user (ModemManager, gpsd) cannot be seen holding a port, and a port's exclusive mark shows only to a program that
 opens it, which the doctor does not.
+
+One thing the doctor changes, and only when I ask for it by name: an adapter's stored protocol.
+
+```sh
+icarus doctor --adapter /dev/ttyUSB0 --reset-protocol
+                                    # sends ATSP00 and says exactly what the adapter answered
+```
+
+Earlier builds of Icarus set the protocol with `ATSP n` for a bus watch and on the way back from Ford's MS-CAN, and the
+ELM327 data sheet says `SP h` saves the protocol "as the new default", with no automatic search after that (Icarus tries a
+protocol with `ATTP` there now, which saves nothing). `ATSP00` is the data sheet's "erase the Stored Protocol": since the
+ELM327's v1.3, `SP 0` sets automatic without writing its memory, and "if you really want to change what is stored in the
+internal EEPROM, you must now use the new AT SP 00 command". It is an adapter setting, not a vehicle write: nothing goes
+to the vehicle, and none needs to be connected (an OBDLink EX or MX+ still takes its power from the OBD port). An answer
+of `OK` means it took it; `?` means the adapter does not know the command (an ELM327 before v1.3, or a clone), and its
+stored protocol is as it was. Whether an STN chip (an OBDLink) keeps it the way the ELM327 data sheet describes is not
+checked; the answer says so. It is refused, with nothing sent, for anything but an ELM327 or STN adapter (a CAN
+interface, an SLCAN adapter, a J2534 cable such as the OpenPort, a capture played back), for a device set to listen only,
+in a read-only session (`--read-only`, `ICARUS_READ_ONLY`, a guest session: those are about changes to a vehicle, and
+this is the adapter's memory, so keeping to them here is Icarus's own conservative choice), and while a recording or
+another program may have the adapter, as for `--adapter` above. The simulated adapter (`--adapter sim`) takes it too, and is said to be a stand-in.
 
 ## Trouble codes
 

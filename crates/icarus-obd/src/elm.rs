@@ -104,9 +104,18 @@ pub struct AdapterInfo {
 /// a serial adapter that does not answer at its speed is looked for at the others as `connect_target` does. Only an
 /// ELM327 or STN adapter: a CAN interface, an SLCAN adapter or a J2534 cable has none of these.
 pub fn identify_target(target: &crate::port::Target) -> Result<AdapterInfo, String> {
+    let (elm, note) = adapter_only(target)?;
+    Ok(identify_elm(elm, note))
+}
+
+/// The adapter `target` names, set up to speak to it alone (`Elm::setup` with no protocol command: a reset, echo, line
+/// feeds, spaces and headers, `STI`, `ATRV`), a serial one looked for at the usual speeds. Nothing goes onto the
+/// vehicle's bus. Only an ELM327 or STN adapter (or a stand-in for one): a CAN interface, an SLCAN adapter or a J2534
+/// cable is refused, with why.
+fn adapter_only(target: &crate::port::Target) -> Result<(Elm, Option<String>), String> {
     use crate::port::Target;
     let how = |p: Box<dyn Port>, reset: Reset| Elm::setup(p, "", reset);
-    let (elm, note) = match target {
+    match target {
         Target::Serial { path, baud } => connect_serial_with(
             path,
             *baud,
@@ -118,30 +127,103 @@ pub fn identify_target(target: &crate::port::Target) -> Result<AdapterInfo, Stri
                 .open()
             },
             &how,
-        )?,
+        ),
         Target::Sim { .. }
         | Target::Bluetooth { .. }
         | Target::Tcp(_)
         | Target::Replay(_)
         | Target::SimReplay(_)
-        | Target::SimBench(_) => {
-            return identify_port(target.open().map_err(|e| e.to_string())?);
-        }
-        _ => {
-            return Err(
-                "not an ELM327 or STN adapter (a CAN interface, an SLCAN adapter or a J2534 cable): it has no ATI to \
-                 ask"
-                .into(),
-            )
-        }
-    };
-    Ok(identify_elm(elm, note))
+        | Target::SimBench(_) => Ok((adapter_on(target.open().map_err(|e| e.to_string())?)?, None)),
+        _ => Err(NOT_ELM.into()),
+    }
 }
 
-/// `identify_target` on a port opened already (Bluetooth, Wi-Fi, the simulated adapter).
+/// `adapter_only` on a port opened already (Bluetooth, Wi-Fi, the simulated adapter).
+pub(crate) fn adapter_on(port: Box<dyn Port>) -> Result<Elm, String> {
+    Elm::setup(port, "", Reset::Full).map_err(|e| e.to_string())
+}
+
+/// `identify_target` on a port opened already.
+#[cfg(test)]
 pub(crate) fn identify_port(port: Box<dyn Port>) -> Result<AdapterInfo, String> {
-    let elm = Elm::setup(port, "", Reset::Full).map_err(|e| e.to_string())?;
-    Ok(identify_elm(elm, None))
+    Ok(identify_elm(adapter_on(port)?, None))
+}
+
+/// Why a CAN interface, an SLCAN adapter or a J2534 cable is not asked as an ELM327 adapter.
+const NOT_ELM: &str = "not an ELM327 or STN adapter (a CAN interface, an SLCAN adapter or a J2534 cable): it has no AT \
+                       commands";
+
+/// The command that sets an ELM327's stored protocol back to automatic (ICA-236). The ELM327 data sheet (ELM327DSI, for
+/// v2.0; "SP 00 [erase the Stored Protocol]" and "SP h"): "SP h" sets the protocol "and also save[s] it as the new
+/// default", whatever the AT M0/M1 setting; "Beginning with v1.3 of the ELM327, a write to EEPROM will no longer be
+/// performed for an SP 0 (or an SP A0, or SP 0A) command, but the command will still reset the protocol to 0 for you. If
+/// you really want to change what is stored in the internal EEPROM, you must now use the new AT SP 00 command." It also
+/// says SP 00 "should not normally be used when connecting to a vehicle": it is an adapter setting, sent only when I ask
+/// for it (`icarus doctor --adapter A --reset-protocol`), never at a connect. Whether an STN chip (an OBDLink) keeps it
+/// the same way is unverified: the data sheet is Elm Electronics' own, and the STN's reference was not checked for it.
+pub const ERASE_STORED_PROTOCOL: &str = "ATSP00";
+
+/// What an ELM327 or STN adapter answered to `ERASE_STORED_PROTOCOL` (ICA-236).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProtocolReset {
+    /// Its ID (from the reset) and an STN chip's (`STI`).
+    pub id: String,
+    pub stn: Option<String>,
+    /// The answer's lines as the adapter gave them ("OK"; "?" from one that does not know the command).
+    pub answer: Vec<String>,
+    /// What stands where an adapter and a vehicle would be, when it is no real adapter (the simulated one).
+    pub stand_in: Option<crate::link::StandIn>,
+    /// How a serial adapter's speed was found, when it was not the one given.
+    pub note: Option<String>,
+}
+
+impl ProtocolReset {
+    /// Whether the adapter took it (answered OK).
+    pub fn taken(&self) -> bool {
+        self.answer.iter().any(|l| l == "OK")
+    }
+}
+
+/// Why `target` is never sent `ERASE_STORED_PROTOCOL`, if it is not: anything but an ELM327 or STN adapter or the
+/// simulated one. A capture played back has no adapter behind it; the others have no AT commands.
+pub fn protocol_reset_refused(target: &crate::port::Target) -> Option<&'static str> {
+    use crate::port::Target;
+    match target {
+        Target::Serial { .. }
+        | Target::Bluetooth { .. }
+        | Target::Tcp(_)
+        | Target::Sim { .. }
+        | Target::SimReplay(_)
+        | Target::SimBench(_) => None,
+        Target::Replay(_) => Some("a capture played back: there is no adapter behind it to set"),
+        Target::Can(_) | Target::Slcan { .. } | Target::J2534(_) => Some(NOT_ELM),
+    }
+}
+
+/// Sets the stored protocol of the ELM327 or STN adapter `target` names back to automatic (`ERASE_STORED_PROTOCOL`) and
+/// says what it answered. Only the adapter is spoken to: its setup (`adapter_only`, no protocol command) and the one
+/// command; nothing goes to the vehicle, and none needs to be connected. Refused, with nothing opened, for what
+/// `protocol_reset_refused` names.
+pub fn reset_stored_protocol(target: &crate::port::Target) -> Result<ProtocolReset, String> {
+    if let Some(why) = protocol_reset_refused(target) {
+        return Err(why.into());
+    }
+    let (elm, note) = adapter_only(target)?;
+    erase_stored_protocol(elm, note)
+}
+
+/// `reset_stored_protocol` on an adapter set up already (`adapter_only`).
+fn erase_stored_protocol(mut elm: Elm, note: Option<String>) -> Result<ProtocolReset, String> {
+    let answer = elm
+        .command(ERASE_STORED_PROTOCOL, Duration::from_secs(2))
+        .map_err(|e| e.to_string())?;
+    Ok(ProtocolReset {
+        id: elm.id.clone(),
+        stn: elm.stn.clone(),
+        answer,
+        stand_in: elm.stand_in(),
+        note,
+    })
 }
 
 /// `identify_target`'s answers from an adapter set up already.
@@ -2700,6 +2782,85 @@ mod tests {
             check_errors(&lines(&["UNABLE TO CONNECT"])),
             Err(ObdError::NoConnection(_))
         ));
+    }
+
+    /// ICA-236: setting an adapter's stored protocol back to automatic sends exactly `ATSP00` once, beside the setup's own
+    /// adapter commands, and nothing that reaches a vehicle (no request, no other protocol command); the answer is given as
+    /// the adapter gave it, the simulated adapter said to be a stand-in. One that does not know the command answers "?",
+    /// and that is what is said. A CAN interface, an SLCAN adapter, a J2534 cable and a capture played back are refused
+    /// before anything is opened.
+    #[test]
+    fn the_stored_protocol_is_set_back_with_atsp00_and_nothing_else() {
+        use super::{
+            adapter_on, erase_stored_protocol, protocol_reset_refused, ERASE_STORED_PROTOCOL,
+        };
+        use crate::sim::recording::Recorder;
+        let (port, sent) = Recorder::new(SimCar::new().with_stn());
+        let r = erase_stored_protocol(adapter_on(Box::new(port)).unwrap(), None).unwrap();
+        assert_eq!(r.answer, ["OK"]);
+        assert!(r.taken());
+        assert_eq!(r.stn.as_deref(), Some("STN2255 v5.10.3"));
+        let log = sent.lock().unwrap().clone();
+        assert_eq!(ERASE_STORED_PROTOCOL, "ATSP00");
+        assert_eq!(
+            log.iter().filter(|l| *l == "ATSP00\r").count(),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(log.last().map(String::as_str), Some("ATSP00\r"), "{log:?}");
+        for l in &log {
+            let c = l.trim_end_matches('\r');
+            assert!(
+                c.starts_with("AT") || c.starts_with("ST"),
+                "only adapter commands, no request onto the bus: {log:?}"
+            );
+            assert!(
+                c == "ATSP00" || !(c.starts_with("ATSP") || c.starts_with("ATTP")),
+                "no other protocol command: {log:?}"
+            );
+        }
+        assert!(!log.iter().any(|l| l == "ACKED"), "{log:?}");
+        // an adapter without the command says "?", and that is the answer given
+        let (mut port, _) = Recorder::new(SimCar::new());
+        port.unknown = Some("ATSP00");
+        let r = erase_stored_protocol(adapter_on(Box::new(port)).unwrap(), None).unwrap();
+        assert_eq!(
+            (r.answer.as_slice(), r.taken()),
+            (&["?".to_string()][..], false)
+        );
+        // nothing but an ELM327 or STN adapter (or the simulated one) is sent it
+        for spec in [
+            "can0",
+            "slcan:/dev/ttyACM0",
+            "openport",
+            "mongoose:/dev/ttyACM0",
+            "sim:j2534",
+        ] {
+            let t = crate::port::Target::parse(spec).unwrap();
+            let why = protocol_reset_refused(&t).unwrap();
+            assert!(
+                why.contains("not an ELM327 or STN adapter"),
+                "{spec}: {why}"
+            );
+            assert_eq!(super::reset_stored_protocol(&t).unwrap_err(), why);
+        }
+        let replay = crate::port::Target::parse("replay:/nonexistent/capture.txt").unwrap();
+        assert!(protocol_reset_refused(&replay)
+            .unwrap()
+            .contains("capture played back"));
+        for spec in [
+            "sim",
+            "/dev/ttyUSB0",
+            "bt:00:11:22:33:44:55",
+            "tcp:127.0.0.1:35000",
+        ] {
+            let t = crate::port::Target::parse(spec).unwrap();
+            assert!(protocol_reset_refused(&t).is_none(), "{spec}");
+        }
+        // through the target: the simulated adapter, a stand-in
+        let r = super::reset_stored_protocol(&crate::port::Target::parse("sim").unwrap()).unwrap();
+        assert!(r.taken(), "{r:?}");
+        assert_eq!(r.stand_in, Some(crate::link::StandIn::Sim));
     }
 
     #[test]

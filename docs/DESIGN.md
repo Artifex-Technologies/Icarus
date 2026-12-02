@@ -492,13 +492,24 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   command of its own that has not answered in a few seconds (bluetoothctl waiting for a daemon), nothing else.
   `devices::scan_in` and `port::holding_in` read through it too, so the doctor sees what the rest of Icarus sees.
 - **Advice, never action.** No sudo, no group change, no install, no pairing or binding, no program stopped: what to do is
-  text ("sudo usermod -aG uucp $USER, then log in again").
+  text ("sudo usermod -aG uucp $USER, then log in again"). One exception, asked for by name and run instead of the
+  checks (ICA-236): `--adapter A --reset-protocol` sends `ATSP00` (`elm::ERASE_STORED_PROTOCOL`, the ELM327 data sheet's
+  "erase the Stored Protocol", which writes automatic into the adapter's memory) and says what the adapter answered. It
+  is an adapter setting, not a vehicle write: the adapter is set up as for `--adapter` (no protocol command), then that
+  one command; nothing goes to the vehicle. Refused with nothing sent for anything but an ELM327 or STN adapter
+  (`elm::protocol_reset_refused`: a CAN interface, SLCAN, J2534, a replay), for a listen-only device, in a read-only
+  session (the floor and guest mode are about changes to a vehicle; keeping to them for the adapter's memory is Icarus's
+  own conservative choice) and while a recording or another program may have the adapter (`doctor::busy`, the same look
+  as the adapter's check). For an STN chip the data sheet's
+  behavior is unverified, and the answer says so.
 - **Nothing private in full.** Every line goes through `doctor::scrub`: a MAC address keeps its maker's half, a VIN is
   masked as `vin::masked` does, a Bluetooth name's serial digits are hidden, a device's serial number is never read, and the
   Read-Only list is said by the vehicles' names.
 - **The adapter only when asked.** `--adapter A` (never the default adapter) asks the adapter who it is
   (`elm::identify_target`: a reset, ATI, STI, STDI, ATRV; no protocol set, nothing onto the bus), and not at all while an
-  `icarus record` that may use it runs or /proc shows another program with its port open. The window does not offer it,
+  `icarus record` that may use it runs, the recording lock is held (`reclock`: the window's Record drive and `icarus obd
+  live --csv` hold it on any adapter, Bluetooth and Wi-Fi included, which no /proc look finds; never for a simulated
+  vehicle or a replay, as `free_to_record`), or /proc shows another program with its port open. The window does not offer it,
   since it may be connected to that adapter itself.
 - **Tests on a made-up computer.** `systree::MadeUp` holds files, links, devices, programs and commands' answers in memory;
   the tests run every check on a healthy one (all pass) and on each broken one (named with what to do), and hold every

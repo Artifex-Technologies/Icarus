@@ -16,6 +16,9 @@
 //!   and **where the files are**.
 //! - With `--adapter A` only, **the adapter itself** (`adapter_check`): its ID, chip, device line, serial speed and the
 //!   voltage at the port, refused while a recording or another program has it.
+//! - With `--adapter A --reset-protocol` only, and instead of the checks, **the adapter's stored protocol set back to
+//!   automatic** (`protocol_reset_check`, ICA-236): `ATSP00` to an ELM327 or STN adapter, an adapter setting and the one
+//!   thing the doctor changes; nothing goes to the vehicle.
 //!
 //! Nothing here changes the computer: every read goes through a `SystemTree` (no write in it; commands only from its
 //! read-only list), what to do is advice text only (`sudo usermod -aG uucp $USER, then log in again`), and no program is
@@ -89,6 +92,18 @@ impl Check {
         self
     }
 
+    /// As `icarus doctor` prints it: the verdict, the title and what was found, then its lines and what to do.
+    pub fn text(&self) -> String {
+        let mut o = format!("[{}] {}: {}\n", self.verdict.word(), self.title, self.found);
+        for l in &self.lines {
+            o.push_str(&format!("      {l}\n"));
+        }
+        if let Some(f) = &self.fix {
+            o.push_str(&format!("      what to do: {f}\n"));
+        }
+        o
+    }
+
     /// The same with every MAC address and VIN in it masked (`scrub`).
     fn scrubbed(self) -> Check {
         Check {
@@ -134,18 +149,7 @@ impl Report {
     pub fn text(&self) -> String {
         let mut o = String::new();
         for c in &self.checks {
-            o.push_str(&format!(
-                "[{}] {}: {}\n",
-                c.verdict.word(),
-                c.title,
-                c.found
-            ));
-            for l in &c.lines {
-                o.push_str(&format!("      {l}\n"));
-            }
-            if let Some(f) = &c.fix {
-                o.push_str(&format!("      what to do: {f}\n"));
-            }
+            o.push_str(&c.text());
         }
         let (fix, check) = (self.count(Verdict::Fail), self.count(Verdict::Warn));
         o.push_str(&match (fix, check) {
@@ -1381,17 +1385,21 @@ fn files(tree: &dyn SystemTree) -> Check {
     .lines(lines)
 }
 
-/// The adapter's own check (`icarus doctor --adapter A`): refused while a recording or another program has it, else its
-/// identity as `identify` reads it (`elm::identify_target`: reads only, nothing onto the vehicle's bus). `spec` is the
-/// adapter as written.
-pub fn adapter_check(
+/// Why the adapter `spec` (`target`) is not to be spoken to now, as check `id` titled `title` (`what`: "not asked"):
+/// an Icarus recording that may use it, the recording lock at `lock` held (`reclock`: the window's Record drive and
+/// `icarus obd live --csv` hold it too, on any adapter, Bluetooth and Wi-Fi included; a simulated vehicle or a replay is
+/// never kept off, as `free_to_record` has it), or another program with its port open (/proc). None when none of
+/// these. The lock is the one look outside `tree`: an flock, which a system tree has no way to ask.
+fn busy(
     tree: &dyn SystemTree,
     spec: &str,
     target: &crate::port::Target,
-    identify: &dyn Fn(&crate::port::Target) -> Result<crate::elm::AdapterInfo, String>,
-) -> Check {
+    lock: Option<&Path>,
+    id: &'static str,
+    title: &'static str,
+    what: &str,
+) -> Option<Check> {
     use crate::port::Target;
-    const T: &str = "The adapter";
     let me = me(tree);
     let path = match target {
         Target::Serial { path, .. } | Target::Slcan { path, .. } => Some(path.as_str()),
@@ -1417,38 +1425,66 @@ pub fn adapter_check(
         .map(Running::describe)
         .collect();
     if !recording.is_empty() {
-        return Check::new(
-            "adapter",
-            T,
-            Verdict::Warn,
-            format!(
-                "not asked: a recording may have it ({})",
-                recording.join("; ")
-            ),
-        )
-        .fix("ask again once the recording has stopped (Icarus never stops it for you)");
-    }
-    if let Some(p) = path {
-        let held: Vec<String> = crate::port::holding_in(tree, Path::new("/proc"), Path::new(p))
-            .into_iter()
-            .filter(|(pid, _)| Some(*pid) != me.pid)
-            .map(|(pid, name)| {
-                running
-                    .iter()
-                    .find(|r| r.pid == pid)
-                    .map(Running::describe)
-                    .unwrap_or(format!("{name} (process {pid})"))
-            })
-            .collect();
-        if !held.is_empty() {
-            return Check::new(
-                "adapter",
-                T,
+        return Some(
+            Check::new(
+                id,
+                title,
                 Verdict::Warn,
-                format!("not asked: {p} is open in {}", held.join("; ")),
+                format!("{what}: a recording may have it ({})", recording.join("; ")),
             )
-            .fix("close that program first (Icarus never closes it for you), then ask again");
-        }
+            .fix("ask again once the recording has stopped (Icarus never stops it for you)"),
+        );
+    }
+    if !crate::port::is_simulated(spec) && lock.is_some_and(crate::reclock::held_in) {
+        return Some(
+            Check::new(
+                id,
+                title,
+                Verdict::Warn,
+                format!(
+                    "{what}: a drive is being recorded (the recording lock is held: icarus record, the window's Record \
+                     drive or icarus obd live --csv), and it may be on this adapter"
+                ),
+            )
+            .fix("ask again once the recording has stopped (Icarus never stops it for you)"),
+        );
+    }
+    let p = path?;
+    let held: Vec<String> = crate::port::holding_in(tree, Path::new("/proc"), Path::new(p))
+        .into_iter()
+        .filter(|(pid, _)| Some(*pid) != me.pid)
+        .map(|(pid, name)| {
+            running
+                .iter()
+                .find(|r| r.pid == pid)
+                .map(Running::describe)
+                .unwrap_or(format!("{name} (process {pid})"))
+        })
+        .collect();
+    (!held.is_empty()).then(|| {
+        Check::new(
+            id,
+            title,
+            Verdict::Warn,
+            format!("{what}: {p} is open in {}", held.join("; ")),
+        )
+        .fix("close that program first (Icarus never closes it for you), then ask again")
+    })
+}
+
+/// The adapter's own check (`icarus doctor --adapter A`): refused while a recording or another program may have it
+/// (`busy`, the recording lock at `lock` included), else its identity as `identify` reads it (`elm::identify_target`:
+/// reads only, nothing onto the vehicle's bus). `spec` is the adapter as written.
+pub fn adapter_check(
+    tree: &dyn SystemTree,
+    spec: &str,
+    target: &crate::port::Target,
+    lock: Option<&Path>,
+    identify: &dyn Fn(&crate::port::Target) -> Result<crate::elm::AdapterInfo, String>,
+) -> Check {
+    const T: &str = "The adapter";
+    if let Some(busy) = busy(tree, spec, target, lock, "adapter", T, "not asked") {
+        return busy;
     }
     match identify(target) {
         Ok(a) => {
@@ -1492,6 +1528,137 @@ pub fn adapter_check(
             "check it is plugged into the vehicle (an OBDLink EX or MX+ takes its power from the OBD port) and, for \
              Bluetooth, paired and in reach",
         )
+        .scrubbed(),
+    }
+}
+
+/// Setting the adapter's stored protocol back to automatic (ICA-236, `icarus doctor --adapter A --reset-protocol`), the
+/// one thing the doctor changes, and only when asked by name. It is an adapter setting, not a vehicle write: `ATSP00`
+/// (`elm::ERASE_STORED_PROTOCOL`) goes to the adapter through `reset` (`elm::reset_stored_protocol`), nothing goes to the
+/// vehicle, and no vehicle needs to be connected. Refused with nothing sent for anything but an ELM327 or STN adapter
+/// (`elm::protocol_reset_refused`), in a read-only session (`lock::session_read_only`: the floor or a guest session),
+/// for a device set to listen only (`roles`), and while a recording or another program may have the adapter (`busy`,
+/// the recording lock at `lock` included). The read-only session's refusal is Icarus's own conservative choice: the
+/// floor and guest mode are about changes to a vehicle, and this is the adapter's memory, but a session started
+/// read-only is not one to write anything in. The answer is said as the adapter gave it.
+pub fn protocol_reset_check(
+    tree: &dyn SystemTree,
+    spec: &str,
+    target: &crate::port::Target,
+    lock: Option<&Path>,
+    roles: &crate::roles::Roles,
+    reset: &dyn Fn(&crate::port::Target) -> Result<crate::elm::ProtocolReset, String>,
+) -> Check {
+    const ID: &str = "protocol-reset";
+    const T: &str = "The adapter's stored protocol";
+    const SENT: &str = "ATSP00 is an adapter setting, not a vehicle write: nothing goes to the vehicle, and none needs to \
+                        be connected";
+    let refused = |found: String, fix: &str| {
+        Check::new(ID, T, Verdict::Warn, found)
+            .fix(fix)
+            .lines(vec![SENT.into()])
+            .scrubbed()
+    };
+    if let Some(why) = crate::elm::protocol_reset_refused(target) {
+        return refused(
+            format!("not sent to {spec}: {why}"),
+            "only an ELM327 or STN adapter (an OBDLink, an ELM327 cable or clone) keeps a stored protocol to set back",
+        );
+    }
+    if crate::lock::session_read_only() {
+        return refused(
+            "not sent: this session is read-only (--read-only, ICARUS_READ_ONLY or a guest session). That is about \
+             changes to a vehicle, and this is the adapter's own memory, but Icarus keeps to it here as well, its own \
+             conservative choice"
+                .into(),
+            "run it again in a session that is not read-only",
+        );
+    }
+    if roles.is_listen(spec) {
+        return refused(
+            format!(
+                "not sent: {} is set to listen only, and Icarus sends it nothing",
+                spec.trim()
+            ),
+            "change its role to Talk in the window's Settings (the gear) first, if it is to be set back",
+        );
+    }
+    if let Some(busy) = busy(tree, spec, target, lock, ID, T, "not sent") {
+        return busy.lines(vec![SENT.into()]).scrubbed();
+    }
+    match reset(target) {
+        Ok(r) => {
+            let answered = if r.answer.is_empty() {
+                "nothing".to_string()
+            } else {
+                r.answer.join(" ")
+            };
+            let mut lines = vec![
+                format!("sent: {}", crate::elm::ERASE_STORED_PROTOCOL),
+                format!("answered: {answered}"),
+                SENT.into(),
+                format!("ID: {}", r.id),
+            ];
+            if let Some(s) = &r.stn {
+                lines.push(format!(
+                    "chip: {s}: whether an STN chip keeps ATSP00 as the ELM327 data sheet describes is unverified"
+                ));
+            }
+            if r.stand_in.is_some() {
+                lines.push(
+                    "the simulated adapter: a stand-in, so no real adapter's memory was written".into(),
+                );
+            }
+            if let Some(n) = &r.note {
+                lines.push(n.clone());
+            }
+            let (verdict, found, fix) = if r.taken() {
+                (
+                    Verdict::Ok,
+                    format!(
+                        "{spec} answered OK: per the ELM327 data sheet, its stored protocol is automatic (0) again"
+                    ),
+                    None,
+                )
+            } else if r.answer.iter().any(|l| l == "?") {
+                (
+                    Verdict::Warn,
+                    format!(
+                        "{spec} answered ?: it does not know ATSP00 (the ELM327 data sheet gives it from v1.3; a \
+                         clone may lack it), so its stored protocol is as it was"
+                    ),
+                    Some(
+                        "nothing to do unless another program finds the adapter fixed on one protocol; Icarus \
+                         itself starts each connection on the automatic search (ATSP0)",
+                    ),
+                )
+            } else {
+                (
+                    Verdict::Warn,
+                    format!(
+                        "{spec} answered {answered}, not OK: whether its stored protocol changed is not known"
+                    ),
+                    Some("ask again; an adapter that keeps answering so may not have the command"),
+                )
+            };
+            let c = Check::new(ID, T, verdict, found).lines(lines);
+            match fix {
+                Some(f) => c.fix(f),
+                None => c,
+            }
+            .scrubbed()
+        }
+        Err(e) => Check::new(
+            ID,
+            T,
+            Verdict::Fail,
+            format!("{spec} did not answer as an adapter: {e}"),
+        )
+        .fix(
+            "check it has power (an OBDLink EX or MX+ takes its power from the OBD port, though nothing is sent to the \
+             vehicle) and, for Bluetooth, is paired and in reach",
+        )
+        .lines(vec![SENT.into()])
         .scrubbed(),
     }
 }

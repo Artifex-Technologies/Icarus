@@ -156,7 +156,9 @@ J2534 layer, so the adapters FORScan uses are Icarus's adapters too; a vLinker F
 Ford's medium-speed CAN (pins 3 and 11), where FORScan finds older Fords' body modules, is reached the way the OBDLink does
 it: Icarus switches the STN chip to that bus (`STP53`) for a module marked `bus = "ms-can"` and back (`ATTP6`, which
 writes nothing into the adapter's memory) afterwards, and sends requests longer than a frame with `STPX`. These commands are in one table (`elm::STN_UNVERIFIED`) and have not
-yet been checked on a real OBDLink.
+yet been checked on a real OBDLink. Earlier builds went back with `ATSP6`, which the ELM327 data sheet has saving protocol
+6 as the adapter's default with no automatic search; `icarus doctor --adapter A --reset-protocol` sends `ATSP00` to set the
+stored protocol back to automatic (unverified on an STN chip: the answer is shown as the adapter gives it).
 
 ## Techstream (Toyota)
 

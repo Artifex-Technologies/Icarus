@@ -2699,11 +2699,14 @@ impl SimCar {
                 None => "?".into(),
             }],
             // set a protocol (ATSP, kept by a real adapter as its default) or try one (ATTP, not kept): both put the
-            // adapter on an OBD-II protocol, the main bus. 0 is the automatic search, and A before a protocol a search
-            // that tries that one first
+            // adapter on an OBD-II protocol, the main bus. 0 is the automatic search (00 too: ATSP00 writes it as the
+            // stored protocol), and A before or after a protocol a search that tries that one first; A alone is
+            // protocol A, J1939
             _ if c.starts_with("ATSP") || c.starts_with("ATTP") => {
+                let p = &c[4..];
                 self.ms = false;
-                self.searching = &c[4..] == "0" || c[4..].starts_with('A');
+                self.searching = matches!(p, "0" | "00")
+                    || (p.len() == 2 && (p.starts_with('A') || p.ends_with('A')));
                 ok
             }
             _ if c.starts_with("ATL") || c.starts_with("ATST") || c.starts_with("ATAT") => ok,
