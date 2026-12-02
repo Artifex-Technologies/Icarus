@@ -118,8 +118,8 @@ Four things read with the standard services and said in words, each a pure funct
 
 ## Editing (files only)
 
-Editing in a table (Maps page: click a cell, type or step; undo a map or all) and on the command line
-(`icarus set`), saved as new files only (`icarus-core` edit.rs), checksums corrected from a per-definition description
+Editing in a table (Maps page: click a cell or choose a rectangle of them, type, step, interpolate, smooth, copy and
+paste; undo and redo, a map or all back to stock) and on the command line (`icarus set`, one cell or a block), saved as new files only (`icarus-core` edit.rs), checksums corrected from a per-definition description
 that must match the stock image first (`checksum.rs`: sums, XOR, CRC-16/CCITT, CRC-32; `icarus checksums`).
 
 **No edit of a value Icarus may show wrong** (ICA-199). A value shown wrong is itself a risk to the module the image goes
@@ -204,12 +204,28 @@ never written to a file. What is worth keeping is kept as a version or a saved i
 repository. A history file beside the image would be one more file of a real vehicle's values to keep out of a
 repository; in memory there is none.
 
+On the Maps page every edit goes through the history: a cell or a rectangle of them (`edit_cells`), a switch, a paste,
+"Undo this map" and "Undo all" (each puts bytes back as they were read, as one entry, so Ctrl+Z brings the edits back),
+and "Edit from it" (a version's bytes taken as the edits). The page lists the entries with their time, and each has a
+"Revert #n" button that takes it back alone. Opening an image starts a new history. The Module settings page's undo is
+its own and does not use it.
+
+**The Maps page's keys** (`edit::map_keys`), read only while no text box has the keyboard (typing in the value box is
+typing): + (or =) and - step every chosen cell one stored step, ten with Shift (on a keyboard where + is Shift with =,
++ is ten steps and = one); * sets every chosen cell to the value in the box (the first cell's, unless another was
+typed); H and V interpolate along the rows and columns chosen, Ctrl+I the plane; Ctrl+C copies the chosen cells with
+their axes as tab-separated text and Ctrl+V pastes such text where its axes say (the window turns these two into copy
+and paste events, the clipboard's text with the paste); Ctrl+Z undoes and Ctrl+Shift+Z redoes. A click chooses a cell,
+Shift with a click the rectangle from it to another, and a drag the rectangle it crosses. The value box with Enter
+(or Set), Add and Scale % act on every chosen cell too.
+
 **The Maps page is tested as I use it** (ICA-136, `crates/icarus-app/src/maps/window_tests.rs`). egui_kittest (egui's
 own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process
 (`Maps::page`) and drives it through what the accessibility tree says of its widgets: Open, a map in the list (each row
-names itself and whether it is chosen), a cell, the - and + buttons, + with Shift held (Shift changes nothing today: one
-step as well), a value typed into the box and Enter. The page has no keys of its own for a map besides Enter in the box.
-No renderer is on (no `wgpu`, no snapshots), so nothing is drawn and no window opens: the tests run under
+names itself and whether it is chosen), a cell, the - and + buttons, a value typed into the box and Enter, and (ICA-137)
+a rectangle chosen with a click and a Shift-click or a drag, the page's keys pressed (+ and - with and without Shift, H,
+V, Ctrl+I, *, Ctrl+Z, Ctrl+Shift+Z), the copy and paste events the window makes of Ctrl+C and Ctrl+V (the copied text
+read from the page's output), and the edit history's Revert, Undo all and Undo. No renderer is on (no `wgpu`, no snapshots), so nothing is drawn and no window opens: the tests run under
 `cargo test --workspace` without a display or a GPU. The definition and image are tiny files written for the tests into
 a scratch home (`TestHome`). Each step's stored byte is checked, a value past the limits and an edit refused while a check
 is open are shown where the page shows edit errors, and nothing else of the image changes.

@@ -1346,6 +1346,27 @@ value (or step it with - and +), Undo this map / Undo all, Save. A table shows a
 row) or, for a map, as a 3D surface that turns as you drag it; pointing at a value reads it, clicking it picks that cell to
 change.
 
+On the Maps page, Shift with a click chooses the rectangle from the cell chosen to the one clicked, and a drag across the
+cells chooses the rectangle it crosses; Set (or Enter in the value box), - and +, Add and Scale % then act on every cell
+of it, and the keys work on the cells chosen while the value box is not being typed in:
+
+| Key | What it does |
+|---|---|
+| `=` (or `+` on the keypad) / `-` | one step up / down (the smallest change the cell can store) |
+| Shift with `+` / `-` | ten steps up / down (on my keyboard `+` is Shift with `=`, so `+` is ten steps) |
+| `*` | every chosen cell to the value in the box (the first cell's, unless I typed another) |
+| `H` / `V` | interpolate along each row / column: its first and last chosen cells kept |
+| Ctrl+I | interpolate the plane: the four corners kept |
+| Ctrl+C | copy the chosen cells with their axes, tab-separated |
+| Ctrl+V | paste tab-separated text with axes where its axes say (refused when they are not the map's) |
+| Ctrl+Z / Ctrl+Shift+Z | undo / redo |
+
+Every edit is listed under "Edit history (this session)" with its time, the map, what was done and the cells' values
+before and after; "Revert #n" takes one edit back alone, the later ones kept, unless a later edit changed the same
+cells (then it says which, and undoing back to it is the way). "Undo this map" and "Undo all" are edits in that history
+too, so Ctrl+Z brings back what they took away. The history lives only while the image is open: nothing of it is
+written anywhere, and a version or a saved image is how I keep edits.
+
 **Versions.** "Stock" is the original image, never changed; a version is a name and the changes against it, kept as a
 small file (`<image> - <name>.version.toml`, the changed bytes with the original's bytes beside them, the original named
 by its size and CRC-32) in the same folder as edits, never over another file. On the Maps page, "Keep the edits as a
@@ -1374,7 +1395,8 @@ stored number (a linked value of 0 in `X*Y`) is refused.
 
 **Edits refused while a check is open.** A value shown wrong would be stored wrong, so an element whose reading rests on
 something not yet checked against the program its format comes from is shown but not edited: `icarus set` and the Maps
-page (Set, - and +, a switch) refuse it, saying why and naming the check. Two such checks are open:
+page (Set, - and +, a switch, and every edit of many cells: the whole edit, nothing written) refuse it, saying why and
+naming the check. Two such checks are open:
 
 - **ICA-54**, an XDF element whose values come from a formula that uses another value (a `VAR` of type `link` or
   `address`): its own values, one of its stored axes, or a linked axis whose element has such a formula. I have not yet

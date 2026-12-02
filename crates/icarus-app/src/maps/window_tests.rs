@@ -1,17 +1,21 @@
 //! ICA-136: the Maps page driven as I use it, in-process through egui_kittest (clicks and keys on the page's own widgets,
 //! found by what the accessibility tree says of them). Nothing is drawn and no window opens, so these run without a
 //! display or a GPU; the definition and image are tiny files written for the tests into a scratch home (`TestHome`).
+//! ICA-137: a rectangle of cells chosen with Shift-clicks and edited with the page's keys, copied and pasted, and the edit
+//! history undone, redone and one edit taken back alone.
 
+use super::edit::BIG_STEP;
 use super::Maps;
 use crate::TestHome;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{self, vec2, Key, Modifiers};
+use eframe::egui::{self, vec2, Event, Key, Modifiers};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use yggdrasil_ui::theme;
 
-/// A definition written for these tests: a 2 x 2 spark map (half a degree a step, 0 to 40), and a boost map whose
-/// column axis's formula uses another value (an edit of it is refused while ICA-54 is open).
+/// A definition written for these tests: a 2 x 2 spark map (half a degree a step, 0 to 40), a boost map whose column
+/// axis's formula uses another value (an edit of it is refused while ICA-54 is open), and a 3 x 3 fuel map (the stored
+/// number as it is, axes by position only).
 const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
 <XDFFORMAT version="1.70">
   <XDFHEADER>
@@ -49,17 +53,30 @@ const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
       <decimalpl>0</decimalpl>
     </XDFAXIS>
   </XDFTABLE>
+  <XDFTABLE uniqueid="0x4">
+    <title>Fuel</title>
+    <XDFAXIS id="x" uniqueid="0x0"><indexcount>3</indexcount></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>3</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x18" mmedelementsizebits="8" mmedrowcount="3" mmedcolcount="3" />
+      <decimalpl>0</decimalpl>
+    </XDFAXIS>
+  </XDFTABLE>
 </XDFFORMAT>"#;
+
+/// The fuel map as stored: 10 13 30 / 25 44 60 / 70 80 98.
+const FUEL: [u8; 9] = [10, 13, 30, 25, 44, 60, 70, 80, 98];
 
 /// The page on a scratch home's copy of `DEF` and a made-up image, opened with its own Open button.
 fn opened(home: &TestHome) -> Harness<'static, Maps> {
     let def = home.dir.join("test.xdf");
     std::fs::write(&def, DEF).unwrap();
-    let mut img = vec![0u8; 0x20];
+    let mut img = vec![0u8; 0x30];
     img[0x00] = 2;
     img[0x04..0x06].copy_from_slice(&[10, 20]);
     img[0x08..0x0A].copy_from_slice(&[7, 9]);
     img[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]); // 10.0, 15.0, 20.0, 25.0 deg
+    img[0x18..0x21].copy_from_slice(&FUEL);
     let image = home.dir.join("stock.bin");
     std::fs::write(&image, &img).unwrap();
     let mut maps = Maps::empty();
@@ -67,7 +84,7 @@ fn opened(home: &TestHome) -> Harness<'static, Maps> {
     maps.bin_path = image.display().to_string();
     let pal = theme::palette_for(true, None);
     let mut h = Harness::builder()
-        .with_size(vec2(1280.0, 900.0))
+        .with_size(vec2(1280.0, 1100.0))
         .build_ui_state(
             move |ui: &mut egui::Ui, m: &mut Maps| m.page(ui, &pal),
             maps,
@@ -83,8 +100,28 @@ fn stored(h: &Harness<'_, Maps>, at: usize) -> u8 {
     h.state().rom.as_ref().unwrap().bytes()[at]
 }
 
-/// ICA-136: a cell chosen on the page, then + and Shift with + (the page's step button; Shift changes nothing about the
-/// step today), then a value typed and Enter: the stored number each time, and the value box following it.
+/// The fuel map's stored bytes.
+fn fuel(h: &Harness<'_, Maps>) -> [u8; 9] {
+    h.state().rom.as_ref().unwrap().bytes()[0x18..0x21]
+        .try_into()
+        .unwrap()
+}
+
+/// Chooses the rectangle from the cell showing `from` to the one showing `to`: a click, then a Shift-click.
+fn choose(h: &mut Harness<'_, Maps>, from: &str, to: &str) {
+    h.get_by_label(from).click();
+    h.run();
+    h.get_by_label(to).click_modifiers(Modifiers::SHIFT);
+    h.run();
+}
+
+fn press(h: &mut Harness<'_, Maps>, modifiers: Modifiers, key: Key) {
+    h.key_press_modifiers(modifiers, key);
+    h.run();
+}
+
+/// ICA-136: a cell chosen on the page, then the + button, the + key and Shift with it (`BIG_STEP` steps), the - button,
+/// then a value typed and Enter: the stored number each time, and the value box following it.
 #[test]
 fn a_cell_is_chosen_stepped_and_typed_on_the_page() {
     let home = TestHome::new("maps-page");
@@ -101,10 +138,14 @@ fn a_cell_is_chosen_stepped_and_typed_on_the_page() {
     h.run();
     assert_eq!(stored(&h, 0x10), 21, "one step of the stored number");
     assert_eq!(h.state().value_text, "10.5");
-    h.get_by_label("+").click_modifiers(Modifiers::SHIFT);
-    h.run();
-    assert_eq!(stored(&h, 0x10), 22, "Shift with + is one step as well");
-    assert_eq!(h.state().value_text, "11.0");
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    assert_eq!(stored(&h, 0x10), 22, "the + key: one step");
+    press(&mut h, Modifiers::SHIFT, Key::Plus);
+    assert_eq!(BIG_STEP, 10);
+    assert_eq!(stored(&h, 0x10), 32, "Shift with +: ten steps");
+    assert_eq!(h.state().value_text, "16.0");
+    press(&mut h, Modifiers::SHIFT, Key::Minus);
+    assert_eq!(stored(&h, 0x10), 22);
     h.get_by_label("-").click();
     h.run();
     assert_eq!(stored(&h, 0x10), 21);
@@ -133,7 +174,8 @@ fn a_cell_is_chosen_stepped_and_typed_on_the_page() {
 }
 
 /// ICA-199 on the page: a step of a map whose axis's formula uses another value is refused, the reason shown where edit
-/// errors are, naming the open check, and nothing is stored.
+/// errors are, naming the open check, and nothing is stored: by the + button on one cell, and (ICA-137) by the + key
+/// on both cells chosen, nothing kept in the edit history.
 #[test]
 fn a_refused_edit_says_why_on_the_page() {
     let home = TestHome::new("maps-refused");
@@ -147,5 +189,180 @@ fn a_refused_edit_says_why_on_the_page() {
     h.run();
     h.get_by_label_contains("\"Boost target\" is not edited while check ICA-54 is open");
     assert_eq!(stored(&h, 0x09), 9);
+    choose(&mut h, "7", "9");
+    assert_eq!(
+        (h.state().cell, h.state().sel_end),
+        (Some((0, 0)), Some((0, 1)))
+    );
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    h.get_by_label_contains("is not edited while check ICA-54 is open");
     assert!(h.state().rom.as_ref().unwrap().changes().is_empty());
+    assert!(h.state().history.entries().is_empty());
+}
+
+/// ICA-137: a rectangle chosen with a click and a Shift-click, then the page's keys: V and H interpolate (the ends
+/// kept), Ctrl+I the plane (the corners kept), + and - step every cell (Shift: ten steps), Ctrl+Z and Ctrl+Shift+Z undo
+/// and redo, * sets every cell to the value in the box, Ctrl+C copies the cells with their axes and Ctrl+V pastes text
+/// where its axes say. Each against the stored bytes worked out by hand.
+#[test]
+fn a_block_is_chosen_and_edited_with_the_keys() {
+    let home = TestHome::new("maps-block");
+    let mut h = opened(&home);
+    h.get_by_label("Fuel").click();
+    h.run();
+    assert_eq!(fuel(&h), FUEL);
+
+    // the first column, 10 / 25 / 70: V makes the middle halfway, 40
+    choose(&mut h, "10", "70");
+    assert_eq!(
+        (h.state().cell, h.state().sel_end),
+        (Some((0, 0)), Some((2, 0)))
+    );
+    press(&mut h, Modifiers::NONE, Key::V);
+    assert_eq!(fuel(&h), [10, 13, 30, 40, 44, 60, 70, 80, 98]);
+    // the middle row, 40 / 44 / 60: H makes the middle 50
+    choose(&mut h, "40", "60");
+    press(&mut h, Modifiers::NONE, Key::H);
+    assert_eq!(fuel(&h), [10, 13, 30, 40, 50, 60, 70, 80, 98]);
+    // the whole map's plane through 10, 30, 70, 98: the edges straight between them, the middle their mean (52)
+    choose(&mut h, "10", "98");
+    press(&mut h, Modifiers::COMMAND, Key::I);
+    assert_eq!(fuel(&h), [10, 20, 30, 40, 52, 64, 70, 84, 98]);
+
+    // every cell of the rectangle stepped: +1, +10 with Shift, -1
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    assert_eq!(fuel(&h), [11, 21, 31, 41, 53, 65, 71, 85, 99]);
+    press(&mut h, Modifiers::SHIFT, Key::Plus);
+    assert_eq!(fuel(&h), [21, 31, 41, 51, 63, 75, 81, 95, 109]);
+    press(&mut h, Modifiers::NONE, Key::Minus);
+    assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 94, 108]);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(fuel(&h), [21, 31, 41, 51, 63, 75, 81, 95, 109], "undone");
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 94, 108], "redone");
+
+    // the bottom row chosen from its first cell: * sets each to the value in the box (that cell's, 80)
+    choose(&mut h, "80", "108");
+    assert_eq!(h.state().value_text, "80");
+    h.event(Event::Text("*".into()));
+    h.run();
+    assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 80, 80]);
+
+    // Ctrl+C (the window's copy event): the top-left 2 x 2 with its axes, as tab-separated text
+    choose(&mut h, "20", "62");
+    h.event(Event::Copy);
+    h.step();
+    let copied: Vec<&String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["\t0\t1\n0\t20\t30\n1\t50\t62\n"]);
+    h.run();
+    // Ctrl+V (the window's paste event, with the clipboard's text): the values go where their axes say
+    h.event(Event::Paste("\t1\t2\n2\t1\t2\n".into()));
+    h.run();
+    assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 1, 2]);
+    assert_eq!(
+        (h.state().cell, h.state().sel_end),
+        (Some((2, 1)), Some((2, 2)))
+    );
+    // text whose axes are not the map's: refused, saying why, nothing changed
+    h.event(Event::Paste("\t5\n0\t1\n".into()));
+    h.run();
+    h.get_by_label_contains("Not pasted: the columns in the text (5) are not the map's (0, 1, 2)");
+    // two cells are not enough to interpolate between
+    press(&mut h, Modifiers::NONE, Key::H);
+    h.get_by_label_contains("at least three cells");
+    assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 1, 2]);
+    let rom = h.state().rom.as_ref().unwrap();
+    assert_eq!(rom.changes(), vec![0x18..0x21], "only the fuel map changed");
+}
+
+/// ICA-137: the edit history on the page. Three steps (the first and third of the same cell): taking back the first
+/// alone is refused, saying why; the second is taken back alone; Undo all is one more edit, undone with Ctrl+Z; a value
+/// past the limits typed for a rectangle is refused as a whole and kept nowhere.
+#[test]
+fn the_history_undoes_and_takes_one_edit_back() {
+    let home = TestHome::new("maps-history");
+    let mut h = opened(&home);
+    h.get_by_label("Spark").click();
+    h.run();
+    let spark = |h: &Harness<'_, Maps>| -> [u8; 4] {
+        h.state().rom.as_ref().unwrap().bytes()[0x10..0x14]
+            .try_into()
+            .unwrap()
+    };
+    h.get_by_label("10.0").click();
+    h.run();
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    h.get_by_label("20.0").click();
+    h.run();
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    h.get_by_label("10.5").click();
+    h.run();
+    press(&mut h, Modifiers::NONE, Key::Plus);
+    assert_eq!(spark(&h), [22, 30, 41, 50]);
+    assert_eq!(h.state().history.entries().len(), 3);
+
+    h.get_by_label("Revert #1").click();
+    h.run();
+    h.get_by_label_contains("is not taken back alone: a later edit");
+    assert_eq!(spark(&h), [22, 30, 41, 50]);
+    h.get_by_label("Revert #2").click();
+    h.run();
+    assert_eq!(spark(&h), [22, 30, 40, 50], "the second alone taken back");
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(spark(&h), [22, 30, 41, 50]);
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(spark(&h), [22, 30, 40, 50]);
+
+    h.get_by_label("Undo all").click();
+    h.run();
+    assert!(h.state().rom.as_ref().unwrap().changes().is_empty());
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(spark(&h), [22, 30, 40, 50], "Undo all undone");
+    assert_eq!(h.state().history.entries().len(), 4);
+
+    // 45 deg typed for the whole map is past its limit (40): refused for every cell, nothing stored or kept
+    choose(&mut h, "11.0", "25.0");
+    let value = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("11.0"));
+    value.focus();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    value.type_text("45");
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("outside the definition's limits");
+    h.get_by_label_contains("nothing was changed");
+    assert_eq!(spark(&h), [22, 30, 40, 50]);
+    assert_eq!(h.state().history.entries().len(), 4);
+}
+
+/// ICA-137: a rectangle chosen by dragging across the cells, from the cell pressed to the one let go over.
+#[test]
+fn a_rectangle_is_chosen_by_dragging() {
+    let home = TestHome::new("maps-drag");
+    let mut h = opened(&home);
+    h.get_by_label("Fuel").click();
+    h.run();
+    let from = h.get_by_label("13").rect().center();
+    let to = h.get_by_label("98").rect().center();
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    assert_eq!(
+        (h.state().cell, h.state().sel_end),
+        (Some((0, 1)), Some((2, 2)))
+    );
+    assert_eq!(h.state().value_text, "13");
+    press(&mut h, Modifiers::NONE, Key::Minus);
+    assert_eq!(fuel(&h), [10, 12, 29, 25, 43, 59, 70, 79, 97]);
 }

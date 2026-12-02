@@ -1,6 +1,7 @@
 //! The Maps page: a definition and an image opened (with a second image or a version to compare), the list of maps, a
-//! map's cells, 2D graph or 3D surface (`table.rs`, `surface.rs`), editing a cell (`edit.rs`), opening the files
-//! (`load.rs`) and the image's versions (`versions.rs`).
+//! map's cells, 2D graph or 3D surface (`table.rs`, `surface.rs`), editing a cell or a rectangle of them with the
+//! buttons and keys, and the edit history (`edit.rs`, ICA-137), opening the files (`load.rs`) and the image's versions
+//! (`versions.rs`).
 
 mod edit;
 mod load;
@@ -10,9 +11,11 @@ mod versions;
 #[cfg(test)]
 mod window_tests;
 
-use edit::{edit_bar, MapEdit};
+use edit::{edit_bar, map_keys, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
-use icarus_core::def::{fmt_num, Definition, Kind};
+use icarus_core::block::Block;
+use icarus_core::def::{fmt_num, Definition, Element, Kind};
+use icarus_core::history::{Entry, History};
 use icarus_core::rom::{self, Rom};
 use table::element_view;
 use versions::{version_act, VersionAct};
@@ -31,8 +34,14 @@ pub(crate) struct Maps {
     search: String,
     only_changed: bool,
     pub(crate) selected: Option<usize>,
-    /// The table cell (row, column) being edited.
+    /// The table cell (row, column) being edited: the first corner of the rectangle chosen.
     pub(crate) cell: Option<(usize, usize)>,
+    /// The other corner of the rectangle of cells chosen (Shift-click or a drag); None: `cell` alone.
+    pub(crate) sel_end: Option<(usize, usize)>,
+    /// A drag over the cells is choosing them.
+    dragging: bool,
+    /// The image's edits this session (ICA-137), in memory only: undone, redone, one taken back alone.
+    pub(crate) history: History,
     pub(crate) value_text: String,
     /// Checksum descriptions for this definition (<definition>.checksums.toml), and what loading them said.
     specs: Vec<icarus_core::checksum::Spec>,
@@ -66,6 +75,9 @@ impl Maps {
             only_changed: false,
             selected: None,
             cell: None,
+            sel_end: None,
+            dragging: false,
+            history: History::default(),
             value_text: String::new(),
             specs: Vec::new(),
             specs_note: String::new(),
@@ -118,11 +130,13 @@ fn changed_elements(def: &Definition, a: &[u8], b: &[u8]) -> Vec<bool> {
 fn choose_map(
     selected: &mut Option<usize>,
     cell: &mut Option<(usize, usize)>,
+    sel_end: &mut Option<(usize, usize)>,
     value_text: &mut String,
     i: usize,
 ) {
     if *selected != Some(i) {
         *cell = None;
+        *sel_end = None;
         value_text.clear();
     }
     *selected = Some(i);
@@ -169,6 +183,9 @@ impl Maps {
             only_changed,
             selected,
             cell,
+            sel_end,
+            dragging,
+            history,
             value_text,
             specs,
             specs_note,
@@ -201,11 +218,18 @@ impl Maps {
                     ))
                     .color(pal.amber),
                 );
-                if ui.button("Undo all").clicked() {
-                    edit = Some(MapEdit::UndoAll);
+                if ui
+                    .button("Undo all")
+                    .on_hover_text(
+                        "Every byte back as it was read, as one edit: Ctrl+Z brings the edits back",
+                    )
+                    .clicked()
+                {
+                    edit = Some(MapEdit::AllToStock);
                 }
             }
         });
+        history_rows(ui, def, history, &mut edit);
         ui.label(RichText::new(specs_note.as_str()).small().weak());
         ui.horizontal(|ui| {
             ui.label("Save as");
@@ -398,7 +422,7 @@ impl Maps {
                                 col,
                             );
                             if resp.clicked() {
-                                choose_map(selected, cell, value_text, i);
+                                choose_map(selected, cell, sel_end, value_text, i);
                             }
                         }
                     });
@@ -410,95 +434,278 @@ impl Maps {
                     return;
                 };
                 let e = &def.elements[i];
-                edit_bar(ui, pal, def, rom, e, cell, value_text, &mut edit);
-                element_view(ui, pal, def, rom, cmp.as_ref(), e, cell, value_text, look);
+                let block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
+                edit_bar(ui, pal, def, rom, e, cell, block, value_text, &mut edit);
+                element_view(
+                    ui,
+                    pal,
+                    def,
+                    rom,
+                    cmp.as_ref(),
+                    e,
+                    cell,
+                    sel_end,
+                    dragging,
+                    value_text,
+                    look,
+                );
             });
         });
+        // the map's keys, while no text box has the keyboard
+        if edit.is_none() {
+            let kind = selected.map(|i| &def.elements[i].kind);
+            let table = matches!(kind, Some(Kind::Table(_)));
+            let cells = cell.is_some() && matches!(kind, Some(Kind::Table(_) | Kind::Constant(_)));
+            edit = map_keys(ui.ctx(), cells, table, value_text);
+        }
         if let Some(a) = vact {
             self.version_msg = version_act(self, a).unwrap_or_else(|e| e);
         }
         // apply what was asked for
         let Some(ed) = edit else { return };
-        let (Some(i), Some(rom)) = (self.selected, self.rom.as_mut()) else {
+        let time = icarus_obd::drive::began_now();
+        let ctx = ui.ctx().clone();
+        let Maps {
+            def,
+            rom,
+            selected,
+            cell,
+            sel_end,
+            value_text,
+            save_note,
+            history,
+            ..
+        } = self;
+        let (Some(def), Some(rom)) = (def.as_ref(), rom.as_mut()) else {
             return;
         };
-        let Some(def) = self.def.as_ref() else {
-            return;
+        let e = selected.map(|i| &def.elements[i]);
+        let block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
+        let kept = |r: Result<bool, icarus_core::def::DefError>| {
+            r.map(|_| String::new()).map_err(|x| x.to_string())
         };
-        let e = &def.elements[i];
-        let (row, col) = self.cell.unwrap_or((0, 0));
-        let result: Result<(), String> = match (ed, &e.kind) {
-            (MapEdit::UndoAll, _) => {
-                rom.revert();
-                Ok(())
-            }
-            (MapEdit::UndoElement, Kind::Table(t)) => {
-                if let Some(r) = def.span(&t.z) {
-                    rom.revert_range(r);
+        let result: Result<String, String> = match ed {
+            MapEdit::Cells(op) => match (e, block, e.and_then(data_of)) {
+                (Some(e), Some(b), Some(d)) => {
+                    kept(
+                        history.record(def, rom, Some(e), &op.describe(d), &time, |rom| {
+                            def.edit_cells(rom, e, b, &op).map(|_| ())
+                        }),
+                    )
                 }
-                Ok(())
-            }
-            (MapEdit::UndoElement, Kind::Constant(d)) => {
-                if let Some(r) = def.span(d) {
+                _ => Ok(String::new()),
+            },
+            MapEdit::Flag(on) => match e.map(|e| (e, &e.kind)) {
+                Some((e, Kind::Flag(f))) => kept(history.record(
+                    def,
+                    rom,
+                    Some(e),
+                    if on { "on" } else { "off" },
+                    &time,
+                    |rom| def.set_flag(rom, f, on),
+                )),
+                _ => Ok(String::new()),
+            },
+            MapEdit::Copy => match (e.map(|e| &e.kind), block) {
+                (Some(Kind::Table(t)), Some(b)) => def
+                    .tsv(rom, t, b)
+                    .map(|text| {
+                        ctx.copy_text(text);
+                        format!(
+                            "Copied {} cell(s) with their axes, as tab-separated text",
+                            b.rows() * b.cols()
+                        )
+                    })
+                    .map_err(|x| x.to_string()),
+                _ => Ok(String::new()),
+            },
+            MapEdit::Paste(text) => match e.map(|e| (e, &e.kind)) {
+                Some((e, Kind::Table(t))) => def
+                    .from_tsv(rom, t, &text)
+                    .and_then(|(b, v)| {
+                        history.record(def, rom, Some(e), "paste", &time, |rom| {
+                            def.edit_cells(rom, e, b, &icarus_core::block::Op::Values(v))
+                                .map(|_| ())
+                        })?;
+                        *cell = Some((b.top, b.left));
+                        *sel_end = Some((b.bottom, b.right));
+                        Ok(format!(
+                            "Pasted {} cell(s) where their axes say",
+                            b.rows() * b.cols()
+                        ))
+                    })
+                    .map_err(|x| format!("Not pasted: {x}")),
+                _ => Ok(String::new()),
+            },
+            MapEdit::MapToStock => match e.and_then(data_of).and_then(|d| def.span(d)) {
+                Some(r) => kept(history.record(def, rom, e, "back to stock", &time, |rom| {
                     rom.revert_range(r);
-                }
-                Ok(())
+                    Ok(())
+                })),
+                None => Ok(String::new()),
+            },
+            MapEdit::AllToStock => {
+                kept(
+                    history.record(def, rom, None, "back to stock", &time, |rom| {
+                        rom.revert();
+                        Ok(())
+                    }),
+                )
             }
-            (MapEdit::Flag(on), Kind::Flag(f)) => {
-                def.set_flag(rom, f, on).map_err(|x| x.to_string())
-            }
-            (
-                MapEdit::Set(v),
-                Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d),
-            ) => def
-                .set(rom, d, row, col, v)
-                .map(|_| ())
+            MapEdit::Undo => history
+                .undo(rom)
+                .map(|x| format!("Undone: {}", entry_text(def, x)))
                 .map_err(|x| x.to_string()),
-            (
-                MapEdit::Step(n),
-                Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d),
-            ) => def
-                .step(rom, d, row, col, n)
-                .map(|_| ())
+            MapEdit::Redo => history
+                .redo(rom)
+                .map(|x| format!("Redone: {}", entry_text(def, x)))
                 .map_err(|x| x.to_string()),
-            _ => Ok(()),
+            MapEdit::Revert(k) => history
+                .revert(rom, k, &time)
+                .map(|x| format!("Done: {}", entry_text(def, x)))
+                .map_err(|x| x.to_string()),
         };
-        match result {
-            Ok(()) => self.save_note.clear(),
-            Err(e) => self.save_note = e,
-        }
+        *save_note = result.unwrap_or_else(|x| x);
         // the value shown in the box follows the cell
-        if let (Some(rom), Some((r, c))) = (self.rom.as_ref(), self.cell) {
-            if let Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d) = &e.kind {
-                if let Ok(v) = def.values(rom, d) {
-                    self.value_text = fmt_num(v[r][c], d.decimals);
-                }
+        if let (Some((r, c)), Some(d)) = (*cell, e.and_then(data_of)) {
+            if let Some(n) = def
+                .values(rom, d)
+                .ok()
+                .and_then(|v| v.get(r).and_then(|row| row.get(c)).copied())
+            {
+                *value_text = fmt_num(n, d.decimals);
             }
         }
     }
+}
+
+/// The numbers an element stores in cells: a table's values or a single value; None for a switch.
+fn data_of(e: &Element) -> Option<&icarus_core::def::Data> {
+    match &e.kind {
+        Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d) => Some(d),
+        Kind::Flag(_) => None,
+    }
+}
+
+/// An entry of the edit history in a line: the element, what was done, and the cells with their values before and
+/// after (the first few).
+fn entry_text(def: &Definition, en: &Entry) -> String {
+    let decimals = def
+        .elements
+        .iter()
+        .find(|e| e.title == en.element)
+        .and_then(data_of)
+        .map_or(2, |d| d.decimals);
+    let mut s = format!("{}: {}", en.element, en.what);
+    match en.cells.len() {
+        0 => s += &format!(" ({} byte(s))", en.bytes()),
+        n => {
+            let shown: Vec<String> = en
+                .cells
+                .iter()
+                .take(3)
+                .map(|c| {
+                    format!(
+                        "{} -> {}",
+                        fmt_num(c.old, decimals),
+                        fmt_num(c.new, decimals)
+                    )
+                })
+                .collect();
+            s += &format!(
+                ", {n} cell(s): {}{}",
+                shown.join(", "),
+                if n > 3 { ", ..." } else { "" }
+            );
+        }
+    }
+    s
+}
+
+/// The edit history under the edits row: Undo and Redo, and each edit (oldest first) with its time and a button to
+/// take it back alone.
+fn history_rows(
+    ui: &mut egui::Ui,
+    def: &Definition,
+    history: &History,
+    edit: &mut Option<MapEdit>,
+) {
+    if history.entries().is_empty() && history.next_redo().is_none() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Edit history (this session)").strong());
+        if ui
+            .add_enabled(!history.entries().is_empty(), egui::Button::new("Undo"))
+            .on_hover_text("Ctrl+Z: the last edit taken back")
+            .clicked()
+        {
+            *edit = Some(MapEdit::Undo);
+        }
+        if ui
+            .add_enabled(history.next_redo().is_some(), egui::Button::new("Redo"))
+            .on_hover_text("Ctrl+Shift+Z: the edit undone made again")
+            .clicked()
+        {
+            *edit = Some(MapEdit::Redo);
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("history")
+        .max_height(110.0)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            for (k, en) in history.entries().iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let time = en.time.rsplit(' ').next().unwrap_or("");
+                    ui.label(RichText::new(format!("#{} {time}", k + 1)).small().weak());
+                    ui.label(RichText::new(entry_text(def, en)).small());
+                    if ui
+                        .small_button(format!("Revert #{}", k + 1))
+                        .on_hover_text(
+                            "Take this edit back alone, the later ones kept: refused when a later edit changed \
+                             the same bytes",
+                        )
+                        .clicked()
+                    {
+                        *edit = Some(MapEdit::Revert(k));
+                    }
+                });
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// ICA-235: choosing another map drops the cell chosen in the one before and the value typed for it; choosing the
-    /// same map again keeps them.
+    /// ICA-235: choosing another map drops the cells chosen in the one before (ICA-137: the rectangle too) and the
+    /// value typed for them; choosing the same map again keeps them.
     #[test]
     fn another_map_drops_the_chosen_cell_and_typed_value() {
         let mut m = Maps::empty();
-        choose_map(&mut m.selected, &mut m.cell, &mut m.value_text, 0);
+        let choose = |m: &mut Maps, i| {
+            choose_map(
+                &mut m.selected,
+                &mut m.cell,
+                &mut m.sel_end,
+                &mut m.value_text,
+                i,
+            )
+        };
+        choose(&mut m, 0);
         m.cell = Some((1, 1));
+        m.sel_end = Some((0, 0));
         m.value_text = "21.0".into();
-        choose_map(&mut m.selected, &mut m.cell, &mut m.value_text, 0);
+        choose(&mut m, 0);
         assert_eq!(
-            (m.selected, m.cell, m.value_text.as_str()),
-            (Some(0), Some((1, 1)), "21.0")
+            (m.selected, m.cell, m.sel_end, m.value_text.as_str()),
+            (Some(0), Some((1, 1)), Some((0, 0)), "21.0")
         );
-        choose_map(&mut m.selected, &mut m.cell, &mut m.value_text, 1);
+        choose(&mut m, 1);
         assert_eq!(
-            (m.selected, m.cell, m.value_text.as_str()),
-            (Some(1), None, "")
+            (m.selected, m.cell, m.sel_end, m.value_text.as_str()),
+            (Some(1), None, None, "")
         );
     }
 }

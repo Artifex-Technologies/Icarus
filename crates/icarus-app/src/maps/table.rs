@@ -1,8 +1,9 @@
-//! A map on the Maps page: a value, a switch, or a table's cells (colored by value, with edits and the second image's
-//! changes outlined), 2D graph or 3D surface.
+//! A map on the Maps page: a value, a switch, or a table's cells (colored by value, with edits, the second image's
+//! changes and the cells chosen outlined; chosen by a click, Shift-click or drag), 2D graph or 3D surface.
 
 use super::{surface, Look, View};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Sense, Stroke};
+use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Kind};
 use icarus_core::rom::Rom;
 use yggdrasil_ui::theme;
@@ -16,6 +17,8 @@ pub(crate) fn element_view(
     cmp: Option<&Rom>,
     e: &icarus_core::def::Element,
     cell: &mut Option<(usize, usize)>,
+    sel_end: &mut Option<(usize, usize)>,
+    dragging: &mut bool,
     value_text: &mut String,
     look: &mut Look,
 ) {
@@ -118,6 +121,7 @@ pub(crate) fn element_view(
                         ));
                         if clicked {
                             *cell = Some((r, c));
+                            *sel_end = None;
                             *value_text = fmt_num(v.z[r][c], t.z.decimals);
                         }
                     }
@@ -135,6 +139,19 @@ pub(crate) fn element_view(
                 return;
             }
             let all: Vec<f64> = v.z.concat();
+            let chosen_block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
+            // a drag that chooses cells ends when the button is let go; Shift as held, or as the click itself carries it
+            let (down, pointer, shift) = ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.interact_pos(),
+                    i.modifiers.shift
+                        || i.events.iter().any(|e| {
+                            matches!(e, egui::Event::PointerButton { modifiers, .. } if modifiers.shift)
+                        }),
+                )
+            });
+            *dragging &= down;
             let (lo, hi) = all
                 .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
@@ -176,11 +193,14 @@ pub(crate) fn element_view(
                                                 != rom.read_original(at, t.z.cell).ok()
                                         });
                                     let chosen = *cell == Some((r, c));
+                                    let in_block = chosen_block.is_some_and(|b| b.contains((r, c)));
                                     let frame = egui::Frame::new()
                                         .fill(heat(f))
                                         .inner_margin(Margin::symmetric(5, 2))
                                         .stroke(if chosen {
                                             Stroke::new(2.0, Color32::WHITE)
+                                        } else if in_block {
+                                            Stroke::new(2.0, Color32::from_white_alpha(170))
                                         } else if edited {
                                             Stroke::new(2.0, pal.accent)
                                         } else if other.is_some() {
@@ -197,10 +217,20 @@ pub(crate) fn element_view(
                                             )
                                         })
                                         .response
-                                        .interact(Sense::click());
-                                    if resp.clicked() {
+                                        .interact(Sense::click_and_drag());
+                                    // click: this cell; Shift-click: the rectangle from the cell chosen to this one;
+                                    // a drag: the rectangle from where it began to the cell under the pointer
+                                    if resp.clicked() && shift && cell.is_some() {
+                                        *sel_end = Some((r, c));
+                                    } else if resp.clicked() || resp.drag_started() {
                                         *cell = Some((r, c));
+                                        *sel_end = None;
                                         *value_text = fmt_num(*n, t.z.decimals);
+                                        *dragging = resp.drag_started();
+                                    } else if *dragging
+                                        && pointer.is_some_and(|p| resp.rect.contains(p))
+                                    {
+                                        *sel_end = Some((r, c));
                                     }
                                     if let Some(o) = other {
                                         let _ = resp.on_hover_text(format!(

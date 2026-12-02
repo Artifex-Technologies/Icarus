@@ -76,6 +76,9 @@ impl Maps {
                 .to_string();
             m.save_note.clear();
             m.cell = None;
+            m.sel_end = None;
+            // a history is of the image open: another image starts with none
+            m.history = icarus_core::history::History::default();
             m.versions = icarus_core::version::list(std::path::Path::new(m.bin_path.trim()), &bin);
             m.version_shown = m.versions.iter().position(|(p, _)| p.as_path() == cmp_path);
             m.version_msg.clear();
@@ -95,6 +98,8 @@ impl Maps {
             m.changed.clear();
             m.only_changed = false;
             m.cell = None;
+            m.sel_end = None;
+            m.history = icarus_core::history::History::default();
             m.specs.clear();
             m.specs_note.clear();
             m.versions.clear();

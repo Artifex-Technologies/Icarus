@@ -42,6 +42,7 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
         version_name,
         version_note,
         version_delete,
+        history,
         ..
     } = m;
     let (Some(def), Some(rom)) = (def.as_ref(), rom.as_mut()) else {
@@ -87,9 +88,19 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
                 return Err("There are edits not kept yet: keep them (as a version or an image) or Undo all first.".into());
             }
             let (_, v) = versions.get(k).ok_or("that version is no longer there")?;
-            rom.load_edits(&v.apply(rom.original())?)
-                .map_err(|e| e.to_string())?;
+            let bytes = v.apply(rom.original())?;
             let name = v.name.clone();
+            // an edit in the history (ICA-137), so it is undone like any
+            history
+                .record(
+                    def,
+                    rom,
+                    None,
+                    &format!("edit from version \"{name}\""),
+                    &icarus_obd::drive::began_now(),
+                    |rom| Ok(rom.load_edits(&bytes)?),
+                )
+                .map_err(|e| e.to_string())?;
             let notes = notes(def.unchecked_notes(&rom.changes()));
             to_stock(cmp, cmp_path);
             Ok(format!(
