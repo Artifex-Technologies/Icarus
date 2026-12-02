@@ -1143,7 +1143,8 @@ a read) in an immobilizer, smart-key or certification module, by its address. A 
 (not Bluetooth or Wi-Fi), the battery at 12 V or more (under 12.4 V it goes ahead with a note that a charger is safer), and its conditions (by default engine off and parked). The value
 there before is read and written to the vehicle's `Logs/settings-changes.tsv` before anything is written; the new value is
 read back, and if the module did not take it, the old one is written back. Only named values from the profile can be
-written: a value never seen on the vehicle goes into its profile first, by hand. Every change is in
+written: a value never seen on the vehicle goes into its profile first, by hand. A numeric setting takes a number within
+the range its profile entry gives, and nothing outside it. Every change is in
 `~/.local/state/icarus/actions.log`.
 
 Settings are data too: `[[setting]]` entries (module, protocol, identifier, named values, whether the module needs the
@@ -1151,9 +1152,19 @@ extended session, conditions). A module may pack several settings into one ident
 setting has a `mask` (`mask = [0x0C]`, as long as its values). Its change writes the value read just before with only
 those bits replaced, its read-back and put-back look only at them, and its undo puts back only them (the change log keeps
 the mask), so changing or undoing one never puts another back. None are in the built-in profiles: each maker's are its
-own, and each module's differ by model and year, so they come from watching a tool on my own vehicle. `sim:off` has four
-to try: the cluster's seat belt chime (UDS), the ABS module's buzzer (KWP2000), and the cluster's auto door lock and
-interior light fade, which share one identifier.
+own, and each module's differ by model and year, so they come from watching a tool on my own vehicle.
+
+A setting can be a number instead of named values: `number = { bytes = 2, min = 30, max = 180, scale = 1, unit = "km/h" }`
+in place of `values` (one or the other, never both). The number is unsigned and big-endian, and stands for the stored
+number times `scale`, in `unit`. With a `mask`, the number sits in the mask's bits and the other bits stay as they are.
+It reads back in its unit, in mph or °F where the unit converts and US units are the custom here. I type it bare in its
+own unit (`icarus obd setting "speed warning" 72`) or with a unit (`45mph`, `72F`): Icarus writes the stored number
+nearest it, and refuses it, before anything is sent, when that is outside min..max. It goes through the same checks,
+change log, read-back and undo as any setting, and odometer and immobilizer values are never changed this way either.
+
+`sim:off` has seven to try: the cluster's seat belt chime (UDS), the ABS module's buzzer (KWP2000), the cluster's auto
+door lock and interior light fade, which share one identifier, and three numbers: the speed warning (km/h), the cabin
+temperature at start (°C) and the dome lamp delay, which sits in the bits the lock and the fade leave free.
 
 ## Module data (each module's own values)
 

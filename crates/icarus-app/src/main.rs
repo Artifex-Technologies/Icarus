@@ -4836,13 +4836,23 @@ impl App {
                     ui.label("Now:");
                     ui.label(RichText::new(&now).strong());
                     ui.add_space(12.0);
-                    egui::ComboBox::from_id_salt(("setting-pick", &d.name))
-                        .selected_text(pick.as_str())
-                        .show_ui(ui, |ui| {
-                            for k in d.values.keys() {
-                                ui.selectable_value(pick, k.clone(), k);
-                            }
-                        });
+                    if d.number.is_some() {
+                        // a numeric setting (ICA-186): a number typed, in its own unit or with one ("45mph")
+                        ui.add(
+                            egui::TextEdit::singleline(pick)
+                                .hint_text(d.takes())
+                                .desired_width(140.0),
+                        )
+                        .on_hover_text(d.takes());
+                    } else {
+                        egui::ComboBox::from_id_salt(("setting-pick", &d.name))
+                            .selected_text(pick.as_str())
+                            .show_ui(ui, |ui| {
+                                for k in d.values.keys() {
+                                    ui.selectable_value(pick, k.clone(), k);
+                                }
+                            });
+                    }
                     if ui
                         .add_enabled(
                             wired && *pick != now && !pick.is_empty(),
@@ -6573,6 +6583,11 @@ impl eframe::App for App {
                 .map(|v| v.now.clone())
                 .unwrap_or_else(|| "not read".into());
             let to = match &value {
+                // a number typed for a numeric setting, as it will be written ("45mph": "44.74 mph (72 km/h)")
+                Some(v) if def.number.is_some() => match def.parse_value(v) {
+                    Ok(b) => def.show(&b),
+                    Err(why) => format!("{v} ({why})"),
+                },
                 Some(v) => v.clone(),
                 None => self
                     .setting_views
@@ -6626,16 +6641,17 @@ impl eframe::App for App {
             });
             if go {
                 self.live_on = false;
-                let bytes = value.as_ref().and_then(|v| def.values.get(v).cloned());
-                if value.is_some() && bytes.is_none() {
-                    self.error = Some(format!("{} has no value named {to}", def.name));
-                } else {
-                    let _ = self.tx.send(Cmd::SettingChange {
-                        def,
-                        value: bytes,
-                        on,
-                    });
-                    self.status = "Changing the setting...".into();
+                // a name, or a numeric setting's number (ICA-186), refused outside its range before anything is sent
+                match value.as_ref().map(|v| def.parse_value(v)).transpose() {
+                    Err(why) => self.error = Some(format!("{} was not changed: {why}", def.name)),
+                    Ok(bytes) => {
+                        let _ = self.tx.send(Cmd::SettingChange {
+                            def,
+                            value: bytes,
+                            on,
+                        });
+                        self.status = "Changing the setting...".into();
+                    }
                 }
                 self.confirms.setting = None;
             } else if cancel || resp.should_close() {

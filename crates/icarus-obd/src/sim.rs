@@ -759,10 +759,14 @@ impl SimCar {
             stma: false,
             stm_filtered: false,
             routines: Default::default(),
-            // A002: the auto door lock on (bit 0) and the interior light's short fade (bits 2-3: 01)
+            // A002: the auto door lock on (bit 0) and the interior light's short fade (bits 2-3: 01), the dome lamp
+            // delay 0 s (bits 4-7); A003: the speed warning at 100 km/h (00 64); A004: the cabin temperature at start
+            // 21.0 °C (42 half degrees)
             settings: [
                 ((0x7C0, 0xA001), vec![0x01]),
                 ((0x7C0, 0xA002), vec![0x05]),
+                ((0x7C0, 0xA003), vec![0x00, 0x64]),
+                ((0x7C0, 0xA004), vec![42]),
                 ((0x7B0, 0x20), vec![0x00]),
             ]
             .into_iter()
@@ -2176,21 +2180,36 @@ impl SimCar {
             ([0x18, ..], false) => Some([&[0x58, (codes.len() / 3) as u8][..], codes].concat()),
             // settings: the cluster's chime (UDS, changed only in the extended session), the ABS module's buzzer (KWP2000,
             // changed only with the engine off)
-            ([0x22, 0xA0, lo @ (0x01 | 0x02)], true) if tx == 0x7C0 => {
+            ([0x22, 0xA0, lo @ 0x01..=0x04], true) if tx == 0x7C0 => {
                 let id = u16::from_be_bytes([0xA0, *lo]);
                 Some([&[0x62, 0xA0, *lo][..], &self.settings[&(tx, id)]].concat())
             }
-            // A001 takes 00 or 01; A002 any byte (two settings share it)
+            // A001 takes 00 or 01; A002 any byte (three settings share it); A003 two bytes, 30-180 km/h; A004 one
+            // byte, 16-32 °C in half degrees
             ([0x2E, hi, lo, v @ ..], true) if tx == 0x7C0 => {
                 let id = u16::from_be_bytes([*hi, *lo]);
-                if id != 0xA001 && id != 0xA002 {
+                if !(0xA001..=0xA004).contains(&id) {
                     return refuse(0x31);
                 }
                 if !self.extended.contains(&tx) {
                     return refuse(0x7F);
                 }
-                if v.len() != 1 || (id == 0xA001 && v[0] > 1) {
-                    return refuse(if v.len() != 1 { 0x13 } else { 0x31 });
+                let len = if id == 0xA003 { 2 } else { 1 };
+                if v.len() != len {
+                    return refuse(0x13);
+                }
+                let out_of_range = match id {
+                    0xA001 => v[0] > 1,
+                    0xA003 => !(30..=180).contains(&u16::from_be_bytes([v[0], v[1]])),
+                    0xA004 => !(32..=64).contains(&v[0]),
+                    _ => false,
+                };
+                if out_of_range {
+                    return refuse(0x31);
+                }
+                if len == 2 {
+                    self.settings.insert((tx, id), v.to_vec());
+                    return Some(vec![0x6E, *hi, *lo]);
                 }
                 let flip = if id == 0xA002 {
                     self.a002_flip.take().unwrap_or(0)
@@ -3728,8 +3747,9 @@ pub fn data() -> &'static [(&'static str, &'static str)] {
 }
 
 /// The simulated vehicle's settings. Like its tests, their identifiers (A001 and A002 on the cluster, 20 on the ABS module)
-/// exist only in this simulation. A002 holds two settings in one byte (ICA-102): the auto door lock in bit 0 and the interior
-/// light's fade time in bits 2-3, each with its mask.
+/// exist only in this simulation. A002 holds three settings in one byte (ICA-102): the auto door lock in bit 0, the interior
+/// light's fade time in bits 2-3, and a number, the dome lamp delay in 5 s steps, in bits 4-7, each with its mask. A003
+/// (the speed warning, 2 bytes in km/h) and A004 (the cabin temperature at start, half degrees C) are numeric (ICA-186).
 pub fn settings() -> Vec<crate::settings::SettingDef> {
     use crate::actuator::{Condition::*, Protocol};
     let s = |name: &str, module: u16, protocol: Protocol, id: u16, extended: bool| {
@@ -3745,6 +3765,7 @@ pub fn settings() -> Vec<crate::settings::SettingDef> {
             ]
             .into_iter()
             .collect(),
+            number: None,
             mask: None,
             extended,
             conditions: vec![EngineOff, Stationary],
@@ -3760,6 +3781,24 @@ pub fn settings() -> Vec<crate::settings::SettingDef> {
             .collect(),
         mask: Some(vec![mask]),
         ..s(name, 0x7C0, Protocol::Uds, 0xA002, true)
+    };
+    // numeric settings (ICA-186): (bytes, min, max, scale, unit), with a mask where the number shares its identifier
+    let number = |name: &str,
+                  id: u16,
+                  mask: Option<u8>,
+                  (bytes, min, max, scale, unit): (usize, f64, f64, f64, &str)| {
+        crate::settings::SettingDef {
+            values: Default::default(),
+            number: Some(crate::settings::NumberDef {
+                bytes,
+                min,
+                max,
+                scale,
+                unit: unit.into(),
+            }),
+            mask: mask.map(|m| vec![m]),
+            ..s(name, 0x7C0, Protocol::Uds, id, true)
+        }
     };
     vec![
         s(
@@ -3785,6 +3824,24 @@ pub fn settings() -> Vec<crate::settings::SettingDef> {
             "Cluster: interior light fade",
             0x0C,
             &[("off", 0x00), ("short", 0x04), ("long", 0x08)],
+        ),
+        number(
+            "Cluster: speed warning",
+            0xA003,
+            None,
+            (2, 30.0, 180.0, 1.0, "km/h"),
+        ),
+        number(
+            "Cluster: cabin temperature at start",
+            0xA004,
+            None,
+            (1, 16.0, 32.0, 0.5, "°C"),
+        ),
+        number(
+            "Cluster: dome lamp delay",
+            0xA002,
+            Some(0xF0),
+            (1, 0.0, 60.0, 5.0, "s"),
         ),
     ]
 }

@@ -607,6 +607,7 @@ impl Analyzer {
             protocol,
             id: did,
             values,
+            number: None,
             mask: changed,
             extended,
             conditions: vec![Condition::EngineOff, Condition::Stationary],

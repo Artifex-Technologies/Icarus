@@ -473,9 +473,10 @@ Trouble codes:
                                              and hands control back to the module (sim:off = the simulated engine off)
   icarus obd settings --adapter A            module settings known for this vehicle and their values now (reads only)
   icarus obd setting NAME VALUE --adapter A [--yes]
-                                             change one to one of its named values: asks first, needs a wired adapter,
-                                             engine off and parked; the value before is kept in the vehicle's Logs folder
-                                             and the new one read back
+                                             change one to one of its named values, or a numeric one to a number (72 in
+                                             its own unit, or 45mph, 72F; refused outside its range): asks first, needs
+                                             a wired adapter, engine off and parked; the value before is kept in the
+                                             vehicle's Logs folder and the new one read back
   icarus obd setting-undo NAME --adapter A [--yes]
                                              put it back to what it was before its last change
   icarus obd selftests --adapter A           on-board test results (Mode 06): each monitor's last measurement and limits,
@@ -3516,14 +3517,7 @@ fn obd_settings(elm: &mut dyn Link) -> Result<(), String> {
                 ", not yet checked on a vehicle"
             }
         );
-        println!(
-            "    now: {now}   values: {}",
-            s.values
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        println!("    now: {now}   takes: {}", s.takes());
         if !s.note.is_empty() {
             println!("    {}", s.note);
         }
@@ -3539,7 +3533,7 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
             return Err(if undo {
                 "usage: icarus obd setting-undo \"NAME\" --adapter A [--yes]"
             } else {
-                "usage: icarus obd setting \"NAME\" VALUE --adapter A [--yes]  (VALUE: one of the names icarus obd settings lists)"
+                "usage: icarus obd setting \"NAME\" VALUE --adapter A [--yes]  (VALUE: one of the names icarus obd settings lists, or for a numeric setting a number: 72 in its own unit, or 45mph, 72F)"
             }
             .into())
         }
@@ -3578,17 +3572,9 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
     };
     let log = settings::log_for(vin.as_deref())?;
     let target = match value {
-        Some(v) => s.values.get(v.as_str()).cloned().ok_or_else(|| {
-            format!(
-                "{} takes {} (a value not seen on the vehicle goes into its profile first)",
-                s.name,
-                s.values
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })?,
+        // a name, or for a numeric setting a number: bare in its own unit, or with a unit ("45mph"), refused outside
+        // its range before anything is sent (ICA-186)
+        Some(v) => s.parse_value(v)?,
         None => {
             settings::last_change(&log, s)
                 .ok_or_else(|| format!("no change of {} in {}", s.name, log.display()))?

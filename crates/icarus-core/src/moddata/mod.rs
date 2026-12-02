@@ -1095,6 +1095,20 @@ pub mod units {
         (v, unit)
     }
 
+    /// The other way: `v` in the US unit `shown` gives for `unit` (mph for km/h, °F for °C...), back in `unit`. A unit
+    /// `shown` leaves as it is is left as it is.
+    pub fn from_shown(unit: &str, v: f64) -> f64 {
+        match unit {
+            "km/h" | "km" => v / 0.621371,
+            "°C" => (v - 32.0) / 1.8,
+            "kPa" => v / 0.145038,
+            "bar" => v / 14.5038,
+            "L/h" => v / 0.264172,
+            "Nm" => v / 0.737562,
+            _ => v,
+        }
+    }
+
     /// Whether miles per hour, °F and psi are the custom here: `ICARUS_UNITS` (`us` or `metric`) when set, else the
     /// locale's measurement (en_US and the few like it).
     pub fn us_customary() -> bool {
@@ -1198,6 +1212,21 @@ ident = 0x04
             "{text}"
         );
         assert_eq!(parse_module(&text, "again").unwrap(), m);
+    }
+
+    /// ICA-186: a value shown in a US unit comes back to the unit it was shown from, for every unit `shown` converts; a
+    /// unit it leaves alone is left alone the other way too.
+    #[test]
+    fn a_us_value_converts_back() {
+        for unit in ["km/h", "km", "°C", "kPa", "bar", "L/h", "Nm", "s", "V", ""] {
+            for v in [-40.0, 0.0, 22.5, 72.0, 180.0] {
+                let (us, _) = units::shown(unit, v, true);
+                let back = units::from_shown(unit, us);
+                assert!((back - v).abs() < 1e-9, "{unit}: {v} -> {us} -> {back}");
+            }
+        }
+        assert!((units::from_shown("km/h", 45.0) - 72.42).abs() < 0.01);
+        assert!((units::from_shown("°C", 72.0) - 22.22).abs() < 0.01);
     }
 
     /// ICA-184: a fingerprint's UDS fields (part, hardware and system besides supplier, soft and version) read and write

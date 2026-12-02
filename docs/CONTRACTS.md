@@ -43,7 +43,9 @@ answered from `0x18DAF130` unless `rx` is given); `[[range]]` (`from`, `to`, `an
 `"immobilizer"`, `"smart-key"` and `"certification"` fence it by address (identity reads only; no test, setting, routine
 or clear; nothing learned from it), and an entry of any profile aimed at it is left out when the profiles load. A
 `[[setting]]`'s optional `mask` (as long as its values) names its bits of an identifier other settings share; a change,
-its read-back and its undo touch only those. `[bus]` names IDs the modules send unasked, by
+its read-back and its undo touch only those. A `[[setting]]` has `values` (named byte values) or, since ICA-186,
+`number = { bytes, min, max, scale, unit }` (an unsigned big-endian number in that unit, within the mask when it has one),
+never both and never neither; a file with both or neither is refused. `[bus]` names IDs the modules send unasked, by
 their hex ID (three digits, or eight for 29-bit): `"0B4" = "wheel speeds"`; the Bus page shows them, with each module's
 request and answer IDs, in its "what" column (a user file adds to the built-in table).
 Every `[[module]]`, `[[test]]`, `[[setting]]` and `[[service]]` may carry `source` (where it came from: a document, a URL
