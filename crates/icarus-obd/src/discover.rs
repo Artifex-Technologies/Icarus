@@ -91,7 +91,7 @@ use crate::elm::{Answer, ObdError, Protocol};
 use crate::fence::Fence;
 use crate::j1979::{self, PerModule};
 use crate::link::{Link, Reach};
-use crate::moddata::{self, Gates, Loaded, Outcome, Paced, Pacer, Sweep};
+use crate::moddata::{self, Gates, Key, Loaded, Outcome, Pacer, Sweep};
 use crate::snapshot;
 use crate::uds::{self, DataAnswer, ModuleDtc};
 use crate::vehicles::{ModuleAddr, Profile};
@@ -686,7 +686,7 @@ impl<'a> Call<'a> {
             return None;
         }
         let place = (self.tx, self.ext);
-        let k: Paced = match ask {
+        let k: Key = match ask {
             Ask::Codes => (place, 0x19, 0x0A),
             Ask::Ident(service, ident) => (place, service, ident),
         };
@@ -774,7 +774,7 @@ impl<'a> Call<'a> {
 /// The service 09 info types each OBD-II module offers (`09 00`; `j1979::info_type_name` names them), read once, paced,
 /// through the allow-list. No module's gate is asked: it goes to every module at once, as all of service 09 does.
 pub fn info_types(link: &mut dyn Link, pacer: &mut Pacer) -> Result<PerModule<Vec<u8>>, String> {
-    let k: Paced = ((FUNCTIONAL, None), 0x09, 0x00);
+    let k: Key = ((FUNCTIONAL, None), 0x09, 0x00);
     if let Some(why) = pacer.stopped() {
         return Err(why);
     }

@@ -25,7 +25,8 @@
 //!    (`Gates::unknown_kind`, ICA-108; clearing asks the same, `clear::refused_on`, ICA-200);
 //!    immobilizer, smart-key and certification modules (`fence`: by their file's kind or name, or an address any vehicle
 //!    profile or another set's file gives one of those kinds; 29-bit IDs too): identity only, as the airbag module;
-//!    one request ID is one module: a second module file on the same ID gets no data requests;
+//!    one request ID is one module: a second module file on the same ID without an address byte gets no data requests
+//!    (the modules behind one gateway share its ID and are told apart by their address bytes);
 //!    a sweep (reads of identifiers no file lists: the as-built block, discovery's reads in `discover`) passes
 //!    `Gates::sweep` besides
 //!    (ICA-100): chassis and driver-assist modules (ABS and stability control, brakes, steering, radar, cameras, cruise,
@@ -733,8 +734,10 @@ pub fn reachable(m: &ModuleDef) -> Result<(), &'static str> {
 }
 
 /// Takes every refused request out of `modules` (the module stays, for its identity), returning (what, why) for each.
-/// One request ID is one module: a second module on the same request ID (another answer ID) gets no data requests, since
-/// a vehicle's state knows a module by its request ID.
+/// One request ID is one module: a second module on the same request ID without an address byte (another answer ID)
+/// gets no data requests, since a request on that ID reaches both, and the pacer and a vehicle's state know a module by
+/// its request ID and address byte (`Place`). The modules behind one gateway share its request ID and each has its own
+/// address byte, so they are not refused here.
 pub fn gate(modules: &mut [ModuleDef], gates: &Gates) -> Vec<(String, String)> {
     let mut out = Vec::new();
     // a request ID one file calls the airbag module's is the airbag module's in every file, and the same for a key module
@@ -1149,24 +1152,22 @@ pub struct Scope {
     pub retry: bool,
 }
 
-/// (module request ID, service, identifier): a request as a vehicle's state (`State`, `module-data.toml`) keeps it.
-pub type Key = (u32, u8, u16);
-
-pub fn key(m: &ModuleDef, r: &RequestDef) -> Key {
-    (m.module.tx, r.service, r.ident)
-}
-
-/// A module as the pacer tells modules apart: its request ID and, behind a gateway, its address byte. The modules behind
-/// one gateway share its request ID, and what one of them did (silence, a slowdown, a refusal kept for the session) is
-/// not another's.
+/// A module as the pacer and a vehicle's state tell modules apart: its request ID and, behind a gateway, its address
+/// byte. The modules behind one gateway share its request ID, and what one of them did (silence, a slowdown, a refusal
+/// kept for the session or for the vehicle, a value checked) is not another's.
 pub type Place = (u32, Option<u8>);
 
-/// A request as the pacer keys it: the module, the service, the identifier.
-pub type Paced = (Place, u8, u16);
+/// The module `m` is, as a `Place`.
+pub fn place(m: &ModuleDef) -> Place {
+    (m.module.tx, m.module.ext)
+}
 
-/// The pacer's key for request `r` of module `m`.
-pub fn paced(m: &ModuleDef, r: &RequestDef) -> Paced {
-    ((m.module.tx, m.module.ext), r.service, r.ident)
+/// (module, service, identifier): a request as the pacer and a vehicle's state (`State`, `module-data.toml`) key it.
+pub type Key = (Place, u8, u16);
+
+/// The key of request `r` of module `m`.
+pub fn key(m: &ModuleDef, r: &RequestDef) -> Key {
+    (place(m), r.service, r.ident)
 }
 
 /// "7C0", "750.2A", "18DA30F1": a module in the pacer's words.
@@ -1216,7 +1217,7 @@ pub fn fetch_request(
     scope: &Scope,
 ) -> Result<Vec<u8>, Outcome> {
     may_send(gates, m, r, scope)?;
-    let k = paced(m, r);
+    let k = key(m, r);
     pacer.before(k, r.every)?;
     // `reachable` and the gates hold both to 11 bits
     let (tx, rx) = (m.module.tx, m.module.rx());
@@ -1378,13 +1379,13 @@ pub struct Pacer {
     stop: fn() -> Option<String>,
     gap: Duration,
     last: Option<Instant>,
-    asked: HashMap<Paced, Instant>,
+    asked: HashMap<Key, Instant>,
     /// A busy module's own gap, and the clean answers since it was last raised.
     slow: HashMap<Place, (Duration, u32)>,
     last_module: HashMap<Place, Instant>,
     silent: HashMap<Place, u32>,
-    failed: HashMap<Paced, u32>,
-    dropped: HashMap<Paced, String>,
+    failed: HashMap<Key, u32>,
+    dropped: HashMap<Key, String>,
     gone: HashMap<Place, String>,
     /// Requests sent so far.
     pub sent: u64,
@@ -1445,7 +1446,7 @@ impl Pacer {
     /// How long `before` would wait now before asking `k` (the least gap, and a busy module's own slowdown), without
     /// waiting or counting anything: a recording asks first, and leaves a slowed module for a later sweep rather than
     /// hold its standard values up (ICA-218).
-    pub fn would_wait(&self, k: Paced) -> Duration {
+    pub fn would_wait(&self, k: Key) -> Duration {
         let now = (self.now)();
         let mut until = self.last.map(|l| l + self.gap);
         if let (Some((slow, _)), Some(t)) = (self.slow.get(&k.0), self.last_module.get(&k.0)) {
@@ -1478,7 +1479,7 @@ impl Pacer {
     }
 
     /// Before a request: waits out the gap, or says why it must not go now.
-    pub(crate) fn before(&mut self, k: Paced, every: Option<f64>) -> Result<(), Outcome> {
+    pub(crate) fn before(&mut self, k: Key, every: Option<f64>) -> Result<(), Outcome> {
         if let Some(why) = (self.stop)() {
             return Err(Outcome::Skipped(why));
         }
@@ -1513,7 +1514,7 @@ impl Pacer {
 
     /// Before the same request is asked once more within one read (to confirm a refusal): the gap, and a busy module's
     /// own, waited from the end of the answer; it counts as a request sent.
-    pub(crate) fn again(&mut self, k: Paced) {
+    pub(crate) fn again(&mut self, k: Key) {
         let mut wait = self.gap;
         if let Some((slow, _)) = self.slow.get(&k.0) {
             wait = wait.max(*slow);
@@ -1527,7 +1528,7 @@ impl Pacer {
 
     /// After an answer: a busy module is slowed; a refused request, one that failed `MAX_FAILED` times in a row, or a silent
     /// module dropped for the session. The gap to the next request starts now.
-    pub(crate) fn after(&mut self, k: Paced, o: &Outcome) {
+    pub(crate) fn after(&mut self, k: Key, o: &Outcome) {
         let at = (self.now)();
         self.last = Some(at);
         self.last_module.insert(k.0, at);
@@ -1598,7 +1599,8 @@ impl Pacer {
 // ---------------------------------------------------------------------------------------------------------------------
 // Per-vehicle state
 
-/// `module-data.toml` in a vehicle's `Definitions` folder: the set it uses, what each request did, the values checked.
+/// `module-data.toml` in a vehicle's `Definitions` folder: the set it uses, what each request did, the values checked;
+/// those of the modules behind a gateway in `module-data-gateway.toml` beside it (`GATEWAY_FILE`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -1614,6 +1616,11 @@ pub struct State {
 #[serde(deny_unknown_fields)]
 pub struct RequestState {
     pub module: u32,
+    /// The module's address byte behind a gateway (`ext = 0x2A`): such an entry is kept in the gateway file
+    /// (`GATEWAY_FILE`). A main file written before the byte was kept has none: its entries are read as those of the
+    /// modules without one.
+    #[serde(default)]
+    pub ext: Option<u8>,
     pub service: u8,
     pub ident: u16,
     /// The first positive answer of the right length.
@@ -1631,6 +1638,9 @@ pub struct RequestState {
 #[serde(deny_unknown_fields)]
 pub struct ValueState {
     pub module: u32,
+    /// The module's address byte behind a gateway, as in `RequestState`.
+    #[serde(default)]
+    pub ext: Option<u8>,
     pub id: String,
     /// When the owner confirmed it reads right.
     pub checked: String,
@@ -1663,8 +1673,32 @@ pub fn state_path(vin: Option<&str>) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// Beside a vehicle's `module-data.toml`, the entries of the modules behind a gateway (those with an address byte,
+/// `ext`; ICA-228). An older Icarus reads the main file refusing any field it does not know, and would drop module data
+/// altogether over an `ext` there; it never reads this file, and this one reads both.
+pub const GATEWAY_FILE: &str = "module-data-gateway.toml";
+
+/// The file beside the state at `path` that holds its gateway entries (`GATEWAY_FILE`).
+pub fn gateway_path(path: &Path) -> PathBuf {
+    path.with_file_name(GATEWAY_FILE)
+}
+
+const STATE_HEAD: &str =
+    "# Icarus: what each module-data request did on this vehicle, and the values checked on it.\n";
+const GATEWAY_HEAD: &str = "# Icarus: what each module-data request did on this vehicle's modules behind a gateway (each by its address \
+     byte), and the values checked on them.\n";
+
 impl State {
+    /// The state at `path`, with the gateway entries kept beside it (`GATEWAY_FILE`); none yet: empty.
     pub fn load(path: &Path) -> Result<State, String> {
+        let mut s = State::read(path)?;
+        let g = State::read(&gateway_path(path))?;
+        s.requests.extend(g.requests);
+        s.values.extend(g.values);
+        Ok(s)
+    }
+
+    fn read(path: &Path) -> Result<State, String> {
         match std::fs::read_to_string(path) {
             Ok(t) => toml::from_str(&t).map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
@@ -1672,6 +1706,8 @@ impl State {
         }
     }
 
+    /// Writes the state to `path` and its gateway entries beside it (`GATEWAY_FILE`, removed when there are none),
+    /// each file whole or not at all, so the main file stays one an older Icarus reads.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         // for the run only in a guest session (ICA-172; `state_path` gives no file then)
         if crate::guest::on() {
@@ -1680,21 +1716,59 @@ impl State {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        std::fs::write(path, self.to_toml()).map_err(|e| format!("{}: {e}", path.display()))
+        let (main, gateway) = self.split();
+        crate::vehicles::write_replacing(path, &main.to_toml())?;
+        let g = gateway_path(path);
+        if gateway.requests.is_empty() && gateway.values.is_empty() {
+            match std::fs::remove_file(&g) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("{}: {e}", g.display()))
+                }
+                _ => Ok(()),
+            }
+        } else {
+            crate::vehicles::write_replacing(&g, &gateway.text(GATEWAY_HEAD))
+        }
     }
 
+    /// (the set and the entries of modules without an address byte, the entries of those behind a gateway).
+    fn split(&self) -> (State, State) {
+        let (gr, mr): (Vec<RequestState>, Vec<RequestState>) =
+            self.requests.iter().cloned().partition(|r| r.ext.is_some());
+        let (gv, mv): (Vec<ValueState>, Vec<ValueState>) =
+            self.values.iter().cloned().partition(|v| v.ext.is_some());
+        (
+            State {
+                set: self.set.clone(),
+                requests: mr,
+                values: mv,
+            },
+            State {
+                set: None,
+                requests: gr,
+                values: gv,
+            },
+        )
+    }
+
+    /// The state as the main file's text.
     pub fn to_toml(&self) -> String {
+        self.text(STATE_HEAD)
+    }
+
+    fn text(&self, head: &str) -> String {
         let q = |s: &str| toml::Value::String(s.to_string()).to_string();
-        let mut o = String::from(
-            "# Icarus: what each module-data request did on this vehicle, and the values checked on it.\n",
-        );
+        let mut o = String::from(head);
         if let Some(s) = &self.set {
             o += &format!("set = {}\n", q(s));
         }
+        // the address byte only where there is one (the gateway file: `save` keeps the main file without any)
+        let ext = |e: Option<u8>| e.map(|e| format!("ext = 0x{e:02X}\n")).unwrap_or_default();
         for r in &self.requests {
             o += &format!(
-                "\n[[request]]\nmodule = 0x{:03X}\nservice = 0x{:02X}\nident = 0x{:0w$X}\n",
+                "\n[[request]]\nmodule = 0x{:03X}\n{}service = 0x{:02X}\nident = 0x{:0w$X}\n",
                 r.module,
+                ext(r.ext),
                 r.service,
                 r.ident,
                 w = if r.service == 0x22 { 4 } else { 2 }
@@ -1711,8 +1785,9 @@ impl State {
         }
         for v in &self.values {
             o += &format!(
-                "\n[[value]]\nmodule = 0x{:03X}\nid = {}\nchecked = {}\n",
+                "\n[[value]]\nmodule = 0x{:03X}\n{}id = {}\nchecked = {}\n",
                 v.module,
+                ext(v.ext),
                 q(&v.id),
                 q(&v.checked)
             );
@@ -1727,12 +1802,13 @@ impl State {
         let i = match self
             .requests
             .iter()
-            .position(|r| (r.module, r.service, r.ident) == k)
+            .position(|r| ((r.module, r.ext), r.service, r.ident) == k)
         {
             Some(i) => i,
             None => {
                 self.requests.push(RequestState {
-                    module: k.0,
+                    module: k.0 .0,
+                    ext: k.0 .1,
                     service: k.1,
                     ident: k.2,
                     ..Default::default()
@@ -1769,25 +1845,27 @@ impl State {
         self.requests
             .iter()
             .filter(|r| r.refused.is_some())
-            .map(|r| (r.module, r.service, r.ident))
+            .map(|r| ((r.module, r.ext), r.service, r.ident))
             .collect()
     }
 
-    /// Marks a value as checked by the owner.
-    pub fn check(&mut self, module: u32, id: &str, note: Option<&str>, today: &str) {
-        self.values.retain(|v| !(v.module == module && v.id == id));
+    /// Marks a value of the module at `at` as checked by the owner.
+    pub fn check(&mut self, at: Place, id: &str, note: Option<&str>, today: &str) {
+        self.values
+            .retain(|v| !((v.module, v.ext) == at && v.id == id));
         self.values.push(ValueState {
-            module,
+            module: at.0,
+            ext: at.1,
             id: id.to_string(),
             checked: today.to_string(),
             note: note.map(str::to_string),
         });
     }
 
-    pub fn checked(&self, module: u32, id: &str) -> Option<&ValueState> {
+    pub fn checked(&self, at: Place, id: &str) -> Option<&ValueState> {
         self.values
             .iter()
-            .find(|v| v.module == module && v.id == id)
+            .find(|v| (v.module, v.ext) == at && v.id == id)
     }
 }
 
@@ -3173,8 +3251,9 @@ mod tests {
             from: "7A8".into(),
             data: d.to_vec(),
         };
-        // the pacer's key, and the one the vehicle's state keeps
-        let (k, kept) = (paced(&m, r), key(&m, r));
+        // the pacer's key, which the vehicle's state keeps too
+        let k = key(&m, r);
+        let kept = k;
         // a late "out of range" from an earlier request, then the module's own answer when asked again
         let mut l = Script(
             vec![
@@ -3367,26 +3446,244 @@ mod tests {
         }
     }
 
+    /// ICA-228: two modules behind the simulated Toyota's gateway (750, address bytes 2A and 40) asked the same identifier:
+    /// the tire pressure module answers it and the body module refuses it as not there. The vehicle's state keeps each
+    /// module's own outcome by its address byte, so in the next run (the file saved and read back) the refusal is spared
+    /// the body module alone and the tire pressure module is still read.
+    #[test]
+    fn two_modules_behind_one_gateway_keep_their_own_refusals_across_runs() {
+        let profiles = crate::vehicles::builtin();
+        let file = |ext: &str, name: &str, kind: &str| {
+            md::parse_module(
+                &format!(
+                    "format = 1\n[module]\nname = \"{name}\"\ntx = 0x750\nrx = 0x758\next = 0x{ext}\ntester = 0x{ext}\n\
+                     kind = \"{kind}\"\n[[request]]\nservice = 0x22\nident = 0x2021\n\
+                     [[request.value]]\nid = \"V\"\nname = \"Value\"\nbyte = 0\nbits = 8\n"
+                ),
+                name,
+            )
+            .unwrap()
+        };
+        let mut ms = vec![
+            file("2A", "tire pressure", "tpms"),
+            file("40", "main body", "body"),
+        ];
+        let gates = Gates::new(&profiles, &ms, "toyota");
+        assert!(
+            gate(&mut ms, &gates).is_empty(),
+            "both behind the gateway are read"
+        );
+        let path = crate::test_home().join("ica228/Definitions/module-data.toml");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let run = || {
+            let mut state = State::load(&path).unwrap();
+            let scope = Scope {
+                refused_before: state.refused_keys(),
+                ..Scope::default()
+            };
+            let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+            let mut p = pacer();
+            let got: Vec<Outcome> = ms
+                .iter()
+                .map(|m| {
+                    let o = read_request(&mut elm, &mut p, &gates, m, &m.requests[0], &scope);
+                    state.record(key(m, &m.requests[0]), &o, "2026-12-01");
+                    o
+                })
+                .collect();
+            state.save(&path).unwrap();
+            got
+        };
+        let first = run();
+        assert!(
+            matches!(&first[0], Outcome::Values(v) if !v.is_empty()),
+            "{first:?}"
+        );
+        assert_eq!(first[1], Outcome::Refused(0x31));
+        let kept = std::fs::read_to_string(gateway_path(&path)).unwrap();
+        assert!(
+            kept.contains("ext = 0x2A") && kept.contains("ext = 0x40"),
+            "{kept}"
+        );
+        let second = run();
+        assert!(
+            matches!(&second[0], Outcome::Values(v) if !v.is_empty()),
+            "the tire pressure module is still read: {second:?}"
+        );
+        assert!(
+            matches!(&second[1], Outcome::Skipped(w) if w.contains("refused it before")),
+            "the body module's refusal is its own: {second:?}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// ICA-228: a vehicle's `module-data.toml` written before the address byte was kept (no `ext` anywhere) loads as it
+    /// did: each entry a module without an address byte, its refusal still spared, and the file written back the same.
+    #[test]
+    fn a_state_file_without_address_bytes_loads_unchanged() {
+        let old = "# Icarus: what each module-data request did on this vehicle, and the values checked on it.\n\
+                   set = \"sim\"\n\n\
+                   [[request]]\nmodule = 0x700\nservice = 0x22\nident = 0x1F03\nrefused = \"7F 22 31\"\n\n\
+                   [[request]]\nmodule = 0x701\nservice = 0x22\nident = 0x1F11\nanswered = \"2026-11-14\"\n\n\
+                   [[value]]\nmodule = 0x701\nid = \"SIM_ATF\"\nchecked = \"2026-11-14\"\nnote = \"matched the gauge\"\n";
+        let path = crate::test_home().join("ica228-old/Definitions/module-data.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, old).unwrap();
+        let s = State::load(&path).unwrap();
+        assert!(s.requests.iter().all(|r| r.ext.is_none()) && s.values[0].ext.is_none());
+        assert_eq!(
+            s.refused_keys(),
+            BTreeSet::from([((0x700, None), 0x22, 0x1F03)])
+        );
+        assert!(s.checked((0x701, None), "SIM_ATF").is_some());
+        s.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            old,
+            "written back as it was"
+        );
+        assert!(!gateway_path(&path).exists(), "and nothing beside it");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// ICA-228 review: an older Icarus reads `module-data.toml` refusing fields it does not know (`OldState` is the file's
+    /// shape before the address byte), so an entry of a module behind a gateway goes to the file beside it: the main file
+    /// holds no `ext` and still reads in the old shape, and the two read back together as the state that was saved.
+    #[test]
+    fn gateway_entries_are_kept_beside_the_main_file() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldState {
+            #[serde(default, rename = "request")]
+            requests: Vec<OldRequest>,
+            #[serde(default, rename = "value")]
+            values: Vec<OldValue>,
+            #[serde(default)]
+            set: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldRequest {
+            module: u32,
+            service: u8,
+            ident: u16,
+            #[serde(default)]
+            answered: Option<String>,
+            #[serde(default)]
+            refused: Option<String>,
+            #[serde(default)]
+            short: Option<usize>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldValue {
+            module: u32,
+            id: String,
+            checked: String,
+            #[serde(default)]
+            note: Option<String>,
+        }
+        let mut s = State {
+            set: Some("sim".into()),
+            ..Default::default()
+        };
+        let today = "2026-12-01";
+        s.record(
+            ((0x700, None), 0x22, 0x1F03),
+            &Outcome::Refused(0x31),
+            today,
+        );
+        s.record(
+            ((0x750, Some(0x40)), 0x22, 0x2021),
+            &Outcome::Refused(0x31),
+            today,
+        );
+        s.record(
+            ((0x750, Some(0x2A)), 0x22, 0x2021),
+            &Outcome::Values(vec![]),
+            today,
+        );
+        s.check((0x701, None), "SIM_ATF", None, today);
+        s.check((0x750, Some(0x2A)), "TID_1", Some("matched"), today);
+        let path = crate::test_home().join("ica228-split/Definitions/module-data.toml");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        s.save(&path).unwrap();
+        let main = std::fs::read_to_string(&path).unwrap();
+        assert!(!main.contains("ext"), "{main}");
+        let old: OldState =
+            toml::from_str(&main).expect("an older Icarus still reads the main file");
+        assert_eq!(old.set.as_deref(), Some("sim"));
+        let [r] = old.requests.as_slice() else {
+            panic!("one request in the main file")
+        };
+        assert_eq!(
+            (r.module, r.service, r.ident, r.refused.as_deref()),
+            (0x700, 0x22, 0x1F03, Some("7F 22 31"))
+        );
+        assert!(r.answered.is_none() && r.short.is_none());
+        let [v] = old.values.as_slice() else {
+            panic!("one value in the main file")
+        };
+        assert_eq!(
+            (
+                v.module,
+                v.id.as_str(),
+                v.checked.as_str(),
+                v.note.as_deref()
+            ),
+            (0x701, "SIM_ATF", today, None)
+        );
+        let beside = std::fs::read_to_string(gateway_path(&path)).unwrap();
+        assert!(
+            beside.contains("ext = 0x40")
+                && beside.contains("ext = 0x2A")
+                && !beside.contains("set ="),
+            "{beside}"
+        );
+        assert_eq!(State::load(&path).unwrap(), s, "both read back together");
+        // with the gateway entries gone, the file beside goes too
+        s.requests.retain(|r| r.ext.is_none());
+        s.values.retain(|v| v.ext.is_none());
+        s.save(&path).unwrap();
+        assert!(!gateway_path(&path).exists());
+        assert_eq!(State::load(&path).unwrap(), s);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
     #[test]
     fn the_vehicle_remembers_what_each_request_did() {
         let mut s = State {
             set: Some("sim".into()),
             ..Default::default()
         };
-        let k = (0x701, 0x22, 0x1F11);
+        let k = ((0x701, None), 0x22, 0x1F11);
         assert!(s.record(k, &Outcome::Values(vec![]), "2026-11-14"));
         assert!(
             !s.record(k, &Outcome::Values(vec![]), "2026-11-15"),
             "the first answer is kept"
         );
-        assert!(s.record((0x700, 0x22, 0x1F03), &Outcome::Refused(0x31), "2026-11-14"));
+        let engine = (0x700, None);
+        assert!(s.record(
+            (engine, 0x22, 0x1F03),
+            &Outcome::Refused(0x31),
+            "2026-11-14"
+        ));
         assert!(
-            !s.record((0x700, 0x22, 0x1F09), &Outcome::Refused(0x22), "2026-11-14"),
+            !s.record(
+                (engine, 0x22, 0x1F09),
+                &Outcome::Refused(0x22),
+                "2026-11-14"
+            ),
             "conditions: not 'not here'"
         );
-        assert!(s.record((0x700, 0x21, 0x04), &Outcome::Short(2), "2026-11-14"));
-        s.check(0x701, "SIM_ATF", Some("matched the gauge"), "2026-11-14");
-        assert_eq!(s.refused_keys(), BTreeSet::from([(0x700, 0x22, 0x1F03)]));
+        assert!(s.record((engine, 0x21, 0x04), &Outcome::Short(2), "2026-11-14"));
+        s.check(
+            (0x701, None),
+            "SIM_ATF",
+            Some("matched the gauge"),
+            "2026-11-14",
+        );
+        assert_eq!(s.refused_keys(), BTreeSet::from([(engine, 0x22, 0x1F03)]));
         let text = s.to_toml();
         assert!(
             text.contains("module = 0x701") && text.contains("refused = \"7F 22 31\""),
@@ -3395,7 +3692,10 @@ mod tests {
         let back: State = toml::from_str(&text).unwrap();
         assert_eq!(back, s);
         assert_eq!(
-            back.checked(0x701, "SIM_ATF").unwrap().note.as_deref(),
+            back.checked((0x701, None), "SIM_ATF")
+                .unwrap()
+                .note
+                .as_deref(),
             Some("matched the gauge")
         );
         // a refused request is skipped next time, unless asked again

@@ -918,8 +918,10 @@ fn data_name(args: &Args) -> Result<(), String> {
     }
     println!(
         "Not checked yet: icarus data {} --sample shows every value; once it matches a gauge or the app on the vehicle, \
-         icarus obd data --check {:X} {} --adapter A",
-        n.set, n.module.module.tx, n.id
+         icarus obd data --check {} {} --adapter A",
+        n.set,
+        n.module.module.label(),
+        n.id
     );
     Ok(())
 }
@@ -978,11 +980,11 @@ fn on_vehicle(set: &Loaded, all: &[vehicles::Profile], make: Option<&str>) -> Lo
     set
 }
 
-/// A CSV column: (module request ID, value id) and its heading.
-type Column = ((u32, String), String);
+/// A CSV column: (module, value id) and its heading; the modules behind one gateway each have their own.
+type Column = ((moddata::Place, String), String);
 
 /// The last reading of each (module, value id).
-type Last = BTreeMap<(u32, String), moddata::Reading>;
+type Last = BTreeMap<(moddata::Place, String), moddata::Reading>;
 
 /// The table's columns, fixed before the first pass so every row lines up with the header: every value of the chosen
 /// modules that may be asked for (not those of a module not reachable yet, a request that needs a session or one for
@@ -1005,7 +1007,7 @@ fn columns(
                 continue;
             }
             for v in r.values.iter().filter(|v| only(v)) {
-                let k = (m.module.tx, v.id.clone());
+                let k = (moddata::place(m), v.id.clone());
                 if out.iter().any(|c| c.0 == k) {
                     continue;
                 }
@@ -1028,13 +1030,13 @@ fn note_outcome(last: &mut Last, m: &ModuleDef, r: &md::RequestDef, o: &Outcome)
     match o {
         Outcome::Values(vs) => {
             for v in vs {
-                last.insert((m.module.tx, v.id.clone()), v.clone());
+                last.insert((moddata::place(m), v.id.clone()), v.clone());
             }
         }
         Outcome::NotDue => {}
         _ => {
             for v in &r.values {
-                last.remove(&(m.module.tx, v.id.clone()));
+                last.remove(&(moddata::place(m), v.id.clone()));
             }
         }
     }
@@ -1158,7 +1160,7 @@ impl Watch<'_> {
                     match o {
                         Outcome::Values(vs) if first => {
                             for v in vs {
-                                let checked = if state.checked(m.module.tx, &v.id).is_some() {
+                                let checked = if state.checked(moddata::place(m), &v.id).is_some() {
                                     "  (checked)"
                                 } else {
                                     ""
@@ -1330,22 +1332,23 @@ fn chosen_modules<'s>(set: &'s Loaded, pos: &[String]) -> Result<Vec<&'s ModuleD
             .filter(|m| !m.requests.is_empty())
             .collect());
     }
-    pos.iter()
-        .map(|p| {
-            if let Some(m) = set
-                .modules
-                .iter()
-                .find(|m| m.module.label().eq_ignore_ascii_case(p))
-            {
-                return Ok(m);
-            }
-            let tx = hex_id(p)?;
-            set.module(tx).ok_or(format!(
-                "{} has no module {tx:03X} (icarus data {} lists them)",
-                set.set.name, set.set.name
-            ))
-        })
-        .collect()
+    pos.iter().map(|p| named_module(set, p)).collect()
+}
+
+/// The module named `p` in `set`: by its label ("701", "750.2A" behind an extended address), else by its request ID.
+fn named_module<'s>(set: &'s Loaded, p: &str) -> Result<&'s ModuleDef, String> {
+    if let Some(m) = set
+        .modules
+        .iter()
+        .find(|m| m.module.label().eq_ignore_ascii_case(p))
+    {
+        return Ok(m);
+    }
+    let tx = hex_id(p)?;
+    set.module(tx).ok_or(format!(
+        "{} has no module {tx:03X} (icarus data {} lists them)",
+        set.set.name, set.set.name
+    ))
 }
 
 /// `icarus obd suggest [MODULE...] [--seconds N] [--set SET]` (ICA-7, `naming`): the standard values and the set's requests
@@ -1480,23 +1483,22 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
                     .into(),
             );
         };
-        let tx = hex_id(module)?;
-        let m = set
-            .module(tx)
-            .ok_or(format!("{} has no module {tx:03X}", set.set.name))?;
+        // behind a gateway the module is named with its address byte ("750.2A"): its checks are its own
+        let m = named_module(set, module)?;
+        let label = m.module.label();
         let v = m
             .requests
             .iter()
             .flat_map(|r| &r.values)
             .find(|v| v.id.eq_ignore_ascii_case(id))
             .ok_or(format!(
-                "{tx:03X} has no value {id} (icarus data {} --module {tx:X})",
-                set.set.name
+                "{label} has no value {id} (icarus data {} --module {:X})",
+                set.set.name, m.module.tx
             ))?;
-        state.check(tx, &v.id, args.opt("note"), &today());
+        state.check(moddata::place(m), &v.id, args.opt("note"), &today());
         state.save(path)?;
         println!(
-            "{tx:03X} {} ({}) marked as checked on this vehicle ({})",
+            "{label} {} ({}) marked as checked on this vehicle ({})",
             v.id,
             v.name,
             path.display()
@@ -2032,7 +2034,7 @@ mod tests {
         assert_eq!(ran.passes, 0);
         let kept = saved.last().expect("the state was saved");
         assert!(
-            kept.refused_keys().contains(&(0x700, 0x22, 0x1F03)),
+            kept.refused_keys().contains(&((0x700, None), 0x22, 0x1F03)),
             "{kept:?}"
         );
         assert!(kept.requests.iter().any(|r| r.answered.is_some()));

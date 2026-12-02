@@ -33,7 +33,7 @@
 
 use crate::elm::ObdError;
 use crate::link::Link;
-use crate::moddata::{self, Loaded, Outcome, Pacer, Scope};
+use crate::moddata::{self, Loaded, Outcome, Pacer, Place, Scope};
 use crate::notify::Notifier;
 use crate::{drivelog, gps, j1979, prune};
 use icarus_core::moddata::{ModuleDef, RequestDef, Shown};
@@ -204,9 +204,6 @@ pub fn watch_names(names: Vec<String>) -> Vec<String> {
     }
 }
 
-/// Where a module is asked: (request ID, address byte).
-type Where = (u32, Option<u8>);
-
 /// The module requests a recording reads: those of the chosen set that its gates let through for this vehicle. Those
 /// carrying a watched value are read every sweep (`watching`, ICA-218), the rest in turn.
 pub struct Modules {
@@ -230,8 +227,9 @@ pub struct Modules {
     watching: Vec<String>,
     unmatched: Vec<String>,
     none_ignored: bool,
-    /// Modules that answered busy (7F xx 21), left alone until then: (until, busy answers in a row).
-    resting: std::collections::HashMap<u32, (Instant, u32)>,
+    /// Modules that answered busy (7F xx 21), by where they are asked, left alone until then: (until, busy answers in a
+    /// row).
+    resting: std::collections::HashMap<Place, (Instant, u32)>,
     /// The last sweep sent a request in turn.
     turn_last: bool,
     /// The requests the gates kept out: (where, its values' names), so a watched name only they carry is said as such.
@@ -302,11 +300,11 @@ impl Modules {
         // `none` turns watching off only as the only name (`watch_names` makes that an empty list)
         self.none_ignored = nones > 0 && !names.is_empty();
         let set = self.set_name().to_string();
-        let mut chosen: Vec<(Where, usize, Vec<&str>)> = Vec::new();
+        let mut chosen: Vec<(Place, usize, Vec<&str>)> = Vec::new();
         let mut unmatched = Vec::new();
         for w in &names {
             // the best request carrying it on each module: (module, item, (every, answer length))
-            let mut best: Vec<(Where, usize, (f64, usize))> = Vec::new();
+            let mut best: Vec<(Place, usize, (f64, usize))> = Vec::new();
             let mut slow: Vec<String> = Vec::new();
             for i in 0..self.items.len() {
                 let (m, r) = self.item(i);
@@ -318,7 +316,7 @@ impl Modules {
                     continue;
                 }
                 let rank = (r.every.unwrap_or(f64::MAX), r.min_len.unwrap_or(usize::MAX));
-                let at = (m.module.tx, m.module.ext);
+                let at = moddata::place(m);
                 match best.iter_mut().find(|b| b.0 == at) {
                     Some(b) if rank < b.2 => (b.1, b.2) = (i, rank),
                     Some(_) => {}
@@ -449,10 +447,11 @@ impl Modules {
             def
         };
         // a busy module's slowdown (up to `moddata::MAX_SLOW`) is not waited out here, only the least gap is; and a module
-        // that answered busy is left alone for a while (`BUSY_REST`): one busy read costs the sweep its retries
-        let tx = m.module.tx;
-        if self.pacer.would_wait(moddata::paced(m, r)) > self.pacer.gap()
-            || self.resting.get(&tx).is_some_and(|r| Instant::now() < r.0)
+        // that answered busy is left alone for a while (`BUSY_REST`): one busy read costs the sweep its retries. A module
+        // is its place: behind a gateway, one busy module does not rest the others
+        let at = moddata::place(m);
+        if self.pacer.would_wait(moddata::key(m, r)) > self.pacer.gap()
+            || self.resting.get(&at).is_some_and(|r| Instant::now() < r.0)
         {
             return None;
         }
@@ -473,11 +472,11 @@ impl Modules {
             other => {
                 if matches!(other, Err(Outcome::Refused(0x21))) {
                     // each busy answer in a row rests the module twice as long, up to BUSY_REST_MOST
-                    let n = self.resting.get(&tx).map_or(0, |r| r.1) + 1;
+                    let n = self.resting.get(&at).map_or(0, |r| r.1) + 1;
                     let rest = (BUSY_REST * 2u32.pow((n - 1).min(8))).min(BUSY_REST_MOST);
-                    self.resting.insert(tx, (Instant::now() + rest, n));
+                    self.resting.insert(at, (Instant::now() + rest, n));
                 } else {
-                    self.resting.remove(&tx);
+                    self.resting.remove(&at);
                 }
                 if other.is_ok() {
                     self.answers[i] += 1;
@@ -2586,6 +2585,66 @@ mod tests {
         assert!(s.cols[atf].iter().all(Option::is_none), "busy: no answer");
         eprintln!(
             "ICA-218 review, a busy module: {rate:.2} rows a second, the longest gap {gap:.2} s"
+        );
+    }
+
+    /// ICA-228: behind one gateway (the simulated Toyota's 750) a busy module rests alone: the body module (address byte
+    /// 40) answers busy, and the tire pressure module (2A) beside it is still asked at once. The pacer's own waits are
+    /// counted, not slept.
+    #[test]
+    fn a_busy_module_behind_a_gateway_rests_alone() {
+        let profiles = crate::vehicles::builtin();
+        let file = |ext: &str, kind: &str| {
+            (
+                format!("750.{ext}.toml"),
+                format!(
+                    "format = 1\n[module]\nname = \"{kind}\"\ntx = 0x750\nrx = 0x758\next = 0x{ext}\ntester = 0x{ext}\n\
+                     kind = \"{kind}\"\n[[request]]\nservice = 0x22\nident = 0x2021\n\
+                     [[request.value]]\nid = \"V\"\nname = \"Value\"\nbyte = 0\nbits = 8\n"
+                ),
+            )
+        };
+        let files = vec![
+            (
+                "set.toml".to_string(),
+                "format = 1\nname = \"gateway\"\nmake = \"toyota\"\n\n[source]\nfrom = \"hand\"\n"
+                    .to_string(),
+            ),
+            file("40", "body"),
+            file("2A", "tpms"),
+        ];
+        let set = moddata::load_files(&files, "test", &profiles)
+            .unwrap()
+            .on_vehicle(&profiles, Some("toyota"));
+        fn counted(_: Duration) {}
+        fn never() -> Option<String> {
+            None
+        }
+        let mut md = Modules::new(
+            set,
+            Scope::default(),
+            Pacer::new(Instant::now, counted, never),
+        );
+        let at = |md: &Modules, ext: u8| {
+            (0..md.items.len())
+                .find(|i| md.item(*i).0.module.ext == Some(ext))
+                .unwrap()
+        };
+        let (body, tires) = (at(&md, 0x40), at(&md, 0x2A));
+        let mut elm = Elm::connect(Box::new(SimCar::new().busy_module(0x7540))).unwrap();
+        let mut notes = Vec::new();
+        assert_eq!(
+            md.ask(body, &mut elm, &mut notes),
+            Some(Err(Outcome::Refused(0x21))),
+            "{notes:?}"
+        );
+        assert!(
+            md.ask(body, &mut elm, &mut notes).is_none(),
+            "the busy module rests"
+        );
+        assert!(
+            matches!(md.ask(tires, &mut elm, &mut notes), Some(Ok(d)) if !d.is_empty()),
+            "the module beside it does not: {notes:?}"
         );
     }
 

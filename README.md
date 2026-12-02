@@ -965,7 +965,11 @@ and checked with `icarus data check FILE.toml`). The set is chosen by the VIN's 
 vehicle's name from `icarus garage`; a set's model, such as OBDb's "F 150", must appear in it as whole words), or `--set`:
 when one of them is not known, no set is guessed. What each request did on a vehicle (answered, refused as not there, too
 short) and the values checked on it are kept in its folder, `Definitions/module-data.toml`; a vehicle whose VIN could not
-be read keeps them for the run only.
+be read keeps them for the run only. Each entry is kept by the module's request ID and, behind a gateway, its address
+byte, so the modules behind one gateway (Toyota's 750) each keep their own; a module behind one is named with its byte
+(`icarus obd data --check 750.2A VALUE_ID`). Those entries (`ext = 0x2A`) go in `Definitions/module-data-gateway.toml`
+beside the main file, which keeps the form an older Icarus reads: a fallback build still reads the vehicle's module
+data, without the modules behind a gateway. A main file from before reads as it did, every entry a module without one.
 
 OBDb's signal sets are CC BY-SA 4.0: Icarus reads your copy and shows "signal data: OBDb (github.com/OBDb), CC BY-SA 4.0"
 wherever those values appear; none of OBDb's data is in this repository.

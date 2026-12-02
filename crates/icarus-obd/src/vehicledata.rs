@@ -295,7 +295,7 @@ fn read_with(
             match o {
                 Outcome::Values(vs) => {
                     for v in vs {
-                        let checked = state.checked(m.module.tx, &v.id).is_some();
+                        let checked = state.checked(moddata::place(m), &v.id).is_some();
                         mv.values.push((v.name.clone(), v.text(us), checked));
                         if let icarus_core::moddata::Shown::Number(x) = v.shown {
                             mv.numbers.push((v.name.clone(), x, v.unit.clone()));

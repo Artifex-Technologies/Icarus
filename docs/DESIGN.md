@@ -608,7 +608,13 @@ Two things under these reads were put right with them. A `--record` session held
 spares (ICA-71: a refusal answered from memory, nothing sent) as if they had been asked; a link now says how many it
 spared (`Link::spared`) and the recorder leaves those out. And the pacer knew a module by its request ID alone, so
 the modules behind one gateway shared each other's silence, slowdown and refusals; it now tells them apart by the
-address byte too (`moddata::Paced`), for module data and for these reads.
+address byte too (`moddata::Key`), for module data and for these reads. The vehicle's `module-data.toml` keeps the
+same key (ICA-228): each entry, and each value checked, carries the module's address byte (`ext`) where it has one, so
+one module's refusal behind a gateway is not spared another; a file written before reads as it did, every entry a
+module without one. The entries with an address byte are written to `module-data-gateway.toml` beside it
+(`moddata::GATEWAY_FILE`), each file whole or not at all: an older build reads the main file refusing any field it
+does not know, so an `ext` there would cost a rolled-back build all of the vehicle's module data. A recording rests a
+busy module by its address byte too.
 
 The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
 module can set, more identification values at the cluster (one holding the VIN, one behind security access), and at
@@ -619,8 +625,6 @@ map lists it and one that is locked.
 
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
   no module data). The identification block asks again the few identifiers the identity read has just asked.
-- A module-data set still has one module behind each gateway ID: the vehicle's `module-data.toml` keeps what each
-  request did by request ID, service and identifier, without the address byte.
 - Everything is tested against the simulated vehicle and adapter (`sim`), and a replay only on captures written for
   the tests; nothing has been tried on a real vehicle yet, and
   each make's module addresses are marked "not yet checked".
