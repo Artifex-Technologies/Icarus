@@ -3387,11 +3387,17 @@ impl App {
                             .weak(),
                     );
                 }
+                // a module keeping another vehicle's VIN (ICA-178): said, and that VIN never in full
+                let vin = self.info.as_ref().and_then(|i| i.vin.as_deref());
+                let (another, identity) = icarus_obd::uds::another_vehicle(&m.identity, vin);
+                if let Some(flag) = another {
+                    ui.colored_label(pal.amber, icarus_obd::report::capital(&flag));
+                }
                 egui::Grid::new(("id", m.addr.tx))
                     .num_columns(2)
                     .spacing(vec2(16.0, 4.0))
                     .show(ui, |ui| {
-                        for (what, v) in &m.identity {
+                        for (what, v) in &identity {
                             row(ui, what, v);
                         }
                     });

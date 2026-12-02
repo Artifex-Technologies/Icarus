@@ -403,6 +403,8 @@ pub struct SimCar {
     /// A bench engine computer in place of the engine's (`bench`, `sim:bench`): it answers the engine's addresses and
     /// OBD-II's broadcast, and on the bench nothing else answers.
     bench: Option<crate::simecu::BenchEcu>,
+    /// Modules that keep another VIN than the vehicle's at 22 F190 (`with_module_vin`): (request ID, that VIN).
+    module_vins: Vec<(u32, String)>,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -766,6 +768,7 @@ impl SimCar {
             no_count: false,
             replay: None,
             bench: None,
+            module_vins: Vec::new(),
         }
     }
 
@@ -1071,6 +1074,13 @@ impl SimCar {
             vin: vin.to_string(),
             ..self
         }
+    }
+
+    /// The same vehicle with the module at `tx` keeping `vin` at 22 F190 (a made-up VIN in the tests): a module from
+    /// another vehicle, a swapped or used one (ICA-178), or a blank one.
+    pub fn with_module_vin(mut self, tx: u32, vin: &str) -> SimCar {
+        self.module_vins.push((tx, vin.to_string()));
+        self
     }
 
     /// The same vehicle with its engine counting since its codes were last cleared (ICA-174): `km` driven, `warm_ups`
@@ -2178,6 +2188,14 @@ impl SimCar {
             }
             ([0x22, 0xF1, 0x89], true) if tx == engine && self.reflashed => {
                 Some([&[0x62, 0xF1, 0x89][..], b"2.0"].concat())
+            }
+            ([0x22, 0xF1, 0x90], true) if self.module_vins.iter().any(|v| v.0 == tx) => {
+                let kept = self
+                    .module_vins
+                    .iter()
+                    .find(|v| v.0 == tx)
+                    .map(|v| v.1.as_bytes());
+                Some([&[0x62, 0xF1, 0x90][..], kept.unwrap_or_default()].concat())
             }
             ([0x22, 0xF1, 0x90], true) if tx == engine => {
                 Some([&[0x62, 0xF1, 0x90][..], self.vin.as_bytes()].concat())

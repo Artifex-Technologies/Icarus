@@ -1403,6 +1403,13 @@ icarus obd module 7C0 --discover --adapter A # and what it has: the codes it can
 icarus obd asbuilt 726 --adapter A           # a module's as-built configuration block, saved in the vehicle's folder
 ```
 
+A module that keeps a VIN (22 F190, read with its identity as every scan reads it) other than the vehicle's own (09 02)
+is flagged in `obd scan`, a report with `--scan` and the window's Modules page: "possibly from another vehicle (a swapped
+or used module)". A blank VIN (none, all zeros, all F's) or a masked one is not flagged: a new module or a bench ECU keeps
+nothing there. The other vehicle's VIN is someone else's, so it is shown only by its last four characters
+(`*************4321`), enough to check it against a seller's listing or the donor's papers; nothing more is asked of any
+module for it, the airbag and key modules included.
+
 Live values (`obd live`, Live data and Record in the window) go up to six to a request on CAN vehicles, as SAE J1979
 allows: one wait for the modules' answers instead of six, each answer split by the values' known lengths (one that does
 not split exactly is not read, and a module that refuses several at once is asked one value at a time). Older protocols

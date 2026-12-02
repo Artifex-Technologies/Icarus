@@ -495,7 +495,12 @@ pub fn markdown(d: &Diagnosis) -> String {
         let _ = writeln!(o, "## Modules\n");
         for (m, id, codes) in &d.modules {
             let _ = writeln!(o, "### {:03X} {}\n", m.tx, m.name);
-            for (what, v) in id {
+            // a module keeping another vehicle's VIN (ICA-178): said, and that VIN never in full
+            let (another, id) = uds::another_vehicle(id, d.vin.as_deref());
+            if let Some(flag) = another {
+                let _ = writeln!(o, "- **{}**", capital(&flag));
+            }
+            for (what, v) in &id {
                 let _ = writeln!(o, "- {what}: {v}");
             }
             for (_, notes) in d.module_notes.iter().filter(|(tx, _)| *tx == m.tx) {
@@ -729,6 +734,41 @@ mod tests {
             "{}",
             p.display()
         );
+    }
+
+    /// ICA-178: a module keeping another (made-up) VIN at 22 F190 is flagged in the report's module list, with that VIN
+    /// shown only by its last characters; the engine keeping the vehicle's own VIN, and a module keeping a blank one,
+    /// are not flagged.
+    #[test]
+    fn a_report_flags_a_module_from_another_vehicle() {
+        let car = SimCar::new()
+            .with_module_vin(0x7C0, "5TFICARUSSIM04321")
+            .with_module_vin(0x780, "00000000000000000");
+        let mut elm = Elm::connect(Box::new(car)).unwrap();
+        let md = markdown(&collect(&mut elm, &vehicles::builtin(), true).unwrap());
+        let module = |head: &str| {
+            let at = md.find(head).unwrap_or_else(|| panic!("{head:?} in\n{md}"));
+            let rest = at + head.len();
+            md[at..md[rest..].find("### ").map_or(md.len(), |e| rest + e)].to_string()
+        };
+        let cluster = module("### 7C0 ");
+        assert!(
+            cluster.contains("- **Possibly from another vehicle (a swapped or used module): the VIN it keeps, *************4321, is not this vehicle's**")
+                && cluster.contains("- VIN: *************4321"),
+            "{cluster}"
+        );
+        assert!(
+            !md.contains("5TFICARUSSIM04321"),
+            "the module's VIN in full:\n{md}"
+        );
+        for clean in ["### 7E0 ", "### 780 "] {
+            assert!(
+                !module(clean).contains("another vehicle"),
+                "{}",
+                module(clean)
+            );
+        }
+        assert!(module("### 7E0 ").contains("- VIN: 5TFICARUSSIM00001"));
     }
 
     /// One `### ` section of a report, from its heading to the next.

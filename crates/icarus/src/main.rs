@@ -1615,8 +1615,17 @@ fn obd_bench(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// A module as read (`uds::read_module`): where it answers, its identity and its trouble codes.
-fn show_module(s: &uds::Scanned) {
+/// A module as read (`uds::read_module`): where it answers, its identity and its trouble codes. `vehicle` is the VIN of
+/// the vehicle it is in, when read: a module keeping another vehicle's VIN is flagged, and that VIN shown only by its
+/// last characters (ICA-178, `uds::another_vehicle`).
+fn show_module(s: &uds::Scanned, vehicle: Option<&str>) {
+    for line in module_lines(s, vehicle) {
+        println!("{line}");
+    }
+}
+
+/// The lines `show_module` prints.
+fn module_lines(s: &uds::Scanned, vehicle: Option<&str>) -> Vec<String> {
     let m = &s.addr;
     let (tx, rx) = (m.tx, m.rx());
     let at = if m.rx.is_none_or(|r| r == tx + 8) {
@@ -1624,7 +1633,7 @@ fn show_module(s: &uds::Scanned) {
     } else {
         format!("{tx:03X}/{rx:03X}")
     };
-    println!(
+    let mut out = vec![format!(
         "\n{at}  {}{}",
         m.name,
         if m.checked {
@@ -1632,24 +1641,28 @@ fn show_module(s: &uds::Scanned) {
         } else {
             "  (address not yet checked on a vehicle)"
         }
-    );
+    )];
     if let Some(a) = m.ext {
-        println!("     behind the gateway at {tx:03X}, address {a:02X} (read only)");
+        out.push(format!(
+            "     behind the gateway at {tx:03X}, address {a:02X} (read only)"
+        ));
     }
-    let (identity, id_notes, codes) = (&s.identity, &s.notes, &s.dtcs);
-    for (what, value) in identity {
-        println!("     {what:<17} {value}");
+    let (another, identity) = uds::another_vehicle(&s.identity, vehicle);
+    if let Some(flag) = another {
+        out.push(format!("     {flag}"));
+    }
+    for (what, value) in &identity {
+        out.push(format!("     {what:<17} {value}"));
     }
     // what it refused or did not answer, and why: as useful as what it gave when finding out what a vehicle speaks
-    for (i, note) in id_notes.iter().enumerate() {
-        println!(
+    for (i, note) in s.notes.iter().enumerate() {
+        out.push(format!(
             "     {:<17} {note}",
             if i == 0 { "identification" } else { "" }
-        );
+        ));
     }
-    for line in code_lines(codes) {
-        println!("{line}");
-    }
+    out.extend(code_lines(&s.dtcs));
+    out
 }
 
 /// A module's codes as `obd module` and `obd scan` print them: each code with a failure bit, and for a module that lists
@@ -1701,18 +1714,17 @@ fn profiles() -> Vec<vehicles::Profile> {
 
 fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let all = profiles();
+    // the vehicle's VIN: it picks the profile, and a module keeping another is flagged (ICA-178)
+    let vin = j1979::vin(elm).map_err(e)?;
     let profile = match args.opt("make") {
         Some(m) => vehicles::find(&all, m)?.clone(),
-        None => {
-            let vin = j1979::vin(elm).map_err(e)?;
-            match vin.as_deref().and_then(|v| vehicles::for_vin(&all, v)) {
-                Some(p) => p.clone(),
-                None => {
-                    eprintln!("note: no vehicle profile for this VIN ({}); scanning the OBD-II range only (--make or --sweep look further)", vin.as_deref().unwrap_or("none given"));
-                    vehicles::find(&all, "generic")?.clone()
-                }
+        None => match vin.as_deref().and_then(|v| vehicles::for_vin(&all, v)) {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!("note: no vehicle profile for this VIN ({}); scanning the OBD-II range only (--make or --sweep look further)", vin.as_deref().unwrap_or("none given"));
+                vehicles::find(&all, "generic")?.clone()
             }
-        }
+        },
     };
     let list = if args.opt("sweep").is_some() {
         uds::sweep_on(&all, elm.protocol())
@@ -1745,7 +1757,7 @@ fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             uds::Step::Absent => {}
             uds::Step::Found(s) => {
                 found += 1;
-                show_module(&s);
+                show_module(&s, vin.as_deref());
             }
         }
     }
@@ -1963,7 +1975,7 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         return Err(format!("nothing answered at {id}"));
     }
     let read = uds::read_module(elm, &m).map_err(e)?;
-    show_module(&read);
+    show_module(&read, None);
     if args.opt("discover").is_some() {
         discover_module(elm, args, &read)?;
     }
@@ -4177,6 +4189,43 @@ mod tests {
         );
         assert!(super::doctor_report(&s(&["extra"]), &tree, &id).is_err());
         assert!(tree.writes().is_empty());
+    }
+
+    /// ICA-178: `icarus obd scan` on the simulated vehicle with its cluster keeping another (made-up) VIN: the cluster is
+    /// flagged as possibly from another vehicle, its VIN shown only by its last characters; the engine, keeping the
+    /// vehicle's own, and the airbag module, keeping a blank one, are not flagged. The scan's own steps, as `obd_scan`
+    /// takes them.
+    #[test]
+    fn obd_scan_flags_a_module_from_another_vehicle() {
+        use icarus_obd::sim::SimCar;
+        let car = SimCar::new()
+            .with_module_vin(0x7C0, "5TFICARUSSIM04321")
+            .with_module_vin(0x780, "FFFFFFFFFFFFFFFFF");
+        let mut elm = super::Elm::connect(Box::new(car)).unwrap();
+        let vin = super::j1979::vin(&mut elm).unwrap();
+        let all = super::vehicles::builtin();
+        let toyota = super::vehicles::find(&all, "toyota").unwrap();
+        let mut guard = super::uds::ScanGuard::new(&all);
+        let mut shown = std::collections::BTreeMap::new();
+        for m in super::vehicles::candidates_on(toyota, elm.protocol()) {
+            if let super::uds::Step::Found(s) = guard.scan(&mut elm, &m).unwrap() {
+                shown.insert(m.tx, super::module_lines(&s, vin.as_deref()).join("\n"));
+            }
+        }
+        let flag =
+            "     possibly from another vehicle (a swapped or used module): the VIN it keeps, \
+                    *************4321, is not this vehicle's";
+        assert!(shown[&0x7C0].contains(flag), "{}", shown[&0x7C0]);
+        assert!(shown[&0x7C0].contains("VIN               *************4321"));
+        assert!(shown.values().all(|t| !t.contains("5TFICARUSSIM04321")));
+        for clean in [0x7E0, 0x780] {
+            assert!(
+                !shown[&clean].contains("another vehicle"),
+                "{}",
+                shown[&clean]
+            );
+        }
+        assert!(shown[&0x7E0].contains("VIN               5TFICARUSSIM00001"));
     }
 
     /// `--protocol`: hex 1 to C, "A" being J1939 (it was refused: the letter was stripped as a prefix), and the "A6" form.
