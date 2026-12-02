@@ -26,7 +26,7 @@ pub(crate) enum MapEdit {
     Revert(usize),
 }
 
-/// How many steps + and - move with Shift held.
+/// How many steps Page Up and Page Down move.
 pub(crate) const BIG_STEP: i64 = 10;
 
 /// The row above a map: the chosen cells (one, or a rectangle) and a value to type, step, add, scale or set them to,
@@ -39,7 +39,7 @@ pub(crate) fn edit_bar(
     rom: &Rom,
     e: &icarus_core::def::Element,
     cell: &mut Option<(usize, usize)>,
-    block: Option<Block>,
+    sel_end: Option<(usize, usize)>,
     value_text: &mut String,
     edit: &mut Option<MapEdit>,
 ) {
@@ -67,10 +67,12 @@ pub(crate) fn edit_bar(
                         *value_text = fmt_num(v[0][0], d.decimals);
                     }
                 }
-                let (Some((r, c)), Some(b)) = (*cell, block) else {
+                // a single value's only cell is chosen above, in this same frame
+                let Some((r, c)) = *cell else {
                     ui.label(RichText::new("Click a cell to change it.").weak());
                     return;
                 };
+                let b = Block::new((r, c), sel_end.unwrap_or((r, c)));
                 let several = b.rows() * b.cols() > 1;
                 if let Kind::Table(t) = &e.kind {
                     // the cells by their axes' values (load / speed, say), as the table's edges show them
@@ -114,14 +116,14 @@ pub(crate) fn edit_bar(
                 }
                 if ui
                     .button("-")
-                    .on_hover_text("one step down (the - key; with Shift, ten)")
+                    .on_hover_text("one step down (the - key; Page Down: ten)")
                     .clicked()
                 {
                     *edit = Some(MapEdit::Cells(Op::Step(-1)));
                 }
                 if ui
                     .button("+")
-                    .on_hover_text("one step up (the + key; with Shift, ten)")
+                    .on_hover_text("one step up (the + key; Page Up: ten)")
                     .clicked()
                 {
                     *edit = Some(MapEdit::Cells(Op::Step(1)));
@@ -180,11 +182,12 @@ fn value_box() -> egui::Id {
     egui::Id::new("maps value box")
 }
 
-/// The Maps page's keys, while no text box has the keyboard: + (or =) and - step the chosen cells (with Shift,
-/// `BIG_STEP` steps), * sets them to the value in the box, H and V interpolate along rows and columns, Ctrl+I the plane,
-/// Ctrl+C and Ctrl+V copy and paste them as tab-separated text with axes, Ctrl+Z and Ctrl+Shift+Z undo and redo.
-/// `cells`: a map or value with cells chosen; `table`: it is a table. The window turns Ctrl+C and Ctrl+V into copy and
-/// paste events (the clipboard's text with the paste), which is what is read for them.
+/// The Maps page's keys, while no text box has the keyboard. Steps and `*` are read as the characters typed, whatever
+/// the keyboard's layout and Shift: + or = one step up, - one step down, * every chosen cell to the value in the box;
+/// Page Up and Page Down `BIG_STEP` steps. H and V interpolate along rows and columns, Ctrl+I the plane, Ctrl+C and
+/// Ctrl+V copy and paste the cells as tab-separated text with axes, Ctrl+Z and Ctrl+Shift+Z undo and redo. `cells`: a
+/// map or value with cells chosen; `table`: it is a table. The window turns Ctrl+C and Ctrl+V into copy and paste
+/// events (the clipboard's text with the paste), which is what is read for them.
 pub(crate) fn map_keys(
     ctx: &egui::Context,
     cells: bool,
@@ -198,35 +201,37 @@ pub(crate) fn map_keys(
         i.events.iter().find_map(|ev| match ev {
             Event::Copy if cells && table => Some(MapEdit::Copy),
             Event::Paste(text) if table => Some(MapEdit::Paste(text.clone())),
-            Event::Text(t) if t == "*" && cells => value_text
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .map(|v| MapEdit::Cells(Op::Set(v))),
+            Event::Text(t) if cells => match t.as_str() {
+                "+" | "=" => Some(MapEdit::Cells(Op::Step(1))),
+                "-" => Some(MapEdit::Cells(Op::Step(-1))),
+                "*" => value_text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| MapEdit::Cells(Op::Set(v))),
+                _ => None,
+            },
             Event::Key {
                 key,
                 pressed: true,
                 modifiers: m,
                 ..
-            } => {
-                let n = if m.shift { BIG_STEP } else { 1 };
-                match key {
-                    Key::Z if m.command => Some(if m.shift {
-                        MapEdit::Redo
-                    } else {
-                        MapEdit::Undo
-                    }),
-                    Key::I if m.command && cells && table => {
-                        Some(MapEdit::Cells(Op::Interpolate(Line::Plane)))
-                    }
-                    _ if m.command || m.alt || !cells => None,
-                    Key::Plus | Key::Equals => Some(MapEdit::Cells(Op::Step(n))),
-                    Key::Minus => Some(MapEdit::Cells(Op::Step(-n))),
-                    Key::H if table => Some(MapEdit::Cells(Op::Interpolate(Line::Horizontal))),
-                    Key::V if table => Some(MapEdit::Cells(Op::Interpolate(Line::Vertical))),
-                    _ => None,
+            } => match key {
+                Key::Z if m.command => Some(if m.shift {
+                    MapEdit::Redo
+                } else {
+                    MapEdit::Undo
+                }),
+                Key::I if m.command && cells && table => {
+                    Some(MapEdit::Cells(Op::Interpolate(Line::Plane)))
                 }
-            }
+                _ if m.command || m.alt || !cells => None,
+                Key::PageUp => Some(MapEdit::Cells(Op::Step(BIG_STEP))),
+                Key::PageDown => Some(MapEdit::Cells(Op::Step(-BIG_STEP))),
+                Key::H if table => Some(MapEdit::Cells(Op::Interpolate(Line::Horizontal))),
+                Key::V if table => Some(MapEdit::Cells(Op::Interpolate(Line::Vertical))),
+                _ => None,
+            },
             _ => None,
         })
     })

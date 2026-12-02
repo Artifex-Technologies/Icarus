@@ -833,7 +833,7 @@ mod tests {
         assert!(
             notes[0].starts_with("\"Boost target\" is not edited while check ICA-54 is open")
                 && notes[1].starts_with("\"Wastegate duty\"")
-                && notes[1].contains("this version changes it as it was kept"),
+                && notes[1].contains("these bytes change it as they were kept"),
             "{notes:?}"
         );
         assert!(

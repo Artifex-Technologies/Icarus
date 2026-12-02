@@ -40,6 +40,14 @@ impl Entry {
         self.patches.iter().map(|p| p.after.len()).sum()
     }
 
+    /// The bytes it changed, as ranges of the image.
+    pub fn ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.patches
+            .iter()
+            .map(|p| p.at..p.at + p.after.len())
+            .collect()
+    }
+
     fn touches(&self, other: &Entry) -> bool {
         self.patches.iter().any(|a| {
             other

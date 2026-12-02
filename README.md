@@ -1356,8 +1356,8 @@ of it, and the keys work on the cells chosen while the value box is not being ty
 
 | Key | What it does |
 |---|---|
-| `=` (or `+` on the keypad) / `-` | one step up / down (the smallest change the cell can store) |
-| Shift with `+` / `-` | ten steps up / down (on my keyboard `+` is Shift with `=`, so `+` is ten steps) |
+| `+` or `=` / `-` | one step up / down (the smallest change the cell can store), read as the character typed: Shift and the keyboard's layout do not matter |
+| Page Up / Page Down | ten steps up / down |
 | `*` | every chosen cell to the value in the box (the first cell's, unless I typed another) |
 | `H` / `V` | interpolate along each row / column: its first and last chosen cells kept |
 | Ctrl+I | interpolate the plane: the four corners kept |

@@ -120,8 +120,16 @@ fn press(h: &mut Harness<'_, Maps>, modifiers: Modifiers, key: Key) {
     h.run();
 }
 
-/// ICA-136: a cell chosen on the page, then the + button, the + key and Shift with it (`BIG_STEP` steps), the - button,
-/// then a value typed and Enter: the stored number each time, and the value box following it.
+/// A character typed with the page's own keyboard (`modifiers` held): what the window sends for a key that types one,
+/// whatever the keyboard's layout.
+fn typed(h: &mut Harness<'_, Maps>, modifiers: Modifiers, text: &str) {
+    h.event_modifiers(Event::Text(text.into()), modifiers);
+    h.run();
+}
+
+/// ICA-136: a cell chosen on the page, then the + button, + typed (with Shift too, as on a keyboard where + is Shift
+/// with =: one step either way), = typed, Page Up and Page Down (`BIG_STEP` steps), the - button, then a value typed and
+/// Enter: the stored number each time, and the value box following it.
 #[test]
 fn a_cell_is_chosen_stepped_and_typed_on_the_page() {
     let home = TestHome::new("maps-page");
@@ -138,13 +146,20 @@ fn a_cell_is_chosen_stepped_and_typed_on_the_page() {
     h.run();
     assert_eq!(stored(&h, 0x10), 21, "one step of the stored number");
     assert_eq!(h.state().value_text, "10.5");
-    press(&mut h, Modifiers::NONE, Key::Plus);
-    assert_eq!(stored(&h, 0x10), 22, "the + key: one step");
-    press(&mut h, Modifiers::SHIFT, Key::Plus);
+    typed(&mut h, Modifiers::NONE, "+");
+    assert_eq!(stored(&h, 0x10), 22, "+ typed: one step");
+    typed(&mut h, Modifiers::SHIFT, "+");
+    assert_eq!(stored(&h, 0x10), 23, "+ typed with Shift: still one step");
+    typed(&mut h, Modifiers::NONE, "=");
+    assert_eq!(stored(&h, 0x10), 24, "= typed: one step");
+    press(&mut h, Modifiers::NONE, Key::PageUp);
     assert_eq!(BIG_STEP, 10);
-    assert_eq!(stored(&h, 0x10), 32, "Shift with +: ten steps");
-    assert_eq!(h.state().value_text, "16.0");
-    press(&mut h, Modifiers::SHIFT, Key::Minus);
+    assert_eq!(stored(&h, 0x10), 34, "Page Up: ten steps");
+    assert_eq!(h.state().value_text, "17.0");
+    press(&mut h, Modifiers::NONE, Key::PageDown);
+    assert_eq!(stored(&h, 0x10), 24);
+    typed(&mut h, Modifiers::NONE, "-");
+    typed(&mut h, Modifiers::NONE, "-");
     assert_eq!(stored(&h, 0x10), 22);
     h.get_by_label("-").click();
     h.run();
@@ -194,14 +209,14 @@ fn a_refused_edit_says_why_on_the_page() {
         (h.state().cell, h.state().sel_end),
         (Some((0, 0)), Some((0, 1)))
     );
-    press(&mut h, Modifiers::NONE, Key::Plus);
+    typed(&mut h, Modifiers::NONE, "+");
     h.get_by_label_contains("is not edited while check ICA-54 is open");
     assert!(h.state().rom.as_ref().unwrap().changes().is_empty());
     assert!(h.state().history.entries().is_empty());
 }
 
 /// ICA-137: a rectangle chosen with a click and a Shift-click, then the page's keys: V and H interpolate (the ends
-/// kept), Ctrl+I the plane (the corners kept), + and - step every cell (Shift: ten steps), Ctrl+Z and Ctrl+Shift+Z undo
+/// kept), Ctrl+I the plane (the corners kept), + and - step every cell (Page Up: ten steps), Ctrl+Z and Ctrl+Shift+Z undo
 /// and redo, * sets every cell to the value in the box, Ctrl+C copies the cells with their axes and Ctrl+V pastes text
 /// where its axes say. Each against the stored bytes worked out by hand.
 #[test]
@@ -229,12 +244,12 @@ fn a_block_is_chosen_and_edited_with_the_keys() {
     press(&mut h, Modifiers::COMMAND, Key::I);
     assert_eq!(fuel(&h), [10, 20, 30, 40, 52, 64, 70, 84, 98]);
 
-    // every cell of the rectangle stepped: +1, +10 with Shift, -1
-    press(&mut h, Modifiers::NONE, Key::Plus);
+    // every cell of the rectangle stepped: +1, +10 with Page Up, -1
+    typed(&mut h, Modifiers::NONE, "+");
     assert_eq!(fuel(&h), [11, 21, 31, 41, 53, 65, 71, 85, 99]);
-    press(&mut h, Modifiers::SHIFT, Key::Plus);
+    press(&mut h, Modifiers::NONE, Key::PageUp);
     assert_eq!(fuel(&h), [21, 31, 41, 51, 63, 75, 81, 95, 109]);
-    press(&mut h, Modifiers::NONE, Key::Minus);
+    typed(&mut h, Modifiers::NONE, "-");
     assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 94, 108]);
     press(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!(fuel(&h), [21, 31, 41, 51, 63, 75, 81, 95, 109], "undone");
@@ -244,8 +259,7 @@ fn a_block_is_chosen_and_edited_with_the_keys() {
     // the bottom row chosen from its first cell: * sets each to the value in the box (that cell's, 80)
     choose(&mut h, "80", "108");
     assert_eq!(h.state().value_text, "80");
-    h.event(Event::Text("*".into()));
-    h.run();
+    typed(&mut h, Modifiers::SHIFT, "*");
     assert_eq!(fuel(&h), [20, 30, 40, 50, 62, 74, 80, 80, 80]);
 
     // Ctrl+C (the window's copy event): the top-left 2 x 2 with its axes, as tab-separated text
@@ -300,13 +314,13 @@ fn the_history_undoes_and_takes_one_edit_back() {
     };
     h.get_by_label("10.0").click();
     h.run();
-    press(&mut h, Modifiers::NONE, Key::Plus);
+    typed(&mut h, Modifiers::NONE, "+");
     h.get_by_label("20.0").click();
     h.run();
-    press(&mut h, Modifiers::NONE, Key::Plus);
+    typed(&mut h, Modifiers::NONE, "+");
     h.get_by_label("10.5").click();
     h.run();
-    press(&mut h, Modifiers::NONE, Key::Plus);
+    typed(&mut h, Modifiers::NONE, "+");
     assert_eq!(spark(&h), [22, 30, 41, 50]);
     assert_eq!(h.state().history.entries().len(), 3);
 
@@ -343,6 +357,20 @@ fn the_history_undoes_and_takes_one_edit_back() {
     assert_eq!(h.state().history.entries().len(), 4);
 }
 
+/// A single value opens at its only cell in the frame it is chosen: its value box, never "Click a cell" first.
+#[test]
+fn a_single_value_opens_at_its_cell_at_once() {
+    let home = TestHome::new("maps-constant");
+    let mut h = opened(&home);
+    h.get_by_label("Load scale").click();
+    h.step();
+    assert!(h.query_by_label("Click a cell to change it.").is_none());
+    assert_eq!(h.state().cell, Some((0, 0)));
+    let shown = h.state().value_text.clone();
+    assert_eq!(shown.parse::<f64>().ok(), Some(2.0));
+    h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some(shown.as_str()));
+}
+
 /// ICA-137: a rectangle chosen by dragging across the cells, from the cell pressed to the one let go over.
 #[test]
 fn a_rectangle_is_chosen_by_dragging() {
@@ -363,6 +391,6 @@ fn a_rectangle_is_chosen_by_dragging() {
         (Some((0, 1)), Some((2, 2)))
     );
     assert_eq!(h.state().value_text, "13");
-    press(&mut h, Modifiers::NONE, Key::Minus);
+    typed(&mut h, Modifiers::NONE, "-");
     assert_eq!(fuel(&h), [10, 12, 29, 25, 43, 59, 70, 79, 97]);
 }

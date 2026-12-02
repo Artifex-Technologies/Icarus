@@ -597,9 +597,9 @@ impl Definition {
         Ok(math.eval(rom.read(at, d.cell)?))
     }
 
-    /// For bytes changed other than through `set`, `step` and `set_flag` (a version's bytes put back as they were kept),
-    /// a line for each element whose own bytes they touch that an edit would be refused for now (`refusal`), naming it
-    /// and the open check.
+    /// For bytes changed other than through `set`, `step` and `set_flag` (a version's bytes put back as they were kept, an
+    /// edit undone, redone or taken back), a line for each element whose own bytes they touch that an edit would be
+    /// refused for now (`refusal`), naming it and the open check.
     pub fn unchecked_notes(&self, changes: &[std::ops::Range<usize>]) -> Vec<String> {
         self.elements
             .iter()
@@ -615,7 +615,7 @@ impl Definition {
                     .into_iter()
                     .find(|u| !CHECKS_DONE.contains(&u.check()))?;
                 Some(format!(
-                    "\"{}\" is not edited while check {} is open ({}); this version changes it as it was kept",
+                    "\"{}\" is not edited while check {} is open ({}); these bytes change it as they were kept, not through an edit",
                     e.title,
                     u.check(),
                     u.reason()

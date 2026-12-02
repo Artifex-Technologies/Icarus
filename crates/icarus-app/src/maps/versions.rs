@@ -284,7 +284,7 @@ mod versions_row {
         let said = version_act(&mut m, VersionAct::Show(0)).unwrap();
         assert!(
             said.contains("\nNote: \"Fuel per pulse\" is not edited while check ICA-54 is open")
-                && said.contains("this version changes it as it was kept"),
+                && said.contains("these bytes change it as they were kept"),
             "{said}"
         );
         let said = version_act(&mut m, VersionAct::Edit(0)).unwrap();
@@ -294,7 +294,22 @@ mod versions_row {
                 && said.contains("ICA-54"),
             "{said}"
         );
-        let rom = m.rom.as_mut().unwrap();
+        // ICA-137: taking a version as the edits is an entry of the edit history; undone and redone, byte for byte, it
+        // names again what an edit would be refused for
+        let (Some(rom), Some(def)) = (m.rom.as_mut(), m.def.as_ref()) else {
+            panic!("open")
+        };
+        let said = crate::maps::put_back_text(def, "Undone", m.history.undo(rom).unwrap());
+        assert!(
+            said.starts_with("Undone: the image: edit from version \"Tow\"")
+                && said.contains(
+                    "\nNote: \"Fuel per pulse\" is not edited while check ICA-54 is open"
+                ),
+            "{said}"
+        );
+        assert_eq!(rom.bytes()[0x02], 2);
+        let said = crate::maps::put_back_text(def, "Redone", m.history.redo(rom).unwrap());
+        assert!(said.contains("Note: \"Fuel per pulse\""), "{said}");
         assert_eq!(rom.bytes()[0x02], 9, "applied as it was kept");
         rom.revert();
         let said = version_act(&mut m, VersionAct::Show(1)).unwrap();

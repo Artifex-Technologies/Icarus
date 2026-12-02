@@ -158,10 +158,20 @@ rectangle of a table's cells (`Block`, both corners included; a single value is 
 multiply by a percentage (`Scale(110)` is a tenth more), interpolate, smooth, or values pasted. The new value of every
 cell is worked out first from the values before the operation, then each cell is written through `Definition::set` (or
 `step` for a step), so the definition's limits and ICA-199's refusals hold for every cell and each is stored as the
-nearest value it can hold. A value past what the cell's type can store is refused too, not held at the type's end (a
-single cell's `set` still holds it there and says so). When any cell is refused, every cell written before it is put
-back from the bytes kept first, and the reason names the cell by its axes: the whole operation is refused and nothing
-changes. What it returns, the cells that changed with their values before and after, is one entry in the edit history.
+nearest value it can hold. When any cell is refused, every cell written before it is put back from the bytes kept
+first, and the reason names the cell by its axes: the whole operation is refused and nothing changes. What it returns,
+the cells that changed with their values before and after, is one entry in the edit history.
+
+**Only what a cell can hold** (`Definition::set`, so a single cell on the command line and in the window, and every cell
+of a block). NaN and infinity are refused (typed as `nan` or `inf`, pasted, or the result of an operation). A
+floating-point cell refuses a stored number that is not finite or, for 32 bits, past the largest 32-bit float (it would
+be stored as infinity). An integer cell's stored number comes from the formula turned around and kept to the type's
+range; it is refused unless the value lies within half a step of what that number shows, the step taken toward the value
+(to the stored number one more or one less, whichever shows a value on the value's side): so a value past the type's
+end is refused, not held at the end (300 in a byte of half degrees: the nearest it holds is 127.5), and so is one past
+the turn of a formula that turns ((X-10)^2 below 0) or where the step toward it gives no number (1000/X above 1000, X =
+0 next). Before this, `set` held such a value at the type's end and said so, and NaN or infinity typed for a
+floating-point cell was stored as it was (7F C0 00 00 for NaN).
 
 - **Interpolate horizontally**: in each chosen row, the first and last chosen cells are kept and each cell between
   them becomes `first + (last - first) * w`, where `w` is how far along its column is: by the column axis's
@@ -181,11 +191,18 @@ changes. What it returns, the cells that changed with their values before and af
 
 **Copying and pasting as text.** `Definition::tsv` writes a table, or a block of it, as tab-separated text with its
 axes: the first line the values' unit and then the column breakpoints, each line after it a row's breakpoint and then
-its values, as the definition shows them. `Definition::from_tsv` reads that back: the first field is not read, and the
-file's column and row breakpoints must be the table's, all of them or a run of them in order (a number written
-another way, 2000.0 for 2000, is the same number); the block they name is where the values go, as one paste through
-`edit_cells`. Breakpoints that do not match are refused, naming both lists, and so are a row with too few or too many
-values and a value that is not a number.
+its values. Every number (value and breakpoint) is written in full, as the shortest text that reads back as exactly that
+number, not at the decimals the map is shown with: a map of hundredths shown at one decimal, copied and pasted back,
+changes no byte. `Definition::from_tsv` reads that back. The first field, the unit, must be empty or the map's. The
+column and row breakpoints must be the table's, all of them or a run of them in order, and found in one place only: an
+axis that repeats a breakpoint (4000, 4000, 4000, or an unwritten axis of zeros) holds a shorter run in several places,
+and that is refused, naming them, rather than pasted at the first. Breakpoints that are numbers are compared as numbers
+in full (2000.0 is 2000; 0.3 is not a stored third shown as 0.3); labels that are not numbers as written. The block they
+name is where the values go, as one paste through `edit_cells`, and a pasted value equal to the cell's, or to the
+cell's as the map shows it (its decimals), leaves that cell as it is: text copied from the window's cells, or kept at
+fewer decimals by a spreadsheet, changes only the cells whose numbers were changed. Breakpoints that do not match are
+refused, naming both lists (the first eight of a long one), and so are a row with too few or too many values and a
+value that is not a number a cell can hold (NaN, infinity), each with its line in the text.
 
 **The edit history** (`crates/icarus-core/src/history.rs`). Each edit of an open image is one entry: its time, the
 element, what was done, the element's cells it changed with their values before and after, and the bytes before and
@@ -195,9 +212,14 @@ Undo puts the last entry's bytes back as they were before it, redo as they were 
 redone. One entry is taken back alone, the later ones kept, only when no later entry changed any of its bytes; otherwise
 it is refused, naming the later edit (undo back to it instead). Taking one back is itself an entry, so it is undone in
 turn. Every one of these first checks that the image holds the bytes the entry kept, and refuses when something else
-changed them since, so it never writes over what it did not see. Putting back bytes an edit wrote or found is not an
-edit of a value, so it is not refused while a check is open: the value was editable when the entry was made (`CHECKS_DONE`
-is fixed in the build), and the bytes before it are those that were there.
+changed them since, so it never writes over what it did not see. Putting back bytes an entry wrote or found is not an
+edit of a value, so it is not refused while a check is open. For an entry of an edit through `set`, `step`, `set_flag`
+or `edit_cells`, its element was editable when the entry was made (`CHECKS_DONE` is fixed in the build). An entry of no
+one element is not of that kind: "Edit from it" puts a version's bytes in as they were kept, and "Undo all" every byte
+back as it was read, either of which may change an element that an edit would be refused for now. Undoing, redoing or
+taking back any entry is therefore applied as a version is, byte for byte, and the Maps page says, after what it did,
+each element the entry's bytes touch that an edit would be refused for now, with the open check
+(`Definition::unchecked_notes`, as showing a version does).
 
 The history is kept in memory, for the session the image is open, and starts empty each time an image is opened; it is
 never written to a file. What is worth keeping is kept as a version or a saved image, both beside the image, outside the
@@ -211,9 +233,10 @@ and "Edit from it" (a version's bytes taken as the edits). The page lists the en
 its own and does not use it.
 
 **The Maps page's keys** (`edit::map_keys`), read only while no text box has the keyboard (typing in the value box is
-typing): + (or =) and - step every chosen cell one stored step, ten with Shift (on a keyboard where + is Shift with =,
-+ is ten steps and = one); * sets every chosen cell to the value in the box (the first cell's, unless another was
-typed); H and V interpolate along the rows and columns chosen, Ctrl+I the plane; Ctrl+C copies the chosen cells with
+typing): + or = and - step every chosen cell one stored step, and * sets every chosen cell to the value in the box (the
+first cell's, unless another was typed), each read as the character typed (egui's text event), so Shift and the
+keyboard's layout do not change them (a US + is Shift with =, a German * is Shift with +); Page Up and Page Down step
+ten (`BIG_STEP`), a key of their own rather than Shift with a character; H and V interpolate along the rows and columns chosen, Ctrl+I the plane; Ctrl+C copies the chosen cells with
 their axes as tab-separated text and Ctrl+V pastes such text where its axes say (the window turns these two into copy
 and paste events, the clipboard's text with the paste); Ctrl+Z undoes and Ctrl+Shift+Z redoes. A click chooses a cell,
 Shift with a click the rectangle from it to another, and a drag the rectangle it crosses. The value box with Enter
@@ -223,8 +246,8 @@ Shift with a click the rectangle from it to another, and a drag the rectangle it
 own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process
 (`Maps::page`) and drives it through what the accessibility tree says of its widgets: Open, a map in the list (each row
 names itself and whether it is chosen), a cell, the - and + buttons, a value typed into the box and Enter, and (ICA-137)
-a rectangle chosen with a click and a Shift-click or a drag, the page's keys pressed (+ and - with and without Shift, H,
-V, Ctrl+I, *, Ctrl+Z, Ctrl+Shift+Z), the copy and paste events the window makes of Ctrl+C and Ctrl+V (the copied text
+a rectangle chosen with a click and a Shift-click or a drag, the page's keys pressed (+, = and - typed, + with Shift
+held, Page Up and Page Down, H, V, Ctrl+I, * typed, Ctrl+Z, Ctrl+Shift+Z), the copy and paste events the window makes of Ctrl+C and Ctrl+V (the copied text
 read from the page's output), and the edit history's Revert, Undo all and Undo. No renderer is on (no `wgpu`, no snapshots), so nothing is drawn and no window opens: the tests run under
 `cargo test --workspace` without a display or a GPU. The definition and image are tiny files written for the tests into
 a scratch home (`TestHome`). Each step's stored byte is checked, a value past the limits and an edit refused while a check

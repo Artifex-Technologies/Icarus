@@ -434,8 +434,7 @@ impl Maps {
                     return;
                 };
                 let e = &def.elements[i];
-                let block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
-                edit_bar(ui, pal, def, rom, e, cell, block, value_text, &mut edit);
+                edit_bar(ui, pal, def, rom, e, cell, *sel_end, value_text, &mut edit);
                 element_view(
                     ui,
                     pal,
@@ -554,15 +553,15 @@ impl Maps {
             }
             MapEdit::Undo => history
                 .undo(rom)
-                .map(|x| format!("Undone: {}", entry_text(def, x)))
+                .map(|x| put_back_text(def, "Undone", x))
                 .map_err(|x| x.to_string()),
             MapEdit::Redo => history
                 .redo(rom)
-                .map(|x| format!("Redone: {}", entry_text(def, x)))
+                .map(|x| put_back_text(def, "Redone", x))
                 .map_err(|x| x.to_string()),
             MapEdit::Revert(k) => history
                 .revert(rom, k, &time)
-                .map(|x| format!("Done: {}", entry_text(def, x)))
+                .map(|x| put_back_text(def, "Done", x))
                 .map_err(|x| x.to_string()),
         };
         *save_note = result.unwrap_or_else(|x| x);
@@ -620,6 +619,18 @@ fn entry_text(def: &Definition, en: &Entry) -> String {
         }
     }
     s
+}
+
+/// What an undo, redo or take-back did (`said`, then the entry), and a note for each element its bytes touch that an
+/// edit would be refused for now: they are put back byte for byte, as a version is applied, and an entry of no one
+/// element (a version taken as the edits, every byte back to stock) can change such an element.
+pub(crate) fn put_back_text(def: &Definition, said: &str, en: &Entry) -> String {
+    let notes: String = def
+        .unchecked_notes(&en.ranges())
+        .iter()
+        .map(|l| format!("\nNote: {l}"))
+        .collect();
+    format!("{said}: {}{notes}", entry_text(def, en))
 }
 
 /// The edit history under the edits row: Undo and Redo, and each edit (oldest first) with its time and a button to
