@@ -748,18 +748,34 @@ map lists it and one that is locked.
    (r and reads, or the J1979 scaling and its median error) and how strong it is; a per-cylinder set is "guessed",
    never asserted. The J1979 scalings tried are written from memory of the standard as generally known, not from a copy
    of it, and the code says so.
-3. **Evidence before a match.** A value that moved less than its unit's minimum between its 10th and 90th percentile
-   (600 rpm, 15 km/h, 6 °C, 15 kPa) is not matched by correlation and is said so; a scaling match needs the field to
-   take three values or more and to follow the value the same way. A pair is taken over a byte inside it only when it
-   leaves less than half of the byte's error unexplained, so a value's byte beside a noisy one is not read as a pair. A
-   run of five or seven neighbors is no set: only 4, 6, 8, 10 or 12.
-4. **The vehicle's files.** A live run's timed reads go into the vehicle's Logs folder under the per-vehicle rules
+3. **Movement within a run, never between runs.** Every run's own means are taken out of both the field and the value
+   before r and the scale are worked out, and a value's movement (10th to 90th percentile, median absolute deviation)
+   is measured within each run: a byte steady at one number one day and another the next, beside coolant steady at one
+   temperature one day and another the next, follows nothing. Nothing is drawn between two reads more than 3 s apart.
+4. **Evidence before a match.** A value that moved less than its unit's minimum between its 10th and 90th percentile
+   (600 rpm, 15 km/h, 6 °C, 15 kPa) is not matched by correlation and is said so, whatever a scaling finds. A scaling
+   is tried only against the PIDs it belongs to (a test holds each to `j1979::pid`'s decoder), and matches only when the
+   scaled field follows the value within each run (r 0.9 or more), changes when it changes, and is off by at most half a
+   step (or 2 % of its range) and at most half the value's median absolute deviation, which must itself be over that
+   tolerance: noise sitting at a value that hardly moves is not evidence. A pair is taken over a byte inside it only
+   when it leaves less than half of the byte's error unexplained, so a value's byte beside a noisy one is not read as a
+   pair.
+5. **Sets agree, or are none.** Neighboring fields are counted at their own width (a pair every two bytes, from either
+   start), each following one value the same way with r 0.9 or more, their fitted scales within 10 % of their median and
+   their offsets no further apart than the value moves within a run. A field that follows another value closely (r 0.98
+   or more, better than here) is never taken into a set. A set is 4, 6, 8, 10 or 12 fields: a run of seven or more
+   gives its best stretch of the longest such length, and a run of three or five gives none, so a three- or
+   five-cylinder engine gets no set.
+6. **The vehicle's files.** A live run's timed reads go into the vehicle's Logs folder under the per-vehicle rules
    (`garage::no_vehicle`: none for the simulated vehicle, a replayed capture or a blank VIN; none in a guest session,
    `guest::writes` asked by the writer), as a new file written whole (a hidden file linked to its name, which replaces
-   nothing), named `.txt` so the Logs page never takes it for a drive. A VIN-like run in a module answer is masked first.
-5. **`--from` reads only what it is given**: each file named, a regular file of 32 MiB at most, as text, in the
-   transcript's columns (a file of timed reads, or a capture's transcript CSV); a line it cannot read is counted and
-   passed over, never a panic. Runs pool their reads, each compared on its own time line.
+   nothing), named `.txt` so the Logs page never takes it for a drive. Identity reads (`1A`, `22 F180`-`F1FF`: the VIN,
+   serial and part numbers) are neither read for a comparison nor kept nor taken from a file, and a VIN-like run in any
+   other answer is masked first.
+7. **`--from` reads only what it is given**: each file named, a regular file of 32 MiB at most, as text, in the
+   transcript's columns (a file of timed reads, or a capture's transcript CSV); an answer longer than ISO-TP's 4095
+   bytes, or a line it cannot read, is counted and passed over, never a panic, and a named span starting past byte 4095
+   is dropped. Only an answer's first 128 bytes are compared, one field at a time, so memory stays bounded.
 
 ## Known limitations
 

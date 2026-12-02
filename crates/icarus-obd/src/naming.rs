@@ -58,9 +58,21 @@ pub const MIN_READS: usize = 20;
 pub const MIN_R: f64 = 0.98;
 /// The least correlation of each field of a per-cylinder set (all the same way).
 pub const SET_R: f64 = 0.9;
-/// The lengths a run of neighboring fields is taken at as a per-cylinder set. Odd lengths are left out: a run of three
-/// or five is as likely a few unrelated values that happen to sit together.
+/// The lengths a run of neighboring fields is taken at as a per-cylinder set. Odd lengths are left out, so a three- or
+/// five-cylinder engine gets no set: a run of three or five is as likely a few unrelated values that sit together. A run
+/// of seven or more that is no such length gives its best stretch of the longest length under it (a stray neighbor at
+/// one end); a run of five gives none.
 pub const SET_SIZES: &[usize] = &[4, 6, 8, 10, 12];
+/// Each field of a set has its fitted scale within this share of the set's median scale.
+pub const SET_SCALE_WITHIN: f64 = 0.10;
+/// The least correlation (within each run) of a match by scaling.
+pub const SCALING_R: f64 = 0.9;
+/// No value is drawn between two reads further apart than this, in seconds.
+pub const MAX_GAP: f64 = 3.0;
+/// The bytes of an answer compared, from its start (a field past them is not tried).
+pub const MAX_COMPARED: usize = 128;
+/// The furthest first byte a named span may give (ISO-TP's longest message), as a file of timed reads says it.
+const MAX_SPAN_START: usize = 4095;
 /// How far a standard value must move, in its own units, between its 10th and 90th percentile, to be matched by how it
 /// moves. A unit not listed needs only three different values.
 pub const MIN_SPREAD: &[(&str, f64)] =
@@ -159,112 +171,76 @@ impl Field {
     }
 }
 
-/// One of J1979's usual scalings: standard value = raw x `mul` + `add`, over a byte or a pair (A, B: J1979's names for
-/// the data bytes).
+/// One of J1979's scalings: standard value = raw x `mul` + `add`, over a byte or a pair (A, B: J1979's names for the
+/// data bytes), tried only against the PIDs it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scaling {
     pub formula: &'static str,
-    /// The unit of the standard values it is tried against (as `j1979::pid` gives it).
-    pub unit: &'static str,
+    pub pids: &'static [u8],
     pub width: usize,
     pub mul: f64,
     pub add: f64,
 }
 
-/// J1979's usual scalings of service 01's values, tried by the second pass against the standard values of the same
-/// unit. Written from memory of SAE J1979 as it is generally known (the formulas OBD-II tools and tables repeat), not
-/// from a copy of the standard opened for this: temperatures A-40 (coolant, intake air, ambient, oil) and (A*256+B)/10-40
-/// (catalyst), percentages A*100/255 (load, throttle, fuel level), (A-128)*100/128 (fuel trims) and (A*256+B)*100/255
-/// (absolute load), timing A/2-64, engine speed (A*256+B)/4, air flow (A*256+B)/100, voltages (A*256+B)/1000 (the
-/// control module's) and A/200 (an oxygen sensor's), pressures A (manifold, barometric) and A*3 (fuel), and road speed A.
+/// J1979's scalings of the standard values compared (`PIDS`), each tried by the second pass only against its own PIDs.
+/// Written from memory of SAE J1979 as it is generally known (the formulas OBD-II tools and tables repeat), not from a
+/// copy of the standard opened for this; a test holds each to `j1979::pid`'s decoder for its PIDs: temperatures A-40
+/// (coolant, intake air, ambient, oil), percentages A*100/255 (load, throttle, fuel level) and (A-128)*100/128 (fuel
+/// trims), timing A/2-64, engine speed (A*256+B)/4, air flow (A*256+B)/100, the control module's voltage
+/// (A*256+B)/1000, pressures A (manifold, barometric) and road speed A.
 pub const SCALINGS: &[Scaling] = &[
     Scaling {
         formula: "A-40",
-        unit: "°C",
+        pids: &[0x05, 0x0F, 0x46, 0x5C],
         width: 1,
         mul: 1.0,
         add: -40.0,
     },
     Scaling {
-        formula: "(A*256+B)/10-40",
-        unit: "°C",
-        width: 2,
-        mul: 0.1,
-        add: -40.0,
-    },
-    Scaling {
         formula: "A*100/255",
-        unit: "%",
+        pids: &[0x04, 0x11, 0x2F],
         width: 1,
         mul: 100.0 / 255.0,
         add: 0.0,
     },
     Scaling {
         formula: "(A-128)*100/128",
-        unit: "%",
+        pids: &[0x06, 0x07],
         width: 1,
         mul: 100.0 / 128.0,
         add: -100.0,
     },
     Scaling {
-        formula: "(A*256+B)*100/255",
-        unit: "%",
-        width: 2,
-        mul: 100.0 / 255.0,
-        add: 0.0,
-    },
-    Scaling {
         formula: "A/2-64",
-        unit: "° before TDC",
+        pids: &[0x0E],
         width: 1,
         mul: 0.5,
         add: -64.0,
     },
     Scaling {
         formula: "(A*256+B)/4",
-        unit: "rpm",
+        pids: &[0x0C],
         width: 2,
         mul: 0.25,
         add: 0.0,
     },
     Scaling {
         formula: "(A*256+B)/100",
-        unit: "g/s",
+        pids: &[0x10],
         width: 2,
         mul: 0.01,
         add: 0.0,
     },
     Scaling {
         formula: "(A*256+B)/1000",
-        unit: "V",
+        pids: &[0x42],
         width: 2,
         mul: 0.001,
         add: 0.0,
     },
     Scaling {
-        formula: "A/200",
-        unit: "V",
-        width: 1,
-        mul: 0.005,
-        add: 0.0,
-    },
-    Scaling {
         formula: "A",
-        unit: "kPa",
-        width: 1,
-        mul: 1.0,
-        add: 0.0,
-    },
-    Scaling {
-        formula: "A*3",
-        unit: "kPa",
-        width: 1,
-        mul: 3.0,
-        add: 0.0,
-    },
-    Scaling {
-        formula: "A",
-        unit: "km/h",
+        pids: &[0x0B, 0x0D, 0x33],
         width: 1,
         mul: 1.0,
         add: 0.0,
@@ -354,7 +330,8 @@ impl Suggestion {
         }
     }
 
-    pub fn text(&self) -> String {
+    /// The suggestion in words; a scaling's error in US units first when `us`.
+    pub fn text(&self, us: bool) -> String {
         let name = mid_sentence(&self.name);
         let how = match self.scaling {
             None => format!(
@@ -365,9 +342,9 @@ impl Suggestion {
                 self.strength().word()
             ),
             Some((formula, err)) => format!(
-                "{name} by scaling, as J1979 scales it ({formula}: median error {} {} over {} reads, {})",
-                round(err),
-                self.unit,
+                "{name} by a J1979 scaling (from memory: {formula}; median error {}, r {:.3} over {} reads, {})",
+                range_text(&self.unit, err, us),
+                self.r,
                 self.reads,
                 self.strength().word()
             ),
@@ -641,7 +618,8 @@ impl Found {
     }
 }
 
-/// The value as it stood at `t`, drawn between the reads before and after it; None outside the reads.
+/// The value as it stood at `t`, drawn between the reads before and after it; None outside the reads, and None between
+/// two reads more than `MAX_GAP` apart (nothing is known of what it did meanwhile).
 fn at(reads: &[(f64, f64)], t: f64) -> Option<f64> {
     let i = reads.partition_point(|(rt, _)| *rt < t);
     if i < reads.len() && reads[i].0 == t {
@@ -651,6 +629,9 @@ fn at(reads: &[(f64, f64)], t: f64) -> Option<f64> {
         return None;
     }
     let ((t0, v0), (t1, v1)) = (reads[i - 1], reads[i]);
+    if t1 - t0 > MAX_GAP {
+        return None;
+    }
     Some(v0 + (v1 - v0) * (t - t0) / (t1 - t0))
 }
 
@@ -668,9 +649,65 @@ fn moves(values: impl Iterator<Item = f64>) -> bool {
     false
 }
 
+/// At least three different values within one run: a value that only stepped from one run to the next does not move.
+fn moves_in_a_run(runs: &[Vec<f64>]) -> bool {
+    runs.iter().any(|r| moves(r.iter().copied()))
+}
+
 fn one_way(v: impl Iterator<Item = f64> + Clone) -> bool {
     let pairs = || v.clone().zip(v.clone().skip(1));
     pairs().all(|(a, b)| b >= a) || pairs().all(|(a, b)| b <= a)
+}
+
+fn mean(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len().max(1) as f64
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n == 0 {
+        f64::INFINITY
+    } else if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// Each run's values with the run's own mean taken out: how far a value moved within its run, never from one run to the
+/// next.
+fn within_runs(runs: &[Vec<f64>]) -> Vec<f64> {
+    runs.iter()
+        .flat_map(|r| {
+            let m = mean(r);
+            r.iter().map(move |v| v - m)
+        })
+        .collect()
+}
+
+/// The range between the 10th and 90th percentile.
+fn spread(values: &[f64]) -> f64 {
+    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    q(0.9) - q(0.1)
+}
+
+/// The median absolute deviation, each run from its own median: how far guessing the value constant (each run's
+/// median) is off.
+fn mad(runs: &[Vec<f64>]) -> f64 {
+    median(
+        runs.iter()
+            .flat_map(|r| {
+                let m = median(r.clone());
+                r.iter().map(move |v| (v - m).abs())
+            })
+            .collect(),
+    )
 }
 
 /// Pearson's r over (x, y) pairs; None when either does not vary.
@@ -689,80 +726,85 @@ fn pearson(p: &[(f64, f64)]) -> Option<f64> {
     (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
 }
 
-/// y = mul * x + add, least squares.
-fn fit(p: &[(f64, f64)]) -> (f64, f64) {
-    let n = p.len() as f64;
-    let (mx, my) = (
-        p.iter().map(|q| q.0).sum::<f64>() / n,
-        p.iter().map(|q| q.1).sum::<f64>() / n,
-    );
-    let sxy: f64 = p.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
-    let sxx: f64 = p.iter().map(|(x, _)| (x - mx) * (x - mx)).sum();
+/// How a field follows a value over several runs, each run's own means of both taken out first, so that what is
+/// measured is how they move together within a run and never how the runs differ (a byte steady at 20, 25 and 30 on
+/// three days and coolant steady at 60, 75 and 90 follow each other in nothing): Pearson's r, the least-squares scale
+/// over those movements, the offset that goes with it over every pair, and how many pairs.
+fn within(per: &[Vec<(f64, f64)>]) -> Option<(f64, f64, f64, usize)> {
+    let centered: Vec<(f64, f64)> = per
+        .iter()
+        .filter(|p| !p.is_empty())
+        .flat_map(|p| {
+            let n = p.len() as f64;
+            let mx = p.iter().map(|q| q.0).sum::<f64>() / n;
+            let my = p.iter().map(|q| q.1).sum::<f64>() / n;
+            p.iter().map(move |(x, y)| (x - mx, y - my))
+        })
+        .collect();
+    let r = pearson(&centered)?;
+    let sxy: f64 = centered.iter().map(|(x, y)| x * y).sum();
+    let sxx: f64 = centered.iter().map(|(x, _)| x * x).sum();
     let mul = sxy / sxx;
-    (mul, my - mul * mx)
+    let all: Vec<f64> = per.iter().flatten().map(|(x, y)| y - mul * x).collect();
+    Some((r, mul, mean(&all), centered.len()))
 }
 
-/// The range between the 10th and 90th percentile.
-fn spread(values: &[f64]) -> f64 {
-    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_by(f64::total_cmp);
-    let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-    q(0.9) - q(0.1)
-}
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    let n = v.len();
-    if n == 0 {
-        f64::INFINITY
-    } else if n % 2 == 1 {
-        v[n / 2]
-    } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
-    }
-}
-
-/// One standard value pooled over the sessions: its reads in each session (by index), all its values, and whether it
-/// moved enough for the first pass.
+/// One standard value pooled over the sessions: its reads in each session (by index), how far it moved within its runs
+/// (10th to 90th percentile, and the median absolute deviation), and whether that is enough for the first pass.
 struct Pooled<'a> {
     pid: u8,
     name: &'a str,
     unit: &'a str,
     per: Vec<Option<&'a [(f64, f64)]>>,
     spread: f64,
+    mad: f64,
     least: Option<f64>,
     moving: bool,
+    /// Three values or more within a run: compared by scaling at all.
+    stirs: bool,
 }
 
-/// A field of one request, with its raw numbers in each session (seconds, raw).
-struct Series {
+/// Where a field is in a request's answer, and how it is read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
     byte: usize,
     field: Field,
-    per: Vec<Vec<(f64, f64)>>,
 }
 
-impl Series {
-    fn range(&self) -> (usize, usize) {
+impl Spot {
+    fn range(self) -> (usize, usize) {
         (self.byte, self.byte + self.field.width())
     }
 
-    /// The pairs (raw, standard value at that moment) in each session.
-    fn pairs(&self, s: &Pooled) -> Vec<Vec<(f64, f64)>> {
-        self.per
-            .iter()
-            .zip(&s.per)
-            .map(|(xs, ys)| match ys {
-                Some(ys) => xs
-                    .iter()
-                    .filter_map(|(t, x)| at(ys, *t).map(|y| (*x, y)))
-                    .collect(),
-                None => Vec::new(),
+    /// Its raw numbers in each session (seconds, raw), worked out when asked rather than kept, so the memory stays one
+    /// field's however many fields an answer has.
+    fn raws(self, per: &[Option<&Unknown>]) -> Vec<Vec<(f64, f64)>> {
+        per.iter()
+            .map(|u| {
+                u.map(|u| {
+                    u.reads
+                        .iter()
+                        .filter_map(|(t, d)| self.field.raw(d, self.byte).map(|x| (*t, x)))
+                        .collect()
+                })
+                .unwrap_or_default()
             })
             .collect()
     }
+}
+
+/// The pairs (raw, standard value at that moment) in each session.
+fn pairs(raws: &[Vec<(f64, f64)>], s: &Pooled) -> Vec<Vec<(f64, f64)>> {
+    raws.iter()
+        .zip(&s.per)
+        .map(|(xs, ys)| match ys {
+            Some(ys) => xs
+                .iter()
+                .filter_map(|(t, x)| at(ys, *t).map(|y| (*x, y)))
+                .collect(),
+            None => Vec::new(),
+        })
+        .collect()
 }
 
 /// Only one way in every session that has pairs (each compared within its own time line).
@@ -772,9 +814,27 @@ fn one_way_in_each(per: &[Vec<(f64, f64)>]) -> bool {
         .all(|p| one_way(p.iter().map(|q| q.0)) && one_way(p.iter().map(|q| q.1)))
 }
 
+/// Whether the field changed when the value did: between reads in a row (within a run) where the value moved by half
+/// a step of `step` or more, the field moved the same way (`mul`'s sign) at least twice and in a third of them or more.
+fn changes_with(per: &[Vec<(f64, f64)>], step: f64, mul: f64) -> bool {
+    let (mut moved, mut with) = (0usize, 0usize);
+    for p in per {
+        for w in p.windows(2) {
+            let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+            if dy.abs() >= step / 2.0 {
+                moved += 1;
+                if dx != 0.0 && (dx * mul > 0.0) == (dy > 0.0) {
+                    with += 1;
+                }
+            }
+        }
+    }
+    with >= 2 && 3 * with >= moved
+}
+
 /// A field's fit against one standard value (pooled over the sessions).
 struct Fit {
-    series: usize,
+    spot: Spot,
     standard: usize,
     r: f64,
     mul: f64,
@@ -785,6 +845,26 @@ struct Fit {
 
 fn overlaps(taken: &[(usize, usize)], (a, b): (usize, usize)) -> bool {
     taken.iter().any(|(x, y)| a < *y && *x < b)
+}
+
+/// Whether a named span (first byte, count) covers byte `b`, whatever numbers a file gave it.
+fn covers(span: &(usize, usize), b: usize) -> bool {
+    span.0 <= b && b < span.0.saturating_add(span.1)
+}
+
+/// Whether neighboring fits make one per-cylinder set: their scales within `SET_SCALE_WITHIN` of their median, and
+/// their offsets no further apart than the value moves within a run.
+fn agree(run: &[&Fit], spread: f64) -> bool {
+    let m = median(run.iter().map(|x| x.mul).collect());
+    let adds = run.iter().map(|x| x.add);
+    let (lo, hi) = adds.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), a| {
+        (l.min(a), h.max(a))
+    });
+    m != 0.0
+        && run
+            .iter()
+            .all(|x| (x.mul / m - 1.0).abs() <= SET_SCALE_WITHIN)
+        && hi - lo <= spread
 }
 
 /// Every suggestion over one session or several (their reads pooled, each compared within its own time line): by how a
@@ -809,27 +889,29 @@ pub fn suggest(sessions: &[Session]) -> Found {
                     .map(|y| y.reads.as_slice())
             })
             .collect();
-        let values: Vec<f64> = per
+        let runs: Vec<Vec<f64>> = per
             .iter()
             .flatten()
-            .flat_map(|r| r.iter().map(|q| q.1))
+            .map(|r| r.iter().map(|q| q.1).collect())
             .collect();
         let least = MIN_SPREAD
             .iter()
             .find(|(u, _)| *u == s.unit)
             .map(|(_, l)| *l);
-        let spread = spread(&values);
+        let spread = spread(&within_runs(&runs));
+        let stirs = moves_in_a_run(&runs);
         standards.push(Pooled {
             pid: s.pid,
             name: &s.name,
             unit: &s.unit,
-            moving: moves(values.iter().copied()) && least.is_none_or(|l| spread >= l),
+            moving: stirs && least.is_none_or(|l| spread >= l),
+            mad: mad(&runs),
             per,
             spread,
             least,
+            stirs,
         });
     }
-    let mut by_scaling: Vec<u8> = Vec::new();
     // the requests, pooled by module and request
     let mut keys: Vec<(&str, &str)> = Vec::new();
     for u in sessions.iter().flat_map(|x| &x.unknown) {
@@ -851,102 +933,120 @@ pub fn suggest(sessions: &[Session]) -> Found {
             .flatten()
             .flat_map(|u| u.reads.iter().map(|(_, d)| d.len()))
             .min()
+            .map(|l| l.min(MAX_COMPARED))
         else {
             continue;
         };
         let named: Vec<(usize, usize)> =
             per.iter().flatten().flat_map(|u| u.named.clone()).collect();
-        let free = |b: usize| b < len && !named.iter().any(|(s, n)| (*s..s + n).contains(&b));
-        // every field that moves
-        let mut series: Vec<Series> = Vec::new();
+        let free = |b: usize| b < len && !named.iter().any(|s| covers(s, b));
+        // every field that moves within a run
+        let mut spots: Vec<Spot> = Vec::new();
         for byte in 0..len {
             for field in Field::ALL {
+                let spot = Spot { byte, field };
                 if !(byte..byte + field.width()).all(free) {
                     continue;
                 }
-                let raws: Vec<Vec<(f64, f64)>> = per
-                    .iter()
-                    .map(|u| {
-                        u.map(|u| {
-                            u.reads
-                                .iter()
-                                .filter_map(|(t, d)| field.raw(d, byte).map(|x| (*t, x)))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                    })
+                let runs: Vec<Vec<f64>> = spot
+                    .raws(&per)
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|q| q.1).collect())
                     .collect();
-                if moves(raws.iter().flatten().map(|x| x.1)) {
-                    series.push(Series {
-                        byte,
-                        field,
-                        per: raws,
-                    });
+                if moves_in_a_run(&runs) {
+                    spots.push(spot);
                 }
             }
         }
         // each against each standard value that moved enough
         let mut fits: Vec<Fit> = Vec::new();
-        for (fi, f) in series.iter().enumerate() {
+        for &spot in &spots {
+            let raws = spot.raws(&per);
             for (si, s) in standards.iter().enumerate().filter(|(_, s)| s.moving) {
-                let per = f.pairs(s);
-                let pooled: Vec<(f64, f64)> = per.iter().flatten().copied().collect();
-                if pooled.len() < MIN_READS {
-                    continue;
-                }
-                let Some(r) = pearson(&pooled).filter(|r| r.abs() >= SET_R) else {
+                let per = pairs(&raws, s);
+                let Some((r, mul, add, n)) = within(&per) else {
                     continue;
                 };
-                let (mul, add) = fit(&pooled);
+                if n < MIN_READS || r.abs() < SET_R {
+                    continue;
+                }
                 fits.push(Fit {
-                    series: fi,
+                    spot,
                     standard: si,
                     r,
                     mul,
                     add,
-                    reads: pooled.len(),
+                    reads: n,
                     one_way: one_way_in_each(&per),
                 });
             }
         }
+        // each field's best close match, which no set may take for another value
+        let best = |spot: Spot| {
+            fits.iter()
+                .filter(|x| x.spot == spot && x.r.abs() >= MIN_R)
+                .max_by(|a, b| a.r.abs().total_cmp(&b.r.abs()))
+        };
         let mut taken: Vec<(usize, usize)> = Vec::new();
-        // per-cylinder sets: maximal runs of neighboring fields of one kind, each following one value the same way
+        // per-cylinder sets: runs of neighboring fields of one kind (aligned to its width), each following one value
+        // the same way, with scales and offsets that agree
         let mut runs: Vec<Vec<&Fit>> = Vec::new();
         for field in Field::ALL {
-            for si in 0..standards.len() {
-                let mut mine: Vec<&Fit> = fits
-                    .iter()
-                    .filter(|x| x.standard == si && series[x.series].field == field)
-                    .collect();
-                mine.sort_by_key(|x| series[x.series].byte);
-                let mut run: Vec<&Fit> = Vec::new();
-                for x in mine {
-                    let next = run.last().is_some_and(|l| {
-                        series[l.series].byte + field.width() == series[x.series].byte
-                            && (l.r > 0.0) == (x.r > 0.0)
-                    });
-                    if !next {
-                        runs.push(std::mem::take(&mut run));
+            let w = field.width();
+            for (si, s) in standards.iter().enumerate() {
+                for phase in 0..w {
+                    let mut mine: Vec<&Fit> = fits
+                        .iter()
+                        .filter(|x| {
+                            x.standard == si
+                                && x.spot.field == field
+                                && x.spot.byte % w == phase
+                                && best(x.spot).is_none_or(|b| b.standard == si)
+                        })
+                        .collect();
+                    mine.sort_by_key(|x| x.spot.byte);
+                    let mut chains: Vec<Vec<&Fit>> = Vec::new();
+                    for x in mine {
+                        match chains.last_mut() {
+                            Some(c)
+                                if c.last().is_some_and(|l| {
+                                    l.spot.byte + w == x.spot.byte && (l.r > 0.0) == (x.r > 0.0)
+                                }) =>
+                            {
+                                c.push(x)
+                            }
+                            _ => chains.push(vec![x]),
+                        }
                     }
-                    run.push(x);
+                    for c in chains {
+                        let size = if SET_SIZES.contains(&c.len()) {
+                            c.len()
+                        } else if c.len() >= 7 {
+                            match SET_SIZES.iter().rev().find(|n| **n < c.len()) {
+                                Some(n) => *n,
+                                None => continue,
+                            }
+                        } else {
+                            continue;
+                        };
+                        runs.extend(
+                            c.windows(size)
+                                .filter(|win| agree(win, s.spread))
+                                .map(|win| win.to_vec()),
+                        );
+                    }
                 }
-                runs.push(run);
             }
         }
-        runs.retain(|r| SET_SIZES.contains(&r.len()));
         let mean_r = |r: &[&Fit]| r.iter().map(|x| x.r.abs()).sum::<f64>() / r.len() as f64;
         runs.sort_by(|a, b| {
-            let (fa, fb) = (series[a[0].series].field, series[b[0].series].field);
+            let (fa, fb) = (a[0].spot.field, b[0].spot.field);
             (fa.width(), fa.rank())
                 .cmp(&(fb.width(), fb.rank()))
                 .then(mean_r(b).total_cmp(&mean_r(a)))
         });
         for run in runs {
-            let f = series[run[0].series].field;
-            let range = (
-                series[run[0].series].byte,
-                series[run[run.len() - 1].series].range().1,
-            );
+            let range = (run[0].spot.byte, run[run.len() - 1].spot.range().1);
             if overlaps(&taken, range) {
                 continue;
             }
@@ -957,7 +1057,7 @@ pub fn suggest(sessions: &[Session]) -> Found {
                 module: module.to_string(),
                 request: request.to_string(),
                 byte: range.0,
-                field: f,
+                field: run[0].spot.field,
                 count: run.len(),
                 pid: s.pid,
                 name: s.name.to_string(),
@@ -972,7 +1072,7 @@ pub fn suggest(sessions: &[Session]) -> Found {
                         .max_by(|a, b| a.abs().total_cmp(&b.abs()))
                         .unwrap_or(0.0),
                 ),
-                mul: run.iter().map(|x| x.mul).sum::<f64>() / run.len() as f64,
+                mul: median(run.iter().map(|x| x.mul).collect()),
                 adds: run.iter().map(|x| x.add).collect(),
                 reads: run.iter().map(|x| x.reads).min().unwrap_or(0),
             });
@@ -985,13 +1085,12 @@ pub fn suggest(sessions: &[Session]) -> Found {
         let outdone: Vec<bool> = close
             .iter()
             .map(|w| {
-                let (a, b) = series[w.series].range();
+                let (a, b) = w.spot.range();
                 b - a > 1
                     && close.iter().any(|n| {
-                        let nb = series[n.series].byte;
-                        series[n.series].field.width() == 1
+                        n.spot.field.width() == 1
                             && n.standard == w.standard
-                            && (a..b).contains(&nb)
+                            && (a..b).contains(&n.spot.byte)
                             && 2.0 * unexplained(w) > unexplained(n)
                     })
             })
@@ -999,27 +1098,24 @@ pub fn suggest(sessions: &[Session]) -> Found {
         let mut keep = outdone.iter().map(|o| !o);
         close.retain(|_| keep.next().unwrap_or(true));
         // equal fits (to 1e-9) keep the narrower field, then the plainer way of reading it
-        let key = |x: &Fit| {
-            let f = series[x.series].field;
+        close.sort_by_key(|x| {
             (
                 std::cmp::Reverse((x.r.abs() * 1e9).round() as i64),
-                f.width(),
-                f.rank(),
+                x.spot.field.width(),
+                x.spot.field.rank(),
             )
-        };
-        close.sort_by_key(|x| key(x));
+        });
         for x in close {
-            let f = &series[x.series];
-            if overlaps(&taken, f.range()) {
+            if overlaps(&taken, x.spot.range()) {
                 continue;
             }
-            taken.push(f.range());
+            taken.push(x.spot.range());
             let s = &standards[x.standard];
             found.suggestions.push(Suggestion {
                 module: module.to_string(),
                 request: request.to_string(),
-                byte: f.byte,
-                field: f.field,
+                byte: x.spot.byte,
+                field: x.spot.field,
                 pid: s.pid,
                 name: s.name.to_string(),
                 unit: s.unit.to_string(),
@@ -1031,37 +1127,35 @@ pub fn suggest(sessions: &[Session]) -> Found {
                 scaling: None,
             });
         }
-        // by J1979's scalings, against every standard value that moves at all
+        // by J1979's scalings, each against its own PIDs, even where the value moved too little for the first pass;
+        // only where the scaled field beats guessing the value constant by far, follows it within each run, and
+        // changes when it changes
         let mut scaled: Vec<(f64, Suggestion)> = Vec::new();
-        for f in series
+        for &spot in spots
             .iter()
-            .filter(|f| !f.field.signed() && !overlaps(&taken, f.range()))
+            .filter(|s| !s.field.signed() && !overlaps(&taken, s.range()))
         {
-            for s in &standards {
-                let ys = s.per.iter().flatten().flat_map(|r| r.iter().map(|q| q.1));
-                if !moves(ys) {
-                    continue;
-                }
-                let per = f.pairs(s);
-                let pooled: Vec<(f64, f64)> = per.iter().flatten().copied().collect();
-                if pooled.len() < MIN_READS {
-                    continue;
-                }
-                let Some(r) = pearson(&pooled).filter(|r| *r > 0.0) else {
-                    continue;
-                };
+            let raws = spot.raws(&per);
+            for s in standards.iter().filter(|s| s.stirs) {
                 for sc in SCALINGS
                     .iter()
-                    .filter(|sc| sc.unit == s.unit && sc.width == f.field.width())
+                    .filter(|sc| sc.pids.contains(&s.pid) && sc.width == spot.field.width())
                 {
+                    let per = pairs(&raws, s);
+                    let Some((r, _, _, n)) = within(&per) else {
+                        continue;
+                    };
+                    let tol = (sc.mul.abs() / 2.0).max(0.02 * s.spread);
+                    if n < MIN_READS || r < SCALING_R || s.mad <= tol {
+                        continue;
+                    }
                     let err = median(
-                        pooled
-                            .iter()
+                        per.iter()
+                            .flatten()
                             .map(|(x, y)| (x * sc.mul + sc.add - y).abs())
                             .collect(),
                     );
-                    let tol = sc.mul.abs().max(0.02 * s.spread);
-                    if err > tol {
+                    if err > tol || err > 0.5 * s.mad || !changes_with(&per, sc.mul.abs(), sc.mul) {
                         continue;
                     }
                     scaled.push((
@@ -1069,15 +1163,15 @@ pub fn suggest(sessions: &[Session]) -> Found {
                         Suggestion {
                             module: module.to_string(),
                             request: request.to_string(),
-                            byte: f.byte,
-                            field: f.field,
+                            byte: spot.byte,
+                            field: spot.field,
                             pid: s.pid,
                             name: s.name.to_string(),
                             unit: s.unit.to_string(),
                             r,
                             mul: sc.mul,
                             add: sc.add,
-                            reads: pooled.len(),
+                            reads: n,
                             one_way: one_way_in_each(&per),
                             scaling: Some((sc.formula, err)),
                         },
@@ -1096,7 +1190,6 @@ pub fn suggest(sessions: &[Session]) -> Found {
                 continue;
             }
             taken.push(range);
-            by_scaling.push(s.pid);
             found.suggestions.push(s);
         }
         // what the rest looks like
@@ -1124,9 +1217,10 @@ pub fn suggest(sessions: &[Session]) -> Found {
             });
         }
     }
+    // every value that moved too little is said so, whatever a scaling found
     found.still = standards
         .iter()
-        .filter(|s| !s.moving && !by_scaling.contains(&s.pid))
+        .filter(|s| !s.moving)
         .filter_map(|s| {
             s.least.filter(|l| s.spread < *l).map(|least| Still {
                 pid: s.pid,
@@ -1213,7 +1307,7 @@ pub fn suggest_marks(
         let len = u.reads.iter().map(|(_, d)| d.len()).min().unwrap_or(0);
         let free = |b: usize| {
             b < len
-                && !u.named.iter().any(|(s, n)| (*s..s + n).contains(&b))
+                && !u.named.iter().any(|s| covers(s, b))
                 && !matched.covers(&u.module, &u.request, b)
         };
         let check = |val: &dyn Fn(&[u8]) -> u8| -> Option<MarkHits> {
@@ -1334,6 +1428,13 @@ pub fn sample(
     let mut asks: Vec<(&ModuleDef, &RequestDef, usize)> = Vec::new();
     for m in modules {
         for r in &m.requests {
+            if identity_read(r.service, r.ident) {
+                out.left_out.push((
+                    format!("{} {}", m.module.label(), r.label()),
+                    "an identity read (a serial number, the VIN and their like): not compared, not kept".into(),
+                ));
+                continue;
+            }
             s.unknown.push(Unknown {
                 module: m.module.label(),
                 request: r.label(),
@@ -1373,8 +1474,7 @@ pub fn sample(
                 Ok(d) => {
                     let t = secs(now());
                     let unk = &mut s.unknown[*u];
-                    let covered =
-                        |b: usize| unk.named.iter().any(|(s, n)| (*s..s + n).contains(&b));
+                    let covered = |b: usize| unk.named.iter().any(|s| covers(s, b));
                     if unk.reads.is_empty() && (0..d.len()).all(covered) {
                         dropped[k] = true;
                         continue;
@@ -1418,6 +1518,15 @@ const READS_HEAD: &str = "# Icarus: the timed reads of one icarus obd suggest ru
 const COLUMNS: &str = "time_s,clock_utc,module,service,request,answer";
 /// The most of a file `read_file` reads.
 pub const MAX_FROM_BYTES: u64 = 32 << 20;
+/// The longest module answer taken from a file (ISO-TP's longest message); a longer one is passed over.
+const MAX_ANSWER: usize = 4095;
+
+/// Whether a request reads a module's identity rather than a live value: KWP2000's `1A` (its serial number is 1A 89)
+/// and UDS's identification identifiers F180-F1FF (the VIN F190, the serial number F18C, part numbers). Such a read is
+/// neither compared nor kept, nor taken from a file.
+pub fn identity_read(service: u8, ident: u16) -> bool {
+    service == 0x1A || (service == 0x22 && (0xF180..=0xF1FF).contains(&ident))
+}
 
 /// A request's bytes from its label ("22 1F06", "21 A7").
 fn label_bytes(label: &str) -> Option<Vec<u8>> {
@@ -1526,6 +1635,10 @@ pub fn reads_text(s: &Session, set: &str) -> String {
         let Some(req) = label_bytes(&u.request) else {
             continue;
         };
+        let ident = req[1..].iter().fold(0u16, |a, b| (a << 8) | *b as u16);
+        if identity_read(req[0], ident) {
+            continue;
+        }
         for (t, d) in &u.reads {
             let mut data = d.clone();
             icarus_core::moddata::capture::mask_vin_runs(&mut data);
@@ -1581,7 +1694,9 @@ pub fn read_reads(text: &str) -> Result<ReadBack, String> {
                             .split(", ")
                             .filter_map(|x| {
                                 let (b, n) = x.trim().split_once('+')?;
-                                Some((b.parse().ok()?, n.parse::<usize>().ok()?.min(64)))
+                                let b = b.parse::<usize>().ok()?;
+                                (b <= MAX_SPAN_START).then_some(())?;
+                                Some((b, n.parse::<usize>().ok()?.min(64)))
                             })
                             .collect();
                         named.push((m.to_string(), r.trim().to_string(), spans));
@@ -1700,6 +1815,7 @@ fn read_row(line: &str, s: &mut Session) -> bool {
             }
             any
         }
+        [0x22, hi, lo] if identity_read(0x22, u16::from_be_bytes([*hi, *lo])) => false,
         [0x21, _] | [0x22, _, _] => {
             let module = f[2].split('/').next().unwrap_or("").trim();
             if module.is_empty() || module.contains(' ') {
@@ -1717,6 +1833,9 @@ fn read_row(line: &str, s: &mut Session) -> bool {
                 format!("21 {:02X}", req[1])
             };
             let data = d[req.len()..].to_vec();
+            if data.len() > MAX_ANSWER {
+                return false;
+            }
             match s
                 .unknown
                 .iter_mut()
@@ -1832,7 +1951,7 @@ mod tests {
     }
 
     /// A request's answers a quarter second after each standard read, `n` of them, as `answer` gives them.
-    fn unknown(n: usize, answer: impl Fn(usize, f64) -> Vec<u8>) -> Unknown {
+    fn unknown(n: usize, mut answer: impl FnMut(usize, f64) -> Vec<u8>) -> Unknown {
         Unknown {
             module: "7E0".into(),
             request: "21 A7".into(),
@@ -1878,11 +1997,11 @@ mod tests {
             "{s:?}"
         );
         assert!(
-            s.text().starts_with(
+            s.text(false).starts_with(
                 "700 22 1F06, bytes 1-2 (u16, high byte first): follows engine speed (r 1.000 over 58 reads, strong)"
             ),
             "{}",
-            s.text()
+            s.text(false)
         );
     }
 
@@ -1928,7 +2047,7 @@ mod tests {
             [(1, Field::S8, 0x0E), (2, Field::U16LowFirst, 0x0C)],
             "{got:#?}"
         );
-        let text: Vec<String> = got.iter().map(|s| s.text()).collect();
+        let text: Vec<String> = got.iter().map(|s| s.text(false)).collect();
         assert!(
             text[0].starts_with("7E0 21 A7, byte 1 (s8): follows timing advance"),
             "{text:?}"
@@ -1995,10 +2114,10 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:#?}");
         assert!(
             got[0]
-                .text()
+                .text(false)
                 .contains("engine speed = raw x 0.25 (fitted 0.2497)"),
             "{}",
-            got[0].text()
+            got[0].text(false)
         );
         assert_eq!(scale_text(0.5), "0.5");
         assert_eq!(scale_text(-0.3921), "-100/255 (fitted -0.3921)");
@@ -2048,33 +2167,151 @@ mod tests {
             (both[0].byte, both[0].field, both[0].pid, both[0].reads),
             (0, Field::U16HighFirst, 0x0C, 24)
         );
-        assert!(both[0].text().contains("= raw x 0.5"), "{}", both[0].text());
+        assert!(
+            both[0].text(false).contains("= raw x 0.5"),
+            "{}",
+            both[0].text(false)
+        );
     }
 
-    /// ICA-128: coolant kept as J1979 keeps it (A-40) and rising only 3 °C is too little for the first pass, and is found
-    /// by scaling, as a weak suggestion (it only rose); it is then not listed as not moving enough.
+    /// ICA-128: coolant kept as J1979 keeps it (A-40) and rising only 3 °C (85 to 88) is too little for the first pass,
+    /// and is found by scaling, as a weak suggestion (it only rose), its error in °F first; it is still listed as not
+    /// moving enough, since a scaling never takes a value off that list.
     #[test]
     fn coolant_as_a_minus_40_rising_three_degrees_is_found_by_scaling() {
-        let coolant = |t: f64| (85.0 + t / 10.0).floor();
+        let coolant = |t: f64| (85.0 + t / 9.5).floor();
         let u = unknown(58, |_, t| vec![0x10, (coolant(t) + 40.0) as u8]);
-        let found = suggest(&one(vec![standard(0x05, coolant)], vec![u]));
+        let std = standard(0x05, coolant);
+        assert_eq!((std.reads[0].1, std.reads[59].1), (85.0, 88.0));
+        let found = suggest(&one(vec![std], vec![u]));
         assert_eq!(found.suggestions.len(), 1, "{:#?}", found.suggestions);
         let s = &found.suggestions[0];
         assert_eq!((s.byte, s.field, s.pid), (1, Field::U8, 0x05));
         assert_eq!(s.scaling.map(|x| x.0), Some("A-40"));
         assert_eq!(s.strength(), Strength::Weak);
         assert!(
-            s.text().starts_with(
-                "7E0 21 A7, byte 1 (u8): coolant temperature by scaling, as J1979 scales it (A-40: median error 0"
-            ) && s.text().contains("coolant temperature = raw x 1 - 40 °C"),
+            s.text(true).starts_with(
+                "7E0 21 A7, byte 1 (u8): coolant temperature by a J1979 scaling (from memory: A-40; median error \
+                 0.0 °F (0.0 °C), r 0.9"
+            ) && s.text(true).contains("coolant temperature = raw x 1 - 40 °C"),
             "{}",
-            s.text()
+            s.text(true)
         );
-        assert!(found.still.is_empty(), "{:?}", found.still);
+        assert_eq!(
+            found.still.iter().map(|s| s.pid).collect::<Vec<_>>(),
+            [0x05]
+        );
+    }
+
+    /// Made-up noise, the same every run: a number from 0 to 1 at each call.
+    fn noise(seed: u64) -> impl FnMut() -> f64 {
+        let mut x = seed;
+        move || {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as f64 / (1u64 << 31) as f64
+        }
+    }
+
+    /// ICA-128 review: a made-up drive stopped 60 % of the time (road speed 0, trims near 0 %, coolant hovering at
+    /// 88 °C) beside 16 bytes of noise that has nothing to do with it, half mostly 0 and half hovering at 80 (88 °C as
+    /// A-40): nothing is suggested by either pass and no set is guessed; coolant stays listed as not moving enough.
+    #[test]
+    fn noise_near_a_value_that_hardly_moves_is_suggested_as_nothing() {
+        let mut n = noise(7);
+        let stopped = |t: f64| t % 25.0 < 15.0;
+        let speed = |t: f64| {
+            if stopped(t) {
+                0.0
+            } else {
+                (50.0 + 20.0 * (t * 0.7).sin()).round()
+            }
+        };
+        let reads = 240;
+        let times: Vec<f64> = (0..reads).map(|i| i as f64 * 0.5).collect();
+        // now and then a step either way, mostly none
+        let mut wobble = || -> f64 {
+            match n() {
+                r if r < 0.08 => -1.0,
+                r if r < 0.16 => 1.0,
+                r if r < 0.18 => 2.0,
+                _ => 0.0,
+            }
+        };
+        let trim: Vec<(f64, f64)> = times
+            .iter()
+            .map(|t| (*t, wobble() * 100.0 / 128.0))
+            .collect();
+        let coolant: Vec<(f64, f64)> = times.iter().map(|t| (*t, 88.0 + wobble())).collect();
+        let mut std = vec![
+            standard_over(0x0D, reads, speed),
+            standard_over(0x06, reads, |_| 0.0),
+            standard_over(0x05, reads, |_| 0.0),
+            standard_over(0x0C, reads, |t| {
+                if stopped(t) {
+                    700.0
+                } else {
+                    1500.0 + 800.0 * (t * 0.7).sin()
+                }
+            }),
+        ];
+        std[1].reads = trim;
+        std[2].reads = coolant;
+        let mut m = noise(11);
+        let u = unknown(reads - 2, |_, _| {
+            (0..16)
+                .map(|k| {
+                    let r = m();
+                    let base = if k < 8 { 0u8 } else { 0x80 };
+                    match r {
+                        r if r < 0.9 => base,
+                        r if r < 0.95 => base + 1 + (r * 100.0) as u8 % 3,
+                        _ => base.saturating_sub(1),
+                    }
+                })
+                .collect()
+        });
+        let found = suggest(&one(std, vec![u]));
+        assert!(found.suggestions.is_empty(), "{:#?}", found.suggestions);
+        assert!(found.sets.is_empty(), "{:#?}", found.sets);
+        assert!(
+            found.still.iter().any(|s| s.pid == 0x05),
+            "{:?}",
+            found.still
+        );
+    }
+
+    /// ICA-128 review: three runs on three days with coolant steady at 60, 75 and 90 °C (a degree either way) and a byte
+    /// steady at 20, 25 and 30 (one either way, on its own) follow each other in nothing within a run: no suggestion, and
+    /// coolant did not move enough.
+    #[test]
+    fn a_step_between_days_is_no_match() {
+        let day = |(c, b): (f64, u8), seed: u64| {
+            let mut n = noise(seed);
+            let mut std = standard(0x05, |_| 0.0);
+            for r in &mut std.reads {
+                r.1 = c + (n() * 3.0).floor() - 1.0;
+            }
+            let u = unknown(58, |_, _| vec![b + (n() * 3.0) as u8 - 1, 0x33]);
+            Session {
+                standard: vec![std],
+                unknown: vec![u],
+                marks: vec![],
+            }
+        };
+        let days = [day((60.0, 20), 1), day((75.0, 25), 2), day((90.0, 30), 3)];
+        let found = suggest(&days);
+        assert!(found.suggestions.is_empty(), "{:#?}", found.suggestions);
+        assert_eq!(
+            found.still.iter().map(|s| s.pid).collect::<Vec<_>>(),
+            [0x05]
+        );
     }
 
     /// ICA-128: six neighboring bytes each following timing with an offset of its own (and some retard of their own, so
-    /// none follows closely enough alone) are one guessed set of six; five such bytes give no set and nothing else.
+    /// none follows closely enough alone) are one guessed set of six; five such bytes give no set and nothing else; seven
+    /// give the best six of them.
     #[test]
     fn six_bytes_following_timing_are_one_set_and_five_are_none() {
         let timing = |t: f64| 15.0 + 15.0 * (t * 0.3).sin();
@@ -2112,8 +2349,132 @@ mod tests {
             five.sets.is_empty() && five.suggestions.is_empty(),
             "{five:#?}"
         );
+        let seven = suggest(&one(vec![standard_over(0x0E, 80, timing)], vec![bytes(7)]));
+        assert_eq!(
+            seven
+                .sets
+                .iter()
+                .map(|s| (s.field, s.count))
+                .collect::<Vec<_>>(),
+            [(Field::U8, 6)],
+            "{seven:#?}"
+        );
     }
 
+    /// ICA-128 review: six 16-bit values high byte first, each engine speed with an offset of its own (one a cylinder),
+    /// are one set of six fields two bytes wide; the single bytes inside them that follow engine speed too are not
+    /// suggested apart from it.
+    #[test]
+    fn six_sixteen_bit_values_are_one_set() {
+        let rpm = |t: f64| 1400.0 + 900.0 * (t * 0.23).sin();
+        let u = unknown(58, |_, t| {
+            (0..6)
+                .flat_map(|k| (((rpm(t) - 50.0 * k as f64) * 4.0).round() as u16).to_be_bytes())
+                .collect()
+        });
+        let found = suggest(&one(vec![standard(0x0C, rpm)], vec![u]));
+        assert_eq!(
+            found
+                .sets
+                .iter()
+                .map(|s| (s.byte, s.field, s.count))
+                .collect::<Vec<_>>(),
+            [(0, Field::U16HighFirst, 6)],
+            "{found:#?}"
+        );
+        assert!(found.suggestions.is_empty(), "{:#?}", found.suggestions);
+        assert!(
+            found.sets[0].text().starts_with(
+                "7E0 21 A7, bytes 0-11: a guessed set of 6 (u16, high byte first each)"
+            ),
+            "{}",
+            found.sets[0].text()
+        );
+    }
+
+    /// ICA-128 review: four neighboring bytes that all rise with engine speed, but at their own scales (engine speed / 32,
+    /// and three load-, pressure- and throttle-like values), are no set: the engine speed byte is suggested on its own.
+    #[test]
+    fn bytes_at_different_scales_are_no_set() {
+        let rpm = |t: f64| 1400.0 + 900.0 * (t * 0.23).sin();
+        let mut n = noise(5);
+        let u = unknown(58, |_, t| {
+            let r = rpm(t);
+            let mut jitter = |w: f64| (n() - 0.5) * w;
+            vec![
+                (r / 32.0).round() as u8,
+                (r / 40.0 + 30.0 + jitter(20.0)).round() as u8,
+                (r / 25.0 + 10.0 + jitter(30.0)).round() as u8,
+                (r / 20.0 + 5.0 + jitter(40.0)).round() as u8,
+            ]
+        });
+        let found = suggest(&one(vec![standard(0x0C, rpm)], vec![u]));
+        assert!(found.sets.is_empty(), "{:#?}", found.sets);
+        assert_eq!(
+            found
+                .suggestions
+                .iter()
+                .map(|s| (s.byte, s.field, s.pid))
+                .collect::<Vec<_>>(),
+            [(0, Field::U8, 0x0C)],
+            "{:#?}",
+            found.suggestions
+        );
+        assert!((found.suggestions[0].mul - 32.0).abs() < 1.0);
+    }
+
+    /// Every scaling tried is the one `j1979::pid` decodes its PIDs with.
+    #[test]
+    fn each_scaling_is_its_pids_own() {
+        for sc in SCALINGS {
+            for &p in sc.pids {
+                assert!(PIDS.contains(&p), "{p:02X}");
+                let d = j1979::pid(p).unwrap();
+                for raw in [0u16, 1, 64, 128, 200, 255, 4000, 65535] {
+                    let bytes = if sc.width == 1 {
+                        match u8::try_from(raw) {
+                            Ok(b) => vec![b],
+                            Err(_) => continue,
+                        }
+                    } else {
+                        raw.to_be_bytes().to_vec()
+                    };
+                    let want = d.decode(&bytes).unwrap();
+                    let got = raw as f64 * sc.mul + sc.add;
+                    assert!((want - got).abs() < 1e-9, "{} {p:02X} {raw}", sc.formula);
+                }
+            }
+        }
+    }
+
+    /// ICA-128 review: identity reads (the serial number, the VIN and their like) are neither kept in a file of timed
+    /// reads nor taken from one.
+    #[test]
+    fn identity_reads_are_not_kept() {
+        assert!(
+            identity_read(0x22, 0xF18C) && identity_read(0x22, 0xF190) && identity_read(0x1A, 0x89)
+        );
+        assert!(!identity_read(0x22, 0x1F06) && !identity_read(0x21, 0x89));
+        let session = Session {
+            standard: vec![],
+            unknown: vec![
+                Unknown {
+                    request: "22 F18C".into(),
+                    ..unknown(3, |_, _| b"SN0001".to_vec())
+                },
+                unknown(3, |_, _| vec![1, 2]),
+            ],
+            marks: vec![],
+        };
+        let text = reads_text(&session, "truck");
+        assert!(!text.contains("F1 8C") && text.contains("21 A7"), "{text}");
+        let back = read_reads(&format!(
+            "{COLUMNS}\n1,,7E0,x,22 F1 8C,62 F1 8C 53 4E\n2,,7E0,x,22 1F 06,62 1F 06 01\n"
+        ))
+        .unwrap();
+        assert_eq!(back.skipped, 1);
+        assert_eq!(back.session.unknown.len(), 1);
+    }
     /// ICA-128: a constant byte, a counter that wraps, a byte of which two bits toggle and a moving byte are each put in
     /// their class; a small number in the lowest bits is a number.
     #[test]
@@ -2205,11 +2566,21 @@ mod tests {
             "1,,7E0,x,22 1F 06,7E8: ; : ;;",
             "-5,,7E0,x,22 1F 06,62 1F 06 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
         ];
+        // what reads back is compared too, a span past every byte included
+        let compare = |text: String| {
+            if let Ok(r) = read_reads(&text) {
+                let found = suggest(std::slice::from_ref(&r.session));
+                let _ = suggest_marks(&r.session.unknown, &r.session.marks, &found);
+            }
+        };
         for r in rows {
-            let _ = read_reads(&format!("{head}{r}\n"));
-            let _ = read_reads(r);
-            let _ = read_reads(&format!(
+            compare(format!("{head}{r}\n"));
+            compare(r.to_string());
+            compare(format!(
                 "# named: 7E0 22 1F06: 99999999999+99999999999, x+\n# mark: inf x\n{head}{r}"
+            ));
+            compare(format!(
+                "# named: 7E0 22 1F06: 18446744073709551615+5, 4095+64\n# mark: 1 x\n{head}{r}\n{r}\n{r}"
             ));
         }
         let named = read_reads(&format!(
@@ -2282,7 +2653,11 @@ mod tests {
                     .all(|n| n.starts_with("suggest-") && n.ends_with(".txt")),
             "{names:?}"
         );
-        assert!(crate::drivelog::list(&[dir]).is_empty());
+        assert!(crate::drivelog::list(std::slice::from_ref(&dir)).is_empty());
+        // the made-up vehicle's folder goes with the test
+        let vehicle = dir.parent().unwrap();
+        assert!(vehicle.join("Logs") == dir && vehicle.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(vehicle).unwrap();
     }
 
     thread_local! {
@@ -2352,7 +2727,7 @@ mod tests {
             s.r > 0.99 && (s.mul - 0.5).abs() < 0.02 && s.reads >= MIN_READS,
             "{s:?}"
         );
-        assert!(s.text().contains("= raw x 0.5"), "{}", s.text());
+        assert!(s.text(false).contains("= raw x 0.5"), "{}", s.text(false));
         let left: Vec<&str> = got.left_out.iter().map(|(w, _)| w.as_str()).collect();
         assert!(
             left.contains(&"700 22 1F03") && left.contains(&"700 22 1F05"),

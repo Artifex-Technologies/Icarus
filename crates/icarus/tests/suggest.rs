@@ -135,6 +135,18 @@ fn two_runs_from_files_find_what_neither_finds_alone() {
     );
     // the named byte is left alone, as the file says
     assert!(!out.contains("byte 2"), "{out}");
+    // a module ID among the files is a module to compare, not a file
+    let only = |m: &str| text(&home.icarus(&["obd", "suggest", "--from", &a, &b, m]).stdout);
+    assert!(
+        only("7E0").contains("follows engine speed"),
+        "{}",
+        only("7E0")
+    );
+    assert!(
+        !only("750.2A").contains("follows engine speed"),
+        "{}",
+        only("750.2A")
+    );
     assert_eq!(home.files(), before, "--from writes nothing");
 }
 

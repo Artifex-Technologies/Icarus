@@ -1136,23 +1136,35 @@ A value that hardly moved is not matched by how it moves, since a few steps of a
 600 rpm, 9.3 mph (15 km/h), 10.8 °F (6 °C) or 2.2 psi (15 kPa) between its 10th and 90th percentile, it is listed as not
 moving enough (at idle, engine speed on the simulated vehicle is). What else is tried:
 
-- **By scaling.** A byte or pair that J1979's own scaling of a value (A-40 for a temperature, A*100/255 for a percentage,
-  A/2-64 for timing, (A*256+B)/4 for engine speed, and the like) turns into that value, to a median error of one step
-  (or 2 % of its range), is suggested "by scaling", even when the value hardly moved: coolant rising 5.4 °F (3 °C) in a
-  byte kept as A-40 is found that way.
-- **Per-cylinder sets.** Four, six, eight, ten or twelve neighboring fields of one kind, each following one value with an
-  offset of its own (r 0.9 or more each), are one guessed set, one value a cylinder perhaps (timing or knock retard by
-  cylinder). It is said as a guess, never as what it is.
+- **By a J1979 scaling.** A byte or pair that the standard's own scaling of a value turns into it (A-40 for coolant,
+  A*100/255 for load or throttle, A/2-64 for timing, (A*256+B)/4 for engine speed and the like, each tried only against
+  its own value; I wrote them from memory of the standard) is suggested "by a J1979 scaling", even when the value
+  hardly moved, but only on evidence: the scaled byte follows the value within each run (r 0.9 or more), changes when
+  it changes, and is off by at most half a step (or 2 % of its range) and half of what guessing the value constant is
+  off by. Coolant rising 5.4 °F (3 °C) in a byte kept as A-40 is found that way; a byte of noise that sits at 0 while the
+  vehicle is stopped, or at 80 while coolant sits at 190 °F (88 °C), is not. Coolant is still listed as not moving enough: a
+  scaling never takes a value off that list.
+- **Per-cylinder sets.** Four, six, eight, ten or twelve neighboring fields of one kind (pairs counted two bytes at a
+  time), each following one value with an offset of its own (r 0.9 or more each), their scales within 10 % of each
+  other and their offsets no further apart than the value moves, are one guessed set, one value a cylinder perhaps
+  (timing or knock retard by cylinder). A field that follows another value closely is never taken into a set, and a
+  run of seven or more gives its best stretch of the longest such length. A three- or five-cylinder engine gets no set:
+  a run of three or five is as likely a few unrelated values side by side. A set is said as a guess, never as what it
+  is.
 - **Byte classes.** The bytes nothing matched are said as constant, a counter, a few bits (a mask of the bits that ever
   changed) or analog, which says where to look next. `icarus data SET --sample` gives the same classes over a request's
   sample answers (three or more).
 
 Each run's timed reads go into the vehicle's Logs folder (`suggest-DATE.txt`, the transcript's columns), and only for a
-vehicle: not for the simulated vehicle, a replayed capture, a blank VIN or a guest session. `icarus obd suggest [MODULE...]
+vehicle: not for the simulated vehicle, a replayed capture, a blank VIN or a guest session. Identity reads (the VIN, a
+serial number, part numbers: `22 F180`-`F1FF`, `1A`) are neither compared nor kept. `icarus obd suggest [MODULE...]
 --from FILE... [--set SET]` compares those files again, or a capture's transcript CSV (`--transcript` of `icarus import`),
-with no adapter: several short runs pool their reads, each compared on its own time line, so two runs too short alone can
-find a value together. It reads only the files named (a text file of 32 MiB at most); `--set` names the bytes a set
-already covers. A pair kept low byte first is named with `icarus data name ... --bits 16 --low-byte-first`.
+with no adapter: several short runs pool their reads, so two runs too short alone can find a value together. Each run is
+compared only with itself (its own averages taken out), so a byte that was 20 one day and 30 the next, while coolant was
+140 °F (60 °C) one day and 194 °F (90 °C) the next, follows nothing; and nothing is drawn across a gap of more than 3 s between two reads. It
+reads only the files named (a text file of 32 MiB at most); a module ID among them (`7E0`, `750.2A`) is a module to
+compare, and `--set` names the bytes a set already covers. A pair kept low byte first is named with `icarus data name
+... --bits 16 --low-byte-first` (`--high-byte-first` and `--unsigned` name it back).
 
 Values that change with something done (a door, the brake pedal, the lights) are named by **marks**: while it reads, type
 what you are doing as you do it ("brake pressed", Enter; Enter alone counts "mark 1", "mark 2"). A bit (or a byte, when

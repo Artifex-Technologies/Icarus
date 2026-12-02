@@ -176,11 +176,13 @@ Module data (definition files; nothing is sent to a vehicle):
                                              class: constant, counter, a few bits, analog)
   icarus data check FILE.toml [--make NAME]  whether a hand-written module file is right, and what Icarus would send
                                              (with the make's profile, as on the vehicle)
-  icarus data name SET MODULE VALUE_ID --name TEXT [--id NEW_ID] [--keep] [--byte N] [--bit N] [--bits N] [--signed]
-                   [--low-byte-first] [--mul X] [--div X] [--add X] [--unit U] [--kind number|text|hex]
+  icarus data name SET MODULE VALUE_ID --name TEXT [--id NEW_ID] [--keep] [--byte N] [--bit N] [--bits N]
+                   [--signed|--unsigned] [--low-byte-first|--high-byte-first] [--mul X] [--div X] [--add X]
+                   [--unit U] [--kind number|text|hex]
                                              name a value of a set learned from a capture (its placeholder RAW_...):
-                                             where it sits in the answer and how it scales (--low-byte-first: a number
-                                             of 16 bits or more kept low byte first); --keep keeps the placeholder
+                                             where it sits in the answer and how it scales (--low-byte-first: whole
+                                             bytes, 16 bits or more from bit 0, kept low byte first; --unsigned and
+                                             --high-byte-first undo them); --keep keeps the placeholder
                                              and adds the named value beside it (one answer, several values). The file
                                              is checked and written back; the samples show what it decodes to
 
@@ -680,6 +682,8 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--clamp",
             "--discover",
             "--low-byte-first",
+            "--high-byte-first",
+            "--unsigned",
         ]
         .contains(&a[i].as_str())
         {
@@ -1376,22 +1380,42 @@ pub(crate) fn note_dropped(elm: &mut dyn Link) {
     }
 }
 
+/// Whether `w` is written as a module's label: an 11-bit ID in three hex digits or a 29-bit one in eight, with an
+/// extended address byte after a dot where it has one ("7E0", "750.2A", "18DA10F1").
+fn module_id(w: &str) -> bool {
+    let (id, ext) = match w.split_once('.') {
+        Some((id, ext)) => (id, Some(ext)),
+        None => (w, None),
+    };
+    let hex = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_hexdigit());
+    (hex(id, 3) || hex(id, 8)) && ext.is_none_or(|e| hex(e, 2))
+}
+
 fn cmd_obd(a: &[String]) -> Result<(), String> {
     // --fresh: ask everything, also what the vehicle's record says it refused for good (ICA-71)
     let fresh = a.iter().any(|x| x == "--fresh");
     let a: Vec<String> = a.iter().filter(|x| *x != "--fresh").cloned().collect();
-    // obd suggest --from FILE...: every word after --from up to the next option is a file
+    // obd suggest --from FILE...: the words after --from up to the next option are files, but for a module ID ("7E0",
+    // "750.2A", "18DA10F1") that names no file there, which is a module to compare, as before --from
     let (a, from) = match a.iter().position(|x| x == "--from") {
         Some(i) if a.first().map(String::as_str) == Some("suggest") => {
             let n = a[i + 1..]
                 .iter()
                 .take_while(|x| !x.starts_with("--"))
                 .count();
-            if n == 0 {
+            let (modules, from): (Vec<String>, Vec<String>) = a[i + 1..i + 1 + n]
+                .iter()
+                .cloned()
+                .partition(|w| module_id(w) && !std::path::Path::new(w).exists());
+            if from.is_empty() {
                 return Err("--from needs a file or more (runs kept by obd suggest, or a capture's transcript CSV)".into());
             }
-            let from = a[i + 1..i + 1 + n].to_vec();
-            let rest: Vec<String> = a[..i].iter().chain(&a[i + 1 + n..]).cloned().collect();
+            let rest: Vec<String> = a[..i]
+                .iter()
+                .chain(&modules)
+                .chain(&a[i + 1 + n..])
+                .cloned()
+                .collect();
             (rest, from)
         }
         _ => (a, Vec::new()),

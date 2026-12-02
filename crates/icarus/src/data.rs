@@ -710,7 +710,8 @@ fn class_line(r: &md::RequestDef) -> Result<Option<String>, String> {
 
 const NAME_USAGE: &str =
     "usage: icarus data name SET MODULE VALUE_ID --name TEXT [--id NEW_ID] [--keep] [--byte N] [--bit N] [--bits N] \
-     [--signed] [--low-byte-first] [--mul X] [--div X] [--add X] [--unit U] [--kind number|text|hex]";
+     [--signed|--unsigned] [--low-byte-first|--high-byte-first] [--mul X] [--div X] [--add X] [--unit U] \
+     [--kind number|text|hex]";
 
 /// A value named by `name_value`: the module file written, the module as read back, and where the value is in it.
 struct Named {
@@ -836,19 +837,33 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
         v.bits = u16::try_from(b).map_err(|_| format!("--bits {b} is too many"))?;
         layout = true;
     }
-    if args.opt("signed").is_some() {
-        v.signed = true;
+    // signed or not, and the byte order, either way (a value named once can be named again the other way)
+    let flag = |k: &str| args.opt(k).is_some();
+    if flag("signed") && flag("unsigned") {
+        return Err("--signed and --unsigned: give one".into());
+    }
+    if flag("signed") || flag("unsigned") {
+        v.signed = flag("signed");
         layout = true;
     }
-    // a number kept low byte first (as obd suggest names a pair "low byte first"); one byte has no order
-    if args.opt("low-byte-first").is_some() {
-        if v.bits <= 8 {
+    if flag("low-byte-first") && flag("high-byte-first") {
+        return Err("--low-byte-first and --high-byte-first: give one".into());
+    }
+    // a number kept low byte first (as obd suggest names a pair "low byte first"): whole bytes from a byte's start, so
+    // reversing them is all that is done; one byte has no order
+    if flag("low-byte-first") {
+        if v.bits <= 8 || !v.bits.is_multiple_of(8) || v.bit != 0 {
             return Err(format!(
-                "--low-byte-first is for a number of 16 bits or more ({} has {}): give --bits",
-                v.id, v.bits
+                "--low-byte-first is for a number of whole bytes, 16 bits or more, from a byte's start ({} has {} \
+                 bit(s) from bit {}): give --bits 16 (or 24, 32...) and --bit 0",
+                v.id, v.bits, v.bit
             ));
         }
         v.order = md::Order::LsbBytes;
+        layout = true;
+    }
+    if flag("high-byte-first") {
+        v.order = md::Order::Msb;
         layout = true;
     }
     for (k, field) in [
@@ -1553,7 +1568,7 @@ fn show_found(sessions: &[naming::Session]) {
     if !found.suggestions.is_empty() {
         println!("Suggestions (guesses to check, not written anywhere; how strong each is said with it):");
         for f in &found.suggestions {
-            println!("  {}", f.text());
+            println!("  {}", f.text(units::us_customary()));
         }
     }
     if !found.sets.is_empty() {
@@ -2511,6 +2526,57 @@ mod tests {
         assert_eq!((v.order, v.bits), (md::Order::LsbBytes, 16));
         let lines = sample_lines(r, &["SPEED"], false).unwrap();
         assert!(lines.iter().any(|l| l.contains("2826 rpm")), "{lines:?}");
+        // not whole bytes from a byte's start: refused; both ways at once: refused
+        let e = |words: &[&str]| name(words).err().unwrap_or_default();
+        for bad in [
+            &["--bits", "12", "--low-byte-first"][..],
+            &["--bits", "16", "--bit", "3", "--low-byte-first"],
+        ] {
+            let words: Vec<&str> = ["name", "truck", "7E0", "SPEED", "--name", "x"]
+                .into_iter()
+                .chain(bad.iter().copied())
+                .collect();
+            assert!(e(&words).contains("whole bytes"), "{bad:?}");
+        }
+        assert!(e(&[
+            "name",
+            "truck",
+            "7E0",
+            "SPEED",
+            "--name",
+            "x",
+            "--low-byte-first",
+            "--high-byte-first"
+        ])
+        .contains("give one"));
+        assert!(e(&[
+            "name",
+            "truck",
+            "7E0",
+            "SPEED",
+            "--name",
+            "x",
+            "--signed",
+            "--unsigned"
+        ])
+        .contains("give one"));
+        // named again the other way: high byte first (0A0B, 2571), unsigned
+        let n = name(&[
+            "name",
+            "truck",
+            "7E0",
+            "SPEED",
+            "--name",
+            "Engine speed",
+            "--high-byte-first",
+            "--unsigned",
+        ])
+        .unwrap();
+        let r = &n.module.requests[n.request];
+        let v = r.values.iter().find(|v| v.id == "SPEED").unwrap();
+        assert_eq!((v.order, v.signed), (md::Order::Msb, false));
+        let lines = sample_lines(r, &["SPEED"], false).unwrap();
+        assert!(lines.iter().any(|l| l.contains("2571 rpm")), "{lines:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
