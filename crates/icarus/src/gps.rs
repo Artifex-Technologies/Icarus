@@ -16,13 +16,14 @@ fn source(spec: Option<&str>) -> Result<(String, Source), String> {
         .or_else(|| std::env::var("ICARUS_GPS").ok().filter(|s| !s.is_empty()))
         .ok_or("which GPS? --gps /dev/ttyACM0 (a USB receiver), bt:AA:BB:CC:DD:EE:FF, tcp:HOST:PORT (a phone sharing \
                 its GPS), phone (a phone on the USB tether sharing it), listen (a phone on the USB tether that connects \
-                to this laptop) or sim; or set ICARUS_GPS")?;
+                or sends to this laptop, TCP or UDP) or sim; or set ICARUS_GPS")?;
     let (src, said) = Source::open_said(&spec)?;
     eprintln!("listening to {said}...");
     Ok((spec.clone(), src))
 }
 
-/// ICA-242: where a listening source is now (waiting, or connected and from where), and whether it has a fix.
+/// ICA-242: where a listening source is now (waiting, connected over TCP or receiving over UDP, and from where), and
+/// whether it has a fix.
 fn print_listening(src: &Source, fx: &Fix) {
     if let Some(st) = src.status() {
         let fixed = fx.valid || fx.quality.is_some_and(|q| q > 0);

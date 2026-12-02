@@ -12,8 +12,9 @@
 //! (`TETHER_DRIVERS`, read from sysfs by `net_driver_in`; never a router's default route), and the phone's NMEA stream is
 //! read from it over TCP on `PHONE_PORT` unless another port is named.
 //!
-//! `listen[:PORT]` turns that around (ICA-242, `listen.rs`): for a phone app that only connects out, Icarus waits on this
-//! laptop's own address on the iPhone's USB tether, lets in only the phone itself, and reads it the same way.
+//! `listen[:PORT]` turns that around (ICA-242, `listen.rs`): for a phone app that only connects out or sends datagrams,
+//! Icarus waits on this laptop's own address on the iPhone's USB tether, over TCP and UDP on the same port at once, lets
+//! in only the phone itself, and reads it the same way.
 //!
 //! Written for Icarus from the published sentence layouts; Knio/pynmea2 (MIT) was the reference for which fields each
 //! sentence has. Every sentence's checksum is checked; one that does not add up is dropped, never half-read. Talker IDs
@@ -22,8 +23,9 @@
 mod listen;
 pub use listen::{
     here_in, iface_v4, listen_port, listen_said, listen_tether_in, nmea_line, still_on_iface,
-    tether_here, Here, Listener, Lookup, State as ListenState, StillThere, IDLE, LISTEN_DRIVERS,
-    LISTEN_PORT, MAX_LINE, REPLACE_AFTER, RETRY,
+    tether_here, Here, Listener, Lookup, Missing as ListenMissing, Proto as ListenProto,
+    State as ListenState, StillThere, IDLE, LISTEN_DRIVERS, LISTEN_PORT, MAX_DATAGRAM, MAX_LINE,
+    REPLACE_AFTER, RETRY,
 };
 
 use crate::port::{Port, Target};
@@ -317,7 +319,7 @@ impl Fix {
 pub enum Source {
     Port(Box<dyn Port>, Vec<u8>),
     Sim(SimGps),
-    /// Waiting for the phone to connect in (`listen[:PORT]`, ICA-242).
+    /// Waiting for the phone to connect or send in, over TCP and UDP (`listen[:PORT]`, ICA-242).
     Listen(Box<Listener>),
 }
 
@@ -683,7 +685,8 @@ impl Follower {
         }
     }
 
-    /// For a listening source, whether the phone is connected now; None for any other source.
+    /// For a listening source, whether the phone is there now (connected over TCP, or sending over UDP); None for any
+    /// other source.
     pub fn listen_connected(&self) -> Option<bool> {
         self.listening.as_ref().map(|st| match st.lock() {
             Ok(g) => g.connected(),
@@ -938,7 +941,8 @@ mod tests {
             }
             assert_eq!(f.listen_connected(), Some(true));
             assert!(
-                f.said_now().contains("connected: the phone at 127.0.0.1"),
+                f.said_now()
+                    .contains("connected (TCP): the phone at 127.0.0.1"),
                 "{}",
                 f.said_now()
             );

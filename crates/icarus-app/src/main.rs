@@ -486,7 +486,8 @@ struct App {
     gps_run: bool,
     gps_fix: Option<(icarus_obd::gps::Fix, f64)>,
     gps_busy: bool,
-    /// A listening source's state when Listen 10 s ended: waiting, or connected and from where (ICA-242).
+    /// A listening source's state when Listen 10 s ended: waiting, connected (TCP) or receiving (UDP), and from where
+    /// (ICA-242).
     gps_status: Option<String>,
     /// This laptop on the USB tether, looked up now and then while the source is `listen` (ICA-242).
     gps_here: Option<(std::time::Instant, Result<icarus_obd::gps::Here, String>)>,
@@ -5732,7 +5733,7 @@ impl App {
         let mut listen = std::mem::take(&mut self.gps_now);
         let mut changed = false;
         card(ui, pal, "GPS", |ui| {
-            ui.label(RichText::new(format!("A GPS receiver (USB /dev/ttyACM0, Bluetooth bt:MAC, a phone sharing its GPS at tcp:HOST:PORT, phone for a phone on the USB tether, on port {} unless phone:PORT, listen for a phone on the tether that connects to this laptop, or sim): its fix, every satellite's signal, and what that says about the receiver and its antenna. Its speed goes into the speedometer check below. The source is kept; with \"with GPS positions\" ticked on Live data, every recording follows it (icarus record too). Positions stay on this computer and are not shown here.", icarus_obd::gps::PHONE_PORT)).weak());
+            ui.label(RichText::new(format!("A GPS receiver (USB /dev/ttyACM0, Bluetooth bt:MAC, a phone sharing its GPS at tcp:HOST:PORT, phone for a phone on the USB tether, on port {} unless phone:PORT, listen for a phone on the tether that connects or sends to this laptop over TCP or UDP, or sim): its fix, every satellite's signal, and what that says about the receiver and its antenna. Its speed goes into the speedometer check below. The source is kept; with \"with GPS positions\" ticked on Live data, every recording follows it (icarus record too). Positions stay on this computer and are not shown here.", icarus_obd::gps::PHONE_PORT)).weak());
             ui.horizontal(|ui| {
                 changed |= ui
                     .add(
@@ -5751,7 +5752,7 @@ impl App {
                 }
                 if ui
                     .button("Phone connects to this laptop (USB tether)")
-                    .on_hover_text("For a phone app that only connects out (client mode): Icarus waits for it on this laptop's tether address, port 10110, and lets in only the phone itself (the tether's gateway), no one else on its network")
+                    .on_hover_text("For a phone app that only connects out (client mode, TCP) or sends UDP datagrams: Icarus waits for it on this laptop's tether address, port 10110, over TCP and UDP at once, and lets in only the phone itself (the tether's gateway), no one else on its network")
                     .clicked()
                 {
                     self.gps_src = "listen".into();
@@ -5890,7 +5891,7 @@ impl App {
                     h.phone
                 ));
                 ui.label(format!(
-                    "In the phone's GPS app: client mode, the laptop's tether address {}, port {port}.",
+                    "In the phone's GPS app: client mode (TCP) or UDP output, either one, to the laptop's tether address {}, port {port}.",
                     h.addr
                 ));
             }
@@ -5900,13 +5901,13 @@ impl App {
                     "Only the iPhone's USB tether is listened on, and only the phone itself is let in.",
                 );
                 ui.label(format!(
-                    "In the phone's GPS app: client mode, the laptop's tether address (shown here once tethered), port {port}."
+                    "In the phone's GPS app: client mode (TCP) or UDP output, either one, to the laptop's tether address (shown here once tethered), port {port}."
                 ));
             }
         }
         ui.label(
             RichText::new(
-                "The firewall must let the phone in on this port from the tether's network: that rule is my own step (Icarus never changes the firewall).",
+                "The firewall must let the phone in on this port from the tether's network, over TCP and over UDP (a rule for each): those rules are my own step (Icarus never changes the firewall).",
             )
             .weak()
             .small(),

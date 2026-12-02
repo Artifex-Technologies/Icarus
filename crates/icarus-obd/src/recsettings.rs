@@ -262,7 +262,8 @@ impl WatchSettings {
 #[serde(default)]
 pub struct GpsSetting {
     /// The GPS source, as `gps::Source::open` takes it (`/dev/ttyACM0`, `bt:...`, `tcp:HOST:PORT`, `phone` for a phone on
-    /// the USB tether, `listen` for one that connects to this laptop over the tether, `sim`); empty: none.
+    /// the USB tether, `listen` for one that connects or sends to this laptop over the tether (TCP and UDP), `sim`);
+    /// empty: none.
     pub source: String,
     /// Every recording follows it and records its positions, elevation and speed.
     pub record: bool,

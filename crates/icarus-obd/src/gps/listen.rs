@@ -1,27 +1,34 @@
-//! ICA-242: a GPS source that waits for the phone to connect in (`listen[:PORT]`). Some phone apps that share their GPS
-//! as NMEA 0183 over TCP work only as a client: they connect to a host and port. So Icarus listens on this laptop's own
-//! address on the iPhone's USB tether, and takes only the phone.
+//! ICA-242: a GPS source that waits for the phone to send to this laptop (`listen[:PORT]`). Some phone apps that share
+//! their GPS as NMEA 0183 work only as a client: they connect to a host and port over TCP, or send it UDP datagrams. So
+//! Icarus listens on this laptop's own address on the iPhone's USB tether, over TCP and UDP on the same port at once, and
+//! takes only the phone.
 //!
 //! - **Binding.** Only to the laptop's address on the iPhone's USB tether: an interface on the `ipheth` driver
 //!   (`LISTEN_DRIVERS`; docks and USB Ethernet adapters use the other tether drivers, so they are never listened on), with
-//!   the phone as its gateway (`listen_tether_in`), then that interface's own IPv4 address (`iface_v4`). The socket is
-//!   also tied to the interface (SO_BINDTODEVICE), so a packet for that address coming in on another interface is not
-//!   taken. Never `0.0.0.0`, never another interface's address. With no tether, the source says so and looks again every
-//!   `RETRY`; when the address changes, or is gone from the interface, it closes the socket and binds again.
+//!   the phone as its gateway (`listen_tether_in`), then that interface's own IPv4 address (`iface_v4`). Both sockets
+//!   (TCP and UDP, one port) are also tied to the interface (SO_BINDTODEVICE), so a packet for that address coming in on
+//!   another interface is not taken. Never `0.0.0.0`, never another interface's address. With no tether, the source says
+//!   so and looks again every `RETRY`; when the address changes, or is gone from the interface, it closes both sockets
+//!   and binds again. When only one protocol can be bound (the port taken for the other), it keeps that one, says which
+//!   is missing, and tries the missing one again every `RETRY`.
 //! - **Accepting.** Only the phone itself: a peer whose address is the tether's gateway (`Here::admits`). An iPhone's
 //!   hotspot puts its Wi-Fi and Bluetooth clients on the same network, so the network alone is not enough. Anyone else
-//!   is closed at once, unread, and logged once. One phone connection at a time: a new one replaces the old one only once
-//!   the old one has gone quiet (`REPLACE_AFTER`).
+//!   is dropped unread (a connection closed at once; a datagram received only to be dropped) and logged once. One phone
+//!   connection at a time over TCP: a new one replaces the old one only once the old one has gone quiet
+//!   (`REPLACE_AFTER`).
 //! - **Reading.** Only NMEA 0183 lines (`$` or `!`, printable ASCII, at most `MAX_LINE` bytes, the checksum checked when
-//!   there is one: exactly two hex digits), from a bounded buffer. Nothing valid for `IDLE`: the connection is dropped
-//!   and the source waits again. Nothing is ever sent to the peer.
-//! - **The firewall** is never touched: letting the phone in is my own step (Heimdall's firewall drops incoming by
-//!   default).
+//!   there is one: exactly two hex digits), from a bounded buffer. A datagram holds one line or several, with or
+//!   without line ends; one over `MAX_DATAGRAM` is dropped whole. Nothing valid for `IDLE`: the connection is dropped
+//!   (or, over UDP, the phone no longer counts as sending) and the source waits again. Nothing is ever sent to the peer,
+//!   over either protocol.
+//! - **The firewall** is never touched: letting the phone in (TCP and UDP) is my own step (Heimdall's firewall drops
+//!   incoming by default).
 
 use super::{net_driver_in, tether_in, Tether, PHONE_LIMIT, PHONE_PORT};
 use std::collections::VecDeque;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,8 +55,18 @@ pub const IDLE: Duration = PHONE_LIMIT;
 /// sends a set of sentences a second): two missed seconds.
 pub const REPLACE_AFTER: Duration = Duration::from_secs(2);
 
-/// Lines read but not yet taken, at most; the oldest go first.
+/// The largest datagram taken: a set of NMEA lines fits many times over. One larger is dropped whole (the receive
+/// buffer is one byte longer, so a datagram that fills it was cut short by the receive: too large).
+pub const MAX_DATAGRAM: usize = 2048;
+
+/// Lines read but not yet taken, at most, over both protocols; the oldest go first.
 const READY_MAX: usize = 32;
+
+/// Datagrams received in one pass, at most, so a flood cannot keep the source from answering.
+const DATAGRAMS_PER_PASS: usize = 64;
+
+/// Reads from the phone's TCP connection in one pass, at most (512 bytes each).
+const READS_PER_PASS: usize = 8;
 
 /// Peers refused that are logged, at most (each once).
 const REFUSED_LOGGED_MAX: usize = 64;
@@ -218,11 +235,41 @@ pub fn still_on_iface(h: &Here) -> bool {
     iface_v4(&h.iface).iter().any(|(a, _)| *a == h.addr)
 }
 
-/// A listening socket at `addr:port`, tied to interface `iface` (SO_BINDTODEVICE) so only packets coming in on it are
-/// taken. Whether it is tied: an older kernel wants CAP_NET_RAW for that, and without it (EPERM) the socket is bound
-/// to the address only. Any other error is an error.
-fn bind_on(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(TcpListener, bool)> {
-    use std::os::fd::{FromRawFd, OwnedFd};
+/// The two protocols a listening source takes the phone's NMEA over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+impl Proto {
+    /// "TCP" or "UDP".
+    pub fn name(self) -> &'static str {
+        match self {
+            Proto::Tcp => "TCP",
+            Proto::Udp => "UDP",
+        }
+    }
+}
+
+/// The protocol that could not be listened on while the other one is (the port taken for it, say), and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub proto: Proto,
+    pub why: String,
+}
+
+/// A socket at `addr:port` (a listening TCP socket, or a UDP one), tied to interface `iface` (SO_BINDTODEVICE) so only
+/// packets coming in on it are taken. Whether it is tied: an older kernel wants CAP_NET_RAW for that, and without it
+/// (EPERM) the socket is bound to the address only. Any other error is an error. Only the TCP socket gets SO_REUSEADDR
+/// (so a port left in TIME_WAIT binds again at once; a TCP port another socket listens on still refuses): on a UDP
+/// socket it would let a second listener share the port and split the phone's datagrams between them.
+fn bind_on(
+    iface: &str,
+    addr: Ipv4Addr,
+    port: u16,
+    proto: Proto,
+) -> std::io::Result<(OwnedFd, bool)> {
     let err = std::io::Error::last_os_error;
     if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.contains(['\0', '/']) {
         return Err(std::io::Error::new(
@@ -230,28 +277,34 @@ fn bind_on(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(TcpListen
             "no such interface name",
         ));
     }
+    let kind = match proto {
+        Proto::Tcp => libc::SOCK_STREAM,
+        Proto::Udp => libc::SOCK_DGRAM,
+    };
     // SAFETY: socket returns a new descriptor or -1; a new one is owned by `fd` at once, so it is closed on every
     // return below.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(err());
     }
     // SAFETY: fd is a descriptor just made and owned by nothing else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
-    let one: libc::c_int = 1;
-    // SAFETY: each option points at a value that lives through the call, with its true length.
-    let r = unsafe {
-        libc::setsockopt(
-            raw,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if r != 0 {
-        return Err(err());
+    let raw = fd.as_raw_fd();
+    if proto == Proto::Tcp {
+        let one: libc::c_int = 1;
+        // SAFETY: the option points at a value that lives through the call, with its true length.
+        let r = unsafe {
+            libc::setsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(err());
+        }
     }
     // SAFETY: as above; the kernel copies at most the length given (an interface name, checked short above).
     let r = unsafe {
@@ -292,34 +345,131 @@ fn bind_on(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(TcpListen
         return Err(err());
     }
     // SAFETY: raw is a bound stream socket.
-    if unsafe { libc::listen(raw, BACKLOG) } != 0 {
+    if proto == Proto::Tcp && unsafe { libc::listen(raw, BACKLOG) } != 0 {
         return Err(err());
     }
+    Ok((fd, tied))
+}
+
+/// A listening TCP socket at `addr:port` on `iface` (`bind_on`), not blocking.
+fn bind_tcp(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(TcpListener, bool)> {
+    let (fd, tied) = bind_on(iface, addr, port, Proto::Tcp)?;
     let l = TcpListener::from(fd);
     l.set_nonblocking(true)?;
     Ok((l, tied))
 }
 
-/// Where the listening source is.
+/// A UDP socket at `addr:port` on `iface` (`bind_on`), not blocking. Only ever received on, never sent from.
+fn bind_udp(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(UdpSocket, bool)> {
+    let (fd, tied) = bind_on(iface, addr, port, Proto::Udp)?;
+    let s = UdpSocket::from(fd);
+    s.set_nonblocking(true)?;
+    Ok((s, tied))
+}
+
+type Bound<T> = std::io::Result<(T, bool)>;
+
+/// Both sockets at `h`'s address on `port`, the same port for both. With port 0 (a test's), the system picks TCP's and
+/// UDP takes the same; if that one is taken for UDP, a few more are tried.
+fn bind_both(h: &Here, port: u16) -> (Bound<TcpListener>, Bound<UdpSocket>) {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let tcp = bind_tcp(&h.iface, h.addr, port);
+        let same = tcp
+            .as_ref()
+            .ok()
+            .and_then(|(l, _)| l.local_addr().ok())
+            .map_or(port, |a| a.port());
+        let udp = bind_udp(&h.iface, h.addr, same);
+        let again = port == 0
+            && tcp.is_ok()
+            && matches!(&udp, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse);
+        if !again || tries >= 8 {
+            return (tcp, udp);
+        }
+    }
+}
+
+/// A bind's error in words: a port in use is said plainly.
+fn bind_why(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        "a recording (or another Icarus) is already listening for the phone on this port"
+            .to_string()
+    } else {
+        e.to_string()
+    }
+}
+
+/// Neither protocol bound: why, once when both say the same.
+fn both_why(tcp: &std::io::Error, udp: &std::io::Error) -> String {
+    let (t, u) = (bind_why(tcp), bind_why(udp));
+    if t == u {
+        t
+    } else {
+        format!("TCP: {t}; UDP: {u}")
+    }
+}
+
+/// Where the listening source is. `missing`: the protocol not listened on while the other one is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     /// No tether yet, and why; looked for again every `RETRY`.
     NoTether(String),
-    /// The tether is there but listening on it failed (the port taken, say), and why.
+    /// The tether is there but listening on it failed over both protocols (the port taken, say), and why.
     NotBound { here: Here, port: u16, why: String },
-    /// Listening on the tether, no phone connected.
-    Waiting { here: Here, port: u16 },
-    /// The phone is connected from `peer`.
+    /// Listening on the tether, nothing from the phone.
+    Waiting {
+        here: Here,
+        port: u16,
+        missing: Option<Missing>,
+    },
+    /// The phone is connected over TCP from `peer`.
     Connected {
         here: Here,
         port: u16,
         peer: SocketAddr,
+        missing: Option<Missing>,
+    },
+    /// The phone is sending UDP datagrams from `peer`: one with a valid line within the last `IDLE`.
+    Receiving {
+        here: Here,
+        port: u16,
+        peer: SocketAddr,
+        missing: Option<Missing>,
     },
 }
 
+/// The protocols listened on: "TCP and UDP", or the one there is and why the other is not.
+fn protos(missing: &Option<Missing>) -> String {
+    match missing {
+        None => "TCP and UDP".into(),
+        Some(m) => {
+            let other = match m.proto {
+                Proto::Tcp => Proto::Udp,
+                Proto::Udp => Proto::Tcp,
+            };
+            format!(
+                "{} only; {} is not listened on: {}",
+                other.name(),
+                m.proto.name(),
+                m.why
+            )
+        }
+    }
+}
+
+/// "; UDP is not listened on: ..." when one protocol is missing, else nothing.
+fn missing_note(missing: &Option<Missing>) -> String {
+    match missing {
+        None => String::new(),
+        Some(m) => format!("; {} is not listened on: {}", m.proto.name(), m.why),
+    }
+}
+
 impl State {
-    /// The state in words: "waiting for the phone (172.20.10.1) to connect to 172.20.10.2:10110 (eth1)", "connected:
-    /// ...".
+    /// The state in words: "waiting for the phone (172.20.10.1) to connect or send to 172.20.10.2:10110, TCP and UDP
+    /// (eth1; ...)", "connected (TCP): ...", "receiving from the phone (UDP): ...".
     pub fn said(&self) -> String {
         let again = RETRY.as_secs();
         match self {
@@ -330,15 +480,40 @@ impl State {
                 "waiting: could not listen on {}:{port} ({}): {why}; trying again every {again} s",
                 here.addr, here.iface
             ),
-            State::Waiting { here, port } => format!(
-                "waiting for the phone ({}) to connect to {}:{port} ({}; no one else is let in)",
-                here.phone, here.addr, here.iface
+            State::Waiting {
+                here,
+                port,
+                missing,
+            } => format!(
+                "waiting for the phone ({}) to connect or send to {}:{port}, {} ({}; no one else is let in)",
+                here.phone,
+                here.addr,
+                protos(missing),
+                here.iface
             ),
-            State::Connected { here, port, peer } => format!(
-                "connected: the phone at {} on {}:{port} ({})",
+            State::Connected {
+                here,
+                port,
+                peer,
+                missing,
+            } => format!(
+                "connected (TCP): the phone at {} on {}:{port} ({}){}",
                 peer.ip(),
                 here.addr,
-                here.iface
+                here.iface,
+                missing_note(missing)
+            ),
+            State::Receiving {
+                here,
+                port,
+                peer,
+                missing,
+            } => format!(
+                "receiving from the phone (UDP): datagrams from {} to {}:{port} ({}){}",
+                peer.ip(),
+                here.addr,
+                here.iface,
+                missing_note(missing)
             ),
         }
     }
@@ -349,18 +524,20 @@ impl State {
             State::NoTether(_) => None,
             State::NotBound { here, .. }
             | State::Waiting { here, .. }
-            | State::Connected { here, .. } => Some(here),
+            | State::Connected { here, .. }
+            | State::Receiving { here, .. } => Some(here),
         }
     }
 
+    /// Whether the phone is there: connected over TCP, or a datagram with a valid line within the last `IDLE`.
     pub fn connected(&self) -> bool {
-        matches!(self, State::Connected { .. })
+        matches!(self, State::Connected { .. } | State::Receiving { .. })
     }
 }
 
-/// The source in words for a recording or the CLI: "the phone connecting to this laptop (waiting for ...)".
+/// The source in words for a recording or the CLI: "the phone sending to this laptop (waiting for ...)".
 pub fn listen_said(s: &State) -> String {
-    format!("the phone connecting to this laptop ({})", s.said())
+    format!("the phone sending to this laptop ({})", s.said())
 }
 
 /// Finds this laptop on the tether (`tether_here`; a test gives one of its own).
@@ -369,15 +546,34 @@ pub type Lookup = Box<dyn FnMut() -> Result<Here, String> + Send>;
 /// Whether the laptop's address is still on the tether interface (`still_on_iface`; a test gives one of its own).
 pub type StillThere = Box<dyn FnMut(&Here) -> bool + Send>;
 
-/// The lines coming in on a connection: the line being read (never past `MAX_LINE`) and the lines read (never more
-/// than `READY_MAX`).
+/// A line read, into the lines not yet taken (never more than `READY_MAX`: the oldest goes).
+fn push_ready(ready: &mut VecDeque<String>, l: String) {
+    if ready.len() >= READY_MAX {
+        ready.pop_front();
+    }
+    ready.push_back(l);
+}
+
+/// The lines of one datagram from the phone: split at each line end (LF, CR or both; the datagram's end ends its last
+/// line), each put through `nmea_line`, the valid ones into `ready`. How many were valid.
+fn feed_datagram(d: &[u8], ready: &mut VecDeque<String>) -> usize {
+    let mut valid = 0;
+    for piece in d.split(|b| matches!(b, b'\n' | b'\r')) {
+        if let Some(l) = nmea_line(piece) {
+            valid += 1;
+            push_ready(ready, l);
+        }
+    }
+    valid
+}
+
+/// The lines coming in on a connection: the line being read (never past `MAX_LINE`).
 struct Lines {
     cur: Vec<u8>,
     /// In a line over `MAX_LINE`: skipped to its end.
     skipping: bool,
     /// The last valid line, or the connection's start.
     valid_at: Instant,
-    ready: VecDeque<String>,
     /// Lines refused for their length.
     overlong: u64,
 }
@@ -388,22 +584,19 @@ impl Lines {
             cur: Vec::with_capacity(MAX_LINE),
             skipping: false,
             valid_at: Instant::now(),
-            ready: VecDeque::with_capacity(READY_MAX),
             overlong: 0,
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    /// Reads `bytes`, each complete valid line into `ready`.
+    fn feed(&mut self, bytes: &[u8], ready: &mut VecDeque<String>) {
         for &b in bytes {
             if b == b'\n' {
                 if self.skipping {
                     self.skipping = false;
                 } else if let Some(l) = nmea_line(&self.cur) {
                     self.valid_at = Instant::now();
-                    if self.ready.len() >= READY_MAX {
-                        self.ready.pop_front();
-                    }
-                    self.ready.push_back(l);
+                    push_ready(ready, l);
                 }
                 self.cur.clear();
             } else if !self.skipping {
@@ -449,7 +642,17 @@ pub fn nmea_line(raw: &[u8]) -> Option<String> {
     Some(s.to_string())
 }
 
-/// The listening source: waits on the tether for the phone, reads its NMEA lines.
+/// A peer refused: logged once per address, `REFUSED_LOGGED_MAX` addresses at most, over both protocols.
+fn note_refused(logged: &mut Vec<IpAddr>, ip: IpAddr, phone: Ipv4Addr, what: &str) {
+    if !logged.contains(&ip) && logged.len() < REFUSED_LOGGED_MAX {
+        logged.push(ip);
+        eprintln!(
+            "icarus: GPS listener: refused {what} from {ip} (only the phone, {phone}, is let in)"
+        );
+    }
+}
+
+/// The listening source: waits on the tether for the phone, reads its NMEA lines over TCP and UDP.
 pub struct Listener {
     port: u16,
     lookup: Lookup,
@@ -460,24 +663,34 @@ pub struct Listener {
     looked: Option<Instant>,
     here: Option<Here>,
     sock: Option<TcpListener>,
-    /// The socket is tied to the interface (SO_BINDTODEVICE).
+    udp: Option<UdpSocket>,
+    /// The protocol not listened on while the other one is.
+    missing: Option<Missing>,
+    /// The sockets are tied to the interface (SO_BINDTODEVICE).
     pub(crate) tied: bool,
     untied_said: bool,
     conn: Option<Conn>,
+    /// The phone sending datagrams: from where, and when the last with a valid line came (None: none within `idle`).
+    udp_from: Option<(SocketAddr, Instant)>,
+    /// Lines read but not yet taken, from either protocol.
+    ready: VecDeque<String>,
     state: Arc<Mutex<State>>,
     refused_logged: Vec<IpAddr>,
-    /// Peers refused (not the phone).
+    /// Peers refused (not the phone): connections and datagrams.
     pub refused: u64,
+    /// Datagrams from the phone dropped for their size (over `MAX_DATAGRAM`).
+    pub(crate) oversize: u64,
     /// Lookups made (each `RETRY` at most, or at once after the address left the interface).
     pub(crate) lookups: u64,
-    /// Bytes read from any peer, ever.
+    /// Bytes taken from the phone, ever (a refused peer's never are: a connection is closed unread, a datagram
+    /// received only to be dropped).
     pub(crate) bytes_read: u64,
 }
 
 impl Listener {
-    /// A listener for the phone on `port`, finding the tether with `lookup` and checking, before it takes a
-    /// connection, that the address is still on the interface with `still_there`. Nothing is bound until it is first
-    /// read.
+    /// A listener for the phone on `port` (TCP and UDP), finding the tether with `lookup` and checking, before it takes
+    /// a connection or the first datagram of a run, that the address is still on the interface with `still_there`.
+    /// Nothing is bound until it is first read.
     pub fn new(port: u16, lookup: Lookup, still_there: StillThere) -> Listener {
         Listener {
             port,
@@ -489,12 +702,17 @@ impl Listener {
             looked: None,
             here: None,
             sock: None,
+            udp: None,
+            missing: None,
             tied: false,
             untied_said: false,
             conn: None,
+            udp_from: None,
+            ready: VecDeque::with_capacity(READY_MAX),
             state: Arc::new(Mutex::new(State::NoTether("not looked for yet".into()))),
             refused_logged: Vec::new(),
             refused: 0,
+            oversize: 0,
             lookups: 0,
             bytes_read: 0,
         }
@@ -513,9 +731,17 @@ impl Listener {
         self.state.clone()
     }
 
-    /// Where it listens now (None: not listening).
+    /// Where it listens now (None: not listening): the TCP socket's address, or the UDP one's when only UDP is bound.
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.sock.as_ref().and_then(|s| s.local_addr().ok())
+        self.sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .or_else(|| self.udp_addr())
+    }
+
+    /// Where the UDP socket listens now (None: not bound).
+    pub fn udp_addr(&self) -> Option<SocketAddr> {
+        self.udp.as_ref().and_then(|s| s.local_addr().ok())
     }
 
     fn set(&self, s: State) {
@@ -525,27 +751,148 @@ impl Listener {
         }
     }
 
-    fn waiting(&self) {
-        if let Some(here) = &self.here {
-            self.set(State::Waiting {
-                here: here.clone(),
-                port: self.bound_port(),
-            });
-        }
+    /// The state from what is held: connected over TCP, receiving over UDP, or waiting. Nothing while nothing is bound
+    /// (the state then says why already).
+    fn refresh(&self) {
+        let Some(here) = self.here.clone() else {
+            return;
+        };
+        let (port, missing) = (self.bound_port(), self.missing.clone());
+        self.set(match (&self.conn, self.udp_from) {
+            (Some(c), _) => State::Connected {
+                here,
+                port,
+                peer: c.peer,
+                missing,
+            },
+            (None, Some((peer, _))) => State::Receiving {
+                here,
+                port,
+                peer,
+                missing,
+            },
+            (None, None) => State::Waiting {
+                here,
+                port,
+                missing,
+            },
+        });
     }
 
     fn bound_port(&self) -> u16 {
         self.local_addr().map_or(self.port, |a| a.port())
     }
 
-    /// Closes the socket and any connection, and looks for the tether again at the next tick.
+    /// Closes both sockets and any connection, and looks for the tether again at the next tick.
     fn close(&mut self) {
         self.conn = None;
         self.sock = None;
+        self.udp = None;
+        self.missing = None;
+        self.udp_from = None;
+        self.ready.clear();
         self.here = None;
     }
 
-    /// Looks for the tether when it is time, binds or binds again, drops a quiet connection, and takes new ones.
+    /// The address gone from the interface: everything closed (a connection waiting, unread), and the tether looked
+    /// for again at once.
+    fn gone(&mut self, h: &Here) {
+        self.close();
+        self.looked = None;
+        self.set(State::NoTether(format!(
+            "{} is no longer on {}",
+            h.addr, h.iface
+        )));
+    }
+
+    fn said_untied(&mut self, h: &Here) {
+        if !self.tied && !self.untied_said {
+            self.untied_said = true;
+            eprintln!(
+                "icarus: GPS listener: could not tie the sockets to {} (the kernel wants CAP_NET_RAW for that): \
+                 listening on {} only, which another interface could also reach",
+                h.iface, h.addr
+            );
+        }
+    }
+
+    /// Binds TCP and UDP at `h`: both, one (said which is missing), or neither (said why).
+    fn bind(&mut self, h: Here) {
+        let (tcp, udp) = bind_both(&h, self.port);
+        let (tcp, udp) = match (tcp, udp) {
+            (Err(t), Err(u)) => {
+                self.set(State::NotBound {
+                    here: h,
+                    port: self.port,
+                    why: both_why(&t, &u),
+                });
+                return;
+            }
+            both => both,
+        };
+        let mut tied = true;
+        match tcp {
+            Ok((l, t)) => {
+                tied &= t;
+                self.sock = Some(l);
+            }
+            Err(e) => {
+                self.missing = Some(Missing {
+                    proto: Proto::Tcp,
+                    why: bind_why(&e),
+                })
+            }
+        }
+        match udp {
+            Ok((s, t)) => {
+                tied &= t;
+                self.udp = Some(s);
+            }
+            Err(e) => {
+                self.missing = Some(Missing {
+                    proto: Proto::Udp,
+                    why: bind_why(&e),
+                })
+            }
+        }
+        self.tied = tied;
+        self.said_untied(&h);
+        self.here = Some(h);
+    }
+
+    /// One protocol missing at an unchanged address: tries it again, on the port the other one holds.
+    fn bind_missing(&mut self) {
+        let (Some(h), Some(m)) = (self.here.clone(), self.missing.clone()) else {
+            return;
+        };
+        let port = self.bound_port();
+        let r = match m.proto {
+            Proto::Tcp => bind_tcp(&h.iface, h.addr, port).map(|(l, t)| {
+                self.sock = Some(l);
+                t
+            }),
+            Proto::Udp => bind_udp(&h.iface, h.addr, port).map(|(s, t)| {
+                self.udp = Some(s);
+                t
+            }),
+        };
+        match r {
+            Ok(t) => {
+                self.tied &= t;
+                self.missing = None;
+                self.said_untied(&h);
+            }
+            Err(e) => {
+                self.missing = Some(Missing {
+                    proto: m.proto,
+                    why: bind_why(&e),
+                })
+            }
+        }
+    }
+
+    /// Looks for the tether when it is time, binds or binds again, drops a quiet connection (or a quiet run of
+    /// datagrams), and takes new connections.
     pub fn tick(&mut self) {
         let now = Instant::now();
         if self
@@ -559,39 +906,16 @@ impl Listener {
                     self.close();
                     self.set(State::NoTether(why));
                 }
-                Ok(h) if self.sock.is_none() || self.here.as_ref() != Some(&h) => {
-                    // a new tether or a new address: the old socket is closed first, then listen there, and only there
+                Ok(h)
+                    if (self.sock.is_none() && self.udp.is_none())
+                        || self.here.as_ref() != Some(&h) =>
+                {
+                    // a new tether or a new address: the old sockets are closed first, then listen there, and only
+                    // there
                     self.close();
-                    match bind_on(&h.iface, h.addr, self.port) {
-                        Ok((s, tied)) => {
-                            self.tied = tied;
-                            if !tied && !self.untied_said {
-                                self.untied_said = true;
-                                eprintln!(
-                                    "icarus: GPS listener: could not tie the socket to {} (the kernel wants CAP_NET_RAW \
-                                     for that): listening on {} only, which another interface could also reach",
-                                    h.iface, h.addr
-                                );
-                            }
-                            self.sock = Some(s);
-                            self.here = Some(h);
-                            self.waiting();
-                        }
-                        Err(e) => {
-                            let why = if e.kind() == std::io::ErrorKind::AddrInUse {
-                                "a recording (or another Icarus) is already listening for the phone on this port"
-                                    .to_string()
-                            } else {
-                                e.to_string()
-                            };
-                            self.set(State::NotBound {
-                                here: h,
-                                port: self.port,
-                                why,
-                            });
-                        }
-                    }
+                    self.bind(h);
                 }
+                Ok(_) if self.missing.is_some() => self.bind_missing(),
                 Ok(_) => {}
             }
         }
@@ -601,8 +925,19 @@ impl Listener {
             .is_some_and(|c| c.lines.valid_at.elapsed() >= self.idle)
         {
             self.conn = None;
-            self.waiting();
         }
+        if self
+            .udp_from
+            .is_some_and(|(_, at)| at.elapsed() >= self.idle)
+        {
+            self.udp_from = None;
+        }
+        self.accept();
+        self.refresh();
+    }
+
+    /// Takes the connections waiting: the phone's, or closed at once.
+    fn accept(&mut self) {
         let mut taken = Vec::new();
         if let Some(sock) = &self.sock {
             // a few a time, so a flood cannot keep the reading waiting
@@ -616,17 +951,12 @@ impl Listener {
         if taken.is_empty() {
             return;
         }
-        // before taking anyone: the address must still be on the tether interface, or the socket is closed (and the
-        // connections with it, unread) and the tether looked for again at once
+        // before taking anyone: the address must still be on the tether interface, or the sockets are closed (and the
+        // connections with them, unread) and the tether looked for again at once
         if let Some(h) = self.here.clone() {
             if !(self.still_there)(&h) {
                 drop(taken);
-                self.close();
-                self.looked = None;
-                self.set(State::NoTether(format!(
-                    "{} is no longer on {}",
-                    h.addr, h.iface
-                )));
+                self.gone(&h);
                 return;
             }
         }
@@ -642,23 +972,19 @@ impl Listener {
         if !here.admits(peer.ip()) {
             drop(s); // closed at once, unread
             self.refused += 1;
-            if !self.refused_logged.contains(&peer.ip())
-                && self.refused_logged.len() < REFUSED_LOGGED_MAX
-            {
-                self.refused_logged.push(peer.ip());
-                eprintln!(
-                    "icarus: GPS listener: refused a connection from {} (only the phone, {}, is let in)",
-                    peer.ip(),
-                    here.phone
-                );
-            }
+            note_refused(
+                &mut self.refused_logged,
+                peer.ip(),
+                here.phone,
+                "a connection",
+            );
             return;
         }
         let held_alive = self
             .conn
             .as_ref()
             .is_some_and(|c| c.lines.valid_at.elapsed() < self.replace_after);
-        if held_alive || s.set_nonblocking(false).is_err() {
+        if held_alive || s.set_nonblocking(true).is_err() {
             return; // one phone connection at a time: the newcomer is closed
         }
         self.conn = Some(Conn {
@@ -666,63 +992,128 @@ impl Listener {
             peer,
             lines: Lines::new(),
         });
-        self.set(State::Connected {
-            here,
-            port: self.bound_port(),
-            peer,
-        });
     }
 
-    /// The next NMEA line from the phone, waiting up to `timeout` (and looking for the tether and the phone meanwhile).
+    /// Reads what the phone's connection has now (a few reads at most), without waiting.
+    fn read_tcp(&mut self) {
+        let Some(c) = self.conn.as_mut() else {
+            return;
+        };
+        let mut b = [0u8; 512];
+        let mut ended = false;
+        for _ in 0..READS_PER_PASS {
+            match c.stream.read(&mut b) {
+                Ok(0) => {
+                    ended = true; // the phone closed it
+                    break;
+                }
+                Ok(n) => {
+                    self.bytes_read += n as u64;
+                    c.lines.feed(&b[..n], &mut self.ready);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if ended {
+            self.conn = None;
+        }
+    }
+
+    /// Receives the datagrams waiting (a few at most), without waiting: the phone's lines are read, anyone else's
+    /// datagrams dropped unread, and one too large for the buffer dropped whole. Nothing is ever sent back.
+    fn read_udp(&mut self) {
+        let (Some(sock), Some(here)) = (&self.udp, self.here.clone()) else {
+            return;
+        };
+        let mut b = [0u8; MAX_DATAGRAM + 1];
+        let mut gone = false;
+        for _ in 0..DATAGRAMS_PER_PASS {
+            let (n, from) = match sock.recv_from(&mut b) {
+                Ok(r) => r,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break, // nothing more waiting (or an error: looked at again next pass)
+            };
+            if !here.admits(from.ip()) {
+                self.refused += 1;
+                note_refused(&mut self.refused_logged, from.ip(), here.phone, "datagrams");
+                continue;
+            }
+            if n > MAX_DATAGRAM {
+                self.oversize += 1; // cut short by the receive: too large, dropped whole
+                continue;
+            }
+            // the first datagram of a run, as a new connection: the address must still be on the tether interface
+            if self.udp_from.is_none() && !(self.still_there)(&here) {
+                gone = true;
+                break;
+            }
+            self.bytes_read += n as u64;
+            if feed_datagram(&b[..n], &mut self.ready) > 0 {
+                self.udp_from = Some((from, Instant::now()));
+            }
+        }
+        if gone {
+            self.gone(&here);
+        }
+    }
+
+    /// Waits up to `step` for anything to read or accept on the sockets held (or simply `step`, with none).
+    fn wait(&self, step: Duration) {
+        let mut fds: Vec<libc::pollfd> = [
+            self.sock.as_ref().map(|s| s.as_raw_fd()),
+            self.conn.as_ref().map(|c| c.stream.as_raw_fd()),
+            self.udp.as_ref().map(|s| s.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+        if fds.is_empty() {
+            std::thread::sleep(step);
+            return;
+        }
+        let ms = step.as_millis().clamp(1, 60_000) as libc::c_int;
+        // SAFETY: fds is a live array of fds.len() entries, each an open descriptor this listener holds through the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    }
+
+    /// The next NMEA line from the phone (over TCP or UDP), waiting up to `timeout` (and looking for the tether and
+    /// the phone meanwhile).
     pub fn line(&mut self, timeout: Duration) -> Option<String> {
         let until = Instant::now() + timeout;
         loop {
             self.tick();
-            if let Some(l) = self.conn.as_mut().and_then(|c| c.lines.ready.pop_front()) {
+            self.read_tcp();
+            self.read_udp();
+            self.refresh();
+            if let Some(l) = self.ready.pop_front() {
                 return Some(l);
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
             }
-            let step = left.min(POLL).max(Duration::from_millis(1));
-            match self.conn.as_mut() {
-                None => std::thread::sleep(step),
-                Some(c) => {
-                    let mut b = [0u8; 512];
-                    let r = c
-                        .stream
-                        .set_read_timeout(Some(step))
-                        .and_then(|_| c.stream.read(&mut b));
-                    match r {
-                        Ok(0) => {
-                            self.conn = None; // the phone closed it
-                            self.waiting();
-                        }
-                        Ok(n) => {
-                            self.bytes_read += n as u64;
-                            c.lines.feed(&b[..n]);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => {
-                            self.conn = None;
-                            self.waiting();
-                        }
-                    }
-                }
-            }
+            self.wait(left.min(POLL).max(Duration::from_millis(1)));
         }
     }
 
-    /// The connected phone's address (None: none connected).
+    /// The phone's address on its TCP connection (None: none connected).
     pub fn peer(&self) -> Option<SocketAddr> {
         self.conn.as_ref().map(|c| c.peer)
+    }
+
+    /// The phone's address while it is sending datagrams (None: no valid one within `idle`).
+    pub fn udp_peer(&self) -> Option<SocketAddr> {
+        self.udp_from.map(|(p, _)| p)
     }
 }
 
@@ -806,7 +1197,7 @@ pub(crate) mod tests {
         assert!(
             l.state()
                 .said()
-                .starts_with("waiting for the phone (127.0.0.1) to connect to 127.0.0.1:"),
+                .starts_with("waiting for the phone (127.0.0.1) to connect or send to 127.0.0.1:"),
             "{}",
             l.state().said()
         );
@@ -831,11 +1222,11 @@ pub(crate) mod tests {
         assert!(st.connected(), "{st:?}");
         assert!(
             st.said()
-                .starts_with("connected: the phone at 127.0.0.1 on 127.0.0.1:"),
+                .starts_with("connected (TCP): the phone at 127.0.0.1 on 127.0.0.1:"),
             "{}",
             st.said()
         );
-        assert!(listen_said(&st).starts_with("the phone connecting to this laptop (connected"));
+        assert!(listen_said(&st).starts_with("the phone sending to this laptop (connected (TCP)"));
         drop(l);
         assert_eq!(
             phone.join().unwrap(),
@@ -958,7 +1349,7 @@ pub(crate) mod tests {
             assert!(Instant::now() < end, "the flood never came");
             assert_eq!(l.line(Duration::from_millis(50)), None);
             if let Some(c) = &l.conn {
-                assert!(c.lines.cur.capacity() <= MAX_LINE && c.lines.ready.len() <= READY_MAX);
+                assert!(c.lines.cur.capacity() <= MAX_LINE && l.ready.len() <= READY_MAX);
                 if c.lines.overlong == 1 && c.lines.skipping {
                     break;
                 }
@@ -992,6 +1383,7 @@ pub(crate) mod tests {
     #[test]
     fn lines_read_but_not_taken_are_bounded() {
         let mut lines = Lines::new();
+        let mut ready = VecDeque::new();
         let all: String = (0..READY_MAX + 8)
             .map(|i| {
                 format!(
@@ -1000,11 +1392,10 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        lines.feed(all.as_bytes());
-        assert_eq!(lines.ready.len(), READY_MAX);
-        assert!(lines.ready.front().unwrap().contains("GPZDA,000008.00"));
-        assert!(lines
-            .ready
+        lines.feed(all.as_bytes(), &mut ready);
+        assert_eq!(ready.len(), READY_MAX);
+        assert!(ready.front().unwrap().contains("GPZDA,000008.00"));
+        assert!(ready
             .back()
             .unwrap()
             .contains(&format!("GPZDA,{:06}.00", READY_MAX + 7)));
@@ -1141,20 +1532,105 @@ pub(crate) mod tests {
         assert!(l.local_addr().is_some());
     }
 
-    /// The port taken already (a recording listening for the phone): said in words, not as the raw error.
+    /// A port the system picked with both its TCP and its UDP side taken here (another listener holding both).
+    fn both_taken() -> (TcpListener, UdpSocket, u16) {
+        for _ in 0..20 {
+            let t = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = t.local_addr().unwrap().port();
+            if let Ok(u) = UdpSocket::bind(("127.0.0.1", port)) {
+                return (t, u, port);
+            }
+        }
+        panic!("no port free for both TCP and UDP");
+    }
+
+    /// The port taken already over both protocols (a recording listening for the phone): said in words, not as the raw
+    /// error, and nothing bound.
     #[test]
     fn a_port_already_listened_on_is_said_plainly() {
-        let other = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut l = listener(other.local_addr().unwrap().port(), Ipv4Addr::LOCALHOST);
+        let (_t, _u, port) = both_taken();
+        let mut l = listener(port, Ipv4Addr::LOCALHOST);
         l.tick();
         assert_eq!(l.local_addr(), None);
-        let said = l.state().said();
+        let st = l.state();
+        assert!(matches!(st, State::NotBound { .. }), "{st:?}");
+        let said = st.said();
         assert!(
-            said.contains(
-                "a recording (or another Icarus) is already listening for the phone on this port"
-            ),
+            said.contains(&format!(
+                "could not listen on 127.0.0.1:{port} (lo): a recording (or another Icarus) is already listening for \
+                 the phone on this port; trying again"
+            )),
             "{said}"
         );
+    }
+
+    /// Only one protocol's side of the port taken: the other one is kept and works, and the state says which one is
+    /// missing and why; once the port is free again, the missing one is bound on the next look.
+    #[test]
+    fn with_one_protocol_taken_the_other_is_kept() {
+        let already =
+            "a recording (or another Icarus) is already listening for the phone on this port";
+        // UDP taken: TCP kept
+        let (t, u, port) = both_taken();
+        drop(t);
+        let mut l = listener(port, Ipv4Addr::LOCALHOST);
+        l.retry = Duration::from_millis(100);
+        l.tick();
+        assert_eq!(l.local_addr().map(|a| a.port()), Some(port));
+        assert_eq!(l.udp_addr(), None);
+        let said = l.state().said();
+        assert!(
+            said.contains(&format!(
+                "127.0.0.1:{port}, TCP only; UDP is not listened on: {already} (lo;"
+            )),
+            "{said}"
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(sim_set().as_bytes()).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while l.line(Duration::from_millis(50)).is_none() {
+            assert!(Instant::now() < end, "TCP not read");
+        }
+        let said = l.state().said();
+        assert!(
+            said.starts_with("connected (TCP)")
+                && said.ends_with(&format!("; UDP is not listened on: {already}")),
+            "{said}"
+        );
+        // the UDP side freed: bound on the next look, on the same port
+        drop(u);
+        while l.udp_addr().is_none() {
+            assert!(Instant::now() < end, "UDP never bound");
+            l.line(Duration::from_millis(50));
+        }
+        assert_eq!(l.udp_addr().map(|a| a.port()), Some(port));
+        assert!(!l.state().said().contains("not listened on"));
+        drop((l, s));
+        // TCP taken: UDP kept
+        let (t, u, port) = both_taken();
+        drop(u);
+        let mut l = listener(port, Ipv4Addr::LOCALHOST);
+        l.tick();
+        assert!(l.sock.is_none());
+        assert_eq!(l.udp_addr().map(|a| a.port()), Some(port));
+        assert_eq!(l.local_addr().map(|a| a.port()), Some(port));
+        let said = l.state().said();
+        assert!(
+            said.contains(&format!(
+                "127.0.0.1:{port}, UDP only; TCP is not listened on: {already} (lo;"
+            )),
+            "{said}"
+        );
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone
+            .send_to(zda(1).as_bytes(), ("127.0.0.1", port))
+            .unwrap();
+        assert_eq!(take_lines(&mut l, 1), [zda(1)]);
+        assert!(l
+            .state()
+            .said()
+            .starts_with("receiving from the phone (UDP)"));
+        drop(t);
     }
 
     /// The socket is tied to the interface where the kernel allows it (an older one wants CAP_NET_RAW): asked back from
@@ -1165,23 +1641,29 @@ pub(crate) mod tests {
         if !l.tied {
             return; // an older kernel without CAP_NET_RAW: bound to the address only, and said so
         }
-        let fd = std::os::fd::AsRawFd::as_raw_fd(l.sock.as_ref().unwrap());
-        let mut name = [0u8; libc::IFNAMSIZ];
-        let mut len = name.len() as libc::socklen_t;
-        // SAFETY: name and len live through the call, len giving name's size.
-        let r = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                name.as_mut_ptr().cast(),
-                &mut len,
-            )
-        };
-        assert_eq!(r, 0);
-        assert_eq!(&name[..2], b"lo");
-        assert!(bind_on("../x", Ipv4Addr::LOCALHOST, 0).is_err());
-        assert!(bind_on("", Ipv4Addr::LOCALHOST, 0).is_err());
+        for fd in [
+            l.sock.as_ref().unwrap().as_raw_fd(),
+            l.udp.as_ref().unwrap().as_raw_fd(),
+        ] {
+            let mut name = [0u8; libc::IFNAMSIZ];
+            let mut len = name.len() as libc::socklen_t;
+            // SAFETY: name and len live through the call, len giving name's size.
+            let r = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    name.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(r, 0);
+            assert_eq!(&name[..3], b"lo\0");
+        }
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert!(bind_on("../x", Ipv4Addr::LOCALHOST, 0, proto).is_err());
+            assert!(bind_on("", Ipv4Addr::LOCALHOST, 0, proto).is_err());
+        }
     }
 
     /// One phone connection at a time: while the one held is sending, a new one is closed; once it goes quiet, a new one
@@ -1355,5 +1837,296 @@ pub(crate) mod tests {
             // the outgoing phone source still takes it
             assert!(tether_in(&route(&[other]), &drivers).is_ok());
         }
+    }
+
+    /// A made-up ZDA sentence (time only, no position), numbered so each can be told apart.
+    pub(crate) fn zda(i: u32) -> String {
+        super::super::sentence(&format!("GPZDA,{i:06}.00,01,01,2026,,"))
+    }
+
+    /// The next `n` lines from the listener, waiting up to 30 s for them.
+    fn take_lines(l: &mut Listener, n: usize) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut out = Vec::new();
+        while out.len() < n {
+            assert!(Instant::now() < end, "only {out:?}");
+            if let Some(x) = l.line(Duration::from_millis(50)) {
+                out.push(x);
+            }
+        }
+        out
+    }
+
+    /// The datagrams a UDP socket of a test's received within a moment: what Icarus sent it (nothing, ever).
+    pub(crate) fn sent_to_udp(s: &UdpSocket) -> usize {
+        s.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut b = [0u8; 64];
+        let mut got = 0;
+        while s.recv_from(&mut b).is_ok() {
+            got += 1;
+        }
+        got
+    }
+
+    /// The made-up phone sends UDP datagrams (one sentence each, without line ends, as some apps send them) at 0° 0°:
+    /// a fix with elevation, the state says it is receiving over UDP and from where, and nothing is sent back.
+    #[test]
+    fn udp_datagrams_from_the_phone_give_a_fix_and_nothing_is_sent_back() {
+        let (mut l, at) = bound(Ipv4Addr::LOCALHOST);
+        assert_eq!(l.udp_addr(), Some(at), "UDP on the same address and port");
+        assert!(
+            l.state()
+                .said()
+                .contains(", TCP and UDP (lo; no one else is let in)"),
+            "{}",
+            l.state().said()
+        );
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut fx = Fix::default();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !(fx.valid && fx.altitude_m.is_some()) {
+            assert!(Instant::now() < end, "no fix");
+            for s in &SimGps::new().cycle {
+                phone.send_to(s.as_bytes(), at).unwrap();
+            }
+            while let Some(line) = l.line(Duration::from_millis(200)) {
+                fx.feed(&line).unwrap();
+            }
+        }
+        assert_eq!(
+            (fx.lat, fx.lon, fx.altitude_m),
+            (Some(0.0), Some(0.0), Some(10.0))
+        );
+        let st = l.state();
+        assert!(st.connected(), "{st:?}");
+        assert!(
+            st.said().starts_with(&format!(
+                "receiving from the phone (UDP): datagrams from 127.0.0.1 to 127.0.0.1:{} (lo)",
+                at.port()
+            )),
+            "{}",
+            st.said()
+        );
+        assert!(listen_said(&st).starts_with("the phone sending to this laptop (receiving"));
+        assert_eq!(l.udp_peer(), Some(phone.local_addr().unwrap()));
+        assert_eq!(l.peer(), None, "no TCP connection");
+        assert_eq!(sent_to_udp(&phone), 0, "Icarus sent the phone nothing");
+    }
+
+    /// One datagram holding several lines (CR LF, LF only, CR only, and the last with no line end) gives each line, in
+    /// order; within one, a line failing its checksum, one over `MAX_LINE` and one that is not NMEA are dropped alone.
+    #[test]
+    fn a_datagram_holding_several_lines_gives_each_line() {
+        let (mut l, at) = bound(Ipv4Addr::LOCALHOST);
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let d = format!("{}\r\n{}\n{}\r{}", zda(1), zda(2), zda(3), zda(4));
+        phone.send_to(d.as_bytes(), at).unwrap();
+        assert_eq!(take_lines(&mut l, 4), [zda(1), zda(2), zda(3), zda(4)]);
+        let bad_sum = zda(6).replace("000006", "000007");
+        let long = format!("${}", "X".repeat(MAX_LINE));
+        let d = format!(
+            "{}\r\n{bad_sum}\r\n{long}\r\nhello\r\n{}\r\n",
+            zda(5),
+            zda(8)
+        );
+        phone.send_to(d.as_bytes(), at).unwrap();
+        assert_eq!(take_lines(&mut l, 2), [zda(5), zda(8)]);
+        assert_eq!(l.line(Duration::from_millis(300)), None, "nothing more");
+        assert_eq!(sent_to_udp(&phone), 0);
+    }
+
+    /// A datagram from another address on the tether's network (here 127.0.0.2, the phone at 127.0.0.1) is dropped
+    /// unread: no line from it, counted each time, logged once, nothing sent back; the phone's own still come in.
+    #[test]
+    fn a_datagram_from_another_address_is_ignored() {
+        let (mut l, at) = bound(Ipv4Addr::LOCALHOST);
+        let other = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        for i in 1..=3 {
+            other.send_to(zda(900).as_bytes(), at).unwrap();
+            while l.refused < i {
+                assert!(Instant::now() < end, "not refused");
+                assert_eq!(l.line(Duration::from_millis(50)), None);
+            }
+        }
+        assert_eq!(l.refused, 3);
+        assert_eq!(l.bytes_read, 0, "nothing taken from a peer refused");
+        assert_eq!(
+            l.refused_logged,
+            [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
+            "logged once"
+        );
+        assert!(
+            matches!(l.state(), State::Waiting { .. }),
+            "{:?}",
+            l.state()
+        );
+        assert_eq!(l.udp_peer(), None);
+        assert_eq!(sent_to_udp(&other), 0);
+        // the phone's own datagram, and only it
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.send_to(zda(901).as_bytes(), at).unwrap();
+        phone.send_to(zda(1).as_bytes(), at).unwrap();
+        assert_eq!(take_lines(&mut l, 1), [zda(1)]);
+        assert_eq!(l.line(Duration::from_millis(300)), None);
+        assert_eq!(l.refused, 4);
+        assert_eq!(l.refused_logged.len(), 1);
+    }
+
+    /// A datagram over `MAX_DATAGRAM` (valid lines only, one byte over, and one far over) is dropped whole; one of
+    /// exactly `MAX_DATAGRAM` is read.
+    #[test]
+    fn an_oversized_datagram_is_dropped() {
+        let (mut l, at) = bound(Ipv4Addr::LOCALHOST);
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // valid lines, padded with line ends to exactly `size` bytes; and how many lines
+        let filled = |size: usize| {
+            let mut d = String::new();
+            let mut i = 0;
+            while d.len() + zda(i).len() + 2 <= size {
+                d.push_str(&zda(i));
+                d.push_str("\r\n");
+                i += 1;
+            }
+            while d.len() < size {
+                d.push('\n');
+            }
+            (d, i)
+        };
+        let (over, _) = filled(MAX_DATAGRAM + 1);
+        assert_eq!(over.len(), MAX_DATAGRAM + 1);
+        phone.send_to(over.as_bytes(), at).unwrap();
+        let (big, _) = filled(60_000);
+        phone.send_to(big.as_bytes(), at).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while l.oversize < 2 {
+            assert!(Instant::now() < end, "not dropped");
+            assert_eq!(l.line(Duration::from_millis(50)), None);
+        }
+        assert_eq!(l.bytes_read, 0);
+        assert!(!l.state().connected());
+        let (fits, n) = filled(MAX_DATAGRAM);
+        assert_eq!(fits.len(), MAX_DATAGRAM);
+        assert!(n as usize > READY_MAX, "more lines than are kept");
+        phone.send_to(fits.as_bytes(), at).unwrap();
+        // the newest `READY_MAX` of them, the last one last
+        let got = take_lines(&mut l, READY_MAX);
+        assert_eq!(got.last(), Some(&zda(n - 1)));
+        assert_eq!(got.first(), Some(&zda(n - READY_MAX as u32)));
+        assert_eq!(l.oversize, 2);
+        assert_eq!(sent_to_udp(&phone), 0);
+    }
+
+    /// TCP and UDP at the same time on the same port: lines from both come in; the state says connected (TCP) while
+    /// the connection is held; nothing is sent back over either.
+    #[test]
+    fn tcp_and_udp_work_at_the_same_time() {
+        let (mut l, at) = bound(Ipv4Addr::LOCALHOST);
+        let mut tcp = TcpStream::connect(at).unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut by_tcp, mut by_udp) = (0, 0);
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut i = 0;
+        while by_tcp < 3 || by_udp < 3 {
+            assert!(Instant::now() < end, "{by_tcp} by TCP, {by_udp} by UDP");
+            i += 1;
+            tcp.write_all(format!("{}\r\n", zda(100 + i)).as_bytes())
+                .unwrap();
+            udp.send_to(zda(200 + i).as_bytes(), at).unwrap();
+            while let Some(line) = l.line(Duration::from_millis(100)) {
+                if line.contains("GPZDA,0001") {
+                    by_tcp += 1;
+                } else if line.contains("GPZDA,0002") {
+                    by_udp += 1;
+                } else {
+                    panic!("{line}");
+                }
+            }
+        }
+        assert!(l.peer().is_some() && l.udp_peer().is_some());
+        let st = l.state();
+        assert!(st.connected());
+        assert!(st.said().starts_with("connected (TCP)"), "{}", st.said());
+        drop(l);
+        assert_eq!(sent_to_peer(tcp), 0);
+        assert_eq!(sent_to_udp(&udp), 0);
+    }
+
+    /// The state reads "receiving from the phone (UDP)" while datagrams come, and goes back to waiting after `idle`
+    /// with nothing valid (a datagram with nothing valid in it neither starts nor keeps it).
+    #[test]
+    fn udp_status_returns_to_waiting_after_the_quiet_time() {
+        let (mut l, at) = bound(Ipv4Addr::LOCALHOST);
+        assert_eq!((l.idle, IDLE), (IDLE, Duration::from_secs(5)));
+        l.idle = Duration::from_millis(600);
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // nothing valid: not receiving
+        phone.send_to(b"hello", at).unwrap();
+        assert_eq!(l.line(Duration::from_millis(200)), None);
+        assert!(matches!(l.state(), State::Waiting { .. }));
+        phone.send_to(zda(1).as_bytes(), at).unwrap();
+        assert_eq!(take_lines(&mut l, 1), [zda(1)]);
+        let got_at = Instant::now();
+        assert!(
+            l.state()
+                .said()
+                .starts_with("receiving from the phone (UDP)"),
+            "{}",
+            l.state().said()
+        );
+        assert!(l.state().connected());
+        let end = Instant::now() + Duration::from_secs(30);
+        while l.state().connected() {
+            assert!(Instant::now() < end, "never went back to waiting");
+            phone.send_to(b"$GPZDA,bad*00", at).unwrap();
+            assert_eq!(l.line(Duration::from_millis(50)), None);
+        }
+        assert!(got_at.elapsed() >= Duration::from_millis(550));
+        let said = l.state().said();
+        assert!(
+            said.starts_with("waiting for the phone (127.0.0.1)"),
+            "{said}"
+        );
+        assert_eq!(l.udp_peer(), None);
+        // and receiving again on the next valid one
+        phone.send_to(zda(2).as_bytes(), at).unwrap();
+        assert_eq!(take_lines(&mut l, 1), [zda(2)]);
+        assert!(matches!(l.state(), State::Receiving { .. }));
+    }
+
+    /// The address gone from the interface when the phone's first datagram of a run comes: the sockets are closed,
+    /// nothing is read, and the tether looked for again at once.
+    #[test]
+    fn an_address_gone_closes_the_sockets_on_a_datagram() {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g = gone.clone();
+        let mut l = Listener::new(
+            0,
+            Box::new(|| Ok(loopback_here(Ipv4Addr::LOCALHOST))),
+            Box::new(move |_| !g.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+        l.tick();
+        let at = l.udp_addr().unwrap();
+        let lookups = l.lookups;
+        gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        phone.send_to(zda(1).as_bytes(), at).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !matches!(l.state(), State::NoTether(_)) {
+            assert!(Instant::now() < end, "never closed");
+            l.tick();
+            l.read_udp();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(l.ready.is_empty() && l.udp_peer().is_none());
+        assert!(l.state().said().contains("127.0.0.1 is no longer on lo"));
+        assert_eq!((l.bytes_read, l.udp_addr()), (0, None));
+        // looked for again at once (not after `RETRY`), and bound again: the address is back
+        gone.store(false, std::sync::atomic::Ordering::Relaxed);
+        l.tick();
+        assert_eq!(l.lookups, lookups + 1);
+        assert!(l.udp_addr().is_some());
+        assert_eq!(sent_to_udp(&phone), 0);
     }
 }

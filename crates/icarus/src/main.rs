@@ -158,7 +158,8 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              stops, unless --quiet or ICARUS_QUIET=1. GPS
                                              positions, elevation and speed as the window's GPS setting says;
                                              --gps SOURCE (as icarus gps takes it; --gps listen waits for my phone to
-                                             connect over the USB tether) for this run, --gps none for none.
+                                             connect or send over the USB tether, TCP or UDP) for this run, --gps
+                                             none for none.
                                              Whether it has positions is said at the start and in the file's # gps:
                                              line; a GPS missing or without a fix never holds the drive up. Its
                                              service: systemctl --user enable --now icarus-record
@@ -410,10 +411,11 @@ Tools:
                                              9600 unless given), bt:MAC, tcp:HOST:PORT (a phone sharing its GPS),
                                              phone[:PORT] (a phone on the USB tether: its address found in the routing
                                              table, port 10110 unless given), listen[:PORT] (a phone on the USB
-                                             tether that connects to this laptop: Icarus waits on the laptop's tether
-                                             address, port 10110 unless given, and says whether it is waiting or
-                                             connected and from where; the firewall rule letting the phone in is
-                                             mine to add) or sim; ICARUS_GPS sets a default.
+                                             tether that connects or sends to this laptop: Icarus waits on the
+                                             laptop's tether address, TCP and UDP, port 10110 unless given, and says
+                                             whether it is waiting, connected (TCP) or receiving (UDP), and from
+                                             where; the firewall rules letting the phone in, TCP and UDP, are mine
+                                             to add) or sim; ICARUS_GPS sets a default.
                                              Positions only on screen, and only with --position
   icarus gps speed --adapter A [--gps SOURCE] [--seconds 10]
                                              GPS speed against the vehicle's own (PID 0D), once a second, then how far
