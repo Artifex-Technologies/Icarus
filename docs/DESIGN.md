@@ -592,13 +592,17 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   `icarus record` holds it as it holds any silent link, its status saying "Nothing has answered (CAN ERROR) through 3
   openings of the adapter with the battery at 13.6 V: a battery charger or maintainer is the likely cause, not the
   engine running". The parked looks go on as for any key off (ATRV, one engine speed request every 15 s; every 2 s
-  while a recording waits and the battery is at the running level, so an engine behind a stuck CAN side is caught as
-  soon as it answers); the first answer on the held adapter opens it again as a connection to read the vehicle, and
-  the recording goes on. An adapter stuck with the engine running is not left so: the held adapter is opened again as a
-  connection after `HELD_FIRST` (30 s), then twice as long each time up to `HELD_MOST` (5 minutes), held again when that
-  fails (a charger's night costs a dozen openings an hour), and at once when the battery rises `CHARGER_RISE` (0.3 V)
-  over its reading when the charger was taken (the engine's charge; the charger is no longer taken and the tries are
-  counted again) or reaches the charging level from under it. Opened with no vehicle answering, the held adapter carries
+  while a recording waits and the battery is at the running level, for `QUICK_LOOKS`, 5 minutes, after the adapter was
+  held or the battery last moved 0.3 V either way, so an engine behind a stuck CAN side is caught as soon as it answers
+  and a charger's night is looked at as any parked vehicle is); the first answer on the held adapter opens it again as
+  a connection to read the vehicle, and the recording goes on. A charger's line of the parked looks ("a charger or
+  maintainer on it") is not said after such a let-go: the openings say what the battery shows. An adapter stuck with
+  the engine running is not left so: the held adapter is opened again as a connection after `HELD_FIRST` (30 s), then
+  twice as long each time up to `HELD_MOST` (5 minutes), held again when that fails (a charger's night costs a dozen
+  openings an hour), and at once when the battery rises `CHARGER_RISE` (0.3 V) over the highest it has read while held
+  (the engine's charge, maybe) or reaches the charging level from under it. A rise that leads to no connection keeps
+  the charger taken and the wait doubling, and the highest reading is kept, so a maintainer stepping from its float to
+  its absorption charge and back costs one opening at its first step, not the wait started again. Opened with no vehicle answering, the held adapter carries
   no connection: a write confirmed before is refused, and the drive's code check asks nothing. The worker opens again
   only the device it last connected to, one the window's gate let through or I chose (typed, picked, named): opening
   that again is not opening a device by itself, so the gate (`devices::may_open_by_itself`, ICA-233) is not asked, and
@@ -606,15 +610,19 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   one is the window's to connect, through its gate. Each opening still keeps to the listen-only roles and, with no
   recording of the window's (while it records, the lock is its own), to the recording lock: another program recording
   keeps it closed. The live values' adapter that does not open again in three tries (gone, or kept closed so) is let go
-  and the window told the connection is gone, so its own tries, switching and unplug handling take over.
+  and the window told the connection is gone, so its own tries, switching and unplug handling take over. A connection I
+  ask for that does not connect leaves the worker with the device it held (a recording's drop is opened again on that
+  one).
   `icarus record --auto` waiting for the engine took CAN ERROR for a dead adapter at any voltage (three looks, then the
   adapter let go and opened every few seconds); it is the vehicle asleep now, as NO DATA is, unless the battery shows
-  the engine running and is not taken for a charger's; and while CAN ERROR goes on it opens the adapter again every
-  `waiting_reopen` (90 s), held when that fails, since a CAN side latched in its error with the engine running and a
-  smart alternator keeping the battery low says the same.
+  the engine running and is not taken for a charger's; and while CAN ERROR goes on it opens the adapter again after
+  `waiting_first` (15 s), then every `waiting_reopen` (90 s), and at once when the battery rises `WAKE_RISE` (0.5 V)
+  over its reading when the CAN ERROR began, held when that fails, since a CAN side latched in its error with the
+  engine running (a clone reading the battery low, a smart alternator keeping it low) says the same.
 - **A device set to listen only is let go.** Set so on the Settings page while connected, it is talked through no more:
-  the worker notices the roles saved (`Roles::generation`, counted in the program, so the file is read only when it
-  changes) and lets the adapter go at once, a recording ended, with the reason.
+  the worker notices the roles saved (`Roles::generation`, counted in the program) or the roles file changed by another
+  program (`Roles::stamp`, its time and length, looked at every `ROLES_LOOK`, 3 s), so the file is read only when it
+  changes, and lets the adapter go at once, a recording ended, with the reason.
 - **A dead adapter is not a sleeping vehicle.** A look whose link fails (`ObdError::Io`), or three failed looks in a
   row, lets the adapter go as a recording's sweeps do: a recording opens it again every few seconds (ICA-112); without
   one, the window is told the connection is gone and connects again by itself.

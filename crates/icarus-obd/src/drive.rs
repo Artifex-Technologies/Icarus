@@ -943,10 +943,16 @@ impl Reopens {
             (self.wait * 2.0).min(self.held_most)
         };
         self.next = Some(now + self.wait);
-        if self.volts.is_none() {
-            self.volts = volts;
+        if let Some(v) = volts.filter(|v| self.volts.is_none_or(|c| *v > c)) {
+            self.volts = Some(v);
         }
         first
+    }
+
+    /// Whether the adapter was let go for `SweepError::Running` since the vehicle last answered (taken for a charger
+    /// or not yet): what the battery shows is then said by the openings, not as a charger on its own (ICA-237).
+    pub fn after_let_go(&self) -> bool {
+        self.pending || self.charger
     }
 
     /// Whether the adapter held is due to be opened again as a connection at `now`.
@@ -954,15 +960,19 @@ impl Reopens {
         self.next.is_some_and(|t| now >= t)
     }
 
-    /// The battery reads `v` while the adapter is held: true when it has risen `CHARGER_RISE` over the reading when the
-    /// charger was taken (the engine's charge), which is no longer taken for a charger: the openings are counted again.
+    /// The battery reads `v` while the adapter is held: true when it has risen `CHARGER_RISE` over the highest reading
+    /// while held (the engine's charge, maybe), for the adapter to be opened again as a connection at once. The charger
+    /// stays taken and the wait goes on doubling until a connection is made: a maintainer stepping from its float to
+    /// its absorption charge, and back, costs one opening at its first step, not the wait started again. The highest
+    /// reading is kept.
     pub fn rose(&mut self, v: f64) -> bool {
-        if !(self.charger && self.volts.is_some_and(|c| v >= c + CHARGER_RISE)) {
+        let Some(high) = self.volts.filter(|_| self.charger) else {
             return false;
+        };
+        if v > high {
+            self.volts = Some(v);
         }
-        self.answered();
-        self.pending = true;
-        true
+        v >= high + CHARGER_RISE
     }
 }
 
@@ -1903,8 +1913,9 @@ pub struct Config {
     /// `held_most` (`HELD_FIRST`, `HELD_MOST`; shorter in tests). ICA-237.
     pub held_first: Duration,
     pub held_most: Duration,
-    /// Waiting for the engine, CAN ERROR going on this long has the adapter opened again (a latched CAN side reset),
-    /// held when that fails, and again after as long. ICA-237.
+    /// Waiting for the engine, CAN ERROR going on `waiting_first` has the adapter opened again (a latched CAN side
+    /// reset), held when that fails, and again every `waiting_reopen` while it goes on. ICA-237.
+    pub waiting_first: Duration,
     pub waiting_reopen: Duration,
     /// The recording lock to hold while a drive is recorded (`reclock::path()` for `icarus record` on a real adapter; a
     /// test's own; None: none, the simulated vehicle's). While another program holds it the run sends nothing onto the
@@ -1923,14 +1934,22 @@ impl Default for Config {
             prune_after: prune::WATCH_S,
             held_first: HELD_FIRST,
             held_most: HELD_MOST,
+            waiting_first: WAITING_FIRST,
             waiting_reopen: WAITING_REOPEN,
             lock: None,
         }
     }
 }
 
-/// `Config::waiting_reopen`'s default: CAN ERROR for 90 s while waiting for the engine has the adapter opened again.
+/// `Config::waiting_first` and `waiting_reopen`'s defaults: CAN ERROR for 15 s while waiting for the engine has the
+/// adapter opened again, and then every 90 s while it goes on (a drive is not missed for long at its start, a sleeping
+/// vehicle costs an opening every minute and a half).
+pub const WAITING_FIRST: Duration = Duration::from_secs(15);
 pub const WAITING_REOPEN: Duration = Duration::from_secs(90);
+
+/// The battery this far over its reading when CAN ERROR began, waiting for the engine (volts): the engine started, so
+/// the adapter is opened again at once. ICA-237.
+pub const WAKE_RISE: f64 = 0.5;
 
 /// What the loop needs from outside: the command line gives the real adapter, set and messages; a test its own.
 pub trait Driver {
@@ -1987,7 +2006,8 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
     // gone on (a latched CAN side is reset by opening the adapter again every `waiting_reopen`), and that a failed
     // opening then holds the adapter as a charger's does
     let mut quiet_look: Option<Instant> = None;
-    let mut latched: Option<Instant> = None;
+    let mut latched: Option<(Instant, Option<f64>)> = None;
+    let mut latched_tries = 0u32;
     let mut hold = false;
     fn finish(
         rec: Option<Recorder>,
@@ -2071,7 +2091,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                                 link = Some(l);
                                 quiet = true;
                                 quiet_look = None;
-                                latched = Some(Instant::now());
+                                latched = Some((Instant::now(), volts));
                                 glitches = 0;
                                 last_err = None;
                                 last_look = None;
@@ -2154,6 +2174,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     Ok(v) => {
                         glitches = 0;
                         latched = None;
+                        latched_tries = 0;
                         if v.iter().any(|x| !x.1.is_empty()) {
                             reopens.answered();
                             // the vehicle answered the adapter held without it (ICA-237): opened again to read it
@@ -2181,30 +2202,45 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     }
                     Err(ObdError::NoData) => {
                         latched = None;
+                        latched_tries = 0;
                         continue;
                     }
                     // ICA-237: CAN ERROR or UNABLE TO CONNECT is the vehicle asleep too (with the key off nothing
                     // acknowledges a request), unless the battery shows the engine running and is not taken for a
                     // charger's: then it is the adapter's trouble, and it is opened again. A CAN side latched in its
-                    // error with the engine running and a smart alternator keeping the battery low says the same, so
-                    // while it goes on the adapter is opened again every `waiting_reopen`, held when that fails
-                    Err(e)
-                        if e.is_silence()
-                            && (reopens.charger()
-                                || !l.voltage().is_some_and(|v| v >= running_volts())) =>
-                    {
-                        let since = *latched.get_or_insert_with(Instant::now);
-                        if !reopens.charger() && since.elapsed() >= cfg.waiting_reopen {
-                            protocol = Some(l.protocol().number());
-                            hold = true;
-                            latched = None;
-                            link = None;
-                            quiet = false;
-                            last_try = None;
-                        }
-                        continue;
-                    }
+                    // error with the engine running (a clone reading the battery low, a smart alternator keeping it
+                    // low) says the same, so while it goes on the adapter is opened again: after `waiting_first`, then
+                    // every `waiting_reopen`, and at once when the battery rises `WAKE_RISE` over its reading when it
+                    // began; held when the opening fails
                     Err(e) => {
+                        let volts = e.is_silence().then(|| l.voltage()).flatten();
+                        if e.is_silence()
+                            && (reopens.charger() || !volts.is_some_and(|v| v >= running_volts()))
+                        {
+                            let (since, was) = *latched.get_or_insert((Instant::now(), volts));
+                            let wait = if latched_tries == 0 {
+                                cfg.waiting_first
+                            } else {
+                                cfg.waiting_reopen
+                            };
+                            let woke = volts.zip(was).is_some_and(|(v, w)| v >= w + WAKE_RISE);
+                            if !reopens.charger() && (woke || since.elapsed() >= wait) {
+                                if let Some(v) = volts.filter(|_| woke) {
+                                    d.say(&format!(
+                                        "The battery rose to {v:.1} V with nothing answering: opening the adapter \
+                                         again."
+                                    ));
+                                }
+                                protocol = Some(l.protocol().number());
+                                hold = true;
+                                latched_tries += 1;
+                                latched = None;
+                                link = None;
+                                quiet = false;
+                                last_try = None;
+                            }
+                            continue;
+                        }
                         glitches += 1;
                         if glitches >= cfg.glitches {
                             d.say(&format!("The adapter stopped answering ({e})."));
@@ -2950,6 +2986,7 @@ mod tests {
             prune_after: 60.0,
             held_first: HELD_FIRST,
             held_most: HELD_MOST,
+            waiting_first: WAITING_FIRST,
             waiting_reopen: WAITING_REOPEN,
             lock: None,
         }
@@ -3099,18 +3136,21 @@ mod tests {
         born: Instant,
         quiet: bool,
         heals: Arc<Mutex<Option<Instant>>>,
+        /// The battery as it reads while latched.
+        low: Arc<Mutex<f64>>,
         latched: bool,
         connected: bool,
         said: std::collections::VecDeque<u8>,
     }
 
     impl Sticky {
-        fn new(heals: &Arc<Mutex<Option<Instant>>>, quiet: bool, latched: bool) -> Box<Sticky> {
+        fn new(d: &Unsticking, quiet: bool, latched: bool) -> Box<Sticky> {
             Box::new(Sticky {
                 car: SimCar::new(),
                 born: Instant::now(),
                 quiet,
-                heals: heals.clone(),
+                heals: d.heals.clone(),
+                low: d.low.clone(),
                 latched,
                 connected: false,
                 said: Default::default(),
@@ -3122,12 +3162,12 @@ mod tests {
         fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
             let line = String::from_utf8_lossy(data).trim().to_uppercase();
             if line == "ATRV" {
-                let v: &[u8] = if self.latched {
-                    b"12.8V\r\r>"
+                let v = if self.latched {
+                    *self.low.lock().unwrap()
                 } else {
-                    b"14.1V\r\r>"
+                    14.1
                 };
-                self.said.extend(v);
+                self.said.extend(format!("{v:.1}V\r\r>").bytes());
                 return Ok(());
             }
             if line == "ATDPN" {
@@ -3168,6 +3208,9 @@ mod tests {
         said: Vec<String>,
         back: Option<Instant>,
         until: Instant,
+        /// The battery while latched (12.8 V), and when it rises to 12.8 V from lower (the engine started).
+        low: Arc<Mutex<f64>>,
+        rise_at: Option<Instant>,
     }
 
     impl Unsticking {
@@ -3183,6 +3226,8 @@ mod tests {
                 said: Vec::new(),
                 back: None,
                 until: Instant::now() + Duration::from_secs(20),
+                low: Arc::new(Mutex::new(12.8)),
+                rise_at: None,
             }
         }
     }
@@ -3191,13 +3236,13 @@ mod tests {
         fn open(&mut self) -> Result<Box<dyn Link>, String> {
             self.opens += 1;
             let latched = self.latched && self.opens == 1;
-            Elm::connect(Sticky::new(&self.heals, false, latched))
+            Elm::connect(Sticky::new(self, false, latched))
                 .map(|e| Box::new(e) as Box<dyn Link>)
                 .map_err(|e| e.to_string())
         }
         fn open_quiet(&mut self, protocol: u8) -> Result<Box<dyn Link>, String> {
             self.quiet_opens += 1;
-            Elm::listen(Sticky::new(&self.heals, true, false), protocol)
+            Elm::listen(Sticky::new(self, true, false), protocol)
                 .map(|e| Box::new(e) as Box<dyn Link>)
                 .map_err(|e| e.to_string())
         }
@@ -3205,6 +3250,9 @@ mod tests {
             Ok(plan(link, &self.dir, false))
         }
         fn stop(&self) -> Option<String> {
+            if self.rise_at.is_some_and(|t| Instant::now() >= t) {
+                *self.low.lock().unwrap() = 12.8;
+            }
             let done = self
                 .back
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
@@ -3247,11 +3295,39 @@ mod tests {
         }
         assert_eq!(waits, [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]);
         assert!(!r.rose(13.8) && r.charger(), "a charger's float");
-        assert!(r.rose(13.9) && !r.charger(), "the engine's charge");
-        assert!(!r.due(10_000.0));
-        assert!(!r.tried() && !r.tried() && r.tried(), "counted again");
+        assert!(
+            r.rose(14.2) && r.charger(),
+            "0.3 V over the highest: opened again, still a charger"
+        );
         r.answered();
-        assert!(!r.charger() && !r.tried());
+        assert!(
+            !r.charger() && !r.tried(),
+            "a connection made forgets it all"
+        );
+    }
+
+    /// ICA-237 (second review): a maintainer stepping from its float (13.6 V) to its absorption charge (14.4 V) and back,
+    /// over and over: the adapter is opened again at its first step only, the wait doubling on (not started again), and
+    /// the highest reading kept, so a step back up to it is no rise; the engine's charge over it is.
+    #[test]
+    fn a_cycling_maintainer_costs_one_opening_at_its_first_step() {
+        let mut r = Reopens::default();
+        r.let_go();
+        while !r.tried() {}
+        assert!(r.held(0.0, Some(13.6)));
+        assert!(r.due(30.0));
+        r.held(30.0, Some(13.6));
+        assert!(r.rose(14.4), "the first step up: opened again");
+        r.held(50.0, Some(14.4));
+        assert!(
+            !r.due(169.0) && r.due(170.0),
+            "the wait went on doubling: 120 s"
+        );
+        for v in [13.6, 13.5, 14.4, 13.6, 14.45] {
+            assert!(!r.rose(v), "{v} V: the maintainer's cycle again");
+        }
+        assert!(r.charger());
+        assert!(r.rose(14.8), "over its highest: opened again");
     }
 
     /// ICA-237 review: an adapter whose CAN side sticks with the engine running (14.1 V, CAN ERROR to everything, a new
@@ -3285,20 +3361,43 @@ mod tests {
     }
 
     /// ICA-237 review: `icarus record --auto` waiting for the engine with a CAN side latched in its error (CAN ERROR at
-    /// 12.8 V, a smart alternator's low charge, the engine running) opens the adapter again after `waiting_reopen`, and
-    /// the drive is recorded.
+    /// 12.8 V, a smart alternator's low charge, the engine running) opens the adapter again after `waiting_first` (the
+    /// later wait far longer), and the drive is recorded.
     #[test]
     fn waiting_through_a_latched_can_error_opens_the_adapter_again() {
         let dir = scratch("latched");
         let mut d = Unsticking::new(&dir, true);
         let cfg = Config {
-            waiting_reopen: Duration::from_millis(300),
+            waiting_first: Duration::from_millis(300),
+            waiting_reopen: Duration::from_secs(60),
             ..quick(true)
         };
         let mut n = Notifier::new(true, Box::new(StandIn::every()));
         run(&cfg, &mut d, &mut n).unwrap();
         let said = d.said.join("\n");
         assert!(said.contains("The engine runs"), "{said}");
+        assert!(said.contains("Recording "), "{said}");
+        assert_eq!(d.opens, 2, "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ICA-237 (second review): waiting through a latched CAN ERROR, the battery rising `WAKE_RISE` (12.2 V to 12.8 V,
+    /// the engine started behind a clone that reads low) has the adapter opened again at once, not after the waits.
+    #[test]
+    fn waiting_through_can_error_a_rising_battery_opens_the_adapter_at_once() {
+        let dir = scratch("latched-rise");
+        let mut d = Unsticking::new(&dir, true);
+        *d.low.lock().unwrap() = 12.2;
+        d.rise_at = Some(Instant::now() + Duration::from_millis(400));
+        let cfg = Config {
+            waiting_first: Duration::from_secs(60),
+            waiting_reopen: Duration::from_secs(60),
+            ..quick(true)
+        };
+        let mut n = Notifier::new(true, Box::new(StandIn::every()));
+        run(&cfg, &mut d, &mut n).unwrap();
+        let said = d.said.join("\n");
+        assert!(said.contains("The battery rose to 12.8 V"), "{said}");
         assert!(said.contains("Recording "), "{said}");
         assert_eq!(d.opens, 2, "{said}");
         std::fs::remove_dir_all(&dir).unwrap();

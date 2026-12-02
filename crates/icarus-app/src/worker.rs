@@ -400,6 +400,15 @@ pub const PARKED_LOOK: f64 = 15.0;
 /// While parked with a recording waiting, the battery is read this often (an adapter command, nothing on the bus), so
 /// the next drive's start is caught within seconds; the engine speed request stays every `PARKED_LOOK`.
 pub const RECORDING_LOOK: f64 = 2.0;
+/// The 2 s engine speed look on the adapter held for a charger while a recording waits (ICA-237) lasts this long after
+/// it was held, or after the battery moved `CHARGER_RISE` (seconds): an engine starting behind a stuck CAN side is caught
+/// at once then, and a charger's night is looked at as any parked vehicle is.
+const QUICK_LOOKS: f64 = 300.0;
+
+/// How often the device roles file's time and length are looked at (seconds, ICA-80): a device set to listen only by
+/// another program is let go within seconds.
+const ROLES_LOOK: f64 = 3.0;
+
 /// How long a parked worker waits between looks at the clock (commands are taken between them).
 const PARKED_STEP: Duration = Duration::from_millis(250);
 
@@ -593,12 +602,27 @@ pub(crate) fn run_paced(
     // review); and the device roles as last read (a device set to listen only is let go at once, ICA-80)
     let mut reopen_failures = 0u32;
     let mut roles_seen = icarus_obd::roles::Roles::generation();
+    let mut roles_stamp = icarus_obd::roles::Roles::stamp();
+    let mut roles_looked = now();
+    // ICA-237 (second review): the 2 s engine speed look on the adapter held for a charger, until when, and the battery
+    // it was last set by
+    let mut quick_until = 0.0f64;
+    let mut quick_volts: Option<f64> = None;
     let mut last_kept = Instant::now();
     loop {
         // ICA-80: a device set to listen only after it connected (the Settings page's device list) is talked through
         // no more: let go at once, with the reason, whatever was reading through it
+        // (saved in this program, or the file changed: another program, `icarus` in a terminal, saved them; its time
+        // and length looked at every ROLES_LOOK)
         let roles_now = icarus_obd::roles::Roles::generation();
-        if roles_now != roles_seen {
+        let mut roles_changed = roles_now != roles_seen;
+        if now() - roles_looked >= ROLES_LOOK {
+            roles_looked = now();
+            let stamp = icarus_obd::roles::Roles::stamp();
+            roles_changed |= stamp != roles_stamp;
+            roles_stamp = stamp;
+        }
+        if roles_changed {
             roles_seen = roles_now;
             if let Err(why) = crate::devices::Roles::load().may_talk(&spec) {
                 if elm.is_some() || lost {
@@ -767,9 +791,9 @@ pub(crate) fn run_paced(
                 }
                 send(Event::Guest(icarus_obd::guest::on()));
             }
-            Some(Cmd::Connect(s)) => {
-                spec = s.clone();
-                let spec = s;
+            Some(Cmd::Connect(asked)) => {
+                // the device held stays the one the worker opens again until this one connects: a failed connection
+                // during a recording goes on with the adapter it had
                 elm = None;
                 connection = None;
                 live.clear();
@@ -780,13 +804,14 @@ pub(crate) fn run_paced(
                 reopen_failures = 0;
                 let bench = bench.take();
                 // a device set to listen only is never talked through, whoever asks (ICA-80)
-                if let Err(why) = crate::devices::Roles::load().may_talk(&spec) {
+                if let Err(why) = crate::devices::Roles::load().may_talk(&asked) {
                     send(Event::Failed(why));
                     continue;
                 }
-                send(Event::Status(format!("Connecting to {spec}...")));
-                match connect(open, &spec, &profiles, bench.as_deref()) {
+                send(Event::Status(format!("Connecting to {asked}...")));
+                match connect(open, &asked, &profiles, bench.as_deref()) {
                     Ok((mut e, mut info)) => {
+                        spec = asked;
                         match &info.make {
                             Err(why) => send(Event::Status(format!("Bench make not used: {why}"))),
                             Ok(m) if bench.is_some() && !m.chosen => {
@@ -1405,6 +1430,14 @@ pub(crate) fn run_paced(
                 // over the charger's (the engine's charge), reaches the charging level from under it, or the backed-off
                 // wait is over, so an adapter stuck with the engine running is still reset
                 if quiet {
+                    // the battery moving 0.3 V either way gives the 2 s look five minutes more
+                    if let Some(v) = volts.filter(|v| {
+                        quick_volts
+                            .is_some_and(|q| (v - q).abs() >= icarus_obd::drive::CHARGER_RISE)
+                    }) {
+                        quick_volts = Some(v);
+                        quick_until = t + QUICK_LOOKS;
+                    }
                     let rose = volts.filter(|v| reopens.rose(*v));
                     if let Some(v) = rose {
                         send(Event::Status(format!(
@@ -1425,9 +1458,11 @@ pub(crate) fn run_paced(
                 }
                 // the engine speed request every PARKED_LOOK; every RECORDING_LOOK while a recording waits on the
                 // adapter held for a charger with the battery at the running level (an engine running behind a stuck
-                // CAN side is caught as soon as it answers)
+                // CAN side is caught as soon as it answers), for QUICK_LOOKS after it was held or the battery moved: a
+                // charger's night is looked at as any parked vehicle is
                 let probe_every = if quiet
                     && recorder.is_some()
+                    && t < quick_until
                     && volts.is_some_and(|v| v >= icarus_obd::drive::running_volts())
                 {
                     RECORDING_LOOK
@@ -1445,7 +1480,9 @@ pub(crate) fn run_paced(
                         look_failures = 0;
                         match v {
                             Some(v) if v >= level => {
-                                if !std::mem::replace(&mut charger_said, true) {
+                                if !reopens.after_let_go()
+                                    && !std::mem::replace(&mut charger_said, true)
+                                {
                                     send(Event::Status(format!(
                                         "The battery reads {v:.1} V with nothing answering: a charger or maintainer \
                                          on it, or the charge left from the drive. The window reads the vehicle \
@@ -1667,6 +1704,8 @@ pub(crate) fn run_paced(
                         if let Some(mut e) = quietly {
                             let volts = e.measure_voltage();
                             if reopens.held(now(), volts) {
+                                quick_until = now() + QUICK_LOOKS;
+                                quick_volts = volts;
                                 let said = recorder
                                     .as_ref()
                                     .and_then(|r| r.silence().map(str::to_string))
@@ -2860,6 +2899,8 @@ pub(crate) mod tests {
         pending: std::sync::Arc<std::sync::Mutex<String>>,
         /// No module gives a VIN (09 02 answered NO DATA).
         no_vin: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Each adapter asked to be opened with the vehicle answering, in turn (`NOWHERE` never opens).
+        specs: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         /// The vehicle connected to from now on has its engine off (`SimCar::engine_off`), so codes can be cleared.
         engine_off: std::sync::Arc<std::sync::atomic::AtomicBool>,
         sent: std::sync::Arc<std::sync::Mutex<Vec<(f64, String)>>>,
@@ -3010,8 +3051,9 @@ pub(crate) mod tests {
                 let (c1, c2) = (nap.clock.clone(), nap.clock.clone());
                 let pauses = nap.pauses.clone();
                 let n = nap.clone();
-                let open = move |_: &str| -> Result<Elm, String> {
-                    if n.dead.load(std::sync::atomic::Ordering::SeqCst) {
+                let open = move |spec: &str| -> Result<Elm, String> {
+                    n.specs.lock().unwrap().push(spec.to_string());
+                    if n.dead.load(std::sync::atomic::Ordering::SeqCst) || spec == NOWHERE {
                         return Err("the adapter is gone".into());
                     }
                     let at = *n.clock.lock().unwrap();
@@ -3399,8 +3441,33 @@ pub(crate) mod tests {
             "opened again that many times"
         );
         assert_eq!(nap.quiet_opens.load(SeqCst), 1);
-        // an hour of the charger: opened again only after the backed-off waits, held again each time, still parked
+        // an hour of the charger: opened again only after the backed-off waits, held again each time, still parked; the
+        // engine speed looked at every 2 s for the first 5 minutes (13.6 V is at the running level), then every 15 s
         let held = *nap.clock.lock().unwrap();
+        let from = nap.mark();
+        clock_past(&nap, held + 600.0);
+        let probes: Vec<f64> = nap.sent.lock().unwrap()[from..]
+            .iter()
+            .filter(|(_, l)| l == "010C")
+            .map(|(t, _)| *t)
+            .collect();
+        let gaps = |lo: f64, hi: f64| -> Vec<f64> {
+            probes
+                .windows(2)
+                .filter(|w| w[0] >= held + lo && w[1] <= held + hi)
+                .map(|w| w[1] - w[0])
+                .collect()
+        };
+        let early = gaps(0.0, 280.0);
+        assert!(
+            !early.is_empty() && early.iter().all(|g| *g <= 5.0),
+            "{early:?}"
+        );
+        let late = gaps(QUICK_LOOKS + 20.0, 600.0);
+        assert!(
+            !late.is_empty() && late.iter().all(|g| *g >= PARKED_LOOK - 1.0),
+            "{late:?}"
+        );
         *nap.pauses.lock().unwrap() = 40.0;
         clock_past(&nap, held + 3600.0);
         *nap.pauses.lock().unwrap() = 4.0;
@@ -3749,6 +3816,75 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert_eq!(paths, &vec![first], "one recording through the drop");
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// An adapter that never opens, for the tests.
+    const NOWHERE: &str = "tcp:nowhere:35000";
+
+    /// ICA-237 (second review): a connection I ask for during a recording that does not connect leaves the worker with
+    /// the adapter it held: its drop is opened again on that one, not on the one that never connected.
+    #[test]
+    fn a_failed_connection_keeps_the_adapter_held() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-failed-connect");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(record_start()).unwrap();
+        next_file(&erx);
+        ctx.send(Cmd::Connect(NOWHERE.into())).unwrap();
+        until(&erx, "the failure", &|e| matches!(e, Event::Failed(_)));
+        until(&erx, "the recording's adapter again", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        let specs = nap.specs.lock().unwrap().clone();
+        let after = specs.iter().position(|s| s == NOWHERE).unwrap();
+        assert!(
+            specs[after + 1..].iter().all(|s| s == "sim") && specs.len() > after + 1,
+            "{specs:?}"
+        );
+        until(&erx, "rows", &|e| {
+            matches!(e, Event::Recording(Rec::Rows(_)))
+        });
+        nap.dead.store(false, SeqCst);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-80 (second review): a device set to listen only by another program (its roles file written, not saved in
+    /// this one) is noticed within `ROLES_LOOK` on the clock, and let go.
+    #[test]
+    fn an_adapter_set_to_listen_only_elsewhere_is_let_go() {
+        let _home = crate::TestHome::new("worker-listen-elsewhere");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        until(&erx, "a value", &|e| matches!(e, Event::Reading { .. }));
+        let path = icarus_obd::roles::Roles::path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = crate::devices::Roles {
+            listen: vec!["sim".into()],
+        }
+        .text();
+        let generation = icarus_obd::roles::Roles::generation();
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            icarus_obd::roles::Roles::generation(),
+            generation,
+            "no save here"
+        );
+        let seen = until(&erx, "let go", &|e| matches!(e, Event::Disconnected));
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, Event::Status(s) if s.starts_with("The adapter is let go") && s.contains("listen only"))
+            ),
+            "said why"
+        );
         drop(ctx);
         worker.join().unwrap();
     }

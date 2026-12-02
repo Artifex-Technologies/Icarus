@@ -74,6 +74,13 @@ impl Roles {
         SAVED.load(Ordering::SeqCst)
     }
 
+    /// The roles file's modification time and length, when it is there: what another program's save changes (`icarus`
+    /// in a terminal), which `generation` does not count.
+    pub fn stamp() -> Option<(std::time::SystemTime, u64)> {
+        let m = std::fs::metadata(Self::path()?).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+
     /// Whether `spec` is set to listen only: as written, the same device with another speed or channel
     /// (`/dev/ttyUSB0` and `/dev/ttyUSB0@115200`, `bt:AA:...` and `bt:AA:...#2`), or the same port through a link
     /// (`port::same_port`: a `/dev/serial/by-id/...` adapter and a `/dev/ttyUSB0` listen entry, and the reverse).

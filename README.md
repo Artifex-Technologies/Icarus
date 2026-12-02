@@ -1527,8 +1527,8 @@ maintainer is the likely cause, rather than open it every few seconds all night,
 vehicle answers or the battery rises over the charger's. In case it is an adapter stuck with the engine running after
 all, it still opens it again after 30 s, then twice as long each time up to every 5 minutes. `icarus record` keeps the
 same rule, and while it waits for the engine (`--auto`) a CAN ERROR with the battery under 13 V is the vehicle asleep,
-as NO DATA is, not a reason to let the adapter go; it opens the adapter again every 90 s while that goes on, in case
-its CAN side is stuck. An adapter set to listen only while connected is let go at once. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
+as NO DATA is, not a reason to let the adapter go; it opens the adapter again after 15 s, then every 90 s while that
+goes on, and at once when the battery rises half a volt, in case its CAN side is stuck. An adapter set to listen only while connected is let go at once. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
 An adapter that fails a look (its link gone, or three looks in a row) is let go, and a recording opens it again as it
 does after any drop. Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]
