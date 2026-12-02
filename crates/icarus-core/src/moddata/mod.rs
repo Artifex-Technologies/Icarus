@@ -233,8 +233,10 @@ impl ModuleHead {
 }
 
 /// One identity fingerprint: what some of a module's identification values read. A fingerprint matches a module whose
-/// identity read gives every value it names, equal (letter case and spaces around aside); one that names none matches
-/// nothing. The UDS identifiers each field is read from are in `Identity::fields`; `diag` (a diagnostic version, as
+/// identity read gives every value it names, equal with letter case aside and every run of spaces taken as one (spaces
+/// around a value dropped); one that names none matches nothing. A value is compared as Icarus shows it: printable text
+/// as text (a module's padding of zero or FF bytes left out), anything else as its bytes in hex, two digits each with a
+/// space between ("01 0A FF"), which is how a fingerprint names such a value. The UDS identifiers each field is read from are in `Identity::fields`; `diag` (a diagnostic version, as
 /// KWP2000's identification gives it) has none, so a fingerprint that names it is matched only by a person's choice.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +261,11 @@ pub struct Identity {
     /// The system name (22 F197).
     #[serde(default)]
     pub system: Option<String>,
+}
+
+/// A value with every run of spaces taken as one and none around it, as fingerprints are compared.
+fn words(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Identity {
@@ -286,7 +293,7 @@ impl Identity {
         !named.is_empty()
             && named.iter().all(|(did, want)| {
                 did.and_then(|d| read.get(&d))
-                    .is_some_and(|got| got.trim().eq_ignore_ascii_case(want.trim()))
+                    .is_some_and(|got| words(got).eq_ignore_ascii_case(&words(want)))
             })
     }
 
@@ -1209,7 +1216,7 @@ ident = 0x04
         };
         let read: BTreeMap<u16, String> = [
             (0xF187, " 35010-x".to_string()),
-            (0xF191, "HW 2".to_string()),
+            (0xF191, "HW   2 ".to_string()),
             (0xF197, "ECT".to_string()),
             (0xF18A, "ICR".to_string()),
         ]

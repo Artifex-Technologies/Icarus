@@ -1368,9 +1368,9 @@ fn open_set(args: &Args) -> Result<Opened, String> {
     )?;
     // the airbag caution follows the vehicle's make, not only the set's
     let mut set = on_vehicle(set, &all, make.as_deref());
-    // of a module with several files in the set (ICA-184), the one named with --variant is kept for this vehicle (for
-    // this run only where its state is kept nowhere)
-    let mut chose = false;
+    // of a module with several files in the set (ICA-184), the one named with --variant is read this run, whatever its
+    // identity says, and kept for the vehicle (not for a stand-in, nor where the state is kept nowhere)
+    let mut run = Vec::new();
     if let Some(v) = args.opt("variant") {
         let (module, file) = v.split_once('=').ok_or(
             "--variant MODULE=FILE, a module's label and one of its files (700=700_708.toml)",
@@ -1383,10 +1383,19 @@ fn open_set(args: &Args) -> Result<Opened, String> {
                 "{file} is not one of the files of module {module} in the set {} (icarus obd data names them)",
                 set.set.name
             ))?;
-        state.choose_variant(moddata::place(m), file, &today());
-        chose = true;
+        let at = moddata::place(m);
+        run.push(moddata::VariantChoice {
+            module: at.0,
+            ext: at.1,
+            file: file.to_string(),
+            chosen: today(),
+        });
+        if elm.stand_in().is_none() {
+            state.choose_variant(at, file, &today());
+        }
     }
-    let picked = set.pick_variants(&mut *elm, &state, &[]).map_err(e)?;
+    let chose = !run.is_empty() && elm.stand_in().is_none();
+    let picked = set.pick_variants(&mut *elm, &state, &run);
     for n in picked.notes {
         eprintln!("note: {n}");
     }

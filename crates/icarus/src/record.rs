@@ -318,6 +318,10 @@ impl Driver for Cli {
                     for n in &c.notes {
                         self.say(&format!("Module data: {n}"));
                     }
+                    // a module none of whose files is picked (ICA-184) is not recorded: said, with where to choose
+                    for n in vehicledata::unrecorded(&c.asks) {
+                        self.say(&format!("Module data: {n}"));
+                    }
                     self.say(&format!(
                         "Module data from the set {} (the watched values every sweep, the rest in turn, its answers kept).",
                         c.set.set.name

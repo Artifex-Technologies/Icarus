@@ -635,6 +635,7 @@ pub(crate) fn run_with(
                     continue;
                 }
                 notifier.quiet = how.quiet;
+                let run = run_choices(&mut run_variants, connection.as_ref().map(|c| c.number));
                 match start_recording(
                     e,
                     &offered,
@@ -642,6 +643,7 @@ pub(crate) fn run_with(
                     &how,
                     vin.clone(),
                     calibration.clone(),
+                    &run,
                 ) {
                     Ok((r, notes)) => {
                         for n in notes {
@@ -689,29 +691,29 @@ pub(crate) fn run_with(
             Some(cmd @ (Cmd::ModuleData | Cmd::ChooseVariant { .. })) => {
                 let Some(e) = elm.as_mut() else { continue };
                 let number = connection.as_ref().map(|c| c.number);
+                // a choice made now is read on this connection whatever the module's identity says, and kept for the
+                // vehicle where it can be (not a guest's, a stand-in's or an unread VIN's)
                 if let Cmd::ChooseVariant { at, file } = cmd {
-                    match icarus_obd::vehicledata::choose_variant(e, &profiles, at, &file) {
-                        Ok(true) => {}
-                        Ok(false) => run_variants.push((
-                            number.unwrap_or_default(),
-                            icarus_obd::moddata::VariantChoice {
-                                module: at.0,
-                                ext: at.1,
-                                file,
-                                chosen: String::new(),
-                            },
-                        )),
-                        Err(why) => {
-                            send(Event::Failed(why));
-                            continue;
-                        }
+                    if let Err(why) =
+                        icarus_obd::vehicledata::choose_variant(e, &profiles, at, &file)
+                    {
+                        send(Event::Failed(why));
+                        continue;
                     }
+                    run_variants.push((
+                        number.unwrap_or_default(),
+                        icarus_obd::moddata::VariantChoice {
+                            module: at.0,
+                            ext: at.1,
+                            file,
+                            chosen: String::new(),
+                        },
+                    ));
                 }
                 live.clear();
                 send(Event::Status("Reading each module's own values...".into()));
                 let us = icarus_core::moddata::units::us_customary();
-                run_variants.retain(|(n, _)| Some(*n) == number);
-                let run: Vec<_> = run_variants.iter().map(|(_, c)| c.clone()).collect();
+                let run = run_choices(&mut run_variants, number);
                 send(Event::ModuleData(
                     icarus_obd::vehicledata::read_choosing(e, &profiles, &run, us).map(Box::new),
                 ));
@@ -1182,6 +1184,7 @@ fn start_recording(
     how: &RecordStart,
     vin: Option<String>,
     calibration: Option<String>,
+    run: &[icarus_obd::moddata::VariantChoice],
 ) -> Result<(icarus_obd::drive::Recorder, Vec<String>), String> {
     use icarus_obd::moddata::{self, Pacer};
     let mut notes = Vec::new();
@@ -1189,12 +1192,19 @@ fn start_recording(
     fn never() -> Option<String> {
         None
     }
-    let modules = match icarus_obd::vehicledata::choose_for(e, profiles) {
+    // the variant files chosen on this connection (ICA-184); a module none of whose files is picked is said, not recorded
+    let modules = match icarus_obd::vehicledata::choose_for_with(e, profiles, run) {
         Ok(c) => {
             notes.push(format!(
                 "Recording module data from the set {} too (the watched values every sweep, the rest in turn, its answers kept).",
                 c.set.set.name
             ));
+            notes.extend(c.notes.iter().map(|n| format!("Module data: {n}")));
+            notes.extend(
+                icarus_obd::vehicledata::unrecorded(&c.asks)
+                    .into_iter()
+                    .map(|n| format!("Module data: {n}")),
+            );
             Some(
                 icarus_obd::drive::Modules::new(
                     c.set,
@@ -1453,6 +1463,16 @@ fn read_settings(elm: &mut Elm, defs: &[SettingDef], vin: Option<&str>) -> Vec<S
         .collect()
 }
 
+/// The variant files chosen for the connection numbered `connection` (ICA-184), from those kept as (connection, choice):
+/// a choice made on an earlier connection is dropped, since it may have been another vehicle's.
+fn run_choices(
+    kept: &mut Vec<(u64, icarus_obd::moddata::VariantChoice)>,
+    connection: Option<u64>,
+) -> Vec<icarus_obd::moddata::VariantChoice> {
+    kept.retain(|(n, _)| Some(*n) == connection);
+    kept.iter().map(|(_, c)| c.clone()).collect()
+}
+
 /// A scan: each module of the profile (or of the sweep) with its identity, its codes and, beside the codes it shows, the
 /// snapshot records it keeps with them (ICA-176: read only where module data's gates allow, `fence` the key modules'
 /// fence as it stands); then the misfire summary (ICA-175). Reads only.
@@ -1538,6 +1558,28 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// ICA-184: the variant files chosen in the window hold for the connection they were chosen on only: a later
+    /// connection (maybe another vehicle) starts with none, and its own choices are kept for it.
+    #[test]
+    fn variant_choices_hold_for_their_connection() {
+        let choice = |file: &str| icarus_obd::moddata::VariantChoice {
+            module: 0x700,
+            ext: None,
+            file: file.into(),
+            chosen: String::new(),
+        };
+        let mut kept = vec![(1, choice("700.toml")), (2, choice("700_708.toml"))];
+        assert_eq!(run_choices(&mut kept, Some(2)), [choice("700_708.toml")]);
+        assert_eq!(kept.len(), 1, "the earlier connection's is dropped");
+        assert!(run_choices(&mut kept, Some(3)).is_empty());
+        assert!(kept.is_empty());
+        kept.push((4, choice("700.toml")));
+        assert!(
+            run_choices(&mut kept, None).is_empty(),
+            "no connection, no choice"
+        );
+    }
 
     /// ICA-207: the Modules page gets the engine and transmission at 700/701 (which list every code they can set, none
     /// failed) as clean, with no code rows, and the engine's failed P0171 at 7E0 still as a code.
@@ -1763,6 +1805,7 @@ pub(crate) mod tests {
             &how,
             Some(vin.into()),
             None,
+            &[],
         )
         .unwrap();
         assert!(r.follows_fuel_log());
@@ -1784,6 +1827,7 @@ pub(crate) mod tests {
             &how,
             Some(vin.into()),
             Some(line.into()),
+            &[],
         )
         .unwrap();
         let text = std::fs::read_to_string(r.close().unwrap().remove(0)).unwrap();

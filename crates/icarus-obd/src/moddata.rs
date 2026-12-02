@@ -28,9 +28,10 @@
 //!    one request ID is one module: a second module file on the same ID without an address byte, answering from another
 //!    ID, gets no data requests (the modules behind one gateway share its ID and are told apart by their address bytes);
 //!    several files on one module (the same request ID, address byte and answer ID) are its variants (ICA-184), and
-//!    only the one picked for the vehicle gets data requests: the file whose identity fingerprint the module's identity
-//!    read matches (22 F187-F197 without the VIN, asked only of a module these gates let data requests reach), else
-//!    the one I chose (`[[variant]]` in the vehicle's `module-data-variants.toml`); with neither, none of them;
+//!    only the one picked for the vehicle gets data requests (`Loaded::pick_with`): the one I choose now, else the file
+//!    whose identity fingerprint the module's identity read matches (22 F187-F197 without the VIN, asked only of a
+//!    module these gates let data requests reach), else the one kept for the vehicle (`[[variant]]` in its
+//!    `module-data-variants.toml`) where the identity allows it; with none of these, none of them;
 //!    a sweep (reads of identifiers no file lists: the as-built block, discovery's reads in `discover`) passes
 //!    `Gates::sweep` besides
 //!    (ICA-100): chassis and driver-assist modules (ABS and stability control, brakes, steering, radar, cameras, cruise,
@@ -88,17 +89,21 @@ impl Loaded {
             .or_else(|| self.modules.iter().find(at))
     }
 
-    /// Picks, for each module with several files in the set (variants, ICA-184), the one this vehicle's module is: the
-    /// file whose identity fingerprint (`[module] identity`) the module's identity read matches, alone; else the file
-    /// chosen for it (`chosen`: the vehicle's state, or a choice for this run). The others keep no data requests. A module
-    /// whose files none of that picks is returned to be asked about, and none of its files is read. Only a module that
-    /// may be sent data requests at all (the gates, `reachable`) is asked who it is, by `identity` (on a vehicle,
-    /// `variant_identity`: the identity read every scan makes, without the VIN).
+    /// Picks, for each module with several files in the set (variants, ICA-184), the one this vehicle's module is, in this
+    /// order: a file chosen for this run (`explicit`: a choice I made now, `obd data --variant` or the Modules page); the
+    /// one file whose identity fingerprint (`[module] identity`) the module's identity read matches; the file kept for the
+    /// vehicle (`kept`, its state), where the identity matched none of the files or the kept one is among those it
+    /// matched. The others keep no data requests. A module none of that picks is returned to be asked about, and none of
+    /// its files is read. Only a module the gates would let data requests reach is asked who it is, by `identity` (on a
+    /// vehicle, `variant_identity`: the identity read every scan makes, without the VIN): never one any file calls an
+    /// airbag or key module, one of unknown kind under the caution, a second module on one request ID, or one not
+    /// reachable. A read that fails leaves that module to be asked about, and the others are picked all the same.
     pub fn pick_with(
         &mut self,
         identity: &mut dyn FnMut(&ModuleDef) -> Result<Option<IdentityValues>, ObdError>,
-        chosen: &dyn Fn(Place) -> Option<String>,
-    ) -> Result<Picked, ObdError> {
+        explicit: &dyn Fn(Place) -> Option<String>,
+        kept: &dyn Fn(Place) -> Option<String>,
+    ) -> Picked {
         let mut places: Vec<Place> = Vec::new();
         for m in &self.variants {
             if !places.contains(&place(m)) {
@@ -108,62 +113,58 @@ impl Loaded {
         let mut out = Picked::default();
         for at in places {
             let files: Vec<&ModuleDef> = self.variants.iter().filter(|m| place(m) == at).collect();
-            let quiet = files.iter().all(|m| m.requests.is_empty())
-                || files
-                    .iter()
-                    .any(|m| self.gates.module_refused(m).is_some() || reachable(m).is_err());
-            if quiet {
+            if files.iter().all(|m| m.requests.is_empty()) || self.whole_refused(at) {
                 continue;
             }
-            let read = identity(files[0])?;
-            let matched: Vec<&ModuleDef> = files
-                .iter()
-                .copied()
-                .filter(|m| {
-                    read.as_ref()
-                        .is_some_and(|r| m.module.identity.iter().any(|f| f.matches(r)))
-                })
-                .collect();
-            let choice = chosen(at).filter(|c| files.iter().any(|m| m.file == *c));
+            let among = |c: Option<String>| c.filter(|c| files.iter().any(|m| m.file == *c));
             let label = files[0].module.label();
-            let pick = match (matched.as_slice(), choice) {
-                ([one], _) => {
-                    out.notes.push(format!(
-                        "{label}: its identity matches {} of its {} files (variants)",
-                        one.file,
-                        files.len()
-                    ));
-                    one.file.clone()
-                }
-                (_, Some(c)) => {
-                    out.notes.push(format!(
-                        "{label}: {c} of its {} files (variants), as chosen for this vehicle",
-                        files.len()
-                    ));
-                    c
-                }
-                (many, None) => {
-                    out.asks.push(VariantAsk {
-                        place: at,
-                        label,
-                        name: files[0].module.name.clone(),
-                        files: files
-                            .iter()
-                            .map(|m| {
-                                let prints: Vec<String> =
-                                    m.module.identity.iter().map(|f| f.words()).collect();
-                                (m.file.clone(), prints.join("; "))
-                            })
-                            .collect(),
-                        why: match (&read, many.len()) {
-                            (None, _) => "its identity could not be read".into(),
-                            (Some(_), 0) => "its identity matches none of them".into(),
-                            (Some(_), n) => format!("its identity matches {n} of them"),
-                        },
-                    });
-                    continue;
+            let n = files.len();
+            let (pick, how) = if let Some(c) = among(explicit(at)) {
+                (c, "as chosen".to_string())
+            } else {
+                let read = identity(files[0]);
+                let matched: Vec<&str> = files
+                    .iter()
+                    .filter(|m| {
+                        read.as_ref().is_ok_and(|r| {
+                            r.as_ref()
+                                .is_some_and(|r| m.module.identity.iter().any(|f| f.matches(r)))
+                        })
+                    })
+                    .map(|m| m.file.as_str())
+                    .collect();
+                let kept =
+                    among(kept(at)).filter(|c| matched.len() < 2 || matched.contains(&c.as_str()));
+                match (matched.as_slice(), kept) {
+                    ([one], _) => (one.to_string(), "its identity matches it".to_string()),
+                    (_, Some(c)) => (c, "as chosen for this vehicle".to_string()),
+                    (many, None) => {
+                        out.asks.push(VariantAsk {
+                            place: at,
+                            label,
+                            name: files[0].module.name.clone(),
+                            files: files
+                                .iter()
+                                .map(|m| {
+                                    let prints: Vec<String> =
+                                        m.module.identity.iter().map(|f| f.words()).collect();
+                                    (m.file.clone(), prints.join("; "))
+                                })
+                                .collect(),
+                            why: match (&read, many.len()) {
+                                (Err(e), _) => format!("its identity could not be read ({e})"),
+                                (Ok(None), _) => "its identity could not be read".into(),
+                                (Ok(Some(_)), 0) => "its identity matches none of them".into(),
+                                (Ok(Some(_)), k) => format!("its identity matches {k} of them"),
+                            },
+                        });
+                        continue;
+                    }
                 }
             };
+            out.notes.push(format!(
+                "{label}: {pick} of its {n} files (variants), {how}"
+            ));
             self.gates.picks.insert(at, pick);
             for m in self.modules.iter_mut().filter(|m| place(m) == at) {
                 if let Some(f) = files.iter().find(|f| f.file == m.file) {
@@ -176,25 +177,52 @@ impl Loaded {
         }
         let refused = gate(&mut self.modules, &self.gates);
         self.refused.extend(refused);
-        Ok(out)
+        out
     }
 
-    /// `pick_with` on the vehicle on `link`: each module asked by its identity read (`variant_identity`), the choices
-    /// made for this run (`run`: a guest's, a stand-in's, kept nowhere) first, then those kept in `state`.
+    /// Whether the gates would let no data request reach the module at `at` with any of its files in place: what one
+    /// file says of another on its request ID (an airbag or key module, a second module: `whole_refusals`), what its own
+    /// files say (`Gates::module_refused`), or a module not reachable.
+    fn whole_refused(&self, at: Place) -> bool {
+        let mut trial = self.modules.clone();
+        for m in trial.iter_mut().filter(|m| place(m) == at) {
+            if let Some(f) = self.variants.iter().find(|f| f.file == m.file) {
+                m.requests = f.requests.clone();
+            }
+        }
+        let wholes = whole_refusals(&trial, &self.gates);
+        trial.iter().zip(&wholes).any(|(m, w)| {
+            place(m) == at
+                && (w.is_some() || self.gates.module_refused(m).is_some() || reachable(m).is_err())
+        })
+    }
+
+    /// `pick_with` on the vehicle on `link`: each module asked by its identity read (`variant_identity`), the choices made
+    /// for this run (`run`) first, the vehicle's kept ones (`state`) where they count. A stand-in (the simulated vehicle,
+    /// a replayed capture) keeps no choice, so its state's are not taken.
     pub fn pick_variants(
         &mut self,
         link: &mut dyn Link,
         state: &State,
         run: &[VariantChoice],
-    ) -> Result<Picked, ObdError> {
-        let chosen = |at: Place| {
-            run.iter()
+    ) -> Picked {
+        let find = |list: &[VariantChoice], at: Place| {
+            list.iter()
                 .rev()
-                .chain(state.variants.iter().rev())
                 .find(|c| (c.module, c.ext) == at)
                 .map(|c| c.file.clone())
         };
-        self.pick_with(&mut |m: &ModuleDef| variant_identity(link, m), &chosen)
+        let none = State::default();
+        let state = if link.stand_in().is_some() {
+            &none
+        } else {
+            state
+        };
+        self.pick_with(
+            &mut |m: &ModuleDef| variant_identity(link, m),
+            &|at| find(run, at),
+            &|at| find(&state.variants, at),
+        )
     }
 
     /// The set as used on a vehicle of make `vehicle` (None: not known): its gates rebuilt for the vehicle
@@ -901,7 +929,33 @@ fn variant_files(modules: &[ModuleDef]) -> BTreeSet<VariantKey> {
 /// ID) are its variants (ICA-184): only the one picked for the vehicle (`Loaded::pick_variants`) keeps its requests.
 pub fn gate(modules: &mut [ModuleDef], gates: &Gates) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    // a request ID one file calls the airbag module's is the airbag module's in every file, and the same for a key module
+    let wholes = whole_refusals(modules, gates);
+    let variants = variant_files(modules);
+    for (m, whole) in modules.iter_mut().zip(wholes) {
+        let label = m.module.label();
+        let reqs = std::mem::take(&mut m.requests);
+        // one of several files for this module (ICA-184): read only when it is the one picked
+        let whole = whole.or_else(|| {
+            variants
+                .contains(&variant_key(m))
+                .then(|| gates.variant_refused(m))
+                .flatten()
+        });
+        for r in reqs {
+            match whole.clone().or_else(|| gates.request_refused(m, &r)) {
+                Some(why) => out.push((format!("{label} {}", r.label()), why)),
+                None => m.requests.push(r),
+            }
+        }
+    }
+    out
+}
+
+/// Why each module of `modules` (in order) gets no data request for what the files say of each other: a request ID one
+/// file calls the airbag module's is the airbag module's in every file, the same for a key module, and a second module
+/// on one request ID without an address byte (another answer ID) is refused. Only a file with data requests counts
+/// as the first on its request ID; a file with none is given none.
+fn whole_refusals(modules: &[ModuleDef], gates: &Gates) -> Vec<Option<String>> {
     let airbag: BTreeSet<(&str, u32)> = modules
         .iter()
         .filter(|m| m.module.ext.is_none() && gates.is_airbag(&m.module))
@@ -916,47 +970,36 @@ pub fn gate(modules: &mut [ModuleDef], gates: &Gates) -> Vec<(String, String)> {
                 .map(|k| ((m.module.ids.word(), m.module.tx), k))
         })
         .collect();
-    let variants = variant_files(modules);
     let mut first: HashMap<(&str, u32), u32> = HashMap::new();
-    for m in modules.iter_mut() {
-        let label = m.module.label();
-        let reqs = std::mem::take(&mut m.requests);
-        let id = (m.module.ids.word(), m.module.tx);
-        let ext = m.module.ext;
-        let whole = if reqs.is_empty() {
-            None
-        } else if ext.is_none() && airbag.contains(&id) {
-            Some("airbag module: identity only".to_string())
-        } else if let Some(k) = keys.get(&id).filter(|_| ext.is_none()) {
-            Some(format!("{} module: identity only", k.word()))
-        } else if let Some(rx) = first
-            .get(&id)
-            .filter(|rx| ext.is_none() && **rx != m.module.rx())
-        {
-            Some(format!(
-                "refused: a second module on request ID {:03X} (answering from {:X}; the first answers from {rx:X}): \
-                 one module per request ID",
-                m.module.tx,
-                m.module.rx()
-            ))
-        } else {
-            if ext.is_none() {
-                first.entry(id).or_insert(m.module.rx());
+    modules
+        .iter()
+        .map(|m| {
+            let id = (m.module.ids.word(), m.module.tx);
+            let ext = m.module.ext;
+            if m.requests.is_empty() {
+                None
+            } else if ext.is_none() && airbag.contains(&id) {
+                Some("airbag module: identity only".to_string())
+            } else if let Some(k) = keys.get(&id).filter(|_| ext.is_none()) {
+                Some(format!("{} module: identity only", k.word()))
+            } else if let Some(rx) = first
+                .get(&id)
+                .filter(|rx| ext.is_none() && **rx != m.module.rx())
+            {
+                Some(format!(
+                    "refused: a second module on request ID {:03X} (answering from {:X}; the first answers from {rx:X}): \
+                     one module per request ID",
+                    m.module.tx,
+                    m.module.rx()
+                ))
+            } else {
+                if ext.is_none() {
+                    first.entry(id).or_insert(m.module.rx());
+                }
+                None
             }
-            // one of several files for this module (ICA-184): read only when it is the one picked
-            variants
-                .contains(&variant_key(m))
-                .then(|| gates.variant_refused(m))
-                .flatten()
-        };
-        for r in reqs {
-            match whole.clone().or_else(|| gates.request_refused(m, &r)) {
-                Some(why) => out.push((format!("{label} {}", r.label()), why)),
-                None => m.requests.push(r),
-            }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// The gates applied to an import before it is written: refused requests move to `left_out`.
@@ -4193,20 +4236,19 @@ mod tests {
         // asked of the engine alone, once, by the identity read (22 F187...), never of the airbag module
         let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
         let mut asked = Vec::new();
-        let picked = set
-            .pick_with(
-                &mut |m: &ModuleDef| {
-                    asked.push(m.module.tx);
-                    variant_identity(&mut elm, m)
-                },
-                &|_| None,
-            )
-            .unwrap();
+        let picked = set.pick_with(
+            &mut |m: &ModuleDef| {
+                asked.push(m.module.tx);
+                variant_identity(&mut elm, m)
+            },
+            &|_| None,
+            &|_| None,
+        );
         assert_eq!(asked, [0x700]);
         assert!(picked.asks.is_empty(), "{picked:?}");
         assert_eq!(
             picked.notes,
-            ["700: its identity matches 700_708.toml of its 2 files (variants)"]
+            ["700: 700_708.toml of its 2 files (variants), its identity matches it"]
         );
         let engine = set.module(0x700).unwrap();
         assert_eq!(engine.file, "700_708.toml");
@@ -4246,7 +4288,7 @@ mod tests {
         );
         // the same through `pick_variants`, as `obd data` and the window pick: the identity read leaves out the VIN
         let mut set = variant_set("89663-NOT-THIS", "89663-ICARUS");
-        let picked = set.pick_variants(&mut elm, &State::default(), &[]).unwrap();
+        let picked = set.pick_variants(&mut elm, &State::default(), &[]);
         assert!(picked.asks.is_empty() && set.module(0x700).unwrap().file == "700_708.toml");
         let read = variant_identity(&mut elm, &set.variants[0])
             .unwrap()
@@ -4255,25 +4297,78 @@ mod tests {
         assert!(!read.contains_key(&0xF190));
     }
 
-    /// ICA-184: a module whose identity matches none of its files (or several) is asked about, and none of them is read;
-    /// a file chosen for it (the vehicle's state, or this run's choice first) is then the one read. A choice naming a file
-    /// that is not the module's picks nothing.
+    /// ICA-184 review: which file a choice picks, made-up identifiers. A choice made this run wins over the identity,
+    /// even a single match, and is read without asking the module who it is. A kept choice counts where the identity
+    /// matched none of the files, or is among the several it matched; a kept choice outside those, or naming a file that
+    /// is not the module's, picks nothing and the module is asked about. With nothing to go by, it is asked about and
+    /// none of its files is read.
     #[test]
-    fn a_module_whose_identity_matches_no_file_asks_for_a_choice() {
-        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
-        for (first, second, why) in [
-            ("89663-A", "89663-B", "its identity matches none of them"),
-            (
-                "89663-ICARUS",
-                "89663-ICARUS",
-                "its identity matches 2 of them",
-            ),
-        ] {
+    fn a_choice_made_now_wins_and_a_kept_one_counts_only_where_the_identity_allows() {
+        let read = |part: &str| {
+            let part = part.to_string();
+            move |_: &ModuleDef| -> Result<Option<IdentityValues>, ObdError> {
+                Ok(Some([(0xF187, part.clone())].into()))
+            }
+        };
+        let choice = |f: &'static str| move |_: Place| Some(f.to_string());
+        let none = |_: Place| None;
+        let pick = |first: &str,
+                    second: &str,
+                    part: &str,
+                    explicit: &dyn Fn(Place) -> Option<String>,
+                    kept: &dyn Fn(Place) -> Option<String>| {
             let mut set = variant_set(first, second);
-            let picked = set.pick_variants(&mut elm, &State::default(), &[]).unwrap();
-            let [ask] = picked.asks.as_slice() else {
-                panic!("{picked:?}")
+            let mut asked = 0;
+            let ident = read(part);
+            let picked = set.pick_with(
+                &mut |m| {
+                    asked += 1;
+                    ident(m)
+                },
+                explicit,
+                kept,
+            );
+            let file = set
+                .modules
+                .iter()
+                .find(|m| m.module.tx == 0x700 && !m.requests.is_empty())
+                .map(|m| m.file.clone());
+            (file, picked, asked)
+        };
+        // the identity matches 700_708 alone, but a choice made now is 700.toml: it is read, the module not asked
+        let (f, p, asked) = pick("A", "B", "B", &choice("700.toml"), &none);
+        assert_eq!((f.as_deref(), asked), (Some("700.toml"), 0));
+        assert_eq!(
+            p.notes,
+            ["700: 700.toml of its 2 files (variants), as chosen"]
+        );
+        // a single match beats a kept choice
+        let (f, ..) = pick("A", "B", "B", &none, &choice("700.toml"));
+        assert_eq!(f.as_deref(), Some("700_708.toml"));
+        // none matched: the kept choice is read
+        let (f, p, _) = pick("A", "B", "C", &none, &choice("700.toml"));
+        assert_eq!(f.as_deref(), Some("700.toml"));
+        assert_eq!(
+            p.notes,
+            ["700: 700.toml of its 2 files (variants), as chosen for this vehicle"]
+        );
+        // both matched: a kept choice among them counts
+        let (f, ..) = pick("X", "X", "X", &none, &choice("700_708.toml"));
+        assert_eq!(f.as_deref(), Some("700_708.toml"));
+        // a kept choice naming no file of the module's: asked about, nothing read
+        let (f, p, _) = pick("X", "X", "X", &none, &choice("701.toml"));
+        assert_eq!(f, None);
+        assert_eq!(p.asks[0].why, "its identity matches 2 of them");
+        // nothing to go by
+        for (first, second, part, why) in [
+            ("A", "B", "C", "its identity matches none of them"),
+            ("X", "X", "X", "its identity matches 2 of them"),
+        ] {
+            let (f, p, _) = pick(first, second, part, &none, &none);
+            let [ask] = p.asks.as_slice() else {
+                panic!("{p:?}")
             };
+            assert_eq!(f, None);
             assert_eq!((ask.place, ask.why.as_str()), ((0x700, None), why));
             assert_eq!(
                 ask.files,
@@ -4283,37 +4378,135 @@ mod tests {
                 ]
             );
             assert!(ask.words().contains("none is read until one is chosen"));
+        }
+    }
+
+    /// ICA-184 review: one module's identity read failing leaves that module to be asked about, with why, and the next
+    /// module's files are picked all the same.
+    #[test]
+    fn a_failed_identity_read_asks_about_that_module_alone() {
+        let mut set = variant_set("A", "B");
+        // a second module with two files, behind the gateway at 750 (the main body, 40)
+        for f in ["750.40.toml", "750.40_758.toml"] {
+            let mut m = set.variants[0].clone();
+            m.module.tx = 0x750;
+            m.module.rx = Some(0x758);
+            m.module.ext = Some(0x40);
+            m.module.kind = "body".into();
+            m.file = f.into();
+            m.module.identity[0].part = Some(if f == "750.40.toml" { "B" } else { "Z" }.into());
+            set.variants.push(m.clone());
+            m.requests.clear();
+            set.modules.push(m);
+        }
+        let picked = set.pick_with(
+            &mut |m| match m.module.tx {
+                0x700 => Err(ObdError::Adapter("the adapter stopped answering".into())),
+                _ => Ok(Some([(0xF187, "B".to_string())].into())),
+            },
+            &|_| None,
+            &|_| None,
+        );
+        let [ask] = picked.asks.as_slice() else {
+            panic!("{picked:?}")
+        };
+        assert_eq!(ask.place, (0x700, None));
+        assert!(ask.why.contains("could not be read") && ask.why.contains("stopped answering"));
+        assert_eq!(
+            picked.notes,
+            ["750.40: 750.40.toml of its 2 files (variants), its identity matches it"]
+        );
+    }
+
+    /// ICA-184 review: a module the gates send no data request through another file is not asked who it is: a request
+    /// ID another file calls the airbag module's, or one a file on another answer ID came first on (a second module).
+    #[test]
+    fn a_module_another_file_keeps_to_identity_is_not_asked_who_it_is() {
+        let file = |kind: &str, rx: &str, part: &str| {
+            format!(
+                "format = 1\n[module]\nname = \"m\"\ntx = 0x7C0\n{rx}kind = \"{kind}\"\n\
+                 identity = [{{ part = \"{part}\" }}]\n\
+                 [[request]]\nservice = 0x22\nident = 0x1F30\n\
+                 [[request.value]]\nid = \"V\"\nname = \"v\"\nbyte = 0\nbits = 8\n"
+            )
+        };
+        for first in [
+            file("airbag", "rx = 0x7CA\n", "Q"),
+            file("body", "rx = 0x7CA\n", "Q"),
+        ] {
+            let files = [
+                (
+                    "set.toml",
+                    "format = 1\nname = \"t\"\nmake = \"toyota\"\n[source]\nfrom = \"hand\"\n"
+                        .to_string(),
+                ),
+                ("a.toml", first),
+                ("b.toml", file("body", "", "83800-ICARUS")),
+                ("c.toml", file("body", "", "OTHER")),
+            ]
+            .map(|(n, t)| (n.to_string(), t));
+            let mut set = load_files(&files, "test", &crate::vehicles::builtin())
+                .unwrap()
+                .on_vehicle(&crate::vehicles::builtin(), Some("toyota"));
+            assert_eq!(set.variants.len(), 2, "b and c are one module's two files");
+            let mut asked = 0;
+            let picked = set.pick_with(
+                &mut |_| {
+                    asked += 1;
+                    Ok(None)
+                },
+                &|_| None,
+                &|_| None,
+            );
+            assert_eq!(asked, 0, "nothing asked of 7C0");
+            assert!(picked.asks.is_empty() && picked.notes.is_empty());
             assert!(set
                 .modules
                 .iter()
-                .filter(|m| m.module.tx == 0x700)
+                .filter(|m| m.file != "a.toml")
                 .all(|m| m.requests.is_empty()));
         }
-        let mut state = State::default();
-        state.choose_variant((0x700, None), "700.toml", "2026-12-01");
-        let mut set = variant_set("89663-A", "89663-B");
-        let picked = set.pick_variants(&mut elm, &state, &[]).unwrap();
-        assert!(picked.asks.is_empty());
-        assert_eq!(
-            picked.notes,
-            ["700: 700.toml of its 2 files (variants), as chosen for this vehicle"]
+    }
+
+    /// ICA-184 review: two files on one module behind a gateway (the same request ID, address byte and answer ID) were
+    /// both read before; now they are its variants, neither read until one is picked, and then that one alone.
+    #[test]
+    fn two_files_on_a_gateway_module_are_variants() {
+        let body = |ident: &str| {
+            format!(
+                "format = 1\n[module]\nname = \"main body\"\ntx = 0x750\nrx = 0x758\next = 0x40\nkind = \"body\"\n\
+                 identity = [{{ part = \"89221-ICARUS\" }}]\n\
+                 [[request]]\nservice = 0x22\nident = {ident}\n\
+                 [[request.value]]\nid = \"V{ident}\"\nname = \"v\"\nbyte = 0\nbits = 8\n"
+            )
+        };
+        let files = [
+            (
+                "set.toml",
+                "format = 1\nname = \"t\"\nmake = \"toyota\"\n[source]\nfrom = \"hand\"\n"
+                    .to_string(),
+            ),
+            ("750.40.toml", body("0x2001")),
+            ("750.40_758.toml", body("0x2002")),
+        ]
+        .map(|(n, t)| (n.to_string(), t));
+        let mut set = load_files(&files, "test", &crate::vehicles::builtin())
+            .unwrap()
+            .on_vehicle(&crate::vehicles::builtin(), Some("toyota"));
+        assert!(
+            set.modules.iter().all(|m| m.requests.is_empty()),
+            "neither read before a pick"
         );
-        assert_eq!(set.module(0x700).unwrap().requests[0].ident, 0x1F02);
-        // a choice for this run comes before the state's
-        let run = [VariantChoice {
-            module: 0x700,
-            ext: None,
-            file: "700_708.toml".into(),
-            chosen: String::new(),
-        }];
-        let mut set = variant_set("89663-A", "89663-B");
-        set.pick_variants(&mut elm, &state, &run).unwrap();
-        assert_eq!(set.module(0x700).unwrap().file, "700_708.toml");
-        // a file that is not one of the module's: asked again
-        state.choose_variant((0x700, None), "701.toml", "2026-12-01");
-        let mut set = variant_set("89663-A", "89663-B");
-        let picked = set.pick_variants(&mut elm, &state, &[]).unwrap();
-        assert_eq!(picked.asks.len(), 1);
+        let picked = set.pick_with(&mut |_| Ok(None), &|_| None, &|at| {
+            (at == (0x750, Some(0x40))).then(|| "750.40_758.toml".to_string())
+        });
+        assert!(picked.asks.is_empty(), "{picked:?}");
+        let read: Vec<(String, u16)> = set
+            .modules
+            .iter()
+            .flat_map(|m| m.requests.iter().map(|r| (m.file.clone(), r.ident)))
+            .collect();
+        assert_eq!(read, [("750.40_758.toml".to_string(), 0x2002)]);
     }
 
     /// ICA-184: the files chosen for a vehicle's modules are kept in a file of their own beside its state

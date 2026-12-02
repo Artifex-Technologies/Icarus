@@ -1101,14 +1101,21 @@ identity = [{ part = "89663-ICARUS" }, { soft = "ICARUS-SW-0001", version = "2.0
 ```
 
 with `part` (22 F187), `soft` (F188), `version` (F189), `supplier` (F18A), `hardware` (F191) and `system` (F197), each
-compared without regard to letter case or spaces around it; `diag` (a KWP2000 diagnostic version) is kept but never
-matched, since Icarus reads no KWP2000 identification. To know which, Icarus asks the module the identity reads a scan
-makes (without the VIN), once, and only of a module the gates let data requests reach (never an airbag or key module).
-When no file matches, or more than one does, none is read: the Modules page shows the files with a button for each, and
-`icarus obd data --variant 700=700_708.toml` chooses on the command line. The choice is kept in the vehicle's folder,
-in `Definitions/module-data-variants.toml` (a file of its own, so the other two stay as an older Icarus reads them), and
-a file whose fingerprint matches later is still read first. A guest session, a replayed capture or a vehicle whose VIN
-could not be read keeps the choice for that connection only.
+compared without regard to letter case, with any run of spaces taken as one; a value that is not printable text is
+compared as Icarus shows it, its bytes in hex with a space between (`"01 0A FF"`). `diag` (a KWP2000 diagnostic version)
+is kept but never matched, since Icarus reads no KWP2000 identification. To know which, Icarus asks the module the
+identity reads a scan makes (without the VIN), once, and only of a module the gates would let data requests reach: never
+one any file in the set calls an airbag or key module, one of unknown kind where the make's profile names no airbag
+module, a second module on one request ID, or one Icarus cannot reach. A module whose identity cannot be read is asked
+about, and the others are picked all the same.
+
+Which file is read, in order: the one I choose now (the Modules page's button for each file, or `icarus obd data
+--variant 700=700_708.toml`), whatever the module's identity says, kept for the vehicle; then the one file the identity
+matches; then the file kept for the vehicle, where the identity matched none of them or the kept one is among those it
+matched. Otherwise none is read, the Modules page asks, and a recording says at its start which modules it leaves out
+and why. The choice is kept in the vehicle's folder, in `Definitions/module-data-variants.toml` (a file of its own, so
+the other two stay as an older Icarus reads them). A guest session, the simulated vehicle, a replayed capture or a
+vehicle whose VIN could not be read keeps it for that connection only (on the command line, for that run).
 
 OBDb's signal sets are CC BY-SA 4.0: Icarus reads your copy and shows "signal data: OBDb (github.com/OBDb), CC BY-SA 4.0"
 wherever those values appear; none of OBDb's data is in this repository.

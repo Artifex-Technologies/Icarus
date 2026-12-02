@@ -89,6 +89,20 @@ pub fn on_vehicle(set: &Loaded, all: &[Profile], make: Option<&str>) -> (Loaded,
     (set.on_vehicle(all, make), note)
 }
 
+/// What a recording says at its start of the modules it does not record because none of their files is picked
+/// (ICA-184: `Chosen::asks`), each with where to choose one.
+pub fn unrecorded(asks: &[VariantAsk]) -> Vec<String> {
+    asks.iter()
+        .map(|a| {
+            format!(
+                "not recorded: {}; choose one on the Modules page, or with icarus obd data --variant {}=FILE",
+                a.words(),
+                a.label
+            )
+        })
+        .collect()
+}
+
 /// One module's values as read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleValues {
@@ -171,18 +185,15 @@ pub fn choose_for(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, S
     choose_for_with(link, profiles, &[])
 }
 
-/// `choose_for`, with choices of variant files made for this run (`run`: where the vehicle's state keeps nothing, a
-/// guest's or a stand-in's), which come before those the state keeps.
+/// `choose_for`, with choices of variant files made for this run (`run`: the window's for its connection, `obd data
+/// --variant`'s), which come before what the module's identity and the state's kept choices pick (`Loaded::pick_with`).
 pub fn choose_for_with(
     link: &mut dyn Link,
     profiles: &[Profile],
     run: &[VariantChoice],
 ) -> Result<Chosen, String> {
     let mut c = chosen_set(link, profiles)?;
-    let picked = c
-        .set
-        .pick_variants(link, &c.state, run)
-        .map_err(|e| e.to_string())?;
+    let picked = c.set.pick_variants(link, &c.state, run);
     c.notes.extend(picked.notes);
     c.asks = picked.asks;
     Ok(c)
@@ -288,7 +299,8 @@ pub fn choose_variant(
             )
         });
     }
-    let Some(path) = state_path else {
+    // a stand-in (the simulated vehicle, a replayed capture) keeps no choice, nor does a guest's or an unread VIN's
+    let Some(path) = state_path.filter(|_| link.stand_in().is_none()) else {
         return Ok(false);
     };
     state.choose_variant(at, file, &report::now()[..10]);
@@ -425,6 +437,29 @@ mod tests {
     use super::*;
     use crate::elm::Elm;
     use crate::sim::SimCar;
+
+    /// ICA-184 review: a recording says at its start which modules it does not record because none of their files is
+    /// picked, each with where to choose one.
+    #[test]
+    fn a_recording_says_which_modules_it_does_not_record() {
+        let ask = VariantAsk {
+            place: (0x700, None),
+            label: "700".into(),
+            name: "engine (UDS)".into(),
+            files: vec![
+                ("700.toml".into(), "part A".into()),
+                ("700_708.toml".into(), String::new()),
+            ],
+            why: "its identity matches none of them".into(),
+        };
+        assert_eq!(
+            unrecorded(&[ask]),
+            ["not recorded: 700 engine (UDS): several files for this module (700.toml: part A; 700_708.toml) and its \
+              identity matches none of them: none is read until one is chosen; choose one on the Modules page, or with \
+              icarus obd data --variant 700=FILE"]
+        );
+        assert!(unrecorded(&[]).is_empty());
+    }
 
     #[test]
     fn the_simulated_vehicle_reads_its_own_set() {
