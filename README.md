@@ -1150,7 +1150,10 @@ there before is read and written to the vehicle's `Logs/settings-changes.tsv` be
 read back, and if the module did not take it, the old one is written back. Only named values from the profile can be
 written: a value never seen on the vehicle goes into its profile first, by hand. A change in the extended session ends
 with `10 01` whatever happened (unless the module refused `10 03`), and if the module does not go back, Icarus says so
-loudly: it leaves the session by itself a few seconds later. A numeric setting takes a number within
+loudly: it leaves the session by itself a few seconds later. A change made with that warning is said as made ("Changed,
+but: WARNING ..."), with the way back, and `icarus obd setting` then ends in an error. `10 03` and `10 01` count only
+with their own session echoed, and a Ctrl+C during a change only marks the run, so the module is put back before the
+program ends (a second Ctrl+C ends it at once). A numeric setting takes a number within
 the range its profile entry gives, and nothing outside it. Every change is in
 `~/.local/state/icarus/actions.log`.
 
@@ -1170,8 +1173,9 @@ it could be read either way ("name the unit"), and where it does not (seconds, a
 writes the stored number nearest it, and refuses it, before anything is sent, when that is outside min..max. An undo puts
 back the exact bytes the change log kept, even a module's own value outside the range (00 00 for "off"). It goes through
 the same checks, change log, read-back and undo as any setting. Odometer and immobilizer values are never changed this
-way either: nor a number named for a distance, a total or a trip, nor a distance (km, mi, m) of 3 bytes or more or
-reaching 10,000. A stored number stays at or below 2^53, where it is exact.
+way either: nor a number named for a distance, a total or a trip, nor a distance (km, mi, m, ft, yd, spelled out or
+scaled, as in "0.1km") of 3 bytes or more or reaching 10,000, nor a number of 3 bytes or more in no unit or one Icarus
+does not know (a "K factor"). A stored number stays at or below 2^53, where it is exact.
 
 A numeric setting goes in the built-in profiles or in my `MAKE.more` beside `MAKE.toml`, never in `MAKE.toml` itself: an
 older Icarus would refuse that whole file (and the key modules it fences with it). One written there by hand is left out,

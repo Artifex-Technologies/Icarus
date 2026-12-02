@@ -104,6 +104,34 @@ const MIN_VOLTS: f64 = 12.0;
 const MAX_LEN: usize = 16;
 /// 2^53: whole numbers up to here are exact in an f64, so a numeric setting's stored number stays below it.
 const EXACT: f64 = 9_007_199_254_740_992.0;
+/// Distance units, as their letters alone (lowercase): a number in one could be an odometer.
+const DISTANCE_UNITS: &[&str] = &[
+    "km",
+    "kilometer",
+    "kilometers",
+    "kilometre",
+    "kilometres",
+    "mi",
+    "mile",
+    "miles",
+    "m",
+    "meter",
+    "meters",
+    "metre",
+    "metres",
+    "ft",
+    "foot",
+    "feet",
+    "yd",
+    "yard",
+    "yards",
+];
+/// Units a number of 3 bytes or more may be in, as their letters alone (lowercase): time, speed, temperature, pressure,
+/// flow, torque, electricity, engine speed, frequency, light. Not a distance, and never no unit at all.
+const KNOWN_UNITS: &[&str] = &[
+    "s", "ms", "min", "h", "kmh", "mph", "c", "f", "kpa", "psi", "bar", "lh", "galh", "nm", "lbft",
+    "v", "mv", "a", "ma", "rpm", "hz", "lx",
+];
 
 impl SettingDef {
     pub fn rx(&self) -> u16 {
@@ -213,14 +241,33 @@ impl SettingDef {
         if n.unit.chars().count() > 12 || n.unit.chars().any(char::is_control) {
             return Some("a number's unit is a short word (km/h, °C, s)".into());
         }
-        // a distance that could be an odometer: 3 bytes or more, or up to 10,000 or more
-        if ["km", "mi", "m", "mile", "miles"].contains(&unit_key(&n.unit).as_str())
-            && (n.bytes >= 3 || n.max >= 10_000.0)
-        {
+        // a distance that could be an odometer: 3 bytes or more, or up to 10,000 or more; the unit's letters alone, so a
+        // scaled form ("0.1km", "10 m") is the distance it scales
+        let letters: String = n
+            .unit
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect();
+        let distance = DISTANCE_UNITS.contains(&letters.as_str());
+        if distance && (n.bytes >= 3 || n.max >= 10_000.0) {
             return Some(
                 "odometer values are never changed: a distance of 3 bytes or more, or reaching 10,000, could be one"
                     .into(),
             );
+        }
+        // 3 bytes or more of a number in no unit, or one Icarus does not know, could be an odometer under another name
+        // ("K factor", a count of pulses): refused (ICA-186 review)
+        if n.bytes >= 3 && !KNOWN_UNITS.contains(&letters.as_str()) {
+            return Some(format!(
+                "odometer values are never changed: a number of {} bytes in {} could be one",
+                n.bytes,
+                if n.unit.trim().is_empty() {
+                    "no unit".to_string()
+                } else {
+                    format!("{:?}, a unit Icarus does not know,", n.unit)
+                }
+            ));
         }
         let (field, _) = self.field();
         if field.count_ones() != 64 - field.leading_zeros() - field.trailing_zeros() {
@@ -593,6 +640,14 @@ fn send_told(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer,
                     format!("the module refused: {}", crate::uds::nrc(code)),
                 ))
             }
+            // a session change is taken only with its own session echoed (50 03, 50 01), as `sessionread` takes it
+            // (ICA-186 review): 50 with another session is not this answer
+            None if data[0] == 0x10 && a.data.get(..2) != Some(&[0x50, data[1]][..]) => {
+                return Err((
+                    false,
+                    format!("an answer that is not this session's: {:02X?}", a.data),
+                ))
+            }
             None => return Ok(a),
         }
     }
@@ -911,16 +966,30 @@ fn change_to(
             let warn = not_back(s, &e);
             return Err(match result {
                 Ok(Some(c)) => format!(
-                    "changed: {} -> {} (read back from the module), but {warn}",
+                    "{CHANGED_BUT}{warn}. The change itself was made: {} -> {} (read back from the module)",
                     s.show(&c.before),
                     s.show(&c.after)
                 ),
-                Ok(None) => format!("nothing to change (already so), but {warn}"),
+                Ok(None) => format!("{ALREADY_BUT}{warn}"),
                 Err(why) => format!("{why}; {warn}"),
             });
         }
     }
     result
+}
+
+/// How `change`'s error begins when the change was made and read back, but the module did not go back to its default
+/// session afterward: a write that worked, said with its warning, never as "not changed" (`done_but`).
+pub const CHANGED_BUT: &str = "Changed, but: ";
+/// The same when nothing needed changing (already so) and the module did not go back.
+pub const ALREADY_BUT: &str = "Already so, but: ";
+
+/// Whether `change`'s (or `undo`'s) error is one of a setting that is as asked, made or already so, with a warning
+/// that its module did not go back to its default session (`CHANGED_BUT`, `ALREADY_BUT`): the window and the command
+/// say it as done, with the warning, not as "not changed". Keeps `change`'s `Result<Option<Change>, String>`, which the
+/// window's worker hands on as it is.
+pub fn done_but(msg: &str) -> bool {
+    msg.starts_with(CHANGED_BUT) || msg.starts_with(ALREADY_BUT)
 }
 
 /// Puts the setting back to what it was before its last change in `log` (with a mask, only its own bits: a setting
@@ -1934,9 +2003,12 @@ mod tests {
             Elm::connect(Box::new(SimCar::engine_off().refusing_session(0x7C0, 0x01))).unwrap();
         elm.take_sent();
         let e = change(&mut elm, &s, &s.values["off"], &log).unwrap_err();
+        // second review: a result of its own, so the window and the command say it as made, with the warning
+        assert!(done_but(&e), "{e}");
         assert!(
-            e.starts_with("changed: on -> off (read back from the module), but WARNING: module 7C0 did not go back")
-                && e.contains("by itself"),
+            e.starts_with("Changed, but: WARNING: module 7C0 did not go back")
+                && e.contains("by itself")
+                && e.ends_with("The change itself was made: on -> off (read back from the module)"),
             "{e}"
         );
         assert_eq!(
@@ -1973,8 +2045,34 @@ mod tests {
             Elm::connect(Box::new(SimCar::engine_off().refusing_session(0x7C0, 0x03))).unwrap();
         elm.take_sent();
         let e = change(&mut elm, &s, &s.values["off"], &log).unwrap_err();
-        assert!(e.contains("refused"), "{e}");
+        assert!(e.contains("refused") && !done_but(&e), "{e}");
         assert_eq!(sessions(sent(&mut elm)), [vec![0x10, 0x03]]);
+        // already so, and 10 01 refused: as is, with the warning
+        let mut elm =
+            Elm::connect(Box::new(SimCar::engine_off().refusing_session(0x7C0, 0x01))).unwrap();
+        let e = change(&mut elm, &s, &s.values["on"], &log).unwrap_err();
+        assert!(
+            done_but(&e) && e.starts_with("Already so, but: WARNING"),
+            "{e}"
+        );
+        // second review: 10 03 answered with another session echoed (50 01) is not the session opened: nothing written,
+        // 10 01 asked, the error given
+        let mut elm = Elm::connect(Box::new(
+            SimCar::engine_off().echoing_another_session(0x7C0),
+        ))
+        .unwrap();
+        elm.take_sent();
+        let e = change(&mut elm, &s, &s.values["off"], &log).unwrap_err();
+        assert!(
+            e.starts_with("not changed: the extended session could not be opened (an answer that is not this session's"),
+            "{e}"
+        );
+        let sent_now = sent(&mut elm);
+        assert_eq!(
+            sessions(sent_now.clone()),
+            [vec![0x10, 0x03], vec![0x10, 0x01]]
+        );
+        assert!(!sent_now.iter().any(|d| d[0] == 0x2E), "nothing written");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2003,6 +2101,17 @@ mod tests {
             with("Cluster: service reminder", "mi", 2, 20_000.0),
             with("Cluster: service reminder", "miles", 4, 100.0),
             with("Cluster: service reminder", "m", 2, 65_000.0),
+            // second review: wider distance units, scaled forms, and 3 bytes or more in no unit or an unknown one
+            with("Cluster: service reminder", "kilometres", 2, 20_000.0),
+            with("Cluster: service reminder", "Kilometers", 3, 100.0),
+            with("Cluster: service reminder", "0.1km", 3, 100.0),
+            with("Cluster: service reminder", "10 m", 2, 50_000.0),
+            with("Cluster: service reminder", "ft", 3, 100.0),
+            with("Cluster: service reminder", "feet", 2, 30_000.0),
+            with("Cluster: service reminder", "yd", 4, 100.0),
+            with("Cluster: service reminder", "yards", 2, 12_000.0),
+            with("Cluster: K factor", "", 4, 100.0),
+            with("Cluster: pulse count", "pulses", 3, 100.0),
         ] {
             let why = bad.refused().unwrap_or_default();
             assert!(why.contains("odometer"), "{bad:?}: {why}");
@@ -2016,6 +2125,11 @@ mod tests {
             with("Cluster: speed warning", "km/h", 2, 60_000.0).refused(),
             None
         );
+        // a known unit at 3 bytes or more is a setting; so is a short number in no unit
+        assert_eq!(with("Cluster: delay", "ms", 4, 100_000.0).refused(), None);
+        assert_eq!(with("Cluster: chime volume", "", 2, 100.0).refused(), None);
+        let k = with("Cluster: K factor", "", 4, 100.0).refused().unwrap();
+        assert!(k.contains("4 bytes in no unit"), "{k}");
         // a value list with those words in its name is as before
         let listed = SettingDef {
             name: "Cluster: trip computer total".into(),

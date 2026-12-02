@@ -3618,11 +3618,28 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
             return Err("not changed".into());
         }
     }
+    // a Ctrl+C between 10 03 and 10 01 only marks the run interrupted, so the change goes on to put the module back
+    // (10 01) before the program ends; a second Ctrl+C ends it as always (ICA-186 review)
+    actuator::catch_interrupt_once();
     // an undo puts back the exact bytes the log kept, without a numeric setting's range check (ICA-186 review)
     let done = if value.is_some() {
-        settings::change(&mut elm, s, &target, &log)?
+        settings::change(&mut elm, s, &target, &log)
     } else {
-        settings::undo(&mut elm, s, &log)?
+        settings::undo(&mut elm, s, &log)
+    };
+    // made (or already so), but the module did not go back to its default session: the change and the way back said,
+    // then the warning, and the run ends in an error
+    let done = match done {
+        Err(m) if settings::done_but(&m) => {
+            println!("{m}");
+            if m.starts_with(settings::CHANGED_BUT) {
+                println!("The way back: icarus obd setting-undo {:?}", s.name);
+            }
+            return Err(
+                "the module did not go back to its default session (the warning above)".into(),
+            );
+        }
+        other => other?,
     };
     match done {
         None => println!("Already so: nothing written."),

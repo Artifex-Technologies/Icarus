@@ -1472,16 +1472,7 @@ impl App {
                         self.error = Some(m);
                     }
                 },
-                Event::SettingDone(r) => match r {
-                    Ok(m) => {
-                        self.status = m;
-                        self.error = None;
-                    }
-                    Err(m) => {
-                        self.status = "The setting was not changed.".into();
-                        self.error = Some(m);
-                    }
-                },
+                Event::SettingDone(r) => (self.status, self.error) = setting_done(r),
                 Event::Charging(c) => {
                     self.status = "Battery and charging measured.".into();
                     self.charging = Some(c);
@@ -6663,6 +6654,21 @@ impl eframe::App for App {
     }
 }
 
+/// The status line and the error a setting's change (or undo) leaves: what was done, or "not changed" with why. A
+/// change made and read back whose module did not go back to its default session (`settings::done_but`) is said as
+/// changed, with its warning, never as "not changed" (ICA-186 review).
+fn setting_done(r: Result<String, String>) -> (String, Option<String>) {
+    match r {
+        Ok(m) => (m, None),
+        Err(m) if icarus_obd::settings::done_but(&m) => (
+            "The setting was changed, but its module did not go back to its default session."
+                .into(),
+            Some(m),
+        ),
+        Err(m) => ("The setting was not changed.".into(), Some(m)),
+    }
+}
+
 /// A learned routine on the Learning page, in a line: "module 7E0 (answers 7E8), routine 0203, parameters 01".
 fn service_detail(s: &icarus_obd::service::ServiceDef) -> String {
     let params = if s.params.is_empty() {
@@ -8903,5 +8909,33 @@ mod adapter_choice {
             "{log}"
         );
         drop(home);
+    }
+}
+
+#[cfg(test)]
+mod setting_words {
+    use super::setting_done;
+
+    /// ICA-186 review: a change made and read back whose module did not go back to its default session is said as
+    /// changed, with the warning, never "not changed"; a change done, or one refused, as before.
+    #[test]
+    fn a_change_made_with_a_warning_is_said_as_made() {
+        let made = format!(
+            "{}WARNING: module 7C0 did not go back to its default session (10 01: no answer). The change itself was \
+             made: on -> off (read back from the module)",
+            icarus_obd::settings::CHANGED_BUT
+        );
+        let (status, error) = setting_done(Err(made.clone()));
+        assert_eq!(
+            status,
+            "The setting was changed, but its module did not go back to its default session."
+        );
+        assert_eq!(error, Some(made));
+        assert!(!status.contains("not changed"));
+        let (status, error) = setting_done(Err("the module refused: request out of range".into()));
+        assert_eq!(status, "The setting was not changed.");
+        assert!(error.is_some());
+        let (status, error) = setting_done(Ok("Chime: on -> off".into()));
+        assert_eq!((status.as_str(), error), ("Chime: on -> off", None));
     }
 }
