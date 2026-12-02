@@ -223,6 +223,26 @@ offer that value, "Measured by the adapter at the OBD port (ATRV)". An adapter's
 about 1.5 V), so a verdict from it that is not good, or would be another within 0.3 V, says to check with a multimeter
 on the battery before acting on it.
 
+A cranking test: `icarus obd charging --crank --battery agm [--maker-min 9.6] [--seconds 30]`, or Start the test in the
+same card. With the engine off for 2 seconds (it checks engine speed and takes the median of the voltage meanwhile as
+the resting voltage), it tells me to start the engine, then reads only the battery voltage (the adapter's ATRV, or a
+J2534 cable's battery reading) as fast as the adapter answers until the voltage reaches the charging level (13.2 V for
+an AGM, 13.0 V for a flooded battery) or 30 seconds pass. Icarus sends nothing to start the engine. It reports the lowest
+reading, the drop from resting and how many reads a second the adapter gave, judged by the battery maker's lowest
+cranking voltage when I give it, else by rules of thumb for a 12 V battery near 70 °F: under 9.6 V weak, 9.6 to 10 V
+borderline, 10 V or more healthy. A starter pulls any battery down more than a volt, so an engine that started with a
+smaller dip is "not caught" (the adapter was too slow to see the bottom), never healthy; a dip read at fewer than 4
+reads a second (counted through the dip, not the whole wait) is "too slow to judge", and one with a read unanswered in
+it is "not caught" (an adapter that stops answering under the starter's load suggests a deep dip), unless it is weak
+anyway. The test is refused while a recording is on (the window's Record drive, or another program's), since it reads
+the voltage as fast as the adapter answers. The engine counts as started on two readings in a row at
+the charging level and at least 0.2 V above resting (more than ATRV's 0.1 V step). No start within the time ends the
+test with nothing judged. A key off that answers CAN ERROR or UNABLE TO CONNECT counts as no answer (the engine off); a
+resting voltage at the charging level with the key on is the battery's surface charge, and the test asks me to wait or
+to switch the headlights on for a minute first. On the command line, the VIN is read (09 02) before the test, so the
+result can be kept under the vehicle. Each result goes into `cranking.toml` in the vehicle's folder (written whole with the
+folder locked); none for the simulated vehicle, a replayed capture, a blank VIN or a guest session.
+
 Before a write, the battery is the adapter's reading at that moment. Changing a setting and running a service routine
 are refused under 12.0 V, and when the adapter cannot measure it. From 12.0 V to under 12.4 V they go ahead with a note
 that a charger on the battery is safer (and that a multimeter settles a reading that close); at 12.4 V or more nothing

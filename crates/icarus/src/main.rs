@@ -388,6 +388,10 @@ Trouble codes:
   icarus obd charging --adapter A [--battery agm|flooded] [--seconds 20]
                                              battery and charging voltage judged for the battery fitted (engine running:
                                              charging; engine off after sitting: state of charge)
+  icarus obd charging --crank --adapter A [--battery agm|flooded] [--maker-min V] [--seconds 30]
+                                             a cranking test: engine off, then start it when told; the lowest voltage
+                                             and the drop, judged by the battery maker's figure or rules of thumb, kept
+                                             in the vehicle's folder; only voltage reads while cranking
   icarus obd clear --adapter A [--module ID] [--yes]
                                              clear codes (every OBD-II module, or one): saves a report first, engine off
   icarus obd report --adapter A [--scan] [--out FILE]
@@ -706,6 +710,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--low-byte-first",
             "--high-byte-first",
             "--unsigned",
+            "--crank",
         ]
         .contains(&a[i].as_str())
         {
@@ -1483,8 +1488,24 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
     let args = parse_args(
         a.get(1..).unwrap_or(&[]),
         &[
-            "adapter", "every", "count", "csv", "make", "out", "value", "seconds", "module",
-            "battery", "set", "year", "find", "note", "gps", "secs", "variant",
+            "adapter",
+            "every",
+            "count",
+            "csv",
+            "make",
+            "out",
+            "value",
+            "seconds",
+            "module",
+            "battery",
+            "set",
+            "year",
+            "find",
+            "note",
+            "gps",
+            "secs",
+            "variant",
+            "maker-min",
         ],
     )?;
     // a read-only session refuses a write before the adapter is even opened (ICA-192): nothing is sent, not a read
@@ -3045,6 +3066,9 @@ fn obd_charging(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         Some(b) => charging::Battery::parse(b).ok_or("--battery is agm or flooded")?,
         None => charging::Battery::Agm,
     };
+    if args.opt("crank").is_some() {
+        return obd_crank(elm, args, battery);
+    }
     let secs: u64 = args
         .opt("seconds")
         .map(|v| v.parse().map_err(|_| "--seconds needs a number"))
@@ -3061,6 +3085,57 @@ fn obd_charging(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         c.max,
         if c.running { "running" } else { "off" }
     );
+    Ok(())
+}
+
+/// `icarus obd charging --crank` (ICA-182): the cranking test, judged and kept in the vehicle's folder.
+fn obd_crank(elm: &mut dyn Link, args: &Args, battery: charging::Battery) -> Result<(), String> {
+    use icarus_obd::crank;
+    let mut setup = crank::Setup::new(battery);
+    setup.maker_min = args
+        .opt("maker-min")
+        .map(|v| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|x| (5.0..13.0).contains(x))
+                .ok_or("--maker-min takes the battery maker's lowest cranking voltage, such as 9.6")
+        })
+        .transpose()?;
+    if let Some(s) = args.opt("seconds") {
+        setup.timeout = s
+            .parse::<f64>()
+            .ok()
+            .filter(|x| (5.0..=120.0).contains(x))
+            .ok_or("--seconds takes 5 to 120 seconds to wait for the start")?;
+    }
+    // the test reads the voltage as fast as the adapter answers: not while a drive is being recorded
+    if let Some(p) = icarus_obd::drivelog::recording_now() {
+        return Err(format!(
+            "a drive is being recorded ({}): stop the recording first, then run the cranking test",
+            p.display()
+        ));
+    }
+    let vin = j1979::vin(elm).ok().flatten();
+    eprintln!(
+        "Cranking test: the engine must be off; checking for {} s...",
+        crank::OFF_FOR
+    );
+    let t0 = Instant::now();
+    let c = crank::run(
+        elm,
+        &setup,
+        &mut || t0.elapsed().as_secs_f64(),
+        &mut std::thread::sleep,
+        &mut |l| eprintln!("{l}"),
+    )?;
+    println!("{}", c.words);
+    println!("({})", c.numbers());
+    if c.verdict != crank::Verdict::NoStart {
+        match crank::keep(vin.as_deref(), elm.stand_in(), &c) {
+            Ok(p) => println!("Kept in {}.", p.display()),
+            Err(why) => println!("Not kept: {why}."),
+        }
+    }
     Ok(())
 }
 

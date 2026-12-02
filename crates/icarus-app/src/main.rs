@@ -5,6 +5,7 @@
 mod autoconn;
 mod confirm;
 mod connlog;
+mod crank;
 mod devices;
 mod fuel;
 mod gauges;
@@ -17,6 +18,7 @@ mod scout;
 mod single;
 mod worker;
 
+use crank::CrankCard;
 use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use icarus_core::def::{fmt_num, Kind};
 use icarus_obd::garage::{self, Described};
@@ -403,6 +405,9 @@ struct App {
     recalls: Option<Vec<icarus_obd::nhtsa::Recall>>,
     asking: bool,
     charging: Option<icarus_obd::charging::Check>,
+    /// The cranking test (ICA-182): the battery maker's lowest cranking voltage as typed, one running, and the last
+    /// result with where it was kept.
+    crank: CrankCard,
     /// The bus monitor: the source (adapter or a Linux CAN interface), its last view.
     bus_can: bool,
     bus_ifname: String,
@@ -717,6 +722,7 @@ impl App {
             recalls: None,
             asking: false,
             charging: None,
+            crank: CrankCard::default(),
             bus_can: false,
             bus_ifname: "can0".into(),
             bus_dbc_path: String::new(),
@@ -1448,6 +1454,14 @@ impl App {
                 Event::Charging(c) => {
                     self.status = "Battery and charging measured.".into();
                     self.charging = Some(c);
+                }
+                Event::Crank(r) => {
+                    self.status = match &r {
+                        Ok((c, _)) => format!("Cranking test: {}.", c.verdict.word()),
+                        Err(_) => "The cranking test did not run.".into(),
+                    };
+                    self.crank.running = false;
+                    self.crank.result = Some(r);
                 }
                 Event::SelfTests(r) => {
                     self.status = format!("{} on-board test results read.", r.len());
@@ -2886,6 +2900,11 @@ impl App {
                     .small()
                     .weak(),
                 );
+            }
+            ui.separator();
+            if let Some(setup) = self.crank.ui(ui, pal, self.battery_agm) {
+                self.live_on = false;
+                let _ = self.tx.send(Cmd::Crank(setup));
             }
         });
         card(ui, pal, "On-board test results (Mode 06)", |ui| {

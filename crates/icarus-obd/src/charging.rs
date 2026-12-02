@@ -35,6 +35,18 @@ impl Battery {
     }
 }
 
+/// The voltage at which the battery is being charged, for this battery: its full resting voltage (12.8 V for an AGM,
+/// 12.6 V for a flooded one, the first step of `judge`'s state of charge) plus 0.4 V. A battery alone does not hold
+/// above that for long (the surface charge after a drive fades), so a reading there means the alternator is running: the
+/// cranking test's sign that the engine started (`crank`), and a parked window's sign to read the vehicle again
+/// (ICA-180). For a flooded battery it is `judge`'s own 13 V, under which a running engine is not charging.
+pub fn charging_level(battery: Battery) -> f64 {
+    match battery {
+        Battery::Agm => 13.2,
+        Battery::Flooded => 13.0,
+    }
+}
+
 /// Where a check's voltages came from (ICA-111).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {

@@ -68,6 +68,9 @@ pub enum Cmd {
     Health,
     /// Measure battery and charging voltage for some seconds.
     Charging(u64, icarus_obd::charging::Battery),
+    /// A cranking test (ICA-182: `icarus_obd::crank`): the engine seen off, then only voltage reads while the person
+    /// starts it; the result kept in the vehicle's folder. Answered with `Event::Crank`.
+    Crank(icarus_obd::crank::Setup),
     /// Watch the bus: through the connected adapter (None) or a Linux CAN interface (its name). Ends with BusStop or any
     /// other command. A learning watch (true) is saved as a session in the vehicle's Logs folder when it ends.
     BusStart(Option<String>, bool),
@@ -304,6 +307,8 @@ pub enum Event {
     /// A health check as kept and compared (ICA-214), or why it could not be read.
     Health(Result<Box<icarus_obd::health::Health>, String>),
     Charging(icarus_obd::charging::Check),
+    /// A cranking test's result and where it was kept (or why not), or why it did not run.
+    Crank(CrankResult),
     Bus(Box<BusView>),
     /// Codes cleared (what was said), and the Vehicle page's information read again.
     Cleared(String, Box<Info>),
@@ -804,6 +809,24 @@ pub(crate) fn run_with(
                     Err(m) => send(Event::Failed(m)),
                 }
             }
+            Some(Cmd::Crank(setup)) => {
+                // the test reads the voltage as fast as the adapter answers, for up to half a minute: not with a
+                // recording's sweeps between its reads
+                if recorder.is_some() {
+                    send(Event::Crank(Err(
+                        "a recording is on: stop Record drive first (the test reads only the voltage, as fast as the \
+                         adapter answers)"
+                            .into(),
+                    )));
+                    continue;
+                }
+                let Some(e) = elm.as_mut() else {
+                    send(Event::Crank(Err("connect first".into())));
+                    continue;
+                };
+                live.clear();
+                send(Event::Crank(crank(e, &setup, vin.as_deref(), &send)));
+            }
             Some(Cmd::SelfTests) => {
                 let Some(e) = elm.as_mut() else { continue };
                 live.clear();
@@ -1174,6 +1197,38 @@ pub(crate) fn run_with(
             }
         }
     }
+}
+
+/// A cranking test's result and where it was kept (or why not), or why it did not run.
+pub type CrankResult = Result<(icarus_obd::crank::Crank, Result<String, String>), String>;
+
+/// The cranking test on the open connection (ICA-182), its steps said as status lines, and the result kept in the
+/// vehicle's folder by `crank::keep`'s rules (none for a stand-in, a VIN that names no vehicle or a guest session).
+fn crank(
+    e: &mut Elm,
+    setup: &icarus_obd::crank::Setup,
+    vin: Option<&str>,
+    send: &dyn Fn(Event),
+) -> CrankResult {
+    use icarus_obd::crank;
+    send(Event::Status(format!(
+        "Cranking test: checking the engine is off ({} s)...",
+        crank::OFF_FOR
+    )));
+    let t0 = Instant::now();
+    let c = crank::run(
+        e,
+        setup,
+        &mut || t0.elapsed().as_secs_f64(),
+        &mut std::thread::sleep,
+        &mut |l| send(Event::Status(l.to_string())),
+    )?;
+    let kept = if c.verdict == crank::Verdict::NoStart {
+        Err("no start came, so nothing was kept".to_string())
+    } else {
+        crank::keep(vin, icarus_obd::link::Link::stand_in(e), &c).map(|p| p.display().to_string())
+    };
+    Ok((c, kept))
 }
 
 /// Starts a recording on the open connection: the values the vehicle offers, its module data (the set chosen as `icarus obd
@@ -3050,6 +3105,55 @@ pub(crate) mod tests {
         drop(ctx);
         worker.join().unwrap();
         drop(home);
+    }
+
+    /// Review of ICA-182: the cranking test is refused while Record drive is on, with why, and nothing of it is read.
+    #[test]
+    fn the_cranking_test_waits_for_a_recording_to_stop() {
+        let _home = crate::TestHome::new("worker-crank-recording");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let open = |_: &str| -> Result<Elm, String> {
+                Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).map_err(|e| e.to_string())
+            };
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &open,
+                &|| Ok(()),
+            )
+        });
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(Cmd::Record(Some(RecordStart {
+            gps: None,
+            settings_error: None,
+            watch_slow: vec![],
+            quiet: true,
+            watch: vec![],
+        })))
+        .unwrap();
+        until(&erx, "the start", &|e| {
+            matches!(e, Event::Recording(Rec::Started { .. }))
+        });
+        ctx.send(Cmd::Crank(icarus_obd::crank::Setup::new(
+            icarus_obd::charging::Battery::Agm,
+        )))
+        .unwrap();
+        let seen = until(&erx, "the refusal", &|e| matches!(e, Event::Crank(_)));
+        let Some(Event::Crank(Err(why))) = seen.last() else {
+            panic!("not refused");
+        };
+        assert!(why.contains("a recording is on"), "{why}");
+        ctx.send(Cmd::Record(None)).unwrap();
+        until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        drop(ctx);
+        worker.join().unwrap();
     }
 
     /// ICA-111 through the window's worker: the battery is measured when a confirmation is about to be asked (the
