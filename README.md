@@ -1317,6 +1317,29 @@ icarus set IMAGE.bin FILE.xdf "Cooling fan on at idle" off                      
 icarus checksums IMAGE.bin FILE.checksums.toml                                      # are the checksums right?
 ```
 
+Many cells at once: a block of a table by its rows and columns (from 0, both ends included; the whole table when
+neither is given), or the values of a tab-separated file with its axes.
+
+```sh
+icarus set IMAGE.bin FILE.xdf "Spark" --rows 4-9 --cols 2-6 --add 1.5      # 1.5 added to each cell
+icarus set IMAGE.bin FILE.xdf "Spark" --rows 4-9 --scale 95%               # 95 % of each value
+icarus set IMAGE.bin FILE.xdf "Spark" 20 --rows 0-3 --cols 0-1             # 20 in every cell of the block
+icarus set IMAGE.bin FILE.xdf "Spark" --rows 4-9 --cols 2-6 --smooth       # smoothed
+icarus set IMAGE.bin FILE.xdf "Spark" --rows 4 --interpolate h             # row 4 a straight line between its ends
+icarus show IMAGE.bin FILE.xdf "Spark" --tsv --rows 4-9 > spark.tsv         # the block as text, with its axes
+icarus set IMAGE.bin FILE.xdf "Spark" --from spark.tsv                     # ...and back, where its axes say
+```
+
+Each cell goes through the same edit as a single one (the definition's limits, the refusals below, the nearest value
+the cell can store), and a value past what the cell's type can store is refused rather than held at its end. If any
+one cell is refused, the whole edit is, and nothing is written. `--interpolate` keeps the ends (`h`: each row's first
+and last cells, `v`: each column's, `plane`: the four corners) and spaces the rest by the axis's breakpoints (by position
+when the axis has none); `--smooth` makes each cell the 1-2-1 weighted mean of itself and the cells around it, as they
+were before. The text file is what `show --tsv` writes: the values' unit and the column breakpoints on the first line,
+then a line per row with its breakpoint first, tab-separated (a spreadsheet opens and saves it as it is). Its
+breakpoints must be the map's, all or a run of them in order; a file whose axes are not the map's is refused with both
+lists.
+
 Every edit is saved as a new file (`IMAGE-edited.bin` beside it, or in the vehicle's Custom tunes folder when the image is in
 its OEM tunes folder; `--out` to choose), never over a file. In the window, the Maps page does the same: click a cell, type a
 value (or step it with - and +), Undo this map / Undo all, Save. A table shows as its cells, as a 2D graph (a line per
@@ -1545,6 +1568,7 @@ settings (both above).
 ```sh
 icarus def DEF [--find TEXT]                      # what a definition describes; --find searches map names
 icarus show IMAGE.bin DEF NAME                    # one map, curve or value from an image, in real units
+icarus show IMAGE.bin DEF NAME --tsv              # a table as tab-separated text with its axes (--rows/--cols: a block)
 icarus diff ORIGINAL.bin TUNED.bin --def DEF      # what a tune changed, map by map and cell by cell
 ```
 

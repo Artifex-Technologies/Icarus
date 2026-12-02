@@ -1,6 +1,7 @@
 //! `icarus`: the command line of the Icarus tuning tool. Files first (definitions, images, what a tune changed), then the
 //! vehicle through an OBD adapter, read-only.
 
+use icarus_core::block::{Block, Line, Op};
 use icarus_core::def::{fmt_num, Definition, Kind};
 use icarus_core::rom::{self, Rom};
 use icarus_obd::elm::{Elm, Search};
@@ -27,12 +28,21 @@ const HELP: &str = "icarus: vehicle tuning, learning and diagnostics
 
 Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf or an ASAM .a2l definition):
   icarus def DEF [--find TEXT]               what a definition describes (with --find: the matching maps)
-  icarus show IMAGE.bin DEF NAME             one map or value from an image, in real units
+  icarus show IMAGE.bin DEF NAME [--tsv [--rows A-B --cols C-D]]
+                                             one map or value from an image, in real units; --tsv: a table (or the rows
+                                             and columns given, from 0) as tab-separated text with its axes
   icarus set IMAGE.bin DEF NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]
                                              change one value, table cell (from 0) or switch (on/off) and save a NEW file
                                              (never over one), its checksums corrected where they are known
                                              (<definition>.checksums.toml beside the definition, or --checksums); with
                                              --version the change is kept as a named version of the image instead
+  icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane
+                                             the same for a block of a table (the whole table without --rows/--cols):
+                                             VALUE in every cell, N added, P % of each value, smoothed, or interpolated
+                                             between the ends kept; refused as a whole when any cell is
+  icarus set IMAGE.bin DEF NAME --from FILE.tsv
+                                             the values in a tab-separated file with axes (as show --tsv writes it), put
+                                             where its axes say; axes that are not the table's are refused
   icarus checksums IMAGE.bin CHECKSUMS.toml  whether an image's checksums are right
   icarus diff ORIGINAL.bin TUNED.bin|VERSION.version.toml [--def DEF]
                                              what a tune (or a version) changed: byte ranges, and with a definition each
@@ -736,6 +746,8 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--unsigned",
             "--crank",
             "--reset-protocol",
+            "--tsv",
+            "--smooth",
         ]
         .contains(&a[i].as_str())
         {
@@ -920,14 +932,102 @@ fn print_element(def: &Definition, rom: &Rom, e: &icarus_core::def::Element) -> 
 }
 
 fn cmd_show(a: &[String]) -> Result<(), String> {
-    let args = parse_args(a, &[])?;
+    let args = parse_args(a, &["rows", "cols"])?;
     let [image, defp, name] = args.pos.as_slice() else {
-        return Err("usage: icarus show IMAGE.bin DEF.xdf|.a2l NAME".into());
+        return Err(
+            "usage: icarus show IMAGE.bin DEF.xdf|.a2l NAME [--tsv [--rows A-B --cols C-D]]".into(),
+        );
     };
     let def = load_def(defp)?;
     let rom = Rom::new(load_image(image, Some(&def))?);
     let e = def.element(name).map_err(|e| e.to_string())?;
-    print_element(&def, &rom, e)
+    if args.opt("tsv").is_none() {
+        if args.opt("rows").is_some() || args.opt("cols").is_some() {
+            return Err("--rows and --cols choose the block --tsv writes".into());
+        }
+        return print_element(&def, &rom, e);
+    }
+    let Kind::Table(t) = &e.kind else {
+        return Err(format!(
+            "{} is not a table: --tsv writes a table with its axes",
+            e.title
+        ));
+    };
+    let block = block_arg(&args, &t.z)?;
+    print!("{}", def.tsv(&rom, t, block).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// A range of rows or columns from 0 ("3-7", or "3" for one), both ends included.
+fn range_arg(text: &str, what: &str) -> Result<(usize, usize), String> {
+    let num = |s: &str| {
+        s.trim()
+            .parse::<usize>()
+            .map_err(|_| format!("--{what} is A-B or A (from 0), not {text:?}"))
+    };
+    match text.split_once('-') {
+        Some((a, b)) => Ok((num(a)?, num(b)?)),
+        None => num(text).map(|a| (a, a)),
+    }
+}
+
+/// The block `--rows A-B --cols C-D` names in a table of `d`'s size: every row, or every column, for the one not given.
+fn block_arg(args: &Args, d: &icarus_core::def::Data) -> Result<Block, String> {
+    let whole = Block::whole(d);
+    let rows = args
+        .opt("rows")
+        .map(|r| range_arg(r, "rows"))
+        .transpose()?
+        .unwrap_or((whole.top, whole.bottom));
+    let cols = args
+        .opt("cols")
+        .map(|c| range_arg(c, "cols"))
+        .transpose()?
+        .unwrap_or((whole.left, whole.right));
+    Ok(Block::new((rows.0, cols.0), (rows.1, cols.1)))
+}
+
+/// The operation `icarus set` asks of a block: VALUE, or one of --add, --scale, --smooth, --interpolate. None for a
+/// single cell's VALUE (no block option given).
+fn block_op(args: &Args, value: Option<&String>) -> Result<Option<Op>, String> {
+    let number = |k: &str, v: &str| {
+        v.trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .map_err(|_| format!("--{k} takes a number, not {v:?}"))
+    };
+    let mut ops = Vec::new();
+    if let Some(v) = args.opt("add") {
+        ops.push(Op::Add(number("add", v)?));
+    }
+    if let Some(v) = args.opt("scale") {
+        ops.push(Op::Scale(number("scale", v)?));
+    }
+    if args.opt("smooth").is_some() {
+        ops.push(Op::Smooth);
+    }
+    if let Some(v) = args.opt("interpolate") {
+        ops.push(Op::Interpolate(match v {
+            "h" => Line::Horizontal,
+            "v" => Line::Vertical,
+            "plane" => Line::Plane,
+            _ => return Err(format!("--interpolate is h, v or plane, not {v:?}")),
+        }));
+    }
+    let block = args.opt("rows").is_some() || args.opt("cols").is_some() || !ops.is_empty();
+    match (value, ops.len()) {
+        (_, n) if n > 1 => {
+            Err("one of --add, --scale, --smooth and --interpolate at a time".into())
+        }
+        (Some(_), 1) => {
+            Err("a VALUE, or --add, --scale, --smooth or --interpolate: one or the other".into())
+        }
+        (None, 1) => Ok(ops.pop()),
+        (Some(v), _) if block => Ok(Some(Op::Set(
+            v.parse().map_err(|_| format!("{v:?} is not a number"))?,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// The checksum descriptions for a definition: --checksums FILE, else <definition>.checksums.toml beside it, else none.
@@ -951,9 +1051,27 @@ fn load_checksums(
 }
 
 fn cmd_set(a: &[String]) -> Result<(), String> {
-    let args = parse_args(a, &["row", "col", "out", "checksums", "version", "note"])?;
-    let [image, defp, name, value] = args.pos.as_slice() else {
-        return Err("usage: icarus set IMAGE.bin DEF.xdf|.a2l NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]".into());
+    let args = parse_args(
+        a,
+        &[
+            "row",
+            "col",
+            "out",
+            "checksums",
+            "version",
+            "note",
+            "rows",
+            "cols",
+            "add",
+            "scale",
+            "interpolate",
+            "from",
+        ],
+    )?;
+    let (image, defp, name, value) = match args.pos.as_slice() {
+        [image, defp, name] => (image, defp, name, None),
+        [image, defp, name, value] => (image, defp, name, Some(value)),
+        _ => return Err("usage: icarus set IMAGE.bin DEF.xdf|.a2l NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]\n       icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane\n       icarus set IMAGE.bin DEF NAME --from FILE.tsv".into()),
     };
     if args.opt("version").is_some() && args.opt("out").is_some() {
         return Err("--version keeps the change as a version (stock stays as it is); --out writes an image: one or the other".into());
@@ -962,6 +1080,19 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let mut rom = Rom::new(load_image(image, Some(&def))?);
     let specs = load_checksums(defp, args.opt("checksums"), rom.len())?;
     let e = def.element(name).map_err(|e| e.to_string())?;
+    let op = block_op(&args, value)?;
+    if args.opt("from").is_some() && value.is_some() {
+        return Err("--from puts the file's values where its axes say: no VALUE with it".into());
+    }
+    if args.opt("from").is_some() || op.is_some() {
+        if !set_block(&def, &mut rom, e, &args, op)? {
+            return Ok(());
+        }
+        return keep_edit(&rom, &def, &specs, image, &args);
+    }
+    let Some(value) = value else {
+        return Err("a VALUE to set, --add, --scale, --smooth, --interpolate or --from".into());
+    };
     let num = |k: &str| {
         args.opt(k)
             .map(|v| {
@@ -1010,11 +1141,89 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             }
         }
     }
+    keep_edit(&rom, &def, &specs, image, &args)
+}
+
+/// `icarus set` on a block (ICA-137): the operation asked (or the values of `--from`'s file, where its axes say) done to
+/// element `e` through `Definition::edit_cells`, every cell changed said. False when no cell changed (nothing to keep).
+fn set_block(
+    def: &Definition,
+    rom: &mut Rom,
+    e: &icarus_core::def::Element,
+    args: &Args,
+    op: Option<Op>,
+) -> Result<bool, String> {
+    if args.opt("row").is_some() || args.opt("col").is_some() {
+        return Err("--row and --col choose one cell; a block is --rows A-B and --cols C-D".into());
+    }
+    let d = match &e.kind {
+        Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d) => d,
+        Kind::Flag(_) => return Err(format!("{} is a switch: on or off", e.title)),
+    };
+    let (block, op) = match (args.opt("from"), op) {
+        (None, Some(op)) => (block_arg(args, d)?, op),
+        (Some(file), None) if args.opt("rows").is_none() && args.opt("cols").is_none() => {
+            let Kind::Table(t) = &e.kind else {
+                return Err(format!(
+                    "{} is not a table: --from reads a table with its axes",
+                    e.title
+                ));
+            };
+            let text = std::fs::read_to_string(file).map_err(|x| format!("{file}: {x}"))?;
+            let (b, v) = def
+                .from_tsv(rom, t, &text)
+                .map_err(|x| format!("{file}: {x}"))?;
+            (b, Op::Values(v))
+        }
+        _ => {
+            return Err(
+                "--from puts the file's values where its axes say: no VALUE, --rows, --cols or other operation with it"
+                    .into(),
+            )
+        }
+    };
+    let changes = def
+        .edit_cells(rom, e, block, &op)
+        .map_err(|x| x.to_string())?;
+    println!(
+        "{}, rows {}-{}, columns {}-{}: {} ({} cell(s) changed)",
+        e.title,
+        block.top,
+        block.bottom,
+        block.left,
+        block.right,
+        op.describe(d),
+        changes.len()
+    );
+    for c in &changes {
+        println!(
+            "  [{}, {}]: {} -> {} {}",
+            c.row,
+            c.col,
+            fmt_num(c.old, d.decimals),
+            fmt_num(c.new, d.decimals),
+            d.units
+        );
+    }
+    if changes.is_empty() {
+        println!("Nothing changed (each cell already holds what was asked): no file written.");
+    }
+    Ok(!changes.is_empty())
+}
+
+/// What `icarus set` made, kept: as a version with --version, else as a new image (checksums corrected).
+fn keep_edit(
+    rom: &Rom,
+    def: &Definition,
+    specs: &[icarus_core::checksum::Spec],
+    image: &str,
+    args: &Args,
+) -> Result<(), String> {
     // ICA-58: the change kept as a version of the image (a small file of what changed against stock), not as an image
     if let Some(vname) = args.opt("version") {
         let (p, v) = icarus_core::version::save_edits(
-            &rom,
-            Some(&def),
+            rom,
+            Some(def),
             std::path::Path::new(image),
             vname,
             args.opt("note").unwrap_or(""),
@@ -1031,7 +1240,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
         .opt("out")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| icarus_core::edit::default_path(std::path::Path::new(image)));
-    let saved = icarus_core::edit::save(&rom, &specs, &out)?;
+    let saved = icarus_core::edit::save(rom, specs, &out)?;
     println!("{}", saved.summary());
     Ok(())
 }
