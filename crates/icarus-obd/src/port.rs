@@ -44,6 +44,7 @@ pub trait Port {
 ///   `sim:j1939`                    a simulated heavy-duty vehicle on J1939, for watching (ICA-94)
 ///   `sim:drive`                    the simulated car on a short drive: engine off, running, off (ICA-208)
 ///   `sim:engine`                   the simulated car with the engine alone answering OBD-II (ICA-118)
+///   `sim:revving`                  the simulated car with its engine revved up and down, 800 to 2,800 rpm (ICA-128)
 ///   `sim:replay=FILE`              the simulated car answering its live values from a recorded drive (ICA-127)
 ///   `replay:FILE`                  a capture played back: a real vehicle's recorded answers, no vehicle (ICA-127)
 ///   `/dev/ttyUSB0` or `/dev/ttyUSB0@115200`   a USB adapter (38400 baud unless given)
@@ -69,6 +70,9 @@ pub enum Target {
         /// `sim:engine`: the engine alone answers OBD-II's broadcasts (`SimCar::engine_only`), as on a vehicle with one
         /// OBD-II module; the response-count digit can be tried on it.
         engine_only: bool,
+        /// `sim:revving`: the engine revved up and down instead of idling (`SimCar::revving`), so engine speed moves
+        /// enough for `icarus obd suggest` to match by how it moves.
+        revving: bool,
     },
     Serial {
         path: String,
@@ -307,7 +311,13 @@ impl Target {
         }
         if matches!(
             s,
-            "sim" | "sim:off" | "sim:listen" | "sim:j1939" | "sim:drive" | "sim:engine"
+            "sim"
+                | "sim:off"
+                | "sim:listen"
+                | "sim:j1939"
+                | "sim:drive"
+                | "sim:engine"
+                | "sim:revving"
         ) {
             return Ok(Target::Sim {
                 engine_on: s != "sim:off",
@@ -315,6 +325,7 @@ impl Target {
                 j1939: s == "sim:j1939",
                 drive: s == "sim:drive",
                 engine_only: s == "sim:engine",
+                revving: s == "sim:revving",
             });
         }
         if let Some(rest) = s.strip_prefix("slcan:") {
@@ -434,6 +445,7 @@ impl Target {
                 engine_only: true, ..
             } => Box::new(crate::sim::SimCar::new().engine_only()),
             Target::Sim { drive: true, .. } => Box::new(crate::sim::SimCar::drive()),
+            Target::Sim { revving: true, .. } => Box::new(crate::sim::SimCar::new().revving()),
             Target::Sim { listen: true, .. } => Box::new(crate::sim::SimCar::listening()),
             Target::Sim { engine_on: true, .. } => Box::new(crate::sim::SimCar::new()),
             Target::Sim { engine_on: false, .. } => Box::new(crate::sim::SimCar::engine_off()),
@@ -1482,6 +1494,7 @@ pub(crate) mod tests {
                 j1939: false,
                 drive: false,
                 engine_only: false,
+                revving: false,
             }
         );
         assert_eq!(
@@ -1492,6 +1505,7 @@ pub(crate) mod tests {
                 j1939: false,
                 drive: false,
                 engine_only: false,
+                revving: false,
             }
         );
         assert_eq!(

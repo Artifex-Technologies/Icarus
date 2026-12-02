@@ -123,7 +123,11 @@ after the gates gets no file in the set (it is listed with the reasons).
    A value can also be written by hand in its module file in `~/.config/icarus/data/SET/` (for example `7E0.toml`:
    `name`, `byte`, `bits`, `mul`/`div`/`add`, `unit`), then checked with
    `icarus data check ~/.config/icarus/data/SET/7E0.toml --make toyota`.
-3. `icarus data SET --sample` shows what each sample answer decodes to.
+3. `icarus data SET --sample` shows what each sample answer decodes to, and with three samples or more what kind of thing
+   each byte is: constant, a counter, a few bits (the mask of those that changed) or analog. `icarus obd suggest --from
+   obdlink.csv` compares the transcript's module answers with the standard values the app read in it (a byte or pair
+   that follows one, or that J1979's own scaling turns into one), with no adapter; a pair it calls "low byte first" is
+   named with `--bits 16 --low-byte-first`.
 4. On the vehicle, `icarus obd data 7E0 --set SET --adapter A` reads it live; `icarus obd data --check 7E0 VALUE_ID` marks it
    as checked once it matched a gauge or the app.
 

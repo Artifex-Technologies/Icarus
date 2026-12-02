@@ -1124,18 +1124,43 @@ to name a value afterwards: [docs/CAPTURES.md](docs/CAPTURES.md).
 **Suggested names.** `icarus obd suggest [MODULE...] --adapter A [--set SET] [--seconds 60]` reads the standard values
 (engine speed, load, temperatures, throttle, voltage...) and the set's requests in turn, through the same gates and pacing
 as `icarus obd data`, then compares every byte and pair of bytes no value names (a capture's placeholders) with each
-standard value: one that rises and falls with it (Pearson's r 0.98 or more over 20 reads or more) is suggested as it, with
-the scale, for example `700 22 1F06, bytes 1-2 (16 bits): follows engine speed (r 1.000 over 369 reads): engine speed = raw
-x 0.5004 - 0.4998 rpm` on the simulated vehicle. A value that only rose while compared is marked, since a counter fits
-that as well.
+standard value. Each is read six ways, and the suggestion says which: `u8`, `s8` (signed: timing that goes negative at
+idle), and a pair as `u16` or `s16`, high byte first or low byte first. One that rises and falls with a standard value
+(Pearson's r 0.98 or more over 20 reads or more) is suggested as it, with the scale and how strong the guess is (strong,
+fair or weak: weak when it only went one way or rests on fewer than 40 reads); a fitted scale within 3 % of a common
+factor is shown as that factor with the fit beside it. On the simulated vehicle revved up and down (`--adapter
+sim:revving`): `700 22 1F06, bytes 1-2 (u16, high byte first): follows engine speed (r 1.000 over 231 reads, strong):
+engine speed = raw x 0.5 (fitted 0.4992) + 3.681 rpm`.
+
+A value that hardly moved is not matched by how it moves, since a few steps of a slow value fit nearly anything: under
+600 rpm, 9.3 mph (15 km/h), 10.8 °F (6 °C) or 2.2 psi (15 kPa) between its 10th and 90th percentile, it is listed as not
+moving enough (at idle, engine speed on the simulated vehicle is). What else is tried:
+
+- **By scaling.** A byte or pair that J1979's own scaling of a value (A-40 for a temperature, A*100/255 for a percentage,
+  A/2-64 for timing, (A*256+B)/4 for engine speed, and the like) turns into that value, to a median error of one step
+  (or 2 % of its range), is suggested "by scaling", even when the value hardly moved: coolant rising 5.4 °F (3 °C) in a
+  byte kept as A-40 is found that way.
+- **Per-cylinder sets.** Four, six, eight, ten or twelve neighboring fields of one kind, each following one value with an
+  offset of its own (r 0.9 or more each), are one guessed set, one value a cylinder perhaps (timing or knock retard by
+  cylinder). It is said as a guess, never as what it is.
+- **Byte classes.** The bytes nothing matched are said as constant, a counter, a few bits (a mask of the bits that ever
+  changed) or analog, which says where to look next. `icarus data SET --sample` gives the same classes over a request's
+  sample answers (three or more).
+
+Each run's timed reads go into the vehicle's Logs folder (`suggest-DATE.txt`, the transcript's columns), and only for a
+vehicle: not for the simulated vehicle, a replayed capture, a blank VIN or a guest session. `icarus obd suggest [MODULE...]
+--from FILE... [--set SET]` compares those files again, or a capture's transcript CSV (`--transcript` of `icarus import`),
+with no adapter: several short runs pool their reads, each compared on its own time line, so two runs too short alone can
+find a value together. It reads only the files named (a text file of 32 MiB at most); `--set` names the bytes a set
+already covers. A pair kept low byte first is named with `icarus data name ... --bits 16 --low-byte-first`.
 
 Values that change with something done (a door, the brake pedal, the lights) are named by **marks**: while it reads, type
 what you are doing as you do it ("brake pressed", Enter; Enter alone counts "mark 1", "mark 2"). A bit (or a byte, when
 several of its bits change) that changed within 2 s before to 5 s after every mark of a name, at most twice a mark, and at
 no other time, is suggested as that: `700 22 1F07, byte 1 bit 0: changed with "brake pressed" (2 of 2, 0 to 1), "brake
 released" (2 of 2, 1 to 0) and at no other time` on the simulated vehicle. Do each thing twice or more, with time between;
-bytes already matched to a standard value are left out. Every suggestion is a guess to check (then `icarus data name` it);
-nothing is written.
+bytes already matched to a standard value or a set are left out. Every suggestion is a guess to check (then `icarus data
+name` it); nothing becomes a named value until I name it.
 
 ## Editing maps and checksums
 

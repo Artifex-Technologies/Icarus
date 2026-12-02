@@ -288,6 +288,8 @@ pub struct SimCar {
     reflashed: bool,
     /// The engine runs (`sim`), or the ignition is on with the engine off (`sim:off`).
     engine_on: bool,
+    /// The engine is revved up and down instead of idling (`revving`).
+    revving: bool,
     /// Whether the engine runs, asked before each command (`with_engine`, `drive`): a drive's engine off, then running,
     /// then off again, for recording by itself (ICA-208).
     engine_from: Option<Engine>,
@@ -704,6 +706,7 @@ impl SimCar {
             busy_data: None,
             reflashed: false,
             engine_on: true,
+            revving: false,
             engine_from: None,
             dies_in: None,
             brake_reads: 0,
@@ -1241,6 +1244,15 @@ impl SimCar {
         }
     }
 
+    /// The same vehicle with its engine revved up and down (800 to 2,800 rpm) instead of idling: engine speed moves
+    /// enough to be matched by how it moves (`naming`).
+    pub fn revving(self) -> SimCar {
+        SimCar {
+            revving: true,
+            ..self
+        }
+    }
+
     /// The same vehicle with its engine running whenever `running` says so (asked before each command): a test switches it.
     pub fn with_engine(self, running: Engine) -> SimCar {
         SimCar {
@@ -1526,11 +1538,14 @@ impl SimCar {
         })
     }
 
-    /// Engine speed now: idling around 790 rpm, rising and falling slowly over about 300 requests (slow enough that values
-    /// read in turn line up in time, as on a vehicle: `naming`); 0 with the engine off.
+    /// Engine speed now: idling around 790 rpm (revved, 800 to 2,800 rpm), rising and falling slowly over about 300
+    /// requests (slow enough that values read in turn line up in time, as on a vehicle: `naming`); 0 with the engine off.
     fn engine_rpm(&self) -> f64 {
-        if self.engine_on {
-            790.0 + 40.0 * (self.tick as f64 * 0.02).sin()
+        let swing = (self.tick as f64 * 0.02).sin();
+        if self.engine_on && self.revving {
+            1800.0 + 1000.0 * swing
+        } else if self.engine_on {
+            790.0 + 40.0 * swing
         } else {
             0.0
         }

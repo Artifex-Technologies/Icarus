@@ -122,12 +122,24 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
   icarus obd suggest [MODULE...] --adapter A [--set SET] [--seconds N (60)]
                                              what a set's unnamed bytes (a capture's placeholders) are: the standard
                                              values and the set's requests read in turn (the same gates and pacing as
-                                             obd data), and each byte or pair of bytes that rises and falls with a
-                                             standard value (r 0.98 or more over 20 reads) suggested as it, with its
-                                             scale. Each line typed while it reads is a mark (\"driver door open\", then
-                                             Enter): a bit or byte that changed near every mark of a name and at no other
-                                             time is suggested as that. Guesses to check; nothing is written. Keep the
-                                             engine running and the values moving; do each marked thing twice or more
+                                             obd data), and each byte or pair of bytes (unsigned or signed, a pair high
+                                             or low byte first, the way named) that rises and falls with a standard
+                                             value (r 0.98 or more over 20 reads) suggested as it, with its scale and how
+                                             strong the guess is; a value that hardly moved (under 600 rpm, 9.3 mph,
+                                             10.8 °F, 2.2 psi between its 10th and 90th percentile) is said so instead. A
+                                             byte that J1979's own scaling (A-40, A*100/255, (A*256+B)/4...) turns into a
+                                             value is suggested by scaling; neighboring bytes each following one value
+                                             with offsets of their own are a guessed per-cylinder set; the rest are
+                                             classed (constant, counter, a few bits, analog). Each line typed while it
+                                             reads is a mark (\"driver door open\", then Enter): a bit or byte that
+                                             changed near every mark of a name and at no other time is suggested as
+                                             that. Guesses to check; nothing is named. The run's timed reads go into the
+                                             vehicle's Logs folder (suggest-DATE.txt). Keep the engine running and the
+                                             values moving; do each marked thing twice or more
+  icarus obd suggest [MODULE...] --from FILE... [--set SET]
+                                             the same over runs kept so, or a capture's transcript CSV (icarus import
+                                             btlog|buslog --transcript), pooled, with no adapter: short runs on several
+                                             days add up. --set names the bytes the set already covers
 
 Module data (definition files; nothing is sent to a vehicle):
   icarus import obdb FILE.json [--name SET] [--make NAME] [--dry-run] [--replace]
@@ -160,13 +172,15 @@ Module data (definition files; nothing is sent to a vehicle):
                                              marked unverified; K-line modules and anything that writes are left out
   icarus data [SET] [--module ID] [--find TEXT] [--sample] [--refused]
                                              the sets, or one set's modules, requests and values (--sample decodes the
-                                             sample answers a file carries)
+                                             sample answers a file carries, and with three or more puts each byte in a
+                                             class: constant, counter, a few bits, analog)
   icarus data check FILE.toml [--make NAME]  whether a hand-written module file is right, and what Icarus would send
                                              (with the make's profile, as on the vehicle)
   icarus data name SET MODULE VALUE_ID --name TEXT [--id NEW_ID] [--keep] [--byte N] [--bit N] [--bits N] [--signed]
-                   [--mul X] [--div X] [--add X] [--unit U] [--kind number|text|hex]
+                   [--low-byte-first] [--mul X] [--div X] [--add X] [--unit U] [--kind number|text|hex]
                                              name a value of a set learned from a capture (its placeholder RAW_...):
-                                             where it sits in the answer and how it scales; --keep keeps the placeholder
+                                             where it sits in the answer and how it scales (--low-byte-first: a number
+                                             of 16 bits or more kept low byte first); --keep keeps the placeholder
                                              and adds the named value beside it (one answer, several values). The file
                                              is checked and written back; the samples show what it decodes to
 
@@ -665,6 +679,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--digit",
             "--clamp",
             "--discover",
+            "--low-byte-first",
         ]
         .contains(&a[i].as_str())
         {
@@ -1365,6 +1380,22 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
     // --fresh: ask everything, also what the vehicle's record says it refused for good (ICA-71)
     let fresh = a.iter().any(|x| x == "--fresh");
     let a: Vec<String> = a.iter().filter(|x| *x != "--fresh").cloned().collect();
+    // obd suggest --from FILE...: every word after --from up to the next option is a file
+    let (a, from) = match a.iter().position(|x| x == "--from") {
+        Some(i) if a.first().map(String::as_str) == Some("suggest") => {
+            let n = a[i + 1..]
+                .iter()
+                .take_while(|x| !x.starts_with("--"))
+                .count();
+            if n == 0 {
+                return Err("--from needs a file or more (runs kept by obd suggest, or a capture's transcript CSV)".into());
+            }
+            let from = a[i + 1..i + 1 + n].to_vec();
+            let rest: Vec<String> = a[..i].iter().chain(&a[i + 1 + n..]).cloned().collect();
+            (rest, from)
+        }
+        _ => (a, Vec::new()),
+    };
     let a = a.as_slice();
     let args = parse_args(
         a.get(1..).unwrap_or(&[]),
@@ -1443,7 +1474,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         Some("module") => with(&|e| obd_module(e, &args)),
         Some("asbuilt") => with(&|e| obd_asbuilt(e, &args)),
         Some("data") => data::obd_data(&args),
-        Some("suggest") => data::obd_suggest(&args),
+        Some("suggest") => data::obd_suggest(&args, &from),
         Some("report") => with(&|e| obd_report(e, &args)),
         Some("health") => with(&obd_health),
         Some("bench") => obd_bench(&args),

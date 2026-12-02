@@ -642,6 +642,9 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
                 for l in sample_lines(r, &ids, units::us_customary())? {
                     println!("{l}");
                 }
+                if let Some(l) = class_line(r)? {
+                    println!("{l}");
+                }
             }
         }
     }
@@ -679,9 +682,35 @@ fn sample_lines(r: &md::RequestDef, ids: &[&str], us: bool) -> Result<Vec<String
     Ok(out)
 }
 
+/// The fewest sample answers whose bytes are put in classes: with two, every changed byte would look like a switch.
+const CLASS_SAMPLES: usize = 3;
+
+/// The class of each byte of `r`'s sample answers (`naming::classify`: constant, counter, a few bits, analog), in the
+/// order they were kept, as `icarus data SET --sample` shows it; None with fewer than `CLASS_SAMPLES`.
+fn class_line(r: &md::RequestDef) -> Result<Option<String>, String> {
+    let samples = r.samples_data()?;
+    if samples.len() < CLASS_SAMPLES {
+        return Ok(None);
+    }
+    let len = samples.iter().map(Vec::len).min().unwrap_or(0);
+    let classes: Vec<(usize, naming::ByteClass)> = (0..len)
+        .filter_map(|b| {
+            let values: Vec<u8> = samples.iter().map(|d| d[b]).collect();
+            naming::classify(&[values]).map(|c| (b, c))
+        })
+        .collect();
+    Ok((!classes.is_empty()).then(|| {
+        format!(
+            "      bytes over {} samples: {}",
+            samples.len(),
+            naming::classes_text(&classes)
+        )
+    }))
+}
+
 const NAME_USAGE: &str =
     "usage: icarus data name SET MODULE VALUE_ID --name TEXT [--id NEW_ID] [--keep] [--byte N] [--bit N] [--bits N] \
-     [--signed] [--mul X] [--div X] [--add X] [--unit U] [--kind number|text|hex]";
+     [--signed] [--low-byte-first] [--mul X] [--div X] [--add X] [--unit U] [--kind number|text|hex]";
 
 /// A value named by `name_value`: the module file written, the module as read back, and where the value is in it.
 struct Named {
@@ -809,6 +838,17 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
     }
     if args.opt("signed").is_some() {
         v.signed = true;
+        layout = true;
+    }
+    // a number kept low byte first (as obd suggest names a pair "low byte first"); one byte has no order
+    if args.opt("low-byte-first").is_some() {
+        if v.bits <= 8 {
+            return Err(format!(
+                "--low-byte-first is for a number of 16 bits or more ({} has {}): give --bits",
+                v.id, v.bits
+            ));
+        }
+        v.order = md::Order::LsbBytes;
         layout = true;
     }
     for (k, field) in [
@@ -1244,6 +1284,8 @@ impl Watch<'_> {
 /// state, and the set chosen for it (as used on this vehicle: its gates rebuilt for the make).
 struct Opened {
     elm: Box<dyn Link>,
+    /// The VIN as read (masked for a replayed capture), for what is kept under it.
+    vin: Option<String>,
     year: Option<u16>,
     state_path: Option<std::path::PathBuf>,
     state: State,
@@ -1314,6 +1356,7 @@ fn open_set(args: &Args) -> Result<Opened, String> {
     let new_set = state.set.as_deref() != Some(set.set.name.as_str());
     state.set = Some(set.set.name.clone());
     Ok(Opened {
+        vin: vin_s.clone(),
         elm,
         year,
         state_path,
@@ -1351,9 +1394,14 @@ fn named_module<'s>(set: &'s Loaded, p: &str) -> Result<&'s ModuleDef, String> {
     ))
 }
 
-/// `icarus obd suggest [MODULE...] [--seconds N] [--set SET]` (ICA-7, `naming`): the standard values and the set's requests
-/// read in turn, then what the bytes no definition names follow. Guesses to check; nothing is written.
-pub fn obd_suggest(args: &Args) -> Result<(), String> {
+/// `icarus obd suggest [MODULE...] [--seconds N] [--set SET]` (ICA-7, ICA-128, `naming`): the standard values and the
+/// set's requests read in turn, then what the bytes no definition names follow; the run's timed reads kept in the
+/// vehicle's Logs folder. With `--from FILE...` (`from`), the same from those files (runs kept so, or a capture's
+/// transcript CSV) with no adapter. Guesses to check; nothing is named.
+pub fn obd_suggest(args: &Args, from: &[String]) -> Result<(), String> {
+    if !from.is_empty() {
+        return suggest_from(args, from);
+    }
     let mut o = open_set(args)?;
     let secs = args
         .opt("seconds")
@@ -1413,30 +1461,136 @@ pub fn obd_suggest(args: &Args) -> Result<(), String> {
         &mut |t| t >= secs || actuator::interrupted(),
         &mut || rx.try_iter().collect(),
     );
-    let found = naming::suggest(&got.standard, &got.unknown);
-    let reads: usize = got.unknown.iter().map(|u| u.reads.len()).sum();
+    let sessions = [got.session];
+    let reads: usize = sessions[0].unknown.iter().map(|u| u.reads.len()).sum();
     println!(
         "{} pass(es): {} standard value(s), {} request(s) with unnamed bytes ({reads} answers).",
         got.passes,
-        got.standard.iter().filter(|s| !s.reads.is_empty()).count(),
-        got.unknown.len()
+        sessions[0]
+            .standard
+            .iter()
+            .filter(|s| !s.reads.is_empty())
+            .count(),
+        sessions[0].unknown.len()
     );
-    if found.is_empty() {
+    show_found(&sessions);
+    for (what, why) in &got.left_out {
+        println!("  not read: {what}: {why}");
+    }
+    let text = naming::reads_text(&sessions[0], &o.set.set.name);
+    match naming::keep(o.vin.as_deref(), &text) {
+        Ok(naming::Kept::File(p)) => println!(
+            "This run's timed reads: {} (icarus obd suggest --from FILE... compares them again, with other runs, no \
+             adapter needed)",
+            p.display()
+        ),
+        Ok(naming::Kept::Not(why)) => println!("This run's timed reads are not kept: {why}."),
+        Err(x) => eprintln!("note: this run's timed reads were not kept: {x}"),
+    }
+    Ok(())
+}
+
+/// `icarus obd suggest [MODULE...] --from FILE... [--set SET]`: the runs in the files named, pooled, with no adapter.
+/// `--set` names the bytes the set's values already cover (a file of timed reads keeps its own).
+fn suggest_from(args: &Args, files: &[String]) -> Result<(), String> {
+    if args.opt("adapter").is_some() {
+        return Err("--from compares files and asks no adapter: leave out --adapter".into());
+    }
+    let mut sessions = Vec::new();
+    for f in files {
+        let r = naming::read_file(std::path::Path::new(f)).map_err(|x| format!("{f}: {x}"))?;
+        let s = &r.session;
         println!(
-            "Nothing follows a standard value closely enough (r {} or more over {} reads). A longer run, with the values \
-             moving, may find more.",
+            "{f}: {} read(s) of {} standard value(s), {} answer(s) to {} request(s), {} mark(s){}",
+            s.standard.iter().map(|x| x.reads.len()).sum::<usize>(),
+            s.standard.len(),
+            s.unknown.iter().map(|u| u.reads.len()).sum::<usize>(),
+            s.unknown.len(),
+            s.marks.len(),
+            if r.skipped > 0 {
+                format!(" ({} line(s) of nothing compared passed over)", r.skipped)
+            } else {
+                String::new()
+            }
+        );
+        sessions.push(r.session);
+    }
+    if let Some(name) = args.opt("set") {
+        let set = moddata::load_set(name, moddata::user_dir().as_deref(), &profiles())?;
+        for u in sessions.iter_mut().flat_map(|s| &mut s.unknown) {
+            let r = set
+                .modules
+                .iter()
+                .filter(|m| m.module.label().eq_ignore_ascii_case(&u.module))
+                .flat_map(|m| &m.requests)
+                .find(|r| r.label() == u.request);
+            if let Some(r) = r {
+                u.named.extend(naming::named_bytes(r));
+            }
+        }
+    }
+    if !args.pos.is_empty() {
+        for s in &mut sessions {
+            s.unknown
+                .retain(|u| args.pos.iter().any(|p| p.eq_ignore_ascii_case(&u.module)));
+        }
+    }
+    show_found(&sessions);
+    Ok(())
+}
+
+/// What `naming::suggest` finds over `sessions`, as `obd suggest` says it.
+fn show_found(sessions: &[naming::Session]) {
+    let found = naming::suggest(sessions);
+    if found.suggestions.is_empty() && found.sets.is_empty() {
+        println!(
+            "Nothing follows a standard value closely enough (r {} or more over {} reads), and no byte is one as J1979 \
+             scales it. A longer run, with the values moving, may find more; so may runs compared together (--from).",
             naming::MIN_R,
             naming::MIN_READS
         );
-    } else {
-        println!("Suggestions (guesses to check, not written anywhere):");
-        for f in &found {
+    }
+    if !found.suggestions.is_empty() {
+        println!("Suggestions (guesses to check, not written anywhere; how strong each is said with it):");
+        for f in &found.suggestions {
             println!("  {}", f.text());
         }
     }
-    if !got.marks.is_empty() {
-        let by_marks = naming::suggest_marks(&got.unknown, &got.marks, &found);
-        println!("{} mark(s).", got.marks.len());
+    if !found.sets.is_empty() {
+        println!("Guessed sets (never named by themselves):");
+        for s in &found.sets {
+            println!("  {}", s.text());
+        }
+    }
+    if !found.suggestions.is_empty() || !found.sets.is_empty() {
+        println!(
+            "To name one: icarus data name SET MODULE VALUE_ID --name TEXT --byte N --bits 8|16 [--signed] \
+             [--low-byte-first] [--mul X] [--add Y] [--unit U]"
+        );
+    }
+    let us = units::us_customary();
+    if !found.still.is_empty() {
+        println!(
+            "Left out of matching by how they move (rev it, drive, or let it warm up while reading):"
+        );
+        for s in &found.still {
+            println!("  {}", s.text(us));
+        }
+    }
+    if !found.classes.is_empty() {
+        println!("The bytes nothing was matched to:");
+        for c in &found.classes {
+            println!(
+                "  {} {}: {}",
+                c.module,
+                c.request,
+                naming::classes_text(&c.bytes)
+            );
+        }
+    }
+    for s in sessions.iter().filter(|s| !s.marks.is_empty()) {
+        let by_marks = naming::suggest_marks(&s.unknown, &s.marks, &found);
+        println!("{} mark(s).", s.marks.len());
         if by_marks.is_empty() {
             println!(
                 "Nothing changed near every mark of a name and at no other time (a change counts from {} s before a mark \
@@ -1451,15 +1605,12 @@ pub fn obd_suggest(args: &Args) -> Result<(), String> {
             }
         }
     }
-    for (what, why) in &got.left_out {
-        println!("  not read: {what}: {why}");
-    }
-    Ok(())
 }
 
 pub fn obd_data(args: &Args) -> Result<(), String> {
     let Opened {
         mut elm,
+        vin: _,
         year,
         state_path,
         mut state,
@@ -2308,6 +2459,84 @@ mod tests {
         let again = moddata::load_set("truck", Some(&root), &all).unwrap();
         assert_eq!(again.modules, s.modules, "a refused naming changes nothing");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ICA-128: a number obd suggest names "low byte first" is named so (`--low-byte-first`), and decodes its sample that
+    /// way; one byte has no order and is refused.
+    #[test]
+    fn a_value_is_named_low_byte_first() {
+        let root = std::env::temp_dir().join(format!("icarus-name-lsb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let all = vehicles::builtin();
+        let l = learn(CAPTURE.as_bytes(), "truck.log", None, None, false, &all).unwrap();
+        moddata::write_set(&root, &l.imp, false).unwrap();
+        let name = |words: &[&str]| {
+            let a: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+            name_value(&root, &parse_args(&a, &DATA_OPTIONS).unwrap(), "2026-11-21")
+        };
+        let refused = name(&[
+            "name",
+            "truck",
+            "7E0",
+            "RAW_22_2345",
+            "--name",
+            "x",
+            "--bits",
+            "8",
+            "--low-byte-first",
+        ])
+        .err()
+        .unwrap_or_default();
+        assert!(refused.contains("16 bits or more"), "{refused}");
+        // 22 2345 answered 0A 0B 0C: bytes 0-1 low byte first are 0B0A, 2826
+        let n = name(&[
+            "name",
+            "truck",
+            "7E0",
+            "RAW_22_2345",
+            "--id",
+            "SPEED",
+            "--name",
+            "Engine speed",
+            "--bits",
+            "16",
+            "--low-byte-first",
+            "--unit",
+            "rpm",
+        ])
+        .unwrap();
+        let r = &n.module.requests[n.request];
+        let v = r.values.iter().find(|v| v.id == "SPEED").unwrap();
+        assert_eq!((v.order, v.bits), (md::Order::LsbBytes, 16));
+        let lines = sample_lines(r, &["SPEED"], false).unwrap();
+        assert!(lines.iter().any(|l| l.contains("2826 rpm")), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ICA-128: `icarus data SET --sample` puts each byte of a request's sample answers in a class: a constant, a counter
+    /// that wraps, a byte of which two bits toggle and a moving byte; with fewer than three samples it says nothing.
+    #[test]
+    fn sample_answers_get_byte_classes() {
+        let all = vehicles::builtin();
+        let l = learn(CAPTURE.as_bytes(), "truck.log", None, None, false, &all).unwrap();
+        let mut r = l.imp.modules[0].requests[0].clone();
+        r.service = 0x22;
+        r.ident = 0x1234;
+        r.sample = Some("62 12 34 5A FE 10 20".into());
+        r.samples = vec![
+            "62 12 34 5A FF 11 35".into(),
+            "62 12 34 5A 00 50 5A".into(),
+            "62 12 34 5A 01 51 41".into(),
+        ];
+        assert_eq!(
+            class_line(&r).unwrap().as_deref(),
+            Some(
+                "      bytes over 4 samples: 0 constant (5A), 1 counter (+1 each time), 2 a few bits (mask 41), 3 analog"
+            )
+        );
+        r.samples.truncate(1);
+        assert_eq!(class_line(&r).unwrap(), None);
     }
 
     #[test]

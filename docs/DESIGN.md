@@ -737,6 +737,30 @@ module can set, more identification values at the cluster (one holding the VIN, 
 the engine a chain of bit maps from 00 to C0, each listed by the one before, an identifier that answers though no
 map lists it and one that is locked.
 
+## Suggested names for unknown bytes (ICA-7, ICA-89, ICA-128)
+
+`crates/icarus-obd/src/naming.rs`, `icarus obd suggest`. The rules it keeps:
+
+1. **It sends nothing new.** A live run reads the standard values (service 01) and the set's own requests through module
+   data's gates and pacer (`moddata::fetch_request`), as `icarus obd data` does; `--from` opens no adapter at all.
+2. **A suggestion stays a suggestion.** Nothing becomes a named value in a set until I name it (`icarus data name`).
+   Every suggestion says the way its bytes were read (`u8`, `s8`, `u16`/`s16` high or low byte first), its evidence
+   (r and reads, or the J1979 scaling and its median error) and how strong it is; a per-cylinder set is "guessed",
+   never asserted. The J1979 scalings tried are written from memory of the standard as generally known, not from a copy
+   of it, and the code says so.
+3. **Evidence before a match.** A value that moved less than its unit's minimum between its 10th and 90th percentile
+   (600 rpm, 15 km/h, 6 °C, 15 kPa) is not matched by correlation and is said so; a scaling match needs the field to
+   take three values or more and to follow the value the same way. A pair is taken over a byte inside it only when it
+   leaves less than half of the byte's error unexplained, so a value's byte beside a noisy one is not read as a pair. A
+   run of five or seven neighbors is no set: only 4, 6, 8, 10 or 12.
+4. **The vehicle's files.** A live run's timed reads go into the vehicle's Logs folder under the per-vehicle rules
+   (`garage::no_vehicle`: none for the simulated vehicle, a replayed capture or a blank VIN; none in a guest session,
+   `guest::writes` asked by the writer), as a new file written whole (a hidden file linked to its name, which replaces
+   nothing), named `.txt` so the Logs page never takes it for a drive. A VIN-like run in a module answer is masked first.
+5. **`--from` reads only what it is given**: each file named, a regular file of 32 MiB at most, as text, in the
+   transcript's columns (a file of timed reads, or a capture's transcript CSV); a line it cannot read is counted and
+   passed over, never a panic. Runs pool their reads, each compared on its own time line.
+
 ## Known limitations
 
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
