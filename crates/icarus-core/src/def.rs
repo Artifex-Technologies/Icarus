@@ -21,9 +21,16 @@ pub const MAX_BYTES: u64 = 256 << 20;
 
 /// Reads a definition file: a TunerPro `.xdf`, an ASAM `.a2l` or an EcuFlash or RomRaider ROM definition (`.xml`, whose
 /// bases are read from the same folder), told apart by what the file holds (XML with an `<XDFFORMAT>` or a `<rom>` root,
-/// or ASAP2's `/begin` blocks) rather than by its name. Only a regular file of at most `MAX_BYTES` is read (never a
-/// device, which could be endless). Errors do not repeat the path.
+/// or ASAP2's `/begin` blocks) rather than by its name. Only a regular file of at most `MAX_BYTES` is read: never a
+/// device, which could be endless, and so never a pipe either (`<(...)`, /dev/stdin): save it as a file first. Errors do
+/// not repeat the path.
 pub fn load(path: &Path) -> Result<Parsed, DefError> {
+    load_with_files(path).map(|(p, _)| p)
+}
+
+/// `load`, and every file the definition was read from: `path` first, then each base an EcuFlash or RomRaider
+/// definition was built from (`icarus def export` writes over none of them).
+pub fn load_with_files(path: &Path) -> Result<(Parsed, Vec<std::path::PathBuf>), DefError> {
     let meta = std::fs::metadata(path).map_err(|e| DefError::Missing(e.to_string()))?;
     if !meta.is_file() {
         return Err(DefError::Bad("not a regular file".into()));
@@ -35,16 +42,23 @@ pub fn load(path: &Path) -> Result<Parsed, DefError> {
         )));
     }
     let bytes = std::fs::read(path).map_err(|e| DefError::Missing(e.to_string()))?;
-    parse_in(&bytes, path.parent())
+    let (parsed, bases) = parse_in(&bytes, Some(crate::romxml::folder_of(path)))?;
+    let mut files = vec![path.to_path_buf()];
+    files.extend(bases);
+    Ok((parsed, files))
 }
 
 /// `load` for bytes already read. A ROM definition that names a base is refused here: its bases are looked for beside
 /// the file, so it is read by its path (`load`).
 pub fn parse_any(bytes: &[u8]) -> Result<Parsed, DefError> {
-    parse_in(bytes, None)
+    parse_in(bytes, None).map(|(p, _)| p)
 }
 
-fn parse_in(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed, DefError> {
+/// The definition in `bytes`, and the files its bases were read from.
+fn parse_in(
+    bytes: &[u8],
+    folder: Option<&Path>,
+) -> Result<(Parsed, Vec<std::path::PathBuf>), DefError> {
     // A2L files are often Latin-1 rather than UTF-8: each byte is then its own character
     let text = match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -52,11 +66,12 @@ fn parse_in(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed, DefError> {
     };
     let t = text.trim_start_matches('\u{feff}').trim_start();
     if crate::romxml::looks_like(t) {
-        Ok(crate::romxml::parse(t, folder)?.parsed)
+        let l = crate::romxml::parse(t, folder)?;
+        Ok((l.parsed, l.files))
     } else if t.starts_with('<') {
-        crate::xdf::parse(t)
+        Ok((crate::xdf::parse(t)?, vec![]))
     } else if crate::a2l::looks_like(t) {
-        crate::a2l::parse(t)
+        Ok((crate::a2l::parse(t)?, vec![]))
     } else {
         Err(DefError::Bad(
             "neither a TunerPro definition (.xdf), an ASAM one (.a2l) nor an EcuFlash or RomRaider one (.xml)"

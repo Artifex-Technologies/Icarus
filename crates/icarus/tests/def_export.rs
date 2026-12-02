@@ -201,7 +201,9 @@ const ECUFLASH_ROM: &str = r#"<!-- Written by hand for Icarus's tests -->
 fn show_set_and_export_read_an_ecuflash_definition() {
     let home = Home::new("ecuflash");
     let defs = home.path().join("defs");
-    std::fs::write(defs.join("TESTBASE.xml"), ECUFLASH_BASE).unwrap();
+    // the base under another name, the definition by a bare file name: the base is found in the current folder by
+    // its romid (ICA-147's review: a bare name had looked in no folder)
+    std::fs::write(defs.join("bases.xml"), ECUFLASH_BASE).unwrap();
     std::fs::write(defs.join("TESTROM1.xml"), ECUFLASH_ROM).unwrap();
     let mut img = vec![0u8; 1024];
     img[0x10..0x12].copy_from_slice(&28000u16.to_be_bytes());
@@ -280,4 +282,21 @@ fn show_set_and_export_read_an_ecuflash_definition() {
     let (ok, again, err) = home.run(&["show", "image.bin", "TESTROM1.xdf", "Rev Limit"]);
     assert!(ok, "{again}{err}");
     assert_eq!(again, rev, "the XDF shows the same");
+
+    // never over the base the definition was built from, --force or not
+    let (ok, _, err) = home.run(&[
+        "def",
+        "export",
+        "TESTROM1.xml",
+        "--xdf",
+        "bases.xml",
+        "--partial",
+        "--force",
+    ]);
+    assert!(!ok);
+    assert!(err.contains("a file the definition is built from"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(defs.join("bases.xml")).unwrap(),
+        ECUFLASH_BASE
+    );
 }

@@ -56,7 +56,8 @@ macro_rules! say {
 const HELP: &str = "icarus: vehicle tuning, learning and diagnostics
 
 Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf, an ASAM .a2l or an EcuFlash or RomRaider .xml
-definition, whose bases are read from the same folder):
+definition, whose bases are read from the same folder; a regular file of at most 256 MiB, so not a pipe such as
+<(...) or /dev/stdin):
   icarus def DEF [--find TEXT]               what a definition describes (with --find: the matching maps)
   icarus def export DEF --xdf OUT.xdf [--partial] [--force]
                                              the definition written as a TunerPro XDF (a fixed definition saved; an
@@ -946,8 +947,8 @@ fn cmd_def_export(a: &[String]) -> Result<(), String> {
     let ([path], Some(out)) = (args.pos.as_slice(), args.opt("xdf")) else {
         return Err(usage.into());
     };
-    let p =
-        icarus_core::def::load(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    let (p, files) = icarus_core::def::load_with_files(std::path::Path::new(path))
+        .map_err(|e| format!("{path}: {e}"))?;
     let (def, gated) = icarus_core::xdf::leave_out(&p.definition);
     let mut missing: Vec<String> = p
         .skipped
@@ -974,9 +975,10 @@ fn cmd_def_export(a: &[String]) -> Result<(), String> {
             missing.len()
         );
     }
+    let sources: Vec<&std::path::Path> = files.iter().map(|f| f.as_path()).collect();
     icarus_core::xdf::save(
         &def,
-        &[std::path::Path::new(path)],
+        &sources,
         std::path::Path::new(out),
         args.opt("force").is_some(),
     )?;

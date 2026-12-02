@@ -26,21 +26,28 @@
 //!
 //! Formulas go through Icarus's own formula reader (`expr`), as for XDF and A2L: an expression it cannot read leaves
 //! that table out, by name, not the file. So do switches (RomRaider's `Switch` of byte patterns), lists of named values
-//! (`bloblist`) and anything else not listed here. A base's table that the ROM gives no address is not in this ROM; it
-//! is counted (`Loaded::unplaced`), not listed as left out. Each file is at most `MAX_BYTES` and nested at most
-//! `crate::xdf::MAX_DEPTH` deep.
+//! (`bloblist`), and what the format does not confirm (ICA-147's review): `flipx` / `flipy`, a table its ROM describes
+//! twice, several `<scaling>`s in one table, an axis whose count disagrees with the table's size, scaling expressions
+//! no stored number could compare, and anything else not listed here. A nonzero RomRaider `ramoffset` refuses the
+//! definition. A base's table that the ROM gives no address is not in this ROM; it is counted (`Loaded::unplaced`), not
+//! listed as left out. Each base is read and merged once however often it is included, at most `MAX_BASES` of them.
+//! Each file is at most `MAX_BYTES` and nested at most `crate::xdf::MAX_DEPTH` deep.
 
 use crate::def::{Axis, Data, DefError, Definition, Element, Kind, Parsed, Table, Unchecked};
 use crate::expr::Expr;
 use crate::rom::Cell;
 use roxmltree::Node;
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-/// The largest definition file read (a RomRaider file of every ROM is several megabytes).
-pub const MAX_BYTES: u64 = 64 << 20;
+/// The largest definition file read, a base included: the same bound as any definition (`def::MAX_BYTES`), so a base
+/// is never refused where the same file would be read as the definition itself.
+pub const MAX_BYTES: u64 = crate::def::MAX_BYTES;
 /// The longest chain of bases (a ROM, its base, that base's base...).
 pub const MAX_INCLUDES: usize = 16;
+/// The most bases one definition is built from (each read and merged once, however often it is included).
+pub const MAX_BASES: usize = 256;
 /// The most files of a folder looked through for a base.
 const MAX_FOLDER_FILES: usize = 4096;
 
@@ -62,6 +69,8 @@ pub struct Loaded {
     pub bases: Vec<String>,
     /// The tables the bases describe that this ROM gives no address (not in this ROM).
     pub unplaced: usize,
+    /// The files its bases were read from (the definition's own file not among them; a base in the same file neither).
+    pub files: Vec<PathBuf>,
 }
 
 /// The root element's name, without reading the whole file: what follows the XML declaration, comments and a DOCTYPE.
@@ -89,10 +98,18 @@ pub fn looks_like(text: &str) -> bool {
     matches!(root_name(text), Some("rom" | "roms"))
 }
 
-/// Reads the ROM definition at `path`, its bases from the same folder.
+/// Reads the ROM definition at `path`, its bases from the same folder (the current folder for a bare file name).
 pub fn load(path: &Path) -> Result<Loaded, DefError> {
     let text = read_file(path)?;
-    parse(&text, path.parent())
+    parse(&text, Some(folder_of(path)))
+}
+
+/// The folder a file is in: `Path::parent` gives "" for a bare file name, which names no folder to look in.
+pub(crate) fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
 }
 
 /// Reads a ROM definition's text; its bases are looked for in `folder` (None: a definition with bases is refused, as
@@ -134,10 +151,16 @@ pub fn parse(text: &str, folder: Option<&Path>) -> Result<Loaded, DefError> {
     let mut lib = Library {
         folder,
         same_file: roms,
+        index: None,
+        resolved: HashMap::new(),
+        resolves: 0,
+        files: Vec::new(),
     };
     let mut stack = Vec::new();
     let merged = lib.resolve(&leaf, &mut stack)?;
-    build(&leaf, merged)
+    let mut loaded = build(&leaf, &merged)?;
+    loaded.files = lib.files;
+    Ok(loaded)
 }
 
 type Attrs = BTreeMap<String, String>;
@@ -152,6 +175,8 @@ struct TableDef {
     data: Option<Vec<String>>,
     /// RomRaider's switch states (`<state>`).
     states: bool,
+    /// How many `<scaling>` children it has (more than one: which holds is not known).
+    scaling_count: usize,
     subs: Vec<TableDef>,
 }
 
@@ -177,6 +202,8 @@ struct RomDef {
     about: Vec<String>,
     scalings: Vec<(String, Attrs)>,
     tables: Vec<TableDef>,
+    /// Table names this ROM describes more than once (which description holds is not known).
+    twice: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -185,6 +212,15 @@ struct Merged {
     tables: Vec<TableDef>,
     filesize: Option<usize>,
     bases: Vec<String>,
+    /// Table names a ROM of the chain describes more than once, with that ROM's xmlid.
+    twice: BTreeMap<String, String>,
+}
+
+/// The xmlid in a `<rom>`'s `romid`, read alone (to find a base without reading every ROM whole).
+fn xmlid_of(n: Node) -> Option<String> {
+    let romid = n.children().find(|c| c.has_tag_name("romid"))?;
+    let x = romid.children().find(|c| c.has_tag_name("xmlid"))?;
+    Some(text(x))
 }
 
 fn attrs(n: Node) -> Attrs {
@@ -219,6 +255,22 @@ fn rom_def(n: Node) -> Result<RomDef, DefError> {
                             })?)
                         }
                         "internalidstring" => r.id.internal_id_string = v,
+                        // RomRaider's RAM offset: what it does to an address is not confirmed, so a nonzero one is
+                        // refused rather than guessed at
+                        "ramoffset" => {
+                            let off = hex(&v).ok_or_else(|| {
+                                DefError::Bad(format!(
+                                    "the romid's ramoffset \"{v}\" is not a hex number"
+                                ))
+                            })?;
+                            if off != 0 {
+                                return Err(DefError::Bad(format!(
+                                    "{} has a ramoffset of 0x{off:X} (RomRaider's), which Icarus does not read yet: \
+                                     where its tables lie is not known",
+                                    xmlid_of(n).unwrap_or_default()
+                                )));
+                            }
+                        }
                         "filesize" => r.filesize = file_size(&v),
                         "make" | "model" | "submodel" | "year" | "market" | "transmission"
                             if !v.is_empty() =>
@@ -241,7 +293,14 @@ fn rom_def(n: Node) -> Result<RomDef, DefError> {
                     r.scalings.push((name, a));
                 }
             }
-            "table" => r.tables.push(table_def(c)),
+            "table" => {
+                let t = table_def(c);
+                if r.tables.iter().any(|o| o.name() == t.name()) {
+                    r.twice.insert(t.name().to_string());
+                } else {
+                    r.tables.push(t);
+                }
+            }
             _ => {}
         }
     }
@@ -259,7 +318,10 @@ fn table_def(n: Node) -> TableDef {
     for c in n.children().filter(|c| c.is_element()) {
         match c.tag_name().name() {
             "table" => t.subs.push(table_def(c)),
-            "scaling" => t.scaling = Some(attrs(c)),
+            "scaling" => {
+                t.scaling = Some(attrs(c));
+                t.scaling_count += 1;
+            }
             "description" => t.description = Some(text(c)),
             "data" => t.data.get_or_insert_with(Vec::new).push(text(c)),
             "state" => t.states = true,
@@ -312,16 +374,47 @@ fn read_file(path: &Path) -> Result<String, DefError> {
     })
 }
 
+/// A folder's ROMs by xmlid: each the ROM (or why it does not read) and the file it is in.
+type FolderIndex = HashMap<String, (Result<RomDef, String>, PathBuf)>;
+
+/// Where a load finds its bases, and what it has read: each base read and merged once, however often it is included
+/// (ICA-147's review: ten layers each including the next four times had been 4^10 merges, and each base looked for
+/// read the folder again).
 struct Library<'a> {
     folder: Option<&'a Path>,
     same_file: Vec<RomDef>,
+    /// The folder's ROMs by xmlid, read once, when a base is not `XMLID.xml`: each the ROM (or why it does not read)
+    /// and its file.
+    index: Option<FolderIndex>,
+    /// Each base merged with its own bases, by xmlid.
+    resolved: HashMap<String, Rc<Merged>>,
+    resolves: usize,
+    files: Vec<PathBuf>,
+}
+
+/// The ROMs of one definition file's text, each by its xmlid (or why it does not read).
+fn roms_in(text: &str) -> Vec<(String, Result<RomDef, String>)> {
+    let Ok(doc) = crate::xdf::read_xml(text) else {
+        return vec![];
+    };
+    let root = doc.root_element();
+    let roms: Vec<Node> = if root.has_tag_name("rom") {
+        vec![root]
+    } else if root.has_tag_name("roms") {
+        root.children().filter(|c| c.has_tag_name("rom")).collect()
+    } else {
+        vec![]
+    };
+    roms.into_iter()
+        .filter_map(|r| Some((xmlid_of(r)?, rom_def(r).map_err(|e| e.to_string()))))
+        .collect()
 }
 
 impl Library<'_> {
-    /// The ROM `xmlid`, which `by` includes.
-    fn find(&mut self, xmlid: &str, by: &str) -> Result<RomDef, DefError> {
+    /// The ROM `xmlid`, which `by` includes, and the file it is in (None: the definition's own file).
+    fn find(&mut self, xmlid: &str, by: &str) -> Result<(RomDef, Option<PathBuf>), DefError> {
         if let Some(r) = self.same_file.iter().find(|r| r.id.xmlid == xmlid) {
-            return Ok(r.clone());
+            return Ok((r.clone(), None));
         }
         let Some(folder) = self.folder else {
             return Err(DefError::Missing(format!(
@@ -334,51 +427,66 @@ impl Library<'_> {
                 "{by} includes \"{xmlid}\", which cannot be the name of a file beside it"
             )));
         }
-        let mut tried = vec![folder.join(format!("{xmlid}.xml"))];
-        if let Ok(entries) = std::fs::read_dir(folder) {
-            let mut others: Vec<_> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")) && *p != tried[0]
-                })
-                .take(MAX_FOLDER_FILES)
-                .collect();
-            others.sort();
-            tried.extend(others);
-        }
-        for p in tried {
-            if !p.is_file() {
-                continue;
-            }
-            let Ok(text) = read_file(&p) else { continue };
-            if !text.contains(xmlid) || !looks_like(&text) {
-                continue;
-            }
-            let Ok(doc) = crate::xdf::read_xml(&text) else {
-                continue;
-            };
-            let root = doc.root_element();
-            let roms: Vec<Node> = if root.has_tag_name("rom") {
-                vec![root]
-            } else {
-                root.children().filter(|c| c.has_tag_name("rom")).collect()
-            };
-            for r in roms {
-                if let Ok(def) = rom_def(r) {
-                    if def.id.xmlid == xmlid {
-                        return Ok(def);
-                    }
+        let found = |r: Result<RomDef, String>, p: PathBuf| match r {
+            Ok(r) => Ok((r, Some(p))),
+            Err(why) => Err(DefError::Bad(format!(
+                "{by} includes {xmlid}, which does not read ({}): {why}",
+                p.display()
+            ))),
+        };
+        // XMLID.xml first
+        let named = folder.join(format!("{xmlid}.xml"));
+        if named.is_file() {
+            if let Ok(text) = read_file(&named) {
+                if let Some((_, r)) = roms_in(&text).into_iter().find(|(x, _)| x == xmlid) {
+                    return found(r, named);
                 }
             }
         }
-        Err(DefError::Missing(format!(
-            "{by} includes {xmlid}, which is not in {} (looked for {xmlid}.xml and the romid of every .xml file there)",
-            folder.display()
-        )))
+        // else the folder's files, each read once for the whole load
+        if self.index.is_none() {
+            let mut index = HashMap::new();
+            if let Ok(entries) = std::fs::read_dir(folder) {
+                let mut paths: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")))
+                    .take(MAX_FOLDER_FILES)
+                    .collect();
+                paths.sort();
+                for p in paths {
+                    let Ok(text) = read_file(&p) else { continue };
+                    if !looks_like(&text) {
+                        continue;
+                    }
+                    for (x, r) in roms_in(&text) {
+                        index.entry(x).or_insert_with(|| (r, p.clone()));
+                    }
+                }
+            }
+            self.index = Some(index);
+        }
+        match self.index.as_ref().and_then(|i| i.get(xmlid)) {
+            Some((r, p)) => found(r.clone(), p.clone()),
+            None => Err(DefError::Missing(format!(
+                "{by} includes {xmlid}, which is not in {} (looked for {xmlid}.xml and the romid of every .xml file \
+                 there)",
+                folder.display()
+            ))),
+        }
     }
 
-    /// `rom` with its bases merged in, bases first.
-    fn resolve(&mut self, rom: &RomDef, stack: &mut Vec<String>) -> Result<Merged, DefError> {
+    /// `rom` with its bases merged in, bases first. A base already merged (included twice, by this ROM or through
+    /// another base) is not merged again; each base is read and merged with its own bases once for the whole load.
+    fn resolve(&mut self, rom: &RomDef, stack: &mut Vec<String>) -> Result<Rc<Merged>, DefError> {
+        if let Some(m) = self.resolved.get(&rom.id.xmlid) {
+            return Ok(m.clone());
+        }
+        self.resolves += 1;
+        if self.resolves > MAX_BASES + 1 {
+            return Err(DefError::Bad(format!(
+                "the definition is built from more than {MAX_BASES} bases"
+            )));
+        }
         stack.push(rom.id.xmlid.clone());
         if stack.len() > MAX_INCLUDES {
             return Err(DefError::Bad(format!(
@@ -397,22 +505,38 @@ impl Library<'_> {
                     chain.join(" includes ")
                 )));
             }
-            let base = self.find(inc, &rom.id.xmlid)?;
-            let b = self.resolve(&base, stack)?;
-            for (name, s) in b.scalings {
-                put_scaling(&mut m.scalings, name, s);
+            if m.bases.contains(inc) {
+                continue;
+            }
+            let b = match self.resolved.get(inc) {
+                Some(b) => b.clone(),
+                None => {
+                    let (base, file) = self.find(inc, &rom.id.xmlid)?;
+                    if let Some(f) = file {
+                        if !self.files.contains(&f) {
+                            self.files.push(f);
+                        }
+                    }
+                    self.resolve(&base, stack)?
+                }
+            };
+            for (name, s) in &b.scalings {
+                put_scaling(&mut m.scalings, name.clone(), s.clone());
             }
             for t in &b.tables {
                 put_table(&mut m.tables, t);
             }
             m.filesize = b.filesize.or(m.filesize);
-            for x in b.bases {
-                if !m.bases.contains(&x) {
-                    m.bases.push(x);
+            for x in &b.bases {
+                if !m.bases.contains(x) {
+                    m.bases.push(x.clone());
                 }
             }
             if !m.bases.contains(inc) {
                 m.bases.push(inc.clone());
+            }
+            for (k, v) in &b.twice {
+                m.twice.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
         for (name, s) in &rom.scalings {
@@ -421,8 +545,15 @@ impl Library<'_> {
         for t in &rom.tables {
             put_table(&mut m.tables, t);
         }
+        for t in &rom.twice {
+            m.twice
+                .entry(t.clone())
+                .or_insert_with(|| rom.id.xmlid.clone());
+        }
         m.filesize = rom.filesize.or(m.filesize);
         stack.pop();
+        let m = Rc::new(m);
+        self.resolved.insert(rom.id.xmlid.clone(), m.clone());
         Ok(m)
     }
 }
@@ -448,6 +579,7 @@ fn overlay(base: &mut TableDef, child: &TableDef) {
     }
     if child.scaling.is_some() {
         base.scaling.clone_from(&child.scaling);
+        base.scaling_count = child.scaling_count;
     }
     if child.description.is_some() {
         base.description.clone_from(&child.description);
@@ -483,7 +615,7 @@ fn overlay(base: &mut TableDef, child: &TableDef) {
     }
 }
 
-fn build(leaf: &RomDef, m: Merged) -> Result<Loaded, DefError> {
+fn build(leaf: &RomDef, m: &Merged) -> Result<Loaded, DefError> {
     let mut def = Definition {
         title: leaf.id.xmlid.clone(),
         description: leaf.about.join(", "),
@@ -498,7 +630,13 @@ fn build(leaf: &RomDef, m: Merged) -> Result<Loaded, DefError> {
             continue;
         }
         let name = t.name().to_string();
-        match element(t, &m.scalings) {
+        let r = match m.twice.get(&name) {
+            Some(rom) => Err(format!(
+                "{rom} describes it twice, so which description holds is not known"
+            )),
+            None => element(t, &m.scalings),
+        };
+        match r {
             Ok((kind, rests_on)) => def.elements.push(Element {
                 id: None,
                 title: name,
@@ -522,14 +660,17 @@ fn build(leaf: &RomDef, m: Merged) -> Result<Loaded, DefError> {
             )),
         }
     }
+    // a table named twice that the ROM does not place is not in it either way
+    skipped.extend(def.drop_oversized());
     Ok(Loaded {
         parsed: Parsed {
             definition: def,
             skipped,
         },
         rom_id: leaf.id.clone(),
-        bases: m.bases,
+        bases: m.bases.clone(),
         unplaced,
+        files: Vec::new(),
     })
 }
 
@@ -549,6 +690,18 @@ fn count(s: Option<&str>) -> Option<usize> {
 fn element(t: &TableDef, scalings: &[(String, Attrs)]) -> Result<(Kind, Vec<Unchecked>), String> {
     if t.states {
         return Err("a switch of named byte patterns, which Icarus does not read".into());
+    }
+    // RomRaider's flipx / flipy: what it changes is not confirmed (the display, or the order read), so not guessed
+    for x in std::iter::once(t).chain(&t.subs) {
+        for flip in ["flipx", "flipy"] {
+            if let Some(v) = x.get(flip) {
+                if !v.trim().eq_ignore_ascii_case("false") {
+                    return Err(format!(
+                        "it carries {flip}=\"{v}\" (RomRaider's), which Icarus does not read yet"
+                    ));
+                }
+            }
+        }
     }
     let at = address(t, "the table")?;
     let z = |rows: usize, cols: usize| data(t, scalings, at, rows, cols, "the table");
@@ -623,11 +776,16 @@ fn axis_of(
 ) -> Result<(Axis, usize), String> {
     let what = format!("the {} axis", which.to_ascii_uppercase());
     let kind = a.kind();
-    let said = count(a.get("elements")).or(count(parent.get(if which == 'x' {
-        "sizex"
-    } else {
-        "sizey"
-    })));
+    let size = if which == 'x' { "sizex" } else { "sizey" };
+    let (own, table) = (count(a.get("elements")), count(parent.get(size)));
+    if let (Some(n), Some(m)) = (own, table) {
+        if n != m {
+            return Err(format!(
+                "{what} says {n} breakpoints and the table's {size} {m}, and which holds is not known"
+            ));
+        }
+    }
+    let said = own.or(table);
     if kind.starts_with("static") {
         let labels = a.data.clone().unwrap_or_default();
         if labels.is_empty() {
@@ -685,6 +843,12 @@ fn data(
     cols: usize,
     what: &str,
 ) -> Result<Data, String> {
+    if t.scaling_count > 1 {
+        return Err(format!(
+            "{what} has {} scalings of its own, and which holds is not known",
+            t.scaling_count
+        ));
+    }
     let s = scaling_of(t, scalings, what)?;
     let get = |k: &str| t.get(k).or(s.get(k).map(String::as_str));
     let storage = get("storagetype")
@@ -790,11 +954,13 @@ fn agree(to: &Expr, from: &Expr, cell: Cell) -> Result<(), String> {
             .map(|r| r as f64)
             .collect()
     };
+    let mut compared = 0;
     for raw in points {
         let real = to.eval(raw);
         if !real.is_finite() {
             continue;
         }
+        compared += 1;
         let back = from.eval(real);
         let close = (back - raw).abs() <= 1e-6 * raw.abs().max(1.0);
         if !close {
@@ -802,6 +968,11 @@ fn agree(to: &Expr, from: &Expr, cell: Cell) -> Result<(), String> {
                 "the two expressions disagree: a stored {raw} reads as {real}, which goes back as {back}"
             ));
         }
+    }
+    if compared == 0 {
+        return Err(
+            "no stored number tried gives a real value, so the two expressions could not be compared".into(),
+        );
     }
     Ok(())
 }
@@ -1258,5 +1429,209 @@ mod tests {
             Some("roms")
         );
         assert_eq!(root_name("<XDFFORMAT version=\"1.70\">"), Some("XDFFORMAT"));
+    }
+
+    /// A ROM of one value table at `address`, on the bases `incs` (each written as an include, repeats kept).
+    fn layer(id: &str, incs: &[String], table: &str, address: u32) -> String {
+        let incs: String = incs
+            .iter()
+            .map(|i| format!("<include>{i}</include>"))
+            .collect();
+        format!(
+            "<rom><romid><xmlid>{id}</xmlid></romid>{incs}\
+             <scaling name=\"S\" toexpr=\"x\" frexpr=\"x\" format=\"%d\" storagetype=\"uint8\" />\
+             <table name=\"{table}\" type=\"1D\" scaling=\"S\" address=\"{address:x}\" /></rom>"
+        )
+    }
+
+    /// ICA-147's review: a base is read and merged once however often it is included. Ten layers each including the
+    /// next four times (4^10 merges before), a lattice of four ROMs a layer each including all four of the next, and a
+    /// diamond load at once; more bases than `MAX_BASES` are refused.
+    #[test]
+    fn repeated_includes_and_diamonds_are_merged_once() {
+        let dir = folder("wide");
+        for i in 0..=10 {
+            let incs = if i < 10 {
+                vec![format!("L{}", i + 1); 4]
+            } else {
+                vec![]
+            };
+            std::fs::write(
+                dir.join(format!("L{i}.xml")),
+                layer(&format!("L{i}"), &incs, &format!("T{i}"), i),
+            )
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let l = load(&dir.join("L0.xml")).unwrap();
+        assert_eq!(l.parsed.definition.elements.len(), 11);
+        assert_eq!(l.bases.len(), 10);
+        assert_eq!(l.files.len(), 10, "each base file once: {:?}", l.files);
+
+        // a lattice in its own folder: layer i's four ROMs each include all four of layer i + 1
+        let lattice = folder("lattice");
+        for i in 0..8 {
+            for k in 0..4 {
+                let incs: Vec<String> = if i < 7 {
+                    (0..4).map(|n| format!("M{}_{n}", i + 1)).collect()
+                } else {
+                    vec![]
+                };
+                let id = format!("M{i}_{k}");
+                std::fs::write(
+                    lattice.join(format!("{id}.xml")),
+                    layer(&id, &incs, &id, i * 4 + k),
+                )
+                .unwrap();
+            }
+        }
+        let l = load(&lattice.join("M0_0.xml")).unwrap();
+        assert_eq!(l.parsed.definition.elements.len(), 1 + 7 * 4);
+
+        // a diamond: TOP on A and B, both on C (found by its romid, under another name)
+        let diamond = folder("diamond");
+        let w = |name: &str, text: String| std::fs::write(diamond.join(name), text).unwrap();
+        w("c-base.xml", layer("C", &[], "Shared", 1));
+        w("A.xml", layer("A", &["C".into()], "FromA", 2));
+        w("B.xml", layer("B", &["C".into(), "C".into()], "FromB", 3));
+        w(
+            "TOP.xml",
+            layer("TOP", &["A".into(), "B".into(), "A".into()], "Own", 4),
+        );
+        let l = load(&diamond.join("TOP.xml")).unwrap();
+        assert_eq!(l.bases, ["C", "A", "B"]);
+        let titles: Vec<&str> = l
+            .parsed
+            .definition
+            .elements
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Shared", "FromA", "FromB", "Own"]);
+        let mut files: Vec<String> = l
+            .files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["A.xml", "B.xml", "c-base.xml"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        // more bases than the bound
+        let many = folder("many");
+        let names: Vec<String> = (0..MAX_BASES + 4).map(|i| format!("B{i}")).collect();
+        for (i, n) in names.iter().enumerate() {
+            std::fs::write(many.join(format!("{n}.xml")), layer(n, &[], n, i as u32)).unwrap();
+        }
+        std::fs::write(many.join("TOP.xml"), layer("TOP", &names, "Own", 0)).unwrap();
+        let err = load(&many.join("TOP.xml")).unwrap_err().to_string();
+        assert!(err.contains("built from more than 256 bases"), "{err}");
+        for d in [dir, lattice, diamond, many] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// ICA-147's review: what the format does not confirm is refused, not guessed. A nonzero RomRaider `ramoffset`
+    /// refuses the definition, its own or a base's; a table with flipx or flipy, one its ROM describes twice, one with
+    /// two scalings of its own, an axis whose count disagrees with the table's size, scaling expressions no stored
+    /// number could compare, and a count past any image each leave that table out by name.
+    #[test]
+    fn what_the_format_does_not_confirm_is_refused() {
+        let rr = |romid_extra: &str, tables: &str| {
+            format!(
+                r#"<roms><rom><romid><xmlid>RR1</xmlid>{romid_extra}</romid>
+                <table type="1D" name="Fine" storagetype="uint8" storageaddress="0x10">
+                  <scaling units="" expression="x" to_byte="x" format="0" />
+                </table>{tables}</rom></roms>"#
+            )
+        };
+        let err = parse(&rr("<ramoffset>FF0000</ramoffset>", ""), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("RR1 has a ramoffset of 0xFF0000") && err.contains("does not read yet"),
+            "{err}"
+        );
+        assert!(parse(&rr("<ramoffset>0</ramoffset>", ""), None).is_ok());
+
+        let tables = r#"
+          <table type="2D" name="Flipped" storagetype="uint8" storageaddress="0x20" sizey="2">
+            <scaling units="" expression="x" to_byte="x" format="0" />
+            <table type="Y Axis" name="Load" storagetype="uint8" storageaddress="0x30" flipy="true">
+              <scaling units="" expression="x" to_byte="x" format="0" />
+            </table>
+          </table>
+          <table type="2D" name="Not flipped" storagetype="uint8" storageaddress="0x20" sizey="2" flipx="false">
+            <scaling units="" expression="x" to_byte="x" format="0" />
+            <table type="Y Axis" name="Load" storagetype="uint8" storageaddress="0x30">
+              <scaling units="" expression="x" to_byte="x" format="0" />
+            </table>
+          </table>
+          <table type="1D" name="Twice" storagetype="uint8" storageaddress="0x40">
+            <scaling units="" expression="x" to_byte="x" format="0" />
+          </table>
+          <table type="1D" name="Twice" storagetype="uint16" endian="big" storageaddress="0x41">
+            <scaling units="" expression="x" to_byte="x" format="0" />
+          </table>
+          <table type="1D" name="Two scalings" storagetype="uint8" storageaddress="0x50">
+            <scaling units="a" expression="x" to_byte="x" format="0" />
+            <scaling units="b" expression="x*2" to_byte="x/2" format="0" />
+          </table>
+          <table type="2D" name="Sizes disagree" storagetype="uint8" storageaddress="0x60" sizey="3">
+            <scaling units="" expression="x" to_byte="x" format="0" />
+            <table type="Y Axis" name="Load" storagetype="uint8" storageaddress="0x70" elements="4">
+              <scaling units="" expression="x" to_byte="x" format="0" />
+            </table>
+          </table>
+          <table type="1D" name="Nothing compared" storagetype="uint8" storageaddress="0x80">
+            <scaling units="" expression="1/(x-x)" to_byte="x" format="0" />
+          </table>
+          <table type="2D" name="Huge" storagetype="uint8" storageaddress="0x90" sizey="1000000000000">
+            <scaling units="" expression="x" to_byte="x" format="0" />
+          </table>"#;
+        let l = parse(&rr("", tables), None).unwrap();
+        let titles: Vec<&str> = l
+            .parsed
+            .definition
+            .elements
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Fine", "Not flipped"]);
+        let why = |t: &str| {
+            l.parsed
+                .skipped
+                .iter()
+                .find(|s| s.starts_with(&format!("{t}: ")))
+                .cloned()
+                .unwrap_or_else(|| panic!("{t}: {:?}", l.parsed.skipped))
+        };
+        assert!(why("Flipped").contains("carries flipy=\"true\""));
+        assert!(why("Twice").contains("RR1 describes it twice"));
+        assert!(why("Two scalings").contains("has 2 scalings of its own"));
+        assert!(why("Sizes disagree").contains("says 4 breakpoints and the table's sizey 3"));
+        assert!(why("Nothing compared").contains("could not be compared"));
+        assert!(why("Huge").contains("more than any image"));
+        assert_eq!(l.parsed.skipped.len(), 6, "{:?}", l.parsed.skipped);
+
+        // a base with a nonzero ramoffset refuses the definition built on it, with the reason
+        let dir = folder("ramoffset");
+        std::fs::write(
+            dir.join("BASE.xml"),
+            "<rom><romid><xmlid>BASE</xmlid><ramoffset>10</ramoffset></romid></rom>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ROM.xml"),
+            "<rom><romid><xmlid>ROM</xmlid></romid><include>BASE</include></rom>",
+        )
+        .unwrap();
+        let err = load(&dir.join("ROM.xml")).unwrap_err().to_string();
+        assert!(
+            err.contains("ROM includes BASE, which does not read")
+                && err.contains("ramoffset of 0x10"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

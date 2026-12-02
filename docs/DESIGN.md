@@ -1483,25 +1483,35 @@ RomRaider's form of it (root `<roms>`, several ROMs in one file). `def::load` te
 `icarus def`, `show`, `set`, `diff`, `def export` and the Maps page take it like an XDF or an A2L. The Maps page's
 Definitions list offers `.xml` files too. The rules:
 
-1. **Bases from the same folder.** A ROM names its base with `<include>XMLID</include>` (EcuFlash) or
+1. **Bases from the same folder, each once.** A ROM names its base with `<include>XMLID</include>` (EcuFlash) or
    `<rom base="XMLID">` (RomRaider). The base is looked for in the same file, then as `XMLID.xml` beside it, then in
-   the `romid` of every `.xml` file in that folder. A base's tables and scalings come first, and the ROM adds to them
-   and changes them: a table by its name, an axis by its `type`, its name, or EcuFlash's short names `X` and `Y`. A
-   loop of bases, a base not found, and bases deeper than 16 are refused with the reason. Read from bytes alone (no
-   path), a ROM with a base is refused, since there is no folder to look in.
+   the `romid` of every `.xml` file in that folder (the folder is read once for the whole load; for a bare file name
+   it is the current folder). A base's tables and scalings come first, and the ROM adds to them and changes them: a
+   table by its name, an axis by its `type`, its name, or EcuFlash's short names `X` and `Y`. Each base is read and
+   merged with its own bases once, however often it is included; a base included twice, directly or through another
+   base, is merged once. A loop of bases, a base not found, a base that does not read, bases deeper than 16, and more
+   than 256 bases are refused with the reason. Read from bytes alone (no path), a ROM with a base is refused, since
+   there is no folder to look in.
 2. **Scalings through Icarus's own formula reader.** The expression to the real value (`toexpr`, `expression`) and
    the one back (`frexpr`, `to_byte`) go through `expr`, as the XDF and A2L formulas do; nothing is evaluated any
    other way. The two must agree across the cell's range, or the table is left out: EcuFlash stores through the
-   second, Icarus by turning the first around. An expression Icarus cannot read leaves that table out, by name; the
-   rest of the file loads.
-3. **Nothing guessed.** A table wider than a byte that does not say its byte order, a switch of byte patterns, a
-   list of named values (`bloblist`), and any type not listed in romxml.rs are left out with the reason. A base's
-   table the ROM gives no address is not in this ROM: counted (`Loaded::unplaced`), not listed.
+   second, Icarus by turning the first around. When no stored number tried gives a real value, nothing was compared,
+   and the table is left out too. An expression Icarus cannot read leaves that table out, by name; the rest of the
+   file loads.
+3. **Nothing guessed.** Left out with the reason: a table wider than a byte that does not say its byte order, a switch
+   of byte patterns, a list of named values (`bloblist`), a table that carries `flipx` or `flipy` (what it changes is
+   not confirmed), a table its ROM describes twice, a table with more than one `<scaling>` of its own, an axis whose
+   `elements` disagrees with the table's `sizex` or `sizey`, a table whose count is past any image, and any type not
+   listed in romxml.rs. A nonzero RomRaider `ramoffset` refuses the whole definition: what it does to an address is
+   not confirmed. A base's table the ROM gives no address is not in this ROM: counted (`Loaded::unplaced`), not
+   listed.
 4. **The romid is kept.** `romxml::load` returns `RomId` (`xmlid`, `internalidaddress`, `internalidstring`), so a
-   later check that an image is the ROM a definition is for (ICA-143's) can use it. Nothing uses it yet.
-5. **Bounded.** Every definition file is read only when it is a regular file: at most 256 MiB through `def::load`
-   (an A2L can be large), at most 64 MiB for each ROM definition file and each base. XML of either kind (XDF too) may
-   nest at most 64 deep (`xdf::read_xml`); roxmltree refuses a DTD, so no entity can grow.
+   later check that an image is the ROM a definition is for (ICA-143's) can use it. Nothing uses it yet. It also
+   returns the files its bases came from, which `def export` never writes over.
+5. **Bounded.** A definition file and each base are read only when they are a regular file of at most 256 MiB (an A2L
+   can be large; a base has the same bound as the file that names it). So a pipe is not read either (`<(...)`,
+   /dev/stdin): a definition is saved as a file first. XML of either kind (XDF too) may nest at most 64 deep
+   (`xdf::read_xml`); roxmltree refuses a DTD, so no entity can grow.
 6. **One ROM a file.** A RomRaider file of many ROMs is refused, with the ROMs it describes named: which ROM is meant
    is not guessed. Picking it by the image's internal id would be ICA-143's check, which is not wired here.
 

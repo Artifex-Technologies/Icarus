@@ -1661,8 +1661,10 @@ input, bit masks, 64-bit integers, point counts stored in the image, rescale and
 From an EcuFlash or RomRaider definition it reads the `romid`, the bases it includes (from the same folder: `XMLID.xml`
 or any `.xml` file whose `romid` has that id), scalings (expressions both ways, storage type, byte order, units,
 format), and `1D`, `2D` and `3D` tables with stored and static axes. An expression it cannot read, a switch, a list of
-named values or a table that does not say its byte order is left out by name; the rest loads. A RomRaider file of
-many ROMs is refused, since which ROM is meant is not guessed.
+named values, a table that does not say its byte order, and what the format does not confirm (`flipx`/`flipy`, a table
+described twice) are left out by name; the rest loads. A nonzero RomRaider `ramoffset`, and a RomRaider file of many
+ROMs, are refused, since neither is guessed. A definition is read only from a regular file, so not from a pipe such as
+`<(...)`.
 
 `icarus def export DEF --xdf OUT.xdf` writes a definition Icarus reads as a TunerPro XDF, so a definition I fixed can be
 saved. It never writes over DEF or a file DEF was built from, nor over any other file without `--force`, and it
