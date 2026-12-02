@@ -1,6 +1,8 @@
-//! DoIP: diagnostics over Ethernet (ISO 13400-2, ICA-191), read-only. BMW's F and G series, newer VW and Audi, and
-//! Volvo reach their modules this way: an Ethernet cable on the OBD port's spare pins, a gateway (the "DoIP entity") at
-//! an IP address, and UDS requests carried in TCP messages to each module's 16-bit logical address.
+//! DoIP: diagnostics over Ethernet (ISO 13400-2, ICA-191), read-only. Newer VW and Audi (MQB-evo, MEB), Volvo's SPA
+//! cars and, unconfirmed, some newer BMW G-series reach their modules this way: an Ethernet cable on the OBD port's
+//! spare pins, a gateway (the "DoIP entity") at an IP address, and UDS requests carried in TCP messages to each module's
+//! 16-bit logical address. BMW's F-series Ethernet (ENET) is not this: it is BMW's own HSFZ (TCP 6801, UDP 6811), which
+//! Icarus does not speak.
 //!
 //! Written fresh from public descriptions of ISO 13400-2 (docs/REFERENCES.md names them); I have not read the standard's
 //! own text, and nothing here has been tried on a vehicle yet. What is taken from them:
@@ -23,6 +25,15 @@
 //! `lock::changes_vehicle` and `lock::writes_allowed` hold as on every link. Discovery sends to the address given only:
 //! a broadcast goes out only when asked for in so many words (`icarus doip find --broadcast`). Every length a message
 //! gives is bounded (`MAX_PAYLOAD`) before anything is allocated for it.
+//!
+//! **One answer, to the request it answers.** Before each request, whatever the entity sent before it is read and set
+//! aside (`DoipLink::drain`); after a request that timed out, the link also waits a moment for its late answer and sets
+//! that aside. An answer must echo what was asked (`answers`: the identifier for `22`, the sub-function for `19`...),
+//! so a late answer to an earlier read is never taken for this one's.
+//!
+//! **The VIN is what the network says.** A DoIP vehicle's VIN comes from whatever answers at that address: anything on
+//! the network can claim any VIN. Each request's outcome kept in the vehicle's record names the network address it came
+//! from (`Link::adapter`), and writes over DoIP, when they come, must not rest on the VIN alone.
 
 use crate::elm::{Answer, ObdError, Protocol};
 use crate::link::{Link, Reach};
@@ -34,9 +45,11 @@ use std::time::{Duration, Instant};
 /// The port DoIP uses for discovery (UDP) and diagnostics (TCP).
 pub const PORT: u16 = 13400;
 
-/// The tester's logical address unless another is set: the first of the range ISO 13400-2 gives external test
-/// equipment (0E00-0FFF).
-pub const TESTER: u16 = 0x0E00;
+/// The tester's logical address unless another is set (`ICARUS_DOIP_TESTER`). ISO 13400-2 gives external test
+/// equipment 0E00-0FFF; as I remember it, 0E00-0E7F is for legislated (OBD) diagnostics and 0E80-0EFF for the maker's
+/// own (enhanced) diagnostics. Icarus reads modules' identity and codes with UDS, which is enhanced diagnostics, so it
+/// asks as 0E80.
+pub const TESTER: u16 = 0x0E80;
 
 /// The longest payload Icarus takes (64 KiB). A UDS answer is far shorter; a header giving more is refused before
 /// anything is allocated for it.
@@ -48,8 +61,15 @@ pub const HEADER: usize = 8;
 /// The protocol version Icarus sends on TCP (ISO 13400-2:2012).
 const VERSION: u8 = 0x02;
 
-/// The version a vehicle identification request carries: "any version", so an entity of any edition answers.
+/// The version a vehicle identification request carries: "any version", so an entity of any edition answers. Only
+/// that request carries it; a message on TCP with it is refused.
 const ANY_VERSION: u8 = 0xFF;
+
+/// How long a name (not an address) is looked up for.
+pub const LOOKUP: Duration = Duration::from_secs(5);
+
+/// The most bytes set aside in one drain before the entity counts as flooding the link.
+const MOST_DRAINED: usize = 4 * 1024 * 1024;
 
 /// The payload types Icarus sends or reads.
 pub mod kind {
@@ -90,7 +110,7 @@ pub struct Header {
 /// Why a header was refused, with the generic negative acknowledgment's code for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderError {
-    /// The version and its inverse do not match, or the version is not one Icarus knows (code 00).
+    /// The version and its inverse do not match, or the version is not one Icarus takes there (code 00).
     Pattern,
     /// A payload longer than `MAX_PAYLOAD` (code 02, message too large).
     TooLarge(usize),
@@ -112,7 +132,7 @@ impl HeaderError {
         match self {
             HeaderError::Pattern => {
                 "a DoIP header that does not add up (its version and the inverted copy differ, or a version Icarus \
-                 does not know)"
+                 does not take there)"
                     .into()
             }
             HeaderError::TooLarge(n) => format!(
@@ -169,6 +189,25 @@ pub fn activation_code(code: u8) -> &'static str {
     }
 }
 
+/// Why a module may not be asked at logical address `a`, if it may not: a tester's address (0E00-0FFF: a request
+/// there would look like another tester's), a functional (group) address (E000-EFFF: every module behind it would
+/// hear it, as 7DF on CAN), or one the standard reserves (0000, FFFF).
+pub fn target_refused(a: u16) -> Option<String> {
+    match a {
+        0x0E00..=0x0FFF => Some(format!(
+            "refused: {a:04X} is a tester's logical address (0E00-0FFF), not a module's"
+        )),
+        0xE000..=0xEFFF => Some(format!(
+            "refused: {a:04X} is a functional (group) address (E000-EFFF): every module behind it would hear the \
+             request"
+        )),
+        0x0000 | 0xFFFF => Some(format!(
+            "refused: {a:04X} is no module's logical address"
+        )),
+        _ => None,
+    }
+}
+
 /// One message: the header (`version`, `kind`, the payload's length) and the payload.
 pub fn frame(version: u8, kind: u16, payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(HEADER + payload.len());
@@ -180,15 +219,30 @@ pub fn frame(version: u8, kind: u16, payload: &[u8]) -> Vec<u8> {
     v
 }
 
-/// The header at the start of `b` (8 bytes at least), checked before its payload is read: the version against its
-/// inverse (editions 1 to 4, or "any" on an identification request), the length against `MAX_PAYLOAD`, and, for the
-/// types Icarus reads, against what that type can hold.
+/// The header at the start of `b`, checked before its payload is read: the version against its inverse (editions 1
+/// to 4; "any", FF, is refused here: only an identification request carries it, `read_request_header`), the length
+/// against `MAX_PAYLOAD`, and, for the types Icarus reads, against what that type can hold.
 pub fn read_header(b: &[u8; HEADER]) -> Result<Header, HeaderError> {
+    check_header(b, false)
+}
+
+/// `read_header` for a request a DoIP entity takes on UDP: a vehicle identification request may carry "any version"
+/// (FF). The simulated entity reads with it.
+pub fn read_request_header(b: &[u8; HEADER]) -> Result<Header, HeaderError> {
+    check_header(b, true)
+}
+
+fn check_header(b: &[u8; HEADER], any: bool) -> Result<Header, HeaderError> {
     let version = b[0];
-    if b[1] != !version || !matches!(version, 0x01..=0x04 | ANY_VERSION) {
+    let kind = u16::from_be_bytes([b[2], b[3]]);
+    let identify = matches!(
+        kind,
+        kind::IDENTIFY | kind::IDENTIFY_EID | kind::IDENTIFY_VIN
+    );
+    let known = matches!(version, 0x01..=0x04) || (any && identify && version == ANY_VERSION);
+    if b[1] != !version || !known {
         return Err(HeaderError::Pattern);
     }
-    let kind = u16::from_be_bytes([b[2], b[3]]);
     let len = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
     if len > MAX_PAYLOAD {
         return Err(HeaderError::TooLarge(len));
@@ -210,6 +264,28 @@ pub fn read_header(b: &[u8; HEADER]) -> Result<Header, HeaderError> {
         return Err(HeaderError::Length(kind, len));
     }
     Ok(Header { version, kind, len })
+}
+
+/// Whether the UDS answer `resp` answers the request `req`: a refusal of its service (`7F <service> ..`), or the
+/// positive answer to it echoing what it asked: the identifier for `22`, the sub-function for `19`, the identifier
+/// for `21` and `1A`, the PID or info type for `01`, `02` and `09`, the sub-function for `3E`. Other services are known
+/// by their service byte alone.
+pub fn answers(req: &[u8], resp: &[u8]) -> bool {
+    let Some(&sid) = req.first() else {
+        return false;
+    };
+    match resp {
+        [0x7F, s, ..] => *s == sid,
+        [s, rest @ ..] if *s == sid.wrapping_add(0x40) => match sid {
+            0x22 => req.len() >= 3 && rest.len() >= 2 && rest[..2] == req[1..3],
+            0x19 | 0x21 | 0x1A | 0x01 | 0x02 | 0x09 => {
+                req.len() >= 2 && rest.first() == Some(&req[1])
+            }
+            0x3E => req.len() < 2 || rest.first() == Some(&(req[1] & 0x7F)),
+            _ => true,
+        },
+        _ => false,
+    }
 }
 
 /// A DoIP entity as it announced itself (`identify`).
@@ -333,22 +409,57 @@ pub fn broadcast() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), PORT)
 }
 
-/// Asks for every DoIP entity at `to` (one address, or `broadcast()` with `broadcast` true, never otherwise) and gathers
-/// their announcements for up to `wait`. Sent to one address, the first answer ends the wait. The socket sends from
-/// this computer's loopback address when `to` is one, so a test never sends past this computer.
-pub fn identify(to: SocketAddr, broadcast: bool, wait: Duration) -> io::Result<Vec<Entity>> {
-    if to.ip().is_multicast() || (to.ip() == IpAddr::V4(Ipv4Addr::BROADCAST) && !broadcast) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a broadcast goes out only with --broadcast",
+/// Why `ip` may not be sent a discovery without `--broadcast`, if it may not: the broadcast address (also written as
+/// an IPv6-mapped one), any multicast address, and an IPv4 address ending in .255, which on most home and vehicle
+/// networks (a /24) is the network's broadcast address. Icarus does not read the interfaces' own broadcast addresses;
+/// on a wider network a host at .255 is reached by naming it with `--broadcast`, which then asks everyone.
+pub fn unasked_broadcast(ip: IpAddr) -> Option<String> {
+    let ip = ip.to_canonical();
+    if ip.is_multicast() {
+        return Some(format!(
+            "{ip} is a multicast address, which every listening host hears: a discovery goes to one host unless \
+             --broadcast is given"
         ));
     }
-    let from: SocketAddr = match to.ip() {
+    match ip {
+        IpAddr::V4(a) if a == Ipv4Addr::BROADCAST || a.octets()[3] == 0xFF => Some(format!(
+            "{a} looks like a broadcast address (every host on the network hears it): a discovery goes to one host \
+             unless --broadcast is given"
+        )),
+        _ => None,
+    }
+}
+
+/// Whether an announcement from `src` counts for a discovery sent to `to`: from that host itself when sent to one
+/// (an IPv6-mapped address counted as the IPv4 one), from anyone when broadcast.
+pub fn answer_counts(to: SocketAddr, src: SocketAddr, broadcast: bool) -> bool {
+    broadcast || to.ip().to_canonical() == src.ip().to_canonical()
+}
+
+/// Asks for every DoIP entity at `to` (one address, or `broadcast()` with `broadcast` true, never otherwise) and gathers
+/// their announcements for up to `wait`. Sent to one address, only that host's answer counts, and the first ends the
+/// wait. The socket sends from this computer's loopback address when `to` is one, so a test never sends past this
+/// computer.
+pub fn identify(to: SocketAddr, broadcast: bool, wait: Duration) -> io::Result<Vec<Entity>> {
+    let ip = to.ip().to_canonical();
+    if broadcast && to != self::broadcast() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--broadcast goes to every host on the local network, not to an address given with it",
+        ));
+    }
+    if !broadcast {
+        if let Some(why) = unasked_broadcast(ip) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
+    }
+    let from: SocketAddr = match ip {
         IpAddr::V4(a) if a.is_loopback() => (Ipv4Addr::LOCALHOST, 0).into(),
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         IpAddr::V6(a) if a.is_loopback() => (Ipv6Addr::LOCALHOST, 0).into(),
         IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
+    let to = SocketAddr::new(ip, to.port());
     let sock = UdpSocket::bind(from)?;
     sock.set_broadcast(broadcast)?;
     sock.send_to(&frame(ANY_VERSION, kind::IDENTIFY, &[]), to)?;
@@ -374,7 +485,7 @@ pub fn identify(to: SocketAddr, broadcast: bool, wait: Duration) -> io::Result<V
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if n < HEADER {
+        if n < HEADER || !answer_counts(to, src, broadcast) {
             continue;
         }
         let mut head = [0u8; HEADER];
@@ -401,9 +512,33 @@ pub fn identify(to: SocketAddr, broadcast: bool, wait: Duration) -> io::Result<V
     Ok(found)
 }
 
+/// The addresses `addr` (`HOST:PORT`, an IPv6 host in brackets) names. An address is taken as it is; a name is looked
+/// up on a thread of its own and waited for up to `wait`, so a name server that never answers does not hold Icarus
+/// (the thread is left to end by itself).
+pub fn resolve(addr: &str, wait: Duration) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(a) = addr.parse::<SocketAddr>() {
+        return Ok(vec![a]);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = addr.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(name.to_socket_addrs().map(|i| i.collect::<Vec<_>>()));
+    });
+    match rx.recv_timeout(wait) {
+        Ok(Ok(v)) if !v.is_empty() => Ok(v),
+        Ok(Ok(_)) => Err(format!("{addr} names no address")),
+        Ok(Err(e)) => Err(format!("{addr}: {e}")),
+        Err(_) => Err(format!(
+            "{addr}: the name was not found in {:.0} s (no answer from the name server); give the vehicle's address \
+             itself",
+            wait.as_secs_f64()
+        )),
+    }
+}
+
 /// A DoIP vehicle as written after `doip:`: `HOST[:PORT][#TARGET]`. HOST is a name or an address (an IPv6 one in
 /// brackets, `[fd00::1]:13400`), PORT 13400 unless given, TARGET the module's logical address in hex (the entity's own,
-/// from its routing activation, unless given).
+/// from its routing activation, unless given; never a tester's or a functional address, `target_refused`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub host: String,
@@ -423,10 +558,11 @@ impl Spec {
                         "doip: the target {t:?} is not a logical address in hex (one to four digits, e.g. #0010)"
                     ));
                 }
-                (
-                    r,
-                    Some(u16::from_str_radix(t, 16).map_err(|e| e.to_string())?),
-                )
+                let a = u16::from_str_radix(t, 16).map_err(|e| e.to_string())?;
+                if let Some(why) = target_refused(a) {
+                    return Err(format!("doip: {why}"));
+                }
+                (r, Some(a))
             }
         };
         let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
@@ -463,7 +599,7 @@ impl Spec {
         })
     }
 
-    /// The address to connect to, as `ToSocketAddrs` takes it.
+    /// The address to connect to, as `resolve` takes it.
     pub fn addr(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
@@ -473,14 +609,14 @@ impl Spec {
     }
 }
 
-/// A tester logical address as written (hex, `0E00` or `0x0E00`): any but 0000 and FFFF.
+/// A tester logical address as written (hex, `0E80` or `0x0E80`): any but 0000 and FFFF.
 pub fn parse_tester(s: &str) -> Result<u16, String> {
     let t = s.trim().trim_start_matches("0x");
     u16::from_str_radix(t, 16)
         .ok()
         .filter(|a| *a != 0 && *a != 0xFFFF && !t.is_empty() && t.len() <= 4)
         .ok_or_else(|| {
-            format!("{s:?} is not a tester logical address (hex, e.g. 0E00; ISO 13400-2 gives testers 0E00-0FFF)")
+            format!("{s:?} is not a tester logical address (hex, e.g. 0E80; ISO 13400-2 gives testers 0E00-0FFF)")
         })
 }
 
@@ -489,6 +625,10 @@ pub fn parse_tester(s: &str) -> Result<u16, String> {
 pub struct Timing {
     /// For the TCP connection to be taken.
     pub connect: Duration,
+    /// For a name to be looked up.
+    pub lookup: Duration,
+    /// For one message to be taken by the entity's side of the socket; past it the connection is given up.
+    pub write: Duration,
     /// For the routing activation response (ISO 13400-2's A_DoIP_Ctrl, 2 s).
     pub control: Duration,
     /// For a diagnostic message's acknowledgment (A_DoIP_Diagnostic_Message, 2 s).
@@ -499,17 +639,25 @@ pub struct Timing {
     pub pending: Duration,
     /// The most "response pending" answers waited through for one request.
     pub most_pending: usize,
+    /// The most alive checks answered for one request; one more ends the connection.
+    pub most_alive: usize,
+    /// After a request that timed out, how long the next one first waits for its late answer, to set it aside.
+    pub settle: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Timing {
         Timing {
             connect: crate::port::TCP_LIMIT,
+            lookup: LOOKUP,
+            write: Duration::from_secs(2),
             control: Duration::from_secs(2),
             ack: Duration::from_secs(2),
             answer: Duration::from_secs(2),
             pending: Duration::from_secs(5),
             most_pending: 20,
+            most_alive: 5,
+            settle: Duration::from_millis(200),
         }
     }
 }
@@ -536,11 +684,18 @@ pub struct DoipLink {
     timing: Timing,
     /// Why the connection is no longer used (a header it could not take, the entity closing it).
     broken: Option<String>,
+    /// A request timed out: its answer may still come, so the next request waits `settle` for it first.
+    resync: bool,
+    /// The inbox held part of a message sent before this request: when whole, it is set aside.
+    stale_partial: bool,
     /// Notes for `take_dropped`, each once a connection.
     notes: Vec<String>,
     seen: BTreeSet<String>,
-    /// How many alive checks the entity asked and were answered.
+    /// How many alive checks the entity asked and were answered, in all and for the request now.
     alive_answered: usize,
+    alive_now: usize,
+    /// What each request to one module brought back, for the vehicle's record.
+    outcomes: Vec<crate::record::Outcome>,
 }
 
 impl DoipLink {
@@ -552,10 +707,7 @@ impl DoipLink {
     /// `connect`, waiting as `timing` says. A routing activation the entity refuses is said in words, with its code.
     pub fn connect_with(spec: &Spec, tester: u16, timing: Timing) -> Result<DoipLink, String> {
         let addr = spec.addr();
-        let addrs: Vec<SocketAddr> = addr
-            .to_socket_addrs()
-            .map_err(|e| format!("{addr}: {e}"))?
-            .collect();
+        let addrs = resolve(&addr, timing.lookup)?;
         let mut last = None;
         let mut stream = None;
         for a in &addrs {
@@ -576,6 +728,9 @@ impl DoipLink {
             ));
         };
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(timing.write))
+            .map_err(|e| e.to_string())?;
         let peer = stream.peer_addr().map_err(|e| e.to_string())?;
         let mut link = DoipLink {
             stream,
@@ -586,9 +741,13 @@ impl DoipLink {
             peer,
             timing,
             broken: None,
+            resync: false,
+            stale_partial: false,
             notes: Vec::new(),
             seen: BTreeSet::new(),
             alive_answered: 0,
+            alive_now: 0,
+            outcomes: Vec::new(),
         };
         link.entity = link.activate().map_err(|e| format!("{addr}: {e}"))?;
         link.target = spec.target.unwrap_or(link.entity);
@@ -615,8 +774,10 @@ impl DoipLink {
         self.alive_answered
     }
 
-    /// Routing activation (default type, 00): the entity's address when it answers 10; its refusal in words else.
+    /// Routing activation (default type, 00): the entity's address when it answers 10 for this tester; its refusal in
+    /// words else. An answer for another tester's address is not this one's activation.
     fn activate(&mut self) -> Result<u16, String> {
+        self.alive_now = 0;
         let mut p = self.tester.to_be_bytes().to_vec();
         p.extend_from_slice(&[0x00, 0, 0, 0, 0]);
         self.send(kind::ACTIVATE, &p).map_err(|e| e.to_string())?;
@@ -631,8 +792,16 @@ impl DoipLink {
             if k != kind::ACTIVATED {
                 continue;
             }
+            let tester = u16::from_be_bytes([p[0], p[1]]);
             let entity = u16::from_be_bytes([p[2], p[3]]);
             let code = p[4];
+            if tester != self.tester {
+                return Err(format!(
+                    "the DoIP entity {entity:04X} answered the routing activation for tester {tester:04X}, not for \
+                     this one ({:04X}); nothing was sent to the vehicle",
+                    self.tester
+                ));
+            }
             return match code {
                 0x10 => Ok(entity),
                 _ => Err(format!(
@@ -645,12 +814,18 @@ impl DoipLink {
         }
     }
 
-    /// Sends one message.
+    /// Sends one message. A send that does not go in `timing.write` (an entity that stopped reading) ends the
+    /// connection: part of a message may have gone, and nothing after it would be read right.
     fn send(&mut self, kind: u16, payload: &[u8]) -> Result<(), ObdError> {
         if let Some(why) = &self.broken {
             return Err(ObdError::Adapter(why.clone()));
         }
-        self.stream.write_all(&frame(VERSION, kind, payload))?;
+        if let Err(e) = self.stream.write_all(&frame(VERSION, kind, payload)) {
+            return Err(self.break_off(format!(
+                "a message to the DoIP entity did not go ({e}): it stopped taking what Icarus sends, so Icarus closed \
+                 the connection"
+            )));
+        }
         Ok(())
     }
 
@@ -661,50 +836,70 @@ impl DoipLink {
         ObdError::Garbled(why)
     }
 
-    /// The next whole message from the entity by `deadline` (None when none came), as (payload type, payload). Alive
-    /// checks are answered here and not handed on; a generic negative acknowledgment ends with its reason; a header that
-    /// cannot be taken is refused (a generic negative acknowledgment back, the connection closed) before its payload is
-    /// read.
+    /// The next whole message in the inbox, as (payload type, payload), or None until more comes. Alive checks are
+    /// answered here (no more than `most_alive` for one request) and not handed on; a generic negative acknowledgment
+    /// ends with its reason; a header that cannot be taken is refused (a generic negative acknowledgment back, the
+    /// connection closed) before its payload is read. A message that was part-way in before this request is set aside.
+    fn pop(&mut self) -> Result<Option<(u16, Vec<u8>)>, ObdError> {
+        loop {
+            if self.inbox.len() < HEADER {
+                return Ok(None);
+            }
+            let mut head = [0u8; HEADER];
+            head.copy_from_slice(&self.inbox[..HEADER]);
+            let h = match read_header(&head) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = self
+                        .stream
+                        .write_all(&frame(VERSION, kind::GENERIC_NACK, &[e.code()]));
+                    return Err(self.break_off(format!(
+                        "the DoIP entity sent {}; Icarus closed the connection",
+                        e.words()
+                    )));
+                }
+            };
+            if self.inbox.len() < HEADER + h.len {
+                return Ok(None);
+            }
+            let p = self.inbox[HEADER..HEADER + h.len].to_vec();
+            self.inbox.drain(..HEADER + h.len);
+            let stale = std::mem::take(&mut self.stale_partial);
+            match h.kind {
+                kind::ALIVE => {
+                    self.alive_now += 1;
+                    if self.alive_now > self.timing.most_alive {
+                        return Err(self.break_off(format!(
+                            "the DoIP entity asked whether Icarus is still there more than {} times for one request: \
+                             Icarus closed the connection",
+                            self.timing.most_alive
+                        )));
+                    }
+                    let me = self.tester.to_be_bytes();
+                    self.send(kind::ALIVE_ANSWER, &me)?;
+                    self.alive_answered += 1;
+                }
+                kind::GENERIC_NACK => {
+                    return Err(self.break_off(format!(
+                        "the DoIP entity refused a message from Icarus: {} (code {:02X})",
+                        generic_nack(p[0]),
+                        p[0]
+                    )))
+                }
+                _ if stale => {}
+                k => return Ok(Some((k, p))),
+            }
+        }
+    }
+
+    /// The next whole message from the entity by `deadline` (None when none came), as `pop` gives it.
     fn next(&mut self, deadline: Instant) -> Result<Option<(u16, Vec<u8>)>, ObdError> {
         if let Some(why) = &self.broken {
             return Err(ObdError::Adapter(why.clone()));
         }
         loop {
-            if self.inbox.len() >= HEADER {
-                let mut head = [0u8; HEADER];
-                head.copy_from_slice(&self.inbox[..HEADER]);
-                let h = match read_header(&head) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        let _ =
-                            self.stream
-                                .write_all(&frame(VERSION, kind::GENERIC_NACK, &[e.code()]));
-                        return Err(self.break_off(format!(
-                            "the DoIP entity sent {}; Icarus closed the connection",
-                            e.words()
-                        )));
-                    }
-                };
-                if self.inbox.len() >= HEADER + h.len {
-                    let p = self.inbox[HEADER..HEADER + h.len].to_vec();
-                    self.inbox.drain(..HEADER + h.len);
-                    match h.kind {
-                        kind::ALIVE => {
-                            let me = self.tester.to_be_bytes();
-                            self.send(kind::ALIVE_ANSWER, &me)?;
-                            self.alive_answered += 1;
-                            continue;
-                        }
-                        kind::GENERIC_NACK => {
-                            return Err(self.break_off(format!(
-                                "the DoIP entity refused a message from Icarus: {} (code {:02X})",
-                                generic_nack(p[0]),
-                                p[0]
-                            )))
-                        }
-                        k => return Ok(Some((k, p))),
-                    }
-                }
+            if let Some(m) = self.pop()? {
+                return Ok(Some(m));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -727,6 +922,63 @@ impl DoipLink {
                 Err(e) => return Err(ObdError::Io(e)),
             }
         }
+    }
+
+    /// Sets aside whatever the entity sent before the request about to go: every whole message in the inbox and on
+    /// the socket now (alive checks still answered), and a message still part-way in once it is whole. After a
+    /// request that timed out (`resync`), it first waits `settle` for that request's late answer.
+    fn drain(&mut self) -> Result<(), ObdError> {
+        if let Some(why) = &self.broken {
+            return Err(ObdError::Adapter(why.clone()));
+        }
+        if std::mem::take(&mut self.resync) {
+            let until = Instant::now() + self.timing.settle;
+            while self.next(until)?.is_some() {}
+        }
+        self.stream.set_nonblocking(true)?;
+        let mut taken = 0;
+        let read = loop {
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break Some(()),
+                Ok(n) => {
+                    taken += n;
+                    self.inbox.extend_from_slice(&chunk[..n]);
+                    if taken > MOST_DRAINED {
+                        break Some(());
+                    }
+                    // set aside as it comes, so the inbox stays small
+                    let set_aside = (|| -> Result<(), ObdError> {
+                        while self.pop()?.is_some() {}
+                        Ok(())
+                    })();
+                    if let Err(e) = set_aside {
+                        let _ = self.stream.set_nonblocking(false);
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break None,
+                Err(e) => {
+                    let _ = self.stream.set_nonblocking(false);
+                    return Err(ObdError::Io(e));
+                }
+            }
+        };
+        self.stream.set_nonblocking(false)?;
+        if read.is_some() {
+            return Err(self.break_off(if taken > MOST_DRAINED {
+                format!(
+                    "the DoIP entity sent more than {MOST_DRAINED} bytes nobody asked for: Icarus closed the \
+                     connection"
+                )
+            } else {
+                "the DoIP entity closed the connection (the ignition went off, or another tester took it)".into()
+            }));
+        }
+        while self.pop()?.is_some() {}
+        self.stale_partial = !self.inbox.is_empty();
+        Ok(())
     }
 
     /// Notes `why` once a connection, for `take_dropped`.
@@ -756,28 +1008,41 @@ impl DoipLink {
         Ok(())
     }
 
-    /// One request to the module at `target`: sent after `guard`, its acknowledgment waited for, then its answer,
-    /// "response pending" waited through. An answer to another service (a late one, to an earlier request) is passed
-    /// over. A module that is not there (unknown target, unreachable) is no answer, noted once.
+    /// One request to the module at `target`: sent after `guard`, with what came before it set aside (`drain`); its
+    /// acknowledgment waited for, then its answer, "response pending" waited through. Only an answer that echoes this
+    /// request (`answers`) counts. The acknowledgment may come from the module or from the entity (a gateway
+    /// acknowledging for a module behind it), and must be for this tester (and, when it carries the start of the
+    /// message it acknowledges, for this one). A module that is not there (unknown target, unreachable) is no answer,
+    /// noted once. A request that runs out of time leaves the link to resynchronize before the next (`drain`).
     fn diag(&mut self, target: u16, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         self.guard(data)?;
+        self.alive_now = 0;
+        self.drain()?;
         let mut p = self.tester.to_be_bytes().to_vec();
         p.extend_from_slice(&target.to_be_bytes());
         p.extend_from_slice(data);
         self.send(kind::DIAGNOSTIC, &p)?;
-        let from_module = |p: &[u8], me: u16| {
-            u16::from_be_bytes([p[0], p[1]]) == target && u16::from_be_bytes([p[2], p[3]]) == me
+        let (tester, entity) = (self.tester, self.entity);
+        let addr = |p: &[u8]| {
+            (
+                u16::from_be_bytes([p[0], p[1]]),
+                u16::from_be_bytes([p[2], p[3]]),
+            )
         };
-        let answers_this = |d: &[u8]| match d {
-            [0x7F, sid, ..] => *sid == data[0],
-            [sid, ..] => *sid == data[0].wrapping_add(0x40),
-            [] => false,
+        let from_module = |p: &[u8]| addr(p) == (target, tester);
+        let acks_this = |p: &[u8]| {
+            let (src, dst) = addr(p);
+            let earlier = &p[5..];
+            dst == tester
+                && (src == target || src == entity)
+                && (earlier.is_empty() || data.starts_with(earlier) || earlier.starts_with(data))
         };
         // the acknowledgment (or, from an entity that sends none, the answer itself)
         let mut early: Option<Vec<u8>> = None;
         let deadline = Instant::now() + self.timing.ack;
         loop {
             let Some((k, p)) = self.next(deadline)? else {
+                self.resync = true;
                 return Err(ObdError::Adapter(format!(
                     "the DoIP entity did not acknowledge {} to {target:04X} in {:.0} s",
                     hex(data),
@@ -785,8 +1050,8 @@ impl DoipLink {
                 )));
             };
             match k {
-                kind::DIAG_ACK if from_module(&p, self.tester) => break,
-                kind::DIAG_NACK if from_module(&p, self.tester) => {
+                kind::DIAG_ACK if acks_this(&p) => break,
+                kind::DIAG_NACK if acks_this(&p) => {
                     let code = p[4];
                     let why = format!(
                         "the DoIP entity did not pass {} on to {target:04X}: {} (code {code:02X})",
@@ -801,7 +1066,7 @@ impl DoipLink {
                         _ => Err(ObdError::Adapter(why)),
                     };
                 }
-                kind::DIAGNOSTIC if from_module(&p, self.tester) && answers_this(&p[4..]) => {
+                kind::DIAGNOSTIC if from_module(&p) && answers(data, &p[4..]) => {
                     early = Some(p[4..].to_vec());
                     break;
                 }
@@ -815,20 +1080,22 @@ impl DoipLink {
                 Some(m) => m,
                 None => {
                     let Some((k, p)) = self.next(deadline)? else {
+                        self.resync = true;
                         return Err(ObdError::NoData);
                     };
-                    if k != kind::DIAGNOSTIC || !from_module(&p, self.tester) {
+                    if k != kind::DIAGNOSTIC || !from_module(&p) {
                         continue;
                     }
                     p[4..].to_vec()
                 }
             };
-            if !answers_this(&msg) {
+            if !answers(data, &msg) {
                 continue;
             }
             if msg.len() >= 3 && msg[0] == 0x7F && msg[2] == 0x78 {
                 pending += 1;
                 if pending > self.timing.most_pending {
+                    self.resync = true;
                     return Err(ObdError::Adapter(format!(
                         "{target:04X} said \"response pending\" {pending} times to {} and never answered",
                         hex(data)
@@ -852,23 +1119,54 @@ impl Link for DoipLink {
         self.diag(t, data)
     }
 
-    /// To the module at logical address `tx`.
+    /// To the module at logical address `tx` (never a tester's or a functional address, `target_refused`). What it
+    /// brought back is kept for the vehicle's record (`take_outcomes`).
     fn request_to(&mut self, tx: u32, _rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         let Ok(t) = u16::try_from(tx) else {
             return Err(ObdError::Adapter(format!(
                 "{tx:X} is not a DoIP logical address (16 bits, e.g. 0010)"
             )));
         };
-        self.diag(t, data)
+        if let Some(why) = target_refused(t) {
+            return Err(ObdError::Adapter(why));
+        }
+        let r = self.diag(t, data);
+        let got = match &r {
+            Ok(a) => a.last().map(|a| match a.refusal() {
+                Some((_, code)) => crate::record::Got::Refused(code),
+                None => crate::record::Got::Data(a.data.len()),
+            }),
+            Err(ObdError::NoData) => Some(crate::record::Got::Silent),
+            Err(_) => None,
+        };
+        if let Some(got) = got {
+            if self.outcomes.len() < 10_000 {
+                let sum = r
+                    .as_ref()
+                    .ok()
+                    .and_then(|a| a.last())
+                    .and_then(|a| crate::record::identity_sum(data, &a.data));
+                self.outcomes.push(crate::record::Outcome {
+                    tx,
+                    ext: None,
+                    request: data.to_vec(),
+                    got,
+                    sum,
+                });
+            }
+        }
+        r
     }
 
     fn protocol(&self) -> Protocol {
         Protocol::DoIp
     }
 
+    /// The entity and the network address it answered at: kept with every outcome in the vehicle's record, so what
+    /// is kept under a DoIP VIN says the VIN came from that address.
     fn adapter(&self) -> String {
         format!(
-            "DoIP entity {:04X} at {} (tester {:04X})",
+            "DoIP entity {:04X} at {} (tester {:04X}; its VIN is what that network address says)",
             self.entity, self.peer, self.tester
         )
     }
@@ -891,6 +1189,10 @@ impl Link for DoipLink {
         std::mem::take(&mut self.notes)
     }
 
+    fn take_outcomes(&mut self) -> Vec<crate::record::Outcome> {
+        std::mem::take(&mut self.outcomes)
+    }
+
     fn doip_target(&self) -> Option<u16> {
         Some(self.target)
     }
@@ -898,10 +1200,10 @@ impl Link for DoipLink {
 
 /// A simulated DoIP entity on this computer's loopback address, for the tests: it answers vehicle identification on
 /// UDP and routing activation and diagnostic messages on TCP, both at ports the system picks (the same number when it
-/// can have it). Its module answers `22 F190` with a made-up VIN, `19 02` with one stored code and `3E 00`, and refuses
+/// can have it). Its modules answer `22 F190` with a made-up VIN, `19 02` with one stored code and `3E 00`, and refuse
 /// everything else. Every diagnostic message that reaches it is kept (`Entity::log`), so a test can say what was sent.
 pub mod sim {
-    use super::{frame, kind, read_header, HEADER, VERSION};
+    use super::{frame, kind, read_request_header, HEADER, VERSION};
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -909,8 +1211,8 @@ pub mod sim {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    /// The simulated entity's VIN: made up (the I makes it no real VIN).
-    pub const VIN: &str = "WBAICARUSDOIP0001";
+    /// The simulated entity's VIN: made up (the I and O make it no real VIN).
+    pub const VIN: &str = "WVWICARUSDOIP0001";
 
     /// Its stored code: P0171 (system too lean, bank 1), failure type 00, status 09 (failing now, confirmed).
     pub const CODE: [u8; 4] = [0x01, 0x71, 0x00, 0x09];
@@ -919,18 +1221,28 @@ pub mod sim {
     #[derive(Clone, Debug)]
     pub struct Setup {
         pub vin: String,
-        /// Its logical address (BMW's gateway sits at 0010).
+        /// Its logical address (a gateway's).
         pub address: u16,
+        /// Modules behind it, answering as it does.
+        pub modules: Vec<u16>,
+        /// It acknowledges a message to a module behind it from its own address (as a gateway may).
+        pub ack_from_gateway: bool,
         pub eid: [u8; 6],
         pub gid: [u8; 6],
         /// The routing activation response code it gives (10: activated).
         pub activation: u8,
+        /// The tester address its routing activation response names, when not the one that asked.
+        pub activation_tester: Option<u16>,
         /// How many "response pending" (7F xx 78) it sends before each answer.
         pub pending: usize,
         /// An alive check sent before each answer (and the tester's response waited for).
         pub alive_check: bool,
+        /// After the acknowledgment, alive checks without end, and nothing read any more.
+        pub flood_alive: bool,
         /// Sent in place of each answer: raw bytes (a malformed or oversized header).
         pub raw_answer: Option<Vec<u8>>,
+        /// A request answered only after this wait (acknowledged at once).
+        pub slow: Option<(Vec<u8>, Duration)>,
     }
 
     impl Default for Setup {
@@ -938,13 +1250,18 @@ pub mod sim {
             Setup {
                 vin: VIN.into(),
                 address: 0x0010,
+                modules: Vec::new(),
+                ack_from_gateway: false,
                 // documentation-style IDs, locally administered: no real device's
                 eid: [0x02, 0x00, 0x5E, 0x00, 0x53, 0x01],
                 gid: [0x02, 0x00, 0x5E, 0x00, 0x53, 0x00],
                 activation: 0x10,
+                activation_tester: None,
                 pending: 0,
                 alive_check: false,
+                flood_alive: false,
                 raw_answer: None,
+                slow: None,
             }
         }
     }
@@ -1056,7 +1373,7 @@ pub mod sim {
             }
             let mut head = [0u8; HEADER];
             head.copy_from_slice(&buf[..HEADER]);
-            if read_header(&head).is_ok_and(|h| h.kind == kind::IDENTIFY) {
+            if read_request_header(&head).is_ok_and(|h| h.kind == kind::IDENTIFY) {
                 if let Ok(mut l) = log.lock() {
                     l.identifications += 1;
                 }
@@ -1071,7 +1388,7 @@ pub mod sim {
             if inbox.len() >= HEADER {
                 let mut head = [0u8; HEADER];
                 head.copy_from_slice(&inbox[..HEADER]);
-                let h = read_header(&head).ok()?;
+                let h = read_request_header(&head).ok()?;
                 if inbox.len() >= HEADER + h.len {
                     let p = inbox[HEADER..HEADER + h.len].to_vec();
                     inbox.drain(..HEADER + h.len);
@@ -1095,7 +1412,7 @@ pub mod sim {
         }
     }
 
-    /// The module's answer to `req`.
+    /// A module's answer to `req`.
     fn answer(req: &[u8]) -> Vec<u8> {
         match req {
             [0x22, 0xF1, 0x90] => [&[0x62, 0xF1, 0x90][..], VIN.as_bytes()].concat(),
@@ -1115,6 +1432,7 @@ pub mod sim {
     ) -> io::Result<()> {
         s.set_nonblocking(false)?;
         s.set_read_timeout(Some(Duration::from_millis(20)))?;
+        s.set_write_timeout(Some(Duration::from_millis(500)))?;
         let mut inbox = Vec::new();
         let mut tester: Option<u16> = None;
         while let Some((k, p)) = next(&mut s, &mut inbox, stop) {
@@ -1124,7 +1442,7 @@ pub mod sim {
                     if let Ok(mut l) = log.lock() {
                         l.activations.push(t);
                     }
-                    let mut r = t.to_be_bytes().to_vec();
+                    let mut r = setup.activation_tester.unwrap_or(t).to_be_bytes().to_vec();
                     r.extend_from_slice(&setup.address.to_be_bytes());
                     r.extend_from_slice(&[setup.activation, 0, 0, 0, 0]);
                     s.write_all(&frame(VERSION, kind::ACTIVATED, &r))?;
@@ -1147,27 +1465,45 @@ pub mod sim {
                     if let Ok(mut l) = log.lock() {
                         l.requests.push((target, req.clone()));
                     }
-                    let back = |code: u8| {
-                        let mut r = target.to_be_bytes().to_vec();
+                    let back = |from: u16, code: u8| {
+                        let mut r = from.to_be_bytes().to_vec();
                         r.extend_from_slice(&src.to_be_bytes());
                         r.push(code);
                         r
                     };
                     if tester != Some(src) {
-                        s.write_all(&frame(VERSION, kind::DIAG_NACK, &back(0x02)))?;
+                        s.write_all(&frame(VERSION, kind::DIAG_NACK, &back(target, 0x02)))?;
                         continue;
                     }
-                    if target != setup.address {
-                        s.write_all(&frame(VERSION, kind::DIAG_NACK, &back(0x03)))?;
+                    if target != setup.address && !setup.modules.contains(&target) {
+                        s.write_all(&frame(VERSION, kind::DIAG_NACK, &back(target, 0x03)))?;
                         continue;
                     }
-                    s.write_all(&frame(VERSION, kind::DIAG_ACK, &back(0x00)))?;
+                    let acker = if setup.ack_from_gateway {
+                        setup.address
+                    } else {
+                        target
+                    };
+                    s.write_all(&frame(VERSION, kind::DIAG_ACK, &back(acker, 0x00)))?;
+                    if setup.flood_alive {
+                        let alive = frame(VERSION, kind::ALIVE, &[]);
+                        while !stop.load(Ordering::SeqCst) && s.write_all(&alive).is_ok() {}
+                        while !stop.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return Ok(());
+                    }
                     if let Some(raw) = &setup.raw_answer {
                         s.write_all(raw)?;
                         continue;
                     }
                     if setup.alive_check {
                         s.write_all(&frame(VERSION, kind::ALIVE, &[]))?;
+                    }
+                    if let Some((slow, wait)) = &setup.slow {
+                        if *slow == req {
+                            std::thread::sleep(*wait);
+                        }
                     }
                     let message = |uds: &[u8]| {
                         let mut r = target.to_be_bytes().to_vec();
@@ -1197,11 +1533,15 @@ mod tests {
     fn quick() -> Timing {
         Timing {
             connect: Duration::from_secs(2),
+            lookup: Duration::from_secs(2),
+            write: Duration::from_millis(500),
             control: Duration::from_millis(500),
             ack: Duration::from_millis(500),
             answer: Duration::from_millis(500),
             pending: Duration::from_millis(500),
             most_pending: 5,
+            most_alive: 5,
+            settle: Duration::from_millis(100),
         }
     }
 
@@ -1211,7 +1551,7 @@ mod tests {
 
     #[test]
     fn headers_are_checked_before_their_payload_is_read() {
-        let ok = frame(0x02, kind::DIAGNOSTIC, &[0x0E, 0x00, 0x00, 0x10, 0x22]);
+        let ok = frame(0x02, kind::DIAGNOSTIC, &[0x0E, 0x80, 0x00, 0x10, 0x22]);
         let head: [u8; HEADER] = ok[..HEADER].try_into().unwrap();
         assert_eq!(
             read_header(&head),
@@ -1231,6 +1571,20 @@ mod tests {
             read_header(&[0x09, 0xF6, 0x80, 0x01, 0, 0, 0, 5]),
             Err(HeaderError::Pattern)
         );
+        // "any version" is an identification request's only, never on TCP
+        assert_eq!(
+            read_header(&[0xFF, 0x00, 0x80, 0x01, 0, 0, 0, 5]),
+            Err(HeaderError::Pattern)
+        );
+        assert_eq!(
+            read_header(&[0xFF, 0x00, 0x00, 0x01, 0, 0, 0, 0]),
+            Err(HeaderError::Pattern)
+        );
+        assert!(read_request_header(&[0xFF, 0x00, 0x00, 0x01, 0, 0, 0, 0]).is_ok());
+        assert_eq!(
+            read_request_header(&[0xFF, 0x00, 0x80, 0x01, 0, 0, 0, 5]),
+            Err(HeaderError::Pattern)
+        );
         // past 64 KiB: refused by its length alone
         assert_eq!(
             read_header(&[0x02, 0xFD, 0x80, 0x01, 0x7F, 0xFF, 0xFF, 0xFF]),
@@ -1246,6 +1600,22 @@ mod tests {
             Err(HeaderError::Length(kind::ALIVE_ANSWER, 7))
         );
         assert_eq!(HeaderError::TooLarge(1).code(), 0x02);
+    }
+
+    /// An answer counts only when it echoes what was asked.
+    #[test]
+    fn answers_echo_the_request() {
+        let vin = [0x22, 0xF1, 0x90];
+        assert!(answers(&vin, &[0x62, 0xF1, 0x90, b'W']));
+        assert!(!answers(&vin, &[0x62, 0xF1, 0x8A, b'X']));
+        assert!(answers(&vin, &[0x7F, 0x22, 0x31]));
+        assert!(!answers(&vin, &[0x7F, 0x19, 0x31]));
+        assert!(answers(&[0x19, 0x02, 0xFF], &[0x59, 0x02, 0xFF]));
+        assert!(!answers(&[0x19, 0x02, 0xFF], &[0x59, 0x0A, 0xFF]));
+        assert!(answers(&[0x3E, 0x00], &[0x7E, 0x00]));
+        assert!(answers(&[0x09, 0x02], &[0x49, 0x02, 0x01]));
+        assert!(!answers(&[0x09, 0x02], &[0x49, 0x04, 0x01]));
+        assert!(!answers(&vin, &[]));
     }
 
     #[test]
@@ -1276,13 +1646,27 @@ mod tests {
         ] {
             assert!(Spec::parse(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(parse_tester("0E00"), Ok(0x0E00));
+        // a tester's address and a functional one are no module's, as 7DF is none on CAN
+        for refused in [
+            "192.0.2.10#0E00",
+            "192.0.2.10#0E80",
+            "192.0.2.10#0FFF",
+            "192.0.2.10#E400",
+            "192.0.2.10#0",
+        ] {
+            let e = Spec::parse(refused).unwrap_err();
+            assert!(e.contains("refused"), "{refused}: {e}");
+        }
+        assert!(target_refused(0x0DFF).is_none() && target_refused(0x1000).is_none());
+        assert!(target_refused(0xDFFF).is_none() && target_refused(0xF000).is_none());
+        assert_eq!(parse_tester("0E80"), Ok(0x0E80));
         assert_eq!(parse_tester("0x0F12"), Ok(0x0F12));
         assert!(
             parse_tester("0000").is_err()
                 && parse_tester("FFFF").is_err()
                 && parse_tester("12345").is_err()
         );
+        assert_eq!(TESTER, 0x0E80);
     }
 
     #[test]
@@ -1326,11 +1710,11 @@ mod tests {
         let mut link = DoipLink::connect_with(&spec_of(&e), TESTER, quick()).unwrap();
         assert_eq!(
             (link.entity(), link.target(), link.tester()),
-            (0x0010, 0x0010, 0x0E00)
+            (0x0010, 0x0010, 0x0E80)
         );
-        assert_eq!(e.log().activations, vec![0x0E00]);
+        assert_eq!(e.log().activations, vec![0x0E80]);
         assert_eq!(link.protocol(), Protocol::DoIp);
-        assert!(link.adapter().contains("DoIP entity 0010"));
+        assert!(link.adapter().contains("DoIP entity 0010 at 127.0.0.1"));
 
         let a = link.request(&[0x22, 0xF1, 0x90]).unwrap();
         assert_eq!(a[0].from, "0010");
@@ -1360,6 +1744,33 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("unknown target address"));
         assert!(link.request_to(0x1_0000, 0, &[0x3E, 0x00]).is_err());
+        // a tester's or a functional address is refused with nothing sent
+        let before = e.log().requests.len();
+        assert!(link.request_to(0x0E00, 0, &[0x3E, 0x00]).is_err());
+        assert!(link.request_to(0xE400, 0, &[0x3E, 0x00]).is_err());
+        assert_eq!(e.log().requests.len(), before);
+    }
+
+    /// What each request to a module brought back is kept, and the vehicle's record names the network address the
+    /// answers (and so the VIN) came from.
+    #[test]
+    fn the_record_names_the_network_address() {
+        let e = sim::Entity::start(Setup::default()).unwrap();
+        let mut link = DoipLink::connect_with(&spec_of(&e), TESTER, quick()).unwrap();
+        link.request_to(0x10, 0, &[0x22, 0xF1, 0x90]).unwrap();
+        link.request_to(0x10, 0, &[0x22, 0xF1, 0x8A]).unwrap();
+        let _ = link.request_to(0x40, 0, &[0x22, 0xF1, 0x90]);
+        let out = link.take_outcomes();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].got, crate::record::Got::Refused(0x31));
+        assert_eq!(out[2].got, crate::record::Got::Silent);
+        let file = crate::test_home().join(format!("doip-record-{}.json", e.tcp().port()));
+        let protocol = link.protocol().describe();
+        crate::record::merge_in(&file, &out, &link.adapter(), protocol, 1).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(text.contains("127.0.0.1"), "{text}");
+        assert!(text.contains("network address"), "{text}");
     }
 
     /// A tester address set by hand, and a target named in the adapter.
@@ -1372,6 +1783,64 @@ mod tests {
         assert_eq!(e.log().activations, vec![0x0F01]);
         link.request(&[0x3E, 0x00]).unwrap();
         assert_eq!(e.log().requests, vec![(0x0010, vec![0x3E, 0x00])]);
+    }
+
+    /// A gateway that acknowledges a message to a module behind it from its own address: the module's answer counts.
+    #[test]
+    fn a_gateway_acknowledges_for_its_module() {
+        let e = sim::Entity::start(Setup {
+            modules: vec![0x0012],
+            ack_from_gateway: true,
+            ..Setup::default()
+        })
+        .unwrap();
+        let mut link = DoipLink::connect_with(&spec_of(&e), TESTER, quick()).unwrap();
+        let a = link.request_to(0x12, 0, &[0x22, 0xF1, 0x90]).unwrap();
+        assert_eq!(a[0].from, "0012");
+        assert_eq!(&a[0].data[..3], &[0x62, 0xF1, 0x90]);
+    }
+
+    /// A late answer to a request that timed out is never taken for the next one's: the link sets it aside, and the
+    /// next request gets its own answer.
+    #[test]
+    fn a_late_answer_is_not_the_next_ones() {
+        let e = sim::Entity::start(Setup {
+            slow: Some((vec![0x22, 0xF1, 0x90], Duration::from_millis(700))),
+            ..Setup::default()
+        })
+        .unwrap();
+        let mut link = DoipLink::connect_with(&spec_of(&e), TESTER, quick()).unwrap();
+        // acknowledged at once, answered after the link stopped waiting
+        assert!(matches!(
+            link.request(&[0x22, 0xF1, 0x90]),
+            Err(ObdError::NoData)
+        ));
+        // the next read is of another identifier: the late 62 F1 90 must not be its answer
+        let a = link.request(&[0x22, 0xF1, 0x8A]).unwrap();
+        assert_eq!(a[0].data, vec![0x7F, 0x22, 0x31], "{:02X?}", a[0].data);
+        // and the one after that is answered as itself
+        let a = link.request(&[0x3E, 0x00]).unwrap();
+        assert_eq!(a[0].data, vec![0x7E, 0x00]);
+        // the refusal of an identifier is that identifier's (F190 stays slow here, so another is read)
+        assert_eq!(
+            uds_read(&mut link, 0xF18A),
+            crate::uds::DataAnswer::Refused(0x31)
+        );
+        // every request reached the entity once: nothing was sent again behind the late answer
+        let asked: Vec<Vec<u8>> = e.log().requests.into_iter().map(|r| r.1).collect();
+        assert_eq!(
+            asked,
+            vec![
+                vec![0x22, 0xF1, 0x90],
+                vec![0x22, 0xF1, 0x8A],
+                vec![0x3E, 0x00],
+                vec![0x22, 0xF1, 0x8A]
+            ]
+        );
+    }
+
+    fn uds_read(link: &mut DoipLink, did: u16) -> crate::uds::DataAnswer {
+        crate::uds::read_data(link, 0x10, 0x18, 0x22, did).unwrap()
     }
 
     /// A write is refused by the link itself, before a byte of it reaches the socket; so are a routine, a session
@@ -1401,18 +1870,44 @@ mod tests {
         assert_eq!(e.log().requests, vec![(0x0010, vec![0x22, 0xF1, 0x90])]);
     }
 
-    /// Under the read-only list, the session floor holds as on every link (`lock::writes_allowed`).
+    /// `lock::writes_allowed`, asked of a DoIP link, answers as on any link: the vehicle's Read-Only switch is found by
+    /// the VIN read over DoIP (22 F190), and the session floor refuses with nothing read. The link's own guard puts a
+    /// write to `uds::check_read_only` first (`a_write_never_reaches_the_socket`), so no write reaches this branch
+    /// through the link today; this checks the floor under it is there for when one does.
     #[test]
-    fn the_session_floor_holds_too() {
-        crate::lock::hold_session_read_only();
+    fn the_lock_answers_for_a_doip_vehicle() {
         let e = sim::Entity::start(Setup::default()).unwrap();
         let mut link = DoipLink::connect_with(&spec_of(&e), TESTER, quick()).unwrap();
+        crate::lock::switch_for_test(&["1FAICARUSSIM00004"]);
+        assert!(crate::lock::writes_allowed(&mut link).is_ok());
+        crate::lock::switch_for_test(&[sim::VIN]);
+        let r = crate::lock::writes_allowed(&mut link);
+        assert!(
+            r.as_ref()
+                .is_err_and(|m| m.contains("Read-Only switch is on")),
+            "{r:?}"
+        );
+        assert!(e
+            .log()
+            .requests
+            .iter()
+            .all(|(_, r)| r == &vec![0x22, 0xF1, 0x90]));
+        let asked = e.log().requests.len();
+        crate::lock::hold_session_read_only();
+        let r = crate::lock::writes_allowed(&mut link);
+        assert!(
+            r.as_ref().is_err_and(|m| m.contains("session read-only")),
+            "{r:?}"
+        );
+        assert_eq!(e.log().requests.len(), asked, "the floor asks nothing");
+        // reads still go under the floor; a write still never does
         assert!(link.request(&[0x2E, 0xF1, 0x90, 0x41]).is_err());
         assert!(link.request(&[0x22, 0xF1, 0x90]).is_ok());
-        assert_eq!(e.log().requests.len(), 1);
+        assert_eq!(e.log().requests.len(), asked + 1);
     }
 
-    /// A refused routing activation is said plainly, with its code, and nothing is sent after it.
+    /// A refused routing activation is said plainly, with its code, and nothing is sent after it; so is one answered
+    /// for another tester.
     #[test]
     fn a_refused_activation_is_said_plainly() {
         let e = sim::Entity::start(Setup {
@@ -1438,6 +1933,19 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("another tester is connected"), "{err}");
+
+        let e = sim::Entity::start(Setup {
+            activation_tester: Some(0x0E00),
+            ..Setup::default()
+        })
+        .unwrap();
+        let err = DoipLink::connect_with(&spec_of(&e), TESTER, quick())
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("for tester 0E00, not for this one (0E80)"),
+            "{err}"
+        );
     }
 
     /// An oversized or malformed header from the entity is refused before its payload is read: the connection is
@@ -1452,7 +1960,16 @@ mod tests {
             ),
             // version and inverse disagree
             (
-                vec![0x02, 0x02, 0x80, 0x01, 0, 0, 0, 5, 0, 0x10, 0x0E, 0, 0x62],
+                vec![
+                    0x02, 0x02, 0x80, 0x01, 0, 0, 0, 5, 0, 0x10, 0x0E, 0x80, 0x62,
+                ],
+                "does not add up",
+            ),
+            // "any version" on TCP
+            (
+                vec![
+                    0xFF, 0x00, 0x80, 0x01, 0, 0, 0, 5, 0, 0x10, 0x0E, 0x80, 0x62,
+                ],
                 "does not add up",
             ),
             // a diagnostic message too short to hold its addresses
@@ -1517,21 +2034,82 @@ mod tests {
             ..Setup::default()
         })
         .unwrap();
-        let mut link = DoipLink::connect_with(&spec_of(&e), 0x0E80, quick()).unwrap();
+        let mut link = DoipLink::connect_with(&spec_of(&e), 0x0E81, quick()).unwrap();
         link.request(&[0x22, 0xF1, 0x90]).unwrap();
         link.request(&[0x3E, 0x00]).unwrap();
         assert_eq!(link.alive_answered(), 2);
         // the entity has them by the time its next request is answered
         link.request(&[0x3E, 0x00]).unwrap();
-        assert!(e.log().alive_answers.iter().all(|a| *a == 0x0E80));
+        assert!(e.log().alive_answers.iter().all(|a| *a == 0x0E81));
         assert!(e.log().alive_answers.len() >= 2);
     }
 
-    /// Nothing is broadcast unless asked for in so many words.
+    /// An entity that floods alive checks and never reads again: a few are answered, then the link gives up, within
+    /// its wait, and says why.
+    #[test]
+    fn an_alive_check_flood_ends_in_time() {
+        let e = sim::Entity::start(Setup {
+            flood_alive: true,
+            ..Setup::default()
+        })
+        .unwrap();
+        let mut link = DoipLink::connect_with(&spec_of(&e), TESTER, quick()).unwrap();
+        let t = Instant::now();
+        let r = link.request(&[0x22, 0xF1, 0x90]);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(
+            matches!(r, Err(ObdError::Garbled(ref m)) if m.contains("more than 5 times")),
+            "{r:?}"
+        );
+        assert_eq!(link.alive_answered(), 5);
+        assert!(link.request(&[0x22, 0xF1, 0x90]).is_err());
+    }
+
+    /// Nothing is broadcast unless asked for in so many words: the broadcast address in either form, a network's
+    /// broadcast address and multicast are refused before anything is sent.
     #[test]
     fn no_broadcast_unless_asked() {
-        let r = identify(broadcast(), false, Duration::from_millis(10));
-        assert!(r.is_err());
+        let at = |s: &str| SocketAddr::new(s.parse().unwrap(), PORT);
+        for to in [
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+            "192.0.2.255",
+            "::ffff:192.0.2.255",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
+            assert!(unasked_broadcast(to.parse().unwrap()).is_some(), "{to}");
+            assert!(
+                identify(at(to), false, Duration::from_millis(10)).is_err(),
+                "{to}"
+            );
+        }
+        assert!(unasked_broadcast("192.0.2.10".parse().unwrap()).is_none());
+        assert!(unasked_broadcast("2001:db8::1".parse().unwrap()).is_none());
+        // --broadcast goes to the broadcast address only, not to one given with it
+        assert!(identify(at("192.0.2.10"), true, Duration::from_millis(10)).is_err());
+    }
+
+    /// Sent to one host, only that host's answer counts.
+    #[test]
+    fn a_unicast_answer_must_come_from_that_host() {
+        let to = SocketAddr::new("192.0.2.10".parse().unwrap(), PORT);
+        let from = |s: &str| SocketAddr::new(s.parse().unwrap(), 51000);
+        assert!(answer_counts(to, from("192.0.2.10"), false));
+        assert!(answer_counts(to, from("::ffff:192.0.2.10"), false));
+        assert!(!answer_counts(to, from("192.0.2.11"), false));
+        assert!(answer_counts(to, from("192.0.2.11"), true));
+    }
+
+    /// An address is taken as it is, with no lookup (a name is not tried here: that would ask the network's name
+    /// server).
+    #[test]
+    fn addresses_need_no_lookup() {
+        assert_eq!(
+            resolve("127.0.0.1:13400", Duration::from_millis(1)).unwrap(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 13400)]
+        );
+        assert!(resolve("[::1]:13400", Duration::from_millis(1)).is_ok());
     }
 
     /// Silence: a link to an entity that is gone says so instead of hanging.

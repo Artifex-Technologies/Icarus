@@ -538,6 +538,9 @@ impl Protocol {
             Protocol::Can11At250 => 8,
             Protocol::Can29At250 => 9,
             Protocol::J1939 => 10,
+            // DoIP has no ELM327 number: 0, the adapter's "automatic", is the nearest to none (no ELM327 is ever set
+            // to it, since a DoIP link is never an ELM327)
+            Protocol::DoIp => 0,
             Protocol::Other(n) => n,
         }
     }

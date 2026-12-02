@@ -375,9 +375,10 @@ Fuel (a vehicle's fill-ups, in fuel.toml in its folder; nothing is sent to a veh
 
 Interfaces:
   icarus doip find HOST[:PORT] [--seconds 2]
-                                             the DoIP entities (a BMW, VW or Volvo gateway on an Ethernet OBD cable) at
-                                             that address: each one's VIN, logical address, EID and GID. Read-only; a
-                                             vehicle identification request on UDP port 13400, nothing else
+                                             the DoIP entities (a newer VW, Audi or Volvo gateway on an
+                                             Ethernet OBD cable) at that address: each one's VIN, logical
+                                             address, EID and GID. Read-only; a vehicle identification request
+                                             on UDP port 13400, nothing else
   icarus doip find --broadcast [--seconds 2] the same asked of every host on the local network: a broadcast goes out
                                              only with --broadcast
   icarus devices                             the tuners and interfaces plugged in (SCT, COBB, HP Tuners, CP210x/FTDI
@@ -547,7 +548,8 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
   The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
   ISO-TP over it itself), doip:HOST[:PORT][#TARGET] (a vehicle over Ethernet, DoIP: read-only; port 13400 and the
-  gateway's own logical address unless given; the tester's address is 0E00 unless ICARUS_DOIP_TESTER sets another).
+  gateway's own logical address unless given; the tester's address is 0E80 unless ICARUS_DOIP_TESTER sets another).
+  BMW's F-series Ethernet is BMW's own HSFZ, not DoIP, and is not supported.
   ICARUS_ADAPTER sets a default.
 
   replay:FILE as the adapter: no vehicle, a capture played back (a phone's Bluetooth log, a bus log, or a session
@@ -2607,6 +2609,10 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             return Err(format!(
                 "{id} is not a DoIP logical address (hex, 16 bits, e.g. 10 or 0010)"
             ));
+        }
+        // a tester's or a functional address is no module's, as 7DF is none on CAN
+        if let Some(why) = icarus_obd::doip::target_refused(tx as u16) {
+            return Err(why);
         }
     } else if let Some(why) = vehicles::request_id_refused(tx, &profiles()) {
         return Err(format!(

@@ -6,15 +6,14 @@ use super::{code_lines, info_header, parse_args, say_line};
 use icarus_obd::doip::{self, Spec};
 use icarus_obd::link::Link;
 use icarus_obd::{j1979, uds};
-use std::net::ToSocketAddrs;
 use std::time::Duration;
 
 pub const USAGE: &str = "usage: icarus doip find HOST[:PORT] [--seconds N]\n       icarus doip find --broadcast [--seconds N]";
 
-/// The environment variable that sets the tester's logical address (hex; 0E00 unless set).
+/// The environment variable that sets the tester's logical address (hex; 0E80, `doip::TESTER`, unless set).
 pub const TESTER_ENV: &str = "ICARUS_DOIP_TESTER";
 
-/// The tester's logical address for routing activation: `ICARUS_DOIP_TESTER`, or 0E00.
+/// The tester's logical address for routing activation: `ICARUS_DOIP_TESTER`, or 0E80 (enhanced diagnostics).
 pub(crate) fn tester() -> Result<u16, String> {
     match std::env::var(TESTER_ENV) {
         Ok(v) if !v.trim().is_empty() => {
@@ -51,12 +50,8 @@ fn find(a: &[String]) -> Result<(), String> {
         ),
         (false, [host]) => {
             let spec = Spec::parse(host.strip_prefix("doip:").unwrap_or(host))?;
-            let addr = spec
-                .addr()
-                .to_socket_addrs()
-                .map_err(|e| format!("{host}: {e}"))?
-                .next()
-                .ok_or(format!("{host} names no address"))?;
+            // a name is looked up within `doip::LOOKUP`, never waited on for ever
+            let addr = doip::resolve(&spec.addr(), doip::LOOKUP)?[0];
             (addr, addr.ip().to_string())
         }
         _ => return Err(USAGE.into()),
@@ -205,6 +200,12 @@ mod tests {
         super::super::obd_module(&mut link, &args).unwrap();
         let big = super::super::parse_args(&["18DA10F1".to_string()], &[]).unwrap();
         assert!(super::super::obd_module(&mut link, &big).is_err());
+        // a functional or a tester's address is refused before anything is sent, as 7DF is on CAN
+        for refused in ["E400", "E80"] {
+            let a = super::super::parse_args(&[refused.to_string()], &[]).unwrap();
+            let r = super::super::obd_module(&mut link, &a);
+            assert!(r.as_ref().is_err_and(|m| m.contains("refused")), "{r:?}");
+        }
         let asked = e.log().requests;
         assert!(asked
             .iter()

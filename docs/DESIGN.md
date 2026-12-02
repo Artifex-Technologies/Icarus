@@ -1555,15 +1555,21 @@ simulated vehicle on it, a stand-in like every `sim:` form, and the tests run th
 
 ## Vehicles over Ethernet: DoIP (ICA-191)
 
-`crates/icarus-obd/src/doip.rs`: DoIP (ISO 13400-2), for vehicles whose modules are reached over Ethernet (BMW's F and
-G series, newer VW and Audi, Volvo). Read-only first. The rules it keeps:
+`crates/icarus-obd/src/doip.rs`: DoIP (ISO 13400-2), for vehicles whose modules are reached over Ethernet: newer VW
+and Audi (MQB-evo, MEB), Volvo's SPA cars and, unconfirmed, some newer BMW G-series. BMW's F-series Ethernet (ENET) is
+not DoIP but BMW's own HSFZ (TCP 6801, UDP 6811), which is not supported. Read-only first. The rules it keeps:
 
 1. **Nothing broadcast by default.** `icarus doip find HOST` sends one vehicle identification request to that address
-   on UDP 13400. Only `--broadcast` sends one to the whole local network, and `doip::identify` refuses the broadcast
-   address without it.
+   on UDP 13400, and takes only that host's answer. Only `--broadcast` sends one to the whole local network. Without
+   it, `doip::identify` refuses the broadcast address (also as an IPv6-mapped one), multicast, and any IPv4 address
+   ending in .255 (`unasked_broadcast`: a /24's broadcast address; the interfaces' own are not read).
 2. **A link like every other.** `doip:HOST[:PORT][#TARGET]` parses into `Target::Doip` and opens a `DoipLink`, a
-   `Link`. Routing is activated once, as tester 0E00 unless `ICARUS_DOIP_TESTER` says another. A refused activation is
-   said in words with its code, and nothing more is sent.
+   `Link`. A name is looked up on a thread for 5 s at most (`doip::resolve`); an address needs no lookup. Routing is
+   activated once, as tester 0E80 unless `ICARUS_DOIP_TESTER` says another: ISO 13400-2 gives testers 0E00-0FFF, and,
+   as I remember it, 0E00-0E7F is for legislated (OBD) diagnostics and 0E80-0EFF for the maker's own, which UDS reads of
+   modules' identity and codes are. A refused activation, or one answered for another tester's address, is said in
+   words with its code, and nothing more is sent. A target in the testers' range (0E00-0FFF) or the functional range
+   (E000-EFFF) is refused, in the adapter and in `obd module`, as 7DF is on CAN.
 3. **Reads only, before the socket.** Every request passes `uds::check_read_only` before a byte is written, then
    `lock::changes_vehicle` and `lock::writes_allowed`, as on every link. A write (2E), a routine (31), a session change
    (10), a reset (11) and clearing (14) never reach the vehicle. No write path is wired to DoIP.
@@ -1571,11 +1577,23 @@ G series, newer VW and Audi, Volvo). Read-only first. The rules it keeps:
    payload length against 64 KiB (`MAX_PAYLOAD`), and the length against what its type can hold. A bad header gets a
    generic negative acknowledgment back, and the connection is closed and refused from then on.
 5. **The protocol's own waits.** The diagnostic message acknowledgment is waited for (2 s); a negative one is said in
-   words, and "unknown target" or "unreachable" counts as no answer, noted once. "Response pending" (7F xx 78) is
-   waited through, up to 20 times, without sending again. The entity's alive checks are answered.
-6. **Modules by logical address.** On DoIP a module is a 16-bit logical address, not a CAN ID (`Link::doip_target`).
+   words, and "unknown target" or "unreachable" counts as no answer, noted once. An acknowledgment counts from the
+   module or from the entity (a gateway acknowledging for a module behind it), for this tester. "Response pending"
+   (7F xx 78) is waited through, up to 20 times, without sending again. The entity's alive checks are answered, five
+   for one request at most; a sixth ends the connection. Every send has 2 s to go, or the connection is ended: an
+   entity that stops reading cannot hold the link.
+6. **One answer, to its own request.** Before each request, whatever the entity sent before it is set aside, alive
+   checks still answered (`DoipLink::drain`); after a request that ran out of time, the next first waits 200 ms for its
+   late answer and sets it aside too. An answer counts only when it echoes the request (`doip::answers`: the
+   identifier for `22`, the sub-function for `19`, and so on), so a late `62 F18A` is never the answer to `22 F18B`.
+7. **Modules by logical address.** On DoIP a module is a 16-bit logical address, not a CAN ID (`Link::doip_target`).
    The VIN is read with `22 F190` (`j1979::vins`). `obd info`, `obd codes` and `obd module ID` ask one module in UDS.
    The commands built on OBD-II's own services (live data, Mode 06, readiness) are not wired to it.
+8. **The VIN is what the network says.** A DoIP vehicle's VIN is whatever answers at that address: anything on the
+   network can claim any VIN. Each request's outcome kept in the vehicle's record (`record.json`) carries the link's
+   name, which gives the network address and says the VIN came from it. Writes over DoIP, when they come, must not
+   rest on the VIN alone: the Read-Only switch is found by VIN, so a hostile entity could pose as a vehicle that is not
+   switched. They need more than the VIN to know the vehicle (the cable, the EID, my confirmation).
 
 `doip::sim::Entity` is a simulated DoIP entity on 127.0.0.1, at ports the system picks: the tests run discovery,
 activation, the reads and every refusal against it. A real vehicle (read-only, with an Ethernet OBD cable) comes
@@ -1678,8 +1696,8 @@ Definitions list offers `.xml` files too. The rules:
 
 - DoIP (ICA-191) is tested on a simulated entity only and is read-only. Only the command line connects to it (the
   window, recordings, `--record` and `icarus mcp` do not), and only `obd info`, `codes` and `module` read it. TLS
-  (port 3496) and activation types other than the default are not done. A real vehicle, read-only with an Ethernet OBD
-  cable, comes later.
+  (port 3496) and activation types other than the default are not done, nor BMW's F-series HSFZ. A real vehicle,
+  read-only with an Ethernet OBD cable, comes later.
 
 - The window's choice of adapter (ICA-233) is tested on a made-up computer only; a USB adapter is recognized by its
   chip's USB IDs, so a cable on a chip `devices::KNOWN` does not list is neither offered nor noticed when unplugged, and

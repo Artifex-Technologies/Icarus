@@ -2038,16 +2038,17 @@ The adapter `A` is one of:
 | `sim:replay=FILE` | the simulated vehicle answering its live values from a drive recording |
 | `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
 | `sim:j1979-2` | the simulated vehicle on OBD over UDS (SAE J1979-2): no answer to `01 00`, `22 F400` instead (see Trouble codes) |
-| `doip:HOST[:PORT][#TARGET]` | a vehicle over Ethernet (DoIP, ISO 13400-2: BMW F and G series, newer VW and Audi, Volvo), read-only (see Vehicles over Ethernet) |
+| `doip:HOST[:PORT][#TARGET]` | a vehicle over Ethernet (DoIP, ISO 13400-2: newer VW and Audi, Volvo), read-only (see Vehicles over Ethernet) |
 
 `ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
 `--guest` makes it a guest session (read-only, and nothing of the vehicle kept).
 
 ### Vehicles over Ethernet (DoIP)
 
-Some newer vehicles are diagnosed over Ethernet, not CAN: BMW's F and G series, newer VW and Audi, and Volvo. An
-Ethernet OBD cable joins the port to this computer's network port, and the vehicle's gateway (a "DoIP entity") answers
-at an IP address. Icarus speaks DoIP (ISO 13400-2) itself, read-only for now.
+Some newer vehicles are diagnosed over Ethernet, not CAN: newer VW and Audi (MQB-evo, MEB), Volvo's SPA cars and,
+unconfirmed, some newer BMW G-series. An Ethernet OBD cable joins the port to this computer's network port, and the
+vehicle's gateway (a "DoIP entity") answers at an IP address. Icarus speaks DoIP (ISO 13400-2) itself, read-only for
+now. BMW's F-series Ethernet is not DoIP: it is BMW's own HSFZ (TCP 6801, UDP 6811), which Icarus does not support.
 
 ```sh
 icarus doip find 192.0.2.10                  # the entity at that address: its VIN, logical address, EID and GID
@@ -2057,10 +2058,16 @@ icarus obd codes --adapter doip:192.0.2.10#12   # the codes (19 02) of the modul
 icarus obd module 12 --adapter doip:192.0.2.10  # one module's identity and codes, by its logical address
 ```
 
-- Discovery sends one vehicle identification request on UDP port 13400 to the address given. It broadcasts only with
-  `--broadcast`.
-- The link activates routing over TCP port 13400 as tester 0E00. `ICARUS_DOIP_TESTER=0E80` sets another address.
-- `#TARGET` names the module a broadcast read goes to, in hex. Without it, it is the gateway itself.
+- Discovery sends one vehicle identification request on UDP port 13400 to the address given, and takes only that
+  host's answer. It broadcasts only with `--broadcast`; without it, a broadcast address (one ending in .255 too) or a
+  multicast one is refused.
+- The link activates routing over TCP port 13400 as tester 0E80, the testers' range for the maker's own diagnostics.
+  `ICARUS_DOIP_TESTER=0E00` sets another address.
+- A name is looked up for 5 seconds at most; an address needs no lookup.
+- `#TARGET` names the module a broadcast read goes to, in hex. Without it, it is the gateway itself. A tester's address
+  (0E00-0FFF) or a functional one (E000-EFFF) is refused, as 7DF is on CAN.
+- The VIN is whatever answers at that address says. What is kept in the vehicle's record names the address it came
+  from.
 - Every request is a read. A write, a routine, a session change or a reset is refused before it is sent, as on every
   other link, and the Read-Only switch and `--read-only` hold too.
 - Tested on a simulated DoIP entity only. Trying it on a real vehicle (read-only, with an Ethernet OBD cable) comes
