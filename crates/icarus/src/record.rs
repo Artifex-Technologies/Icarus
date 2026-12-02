@@ -10,7 +10,7 @@ use icarus_obd::link::Link;
 use icarus_obd::moddata::{self, Pacer};
 use icarus_obd::notify::{self, Notifier};
 use icarus_obd::port::Target;
-use icarus_obd::recsettings::{self, RecSettings, WatchSettings};
+use icarus_obd::recsettings::{self, RecSettings, WatchList, WatchSettings};
 use icarus_obd::{actuator, drivelog, j1979, vehicledata, vehicles};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,11 +55,19 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     }
     let quiet = args.opt("quiet").is_some() || notify::quiet_from_env();
     // ICA-234: the GPS the window's setting records with, unless --gps names one (or none) for this run
-    let saved = RecSettings::load().unwrap_or_else(|e| {
-        eprintln!("icarus record: Note: the recording settings were not read ({e}): no GPS unless --gps names one.");
-        RecSettings::default()
-    });
+    let (saved, unread) = match RecSettings::load() {
+        Ok(s) => (s, None),
+        Err(e) => {
+            eprintln!(
+                "icarus record: Note: the recording settings were not read ({e}): no GPS unless --gps names one, and \
+                 the built-in watch lists."
+            );
+            (RecSettings::default(), Some(e))
+        }
+    };
     let gps = recsettings::gps_for_run(args.opt("gps"), &saved);
+    // the recording says the settings did not read, unless --gps named the GPS for this run
+    let settings_error = unread.filter(|_| args.opt("gps").is_none());
     // the watch list (--watch-list, else the one marked for every recording), and --watch's names besides
     let (watch, watching) = watch_of(&args, &saved.watch)?;
     let dir = drivelog::folders()
@@ -71,12 +79,14 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         spec: spec.clone(),
         target,
         gps,
+        settings_error,
         modules: args.opt("no-modules").is_none(),
         watch,
         profiles: vehicles::load(vehicles::user_dir().as_deref()).0,
         dir,
         pending: Vec::new(),
         how: None,
+        lock: None,
     };
     let mut n = Notifier::system(quiet);
     cli.say(&format!(
@@ -108,15 +118,19 @@ struct Cli {
     spec: String,
     target: Target,
     gps: Option<String>,
+    /// Why the recording settings did not read, when the GPS was not named for this run and they did not.
+    settings_error: Option<String>,
     modules: bool,
-    /// The module values read every sweep (ICA-218).
-    watch: Vec<String>,
+    /// The module values watched (ICA-218): every sweep, and the slower ones.
+    watch: WatchList,
     profiles: Vec<vehicles::Profile>,
     dir: PathBuf,
     /// What the modules did with each request, to keep in the vehicle's record (ICA-70): (VIN, outcomes).
     pending: Vec<icarus_obd::record::Outcome>,
     /// The VIN, adapter and protocol they were asked through.
     how: Option<(String, String, String)>,
+    /// The vehicle lock (`vlock`), held while the adapter is open.
+    lock: Option<icarus_obd::vlock::Held>,
 }
 
 impl Cli {
@@ -135,7 +149,7 @@ impl Cli {
 /// The module values to watch (ICA-218), and what they are in words: the watch list `--watch-list NAME` names (one there
 /// is, or an error naming the lists), with every `--watch NAME` given besides; `--watch` alone, its names alone (`none`
 /// alone: nothing); neither, the list marked for every recording (the window's Settings, else everyday).
-fn watch_of(args: &Args, lists: &WatchSettings) -> Result<(Vec<String>, String), String> {
+fn watch_of(args: &Args, lists: &WatchSettings) -> Result<(WatchList, String), String> {
     // as given: no comment stripping (a name may hold a #)
     let given: Vec<String> = args
         .opts
@@ -152,39 +166,50 @@ fn watch_of(args: &Args, lists: &WatchSettings) -> Result<(Vec<String>, String),
         })?),
         None => None,
     };
-    let words = |what: String, values: &[String]| {
-        format!(
-            "Module values watched: {what}: {}.",
-            if values.is_empty() {
-                "none".to_string()
+    let words = |what: String, l: &WatchList| {
+        let mut said = format!(
+            "Module values watched: {what}: {}",
+            if l.values.is_empty() {
+                "none every sweep".to_string()
             } else {
-                values.join(", ")
+                l.values.join(", ")
             }
-        )
+        );
+        if !l.slow.is_empty() {
+            said.push_str(&format!(
+                "; more slowly (about every {} s): {}",
+                drive::SLOW_EVERY.as_secs(),
+                l.slow.join(", ")
+            ));
+        }
+        said + "."
     };
     Ok(match (named, given.is_empty()) {
         (Some(l), true) => {
-            let said = words(format!("the list \"{}\"", l.name), &l.values);
-            (l.values, said)
+            let said = words(format!("the list \"{}\"", l.name), &l);
+            (l, said)
         }
-        (Some(l), false) => {
-            let mut values = l.values;
-            values.extend(given);
-            let said = words(format!("the list \"{}\" and --watch", l.name), &values);
-            (values, said)
+        (Some(mut l), false) => {
+            l.values.extend(given);
+            let said = words(format!("the list \"{}\" and --watch", l.name), &l);
+            (l, said)
         }
         (None, false) => {
-            let values = drive::watch_names(given);
-            let said = words("--watch".into(), &values);
-            (values, said)
+            let l = WatchList {
+                name: "--watch".into(),
+                values: drive::watch_names(given),
+                slow: Vec::new(),
+            };
+            let said = words("--watch".into(), &l);
+            (l, said)
         }
         (None, true) => {
             let l = lists.default_list();
             let said = words(
                 format!("the list \"{}\" (the one for every recording)", l.name),
-                &l.values,
+                &l,
             );
-            (l.values, said)
+            (l, said)
         }
     })
 }
@@ -206,11 +231,19 @@ impl Driver for Cli {
     fn open(&mut self) -> Result<Box<dyn Link>, String> {
         // a device set to listen only (the window's Settings) is never talked through, whoever opens it (ICA-80)
         icarus_obd::roles::Roles::load().may_talk(&self.spec)?;
+        // one Icarus program on the vehicle at a time (ICA-233 review): while the window is connected, this waits
+        self.lock = None;
+        let lock = icarus_obd::vlock::take("icarus record")?;
         let (link, note) = open_link(&self.spec, &self.target)?;
         if let Some(n) = note {
             self.say(&format!("Note: {n}"));
         }
+        self.lock = Some(lock);
         Ok(link)
+    }
+
+    fn let_go(&mut self) {
+        self.lock = None;
     }
 
     fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
@@ -236,7 +269,11 @@ impl Driver for Cli {
                     if !c.set.set.source.attribution.is_empty() {
                         self.say(&c.set.set.source.attribution);
                     }
-                    Some(Modules::new(c.set, c.scope, pacer()).watching(&self.watch))
+                    Some(
+                        Modules::new(c.set, c.scope, pacer())
+                            .watching(&self.watch.values)
+                            .watching_slow(&self.watch.slow),
+                    )
                 }
                 Err(e) => {
                     self.say(&format!("Module data: {e}. Standard values only."));
@@ -260,6 +297,7 @@ impl Driver for Cli {
             stand_in: link.stand_in(),
             modules,
             gps: self.gps.clone(),
+            settings_error: self.settings_error.clone(),
             // a GPS left unplugged, or without a fix, does not hold the drive up: recorded without positions, said
             dir: self.dir.clone(),
             keep_awake: true,
@@ -346,6 +384,38 @@ fn redecode(args: &Args) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// ICA-233 review: one Icarus program on the vehicle at a time. While the window holds the vehicle lock, a recording
+    /// does not open its adapter (it waits, saying why); once the window lets go it opens it and holds the lock while the
+    /// adapter is open, letting go with it.
+    #[test]
+    fn a_recording_waits_while_the_window_has_the_vehicle() {
+        let mut cli = Cli {
+            spec: "sim".into(),
+            target: Target::parse("sim").unwrap(),
+            gps: None,
+            modules: false,
+            settings_error: None,
+            watch: WatchList::default(),
+            profiles: vehicles::builtin(),
+            dir: std::env::temp_dir(),
+            pending: vec![],
+            how: None,
+            lock: None,
+        };
+        let window = icarus_obd::vlock::take("the Icarus window").unwrap();
+        let e = cli.open().err().unwrap();
+        assert!(
+            e.starts_with("the Icarus window (process") && e.contains("waits until it lets go"),
+            "{e}"
+        );
+        drop(window);
+        let link = cli.open().unwrap();
+        assert!(icarus_obd::vlock::holder().is_some_and(|h| h.starts_with("icarus record")));
+        cli.let_go();
+        drop(link);
+        assert_eq!(icarus_obd::vlock::holder(), None);
+    }
+
     /// ICA-211: a recording by itself follows the vehicle's fuel log (the simulated vehicle has none, so no line).
     #[test]
     fn a_recording_by_itself_follows_the_fuel_log() {
@@ -354,11 +424,13 @@ mod tests {
             target: Target::parse("sim").unwrap(),
             gps: None,
             modules: false,
-            watch: vec![],
+            settings_error: None,
+            watch: WatchList::default(),
             profiles: vehicles::builtin(),
             dir: std::env::temp_dir(),
             pending: vec![],
             how: None,
+            lock: None,
         };
         let mut link =
             icarus_obd::elm::Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).unwrap();
@@ -375,7 +447,7 @@ mod tests {
     }
 
     fn watched(a: &[&str], lists: &WatchSettings) -> Result<Vec<String>, String> {
-        watch_of(&line(a), lists).map(|w| w.0)
+        watch_of(&line(a), lists).map(|w| w.0.values)
     }
 
     /// ICA-218: `--watch` again for each name, `none` for nothing (given names never take the saved list).
@@ -415,13 +487,17 @@ mod tests {
     #[test]
     fn a_watch_list_is_picked_for_a_run() {
         let mut lists = WatchSettings::default();
-        let everyday = lists.find(recsettings::EVERYDAY).unwrap().values;
-        let (values, said) = watch_of(&line(&[]), &lists).unwrap();
-        assert_eq!(values, everyday);
+        let everyday = lists.find(recsettings::EVERYDAY).unwrap();
+        let (list, said) = watch_of(&line(&[]), &lists).unwrap();
+        assert_eq!(list, everyday);
         assert!(
             said.starts_with(
                 "Module values watched: the list \"everyday\" (the one for every recording): knock feedback"
             ),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("; more slowly (about every 2 s): all cylinders misfire count."),
             "{said}"
         );
         lists.set_default(recsettings::HILLS).unwrap();
@@ -429,12 +505,13 @@ mod tests {
             watch_of(&line(&[]), &lists)
                 .unwrap()
                 .0
+                .slow
                 .last()
                 .map(String::as_str),
             Some("transmission fluid temperature")
         );
         let snow = watched(&["--watch-list", "SNOW"], &lists).unwrap();
-        assert!(snow.contains(&"4wd".to_string()));
+        assert!(snow.contains(&"rr wheel speed".to_string()));
         let more = watched(&["--watch-list", "snow", "--watch", "oil pressure"], &lists).unwrap();
         assert_eq!(more.len(), snow.len() + 1);
         assert_eq!(more.last().map(String::as_str), Some("oil pressure"));

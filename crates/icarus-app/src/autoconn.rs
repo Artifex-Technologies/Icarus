@@ -1,38 +1,76 @@
-//! Connecting by itself (ICA-233): the adapter to use when none was named (the one that last worked, else the one OBD
+//! Connecting by itself (ICA-233): the adapter to start with when none was named (the one remembered, else the one OBD
 //! adapter plugged in on USB, else a paired Bluetooth OBD adapter), how long to wait between tries while it sleeps (an
 //! OBDLink MX+ powers down with the engine off and answers again once the engine starts or its button is pressed), and
 //! what to do when the one tried does not answer: the adapters this computer can see (`Candidate`: plugged in on USB, as
 //! `icarus_obd::devices` recognizes them, or paired over Bluetooth), and the next step in words (`After`). Pure
 //! functions over what was seen, so the tests give made-up adapters; `scout` does the looking.
+//!
+//! Only an adapter that names itself one is ever connected to by itself (`Candidate::sure`): a USB device whose product
+//! string names an OBD adapter ("OBDLink EX"), a paired Bluetooth device whose name does. A bare USB-serial chip
+//! (a CP210x or FT232R with no such name: the same chips are in J2534 flashers, microcontroller boards, GPS receivers
+//! and radio sticks) is listed, and opened only when I pick it.
 
 use icarus_obd::devices::Found;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Between two tries while no adapter answers.
+/// Between two tries of the adapter a round starts with while it does not answer.
 pub const RETRY: Duration = Duration::from_secs(10);
 
-/// Names of Bluetooth OBD adapters, as they announce themselves (lowercase, matched anywhere in the name).
-const OBD_NAMES: [&str; 10] = [
-    "obdlink", "obd", "elm327", "vlinker", "veepeak", "vgate", "bafx", "carista", "konnwei", "icar",
+/// How long after the words say which adapter is taken in place of the one that did not answer it is connected to: a
+/// moment to read why, never at once on the heels of a failure.
+pub const SWITCH_WAIT: Duration = Duration::from_secs(2);
+
+/// Words that name an OBD adapter, as an adapter names itself over Bluetooth or in its USB product string: matched as
+/// whole words of the name (letters and digits), so "obd" finds "OBD-II" and "OBDLink" finds "OBDLink MX+", and no word
+/// is found inside another ("icar" is not in "Ricardo").
+const OBD_WORDS: [&str; 14] = [
+    "obd", "obd2", "obdii", "obdlink", "elm327", "vlinker", "vlink", "veepeak", "vgate", "bafx",
+    "carista", "konnwei", "icar", "stn1110",
 ];
 
-/// An adapter this computer can see: as `--adapter` takes it, and in words.
+/// Whether `name` names an OBD adapter (`OBD_WORDS`, as whole words).
+pub fn obd_name(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| OBD_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+/// An adapter this computer can see: as `--adapter` takes it, in words, and whether it may be connected to by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub spec: String,
     pub label: String,
+    /// It names itself an OBD adapter (`obd_name`): connected to by itself when it is the one there. Otherwise it is
+    /// only listed, and opened when I pick it.
+    pub sure: bool,
+}
+
+/// The device an adapter as written is: its port or address without the speed or channel.
+fn device(s: &str) -> &str {
+    s.trim().split(['@', '#']).next().unwrap_or("")
 }
 
 /// Whether two adapters as written are one device: the same port at another speed (`/dev/ttyUSB0` and
 /// `/dev/ttyUSB0@115200`), the same Bluetooth address on another channel.
 pub fn same_device(a: &str, b: &str) -> bool {
-    let device = |s: &str| s.trim().split(['@', '#']).next().unwrap_or("").to_string();
     device(a) == device(b)
 }
 
-/// The OBD adapters among the recognized USB devices plugged in (`Found::adapter`: an OBD cable's chip with a serial
-/// port), each at its kind's speed and named by what it says it is.
+/// Whether two ports as written are one, also through a symlink: `same_device`, or both lead to one file (`resolve`:
+/// `std::fs::canonicalize` in the window; `/dev/serial/by-id/...` is a link to `/dev/ttyUSB0`).
+pub fn same_port(a: &str, b: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -> bool {
+    if same_device(a, b) {
+        return true;
+    }
+    let (a, b) = (device(a), device(b));
+    a.starts_with('/')
+        && b.starts_with('/')
+        && resolve(Path::new(a)).is_some_and(|x| resolve(Path::new(b)) == Some(x))
+}
+
+/// The USB-serial devices plugged in that an OBD adapter can be on (`Found::adapter`: an OBD cable's chip with a serial
+/// port), each at its kind's speed and named by what it says it is; `sure` when that names an OBD adapter.
 pub fn usb_candidates(found: &[Found]) -> Vec<Candidate> {
     found
         .iter()
@@ -46,14 +84,15 @@ pub fn usb_candidates(found: &[Found]) -> Vec<Candidate> {
             };
             Some(Candidate {
                 label: format!("{what} on {port}"),
+                sure: obd_name(&f.label),
                 spec,
             })
         })
         .collect()
 }
 
-/// The paired Bluetooth OBD adapters in `bluetoothctl devices Paired` ("Device AA:BB:CC:DD:EE:FF OBDLink MX+ 46448"), as
-/// `bt:` adapters named by what they announce, in the order listed.
+/// The paired Bluetooth OBD adapters in `bluetoothctl devices Paired` ("Device AA:BB:CC:DD:EE:FF OBDLink MX+ 00000"), as
+/// `bt:` adapters named by what they announce, in the order listed: only those whose name names an OBD adapter.
 pub fn paired_candidates(listing: &str) -> Vec<Candidate> {
     listing
         .lines()
@@ -66,10 +105,10 @@ pub fn paired_candidates(listing: &str) -> Vec<Candidate> {
                 && mac
                     .split(':')
                     .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
-            let lower = name.to_lowercase();
-            (ok_mac && OBD_NAMES.iter().any(|n| lower.contains(n))).then(|| Candidate {
+            (ok_mac && obd_name(&name)).then(|| Candidate {
                 spec: format!("bt:{mac}"),
                 label: format!("{name} (Bluetooth)"),
+                sure: true,
             })
         })
         .collect()
@@ -83,13 +122,15 @@ fn remembered_path() -> Option<PathBuf> {
     Some(base.join("icarus/adapter"))
 }
 
-/// The adapter that last connected (one line, as `--adapter` takes it), when there is one: the same file `icarus record
-/// --auto` takes its known adapter from.
+/// The adapter remembered (one line, as `--adapter` takes it), when there is one: the same file `icarus record --auto`
+/// takes its adapter from.
 pub fn remembered() -> Option<String> {
     icarus_obd::drive::remembered_adapter()
 }
 
-/// Keeps `spec` as the adapter to use next time (never the simulated vehicle or a replayed file).
+/// Keeps `spec` as the adapter to start with (never the simulated vehicle or a replayed file). The window calls it only
+/// for an adapter I named, typed or picked, or the first one ever connected: never one taken in another's place, since
+/// the `icarus-record` service reads the same file.
 pub fn remember(spec: &str) {
     let spec = spec.trim();
     if spec.is_empty() || icarus_obd::port::stands_in(spec) || spec.contains('\n') {
@@ -118,9 +159,10 @@ pub struct Chosen {
     pub named: bool,
 }
 
-/// The adapter to start with: the one named (`--adapter`, then ICARUS_ADAPTER), else the one that last worked, else the
-/// one OBD adapter plugged in on USB, else a paired Bluetooth OBD adapter, else the simulated vehicle (not connected by
-/// itself). `look` gives what is plugged in and paired, asked only when nothing is named or remembered.
+/// The adapter to start with: the one named (`--adapter`, then ICARUS_ADAPTER), else the one remembered, else the one
+/// adapter plugged in on USB that names itself an OBD adapter, else a paired Bluetooth OBD adapter, else the simulated
+/// vehicle (not connected by itself). `look` gives what is plugged in and paired, asked only when nothing is named or
+/// remembered.
 pub fn choose(
     named: Option<String>,
     remembered: Option<String>,
@@ -143,7 +185,8 @@ pub fn choose(
         return by_itself(r, true);
     }
     let (usb, paired) = look();
-    match (usb.as_slice(), paired.first()) {
+    let usb: Vec<&Candidate> = usb.iter().filter(|c| c.sure).collect();
+    match (usb.as_slice(), paired.iter().find(|c| c.sure)) {
         ([one], _) => by_itself(one.spec.clone(), true),
         ([], Some(p)) => by_itself(p.spec.clone(), true),
         _ => by_itself("sim".into(), false),
@@ -153,7 +196,7 @@ pub fn choose(
 /// What to do once the adapter tried did not answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum After {
-    /// Connect to this one now: the one other adapter there is (why, in words).
+    /// Connect to this one (after `SWITCH_WAIT`): the one other adapter there is (why, in words).
     Switch(Candidate, String),
     /// Several are there: the person chooses one in the adapter list (said in words); the one tried is tried again.
     Choose(Vec<Candidate>, String),
@@ -174,8 +217,34 @@ fn missed(tried: &str, why: &str) -> String {
     format!("{} did not answer ({})", tried.trim(), why.trim())
 }
 
-/// The next step after `tried` failed (`why`), from the OBD adapters plugged in on USB (`usb`) and the paired Bluetooth
-/// ones (`paired`), the one tried left out of both. A USB adapter is there when it is plugged in, so one alone is taken
+/// The candidates of `c` that may be taken by themselves in place of `tried`: sure, not `tried`, not in `skip` (the
+/// adapters tried already in this round).
+fn takeable(c: &[Candidate], tried: &str, skip: &[String]) -> Vec<Candidate> {
+    c.iter()
+        .filter(|c| {
+            c.sure && !same_device(&c.spec, tried) && !skip.iter().any(|s| same_device(s, &c.spec))
+        })
+        .cloned()
+        .collect()
+}
+
+/// What a bare USB-serial chip plugged in is, in words (one is never opened by itself).
+fn bare_chips(usb: &[Candidate]) -> String {
+    let bare: Vec<Candidate> = usb.iter().filter(|c| !c.sure).cloned().collect();
+    if bare.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " A USB-serial cable that does not name itself an OBD adapter is plugged in ({}): pick it in the adapter list \
+             to try it.",
+            names(&bare)
+        )
+    }
+}
+
+/// The next step after `tried` (the adapter this round started with) failed (`why`), from the USB devices plugged in
+/// (`usb`) and the paired Bluetooth adapters (`paired`): only those that name themselves an OBD adapter, never `tried`,
+/// never one in `skip` (tried already in this round). A USB adapter is there when it is plugged in, so one alone is taken
 /// and several are offered; a Bluetooth adapter is there only if it answers, so the paired ones are probed first, unless
 /// `probed` (a probe of them was made lately: they are not asked again on every try).
 pub fn after_failure(
@@ -184,22 +253,18 @@ pub fn after_failure(
     usb: &[Candidate],
     paired: &[Candidate],
     probed: bool,
+    skip: &[String],
 ) -> After {
-    let others = |c: &[Candidate]| -> Vec<Candidate> {
-        c.iter()
-            .filter(|c| !same_device(&c.spec, tried))
-            .cloned()
-            .collect()
-    };
-    let (usb, paired) = (others(usb), others(paired));
+    let (sure_usb, others) = (takeable(usb, tried, skip), takeable(paired, tried, skip));
     let missed = missed(tried, why);
-    match usb.as_slice() {
+    match sure_usb.as_slice() {
         [one] => {
             return After::Switch(
                 one.clone(),
                 format!(
-                    "{missed}. One adapter is plugged in: connecting to {}.",
-                    one.label
+                    "{missed}. One adapter is plugged in: connecting to {} in {} s.",
+                    one.label,
+                    SWITCH_WAIT.as_secs()
                 ),
             )
         }
@@ -218,27 +283,37 @@ pub fn after_failure(
             )
         }
     }
-    if !paired.is_empty() && !probed {
-        return After::Probe(paired);
+    if !others.is_empty() && !probed {
+        return After::Probe(others);
     }
-    After::Nothing(nothing_else(&missed, &paired, &[]))
+    After::Nothing(nothing_else(tried, &missed, &others, &[], usb))
 }
 
 /// The next step once the paired Bluetooth adapters were probed (`reached`: each with whether it answered): the one that
 /// answered is taken, several are offered, none is said with what was tried.
-pub fn after_probe(tried: &str, why: &str, reached: &[(Candidate, Result<(), String>)]) -> After {
-    let answered: Vec<Candidate> = reached
-        .iter()
-        .filter(|r| r.1.is_ok() && !same_device(&r.0.spec, tried))
-        .map(|r| r.0.clone())
-        .collect();
+pub fn after_probe(
+    tried: &str,
+    why: &str,
+    reached: &[(Candidate, Result<(), String>)],
+    skip: &[String],
+) -> After {
+    let answered: Vec<Candidate> = takeable(
+        &reached
+            .iter()
+            .filter(|r| r.1.is_ok())
+            .map(|r| r.0.clone())
+            .collect::<Vec<_>>(),
+        tried,
+        skip,
+    );
     let missed = missed(tried, why);
     match answered.as_slice() {
         [one] => After::Switch(
             one.clone(),
             format!(
-                "{missed}. {} answered: connecting to it instead.",
-                one.label
+                "{missed}. {} answered: connecting to it instead in {} s.",
+                one.label,
+                SWITCH_WAIT.as_secs()
             ),
         ),
         [] => {
@@ -247,7 +322,7 @@ pub fn after_probe(tried: &str, why: &str, reached: &[(Candidate, Result<(), Str
                 .iter()
                 .filter_map(|r| r.1.as_ref().err().map(|e| format!("{}: {e}", r.0.label)))
                 .collect();
-            After::Nothing(nothing_else(&missed, &quiet, &why))
+            After::Nothing(nothing_else(tried, &missed, &quiet, &why, &[]))
         }
         several => After::Choose(
             several.to_vec(),
@@ -260,10 +335,16 @@ pub fn after_probe(tried: &str, why: &str, reached: &[(Candidate, Result<(), Str
     }
 }
 
-/// "Nothing else answered", with what was tried.
-fn nothing_else(missed: &str, paired: &[Candidate], why: &[String]) -> String {
+/// "Nothing else answered", with what was tried, and the bare USB-serial cables there are.
+fn nothing_else(
+    tried: &str,
+    missed: &str,
+    paired: &[Candidate],
+    why: &[String],
+    usb: &[Candidate],
+) -> String {
     let bt = if paired.is_empty() {
-        "no other Bluetooth OBD adapter is paired".to_string()
+        "no other Bluetooth OBD adapter is paired (or not one not tried yet)".to_string()
     } else {
         format!(
             "the other paired Bluetooth adapter{} did not answer ({})",
@@ -276,9 +357,12 @@ fn nothing_else(missed: &str, paired: &[Candidate], why: &[String]) -> String {
         )
     };
     format!(
-        "Waiting for the adapter: {missed}. Nothing else is there: no OBD adapter is plugged in on USB, and {bt}. \
-         Start the engine, or switch the ignition on and press the adapter's button; trying again every {} s.",
-        RETRY.as_secs()
+        "Waiting for the adapter: {missed}. Nothing else to take in its place: no other adapter that names itself an \
+         OBD adapter is plugged in on USB, and {bt}. Start the engine, or switch the ignition on and press the \
+         adapter's button; trying {} again every {} s.{}",
+        tried.trim(),
+        RETRY.as_secs(),
+        bare_chips(usb)
     )
 }
 
@@ -305,6 +389,7 @@ mod tests {
         Candidate {
             spec: format!("/dev/{port}@115200"),
             label: format!("{name} on {port}"),
+            sure: obd_name(name),
         }
     }
 
@@ -312,13 +397,41 @@ mod tests {
         Candidate {
             spec: format!("bt:{mac}"),
             label: "OBDLink MX+ (Bluetooth)".into(),
+            sure: true,
+        }
+    }
+
+    /// A name names an OBD adapter by whole words only (the review: "icar" in "Ricardo", "obd" inside a word).
+    #[test]
+    fn obd_adapters_are_known_by_whole_words() {
+        for yes in [
+            "OBDLink MX+ 00000",
+            "OBDLink EX",
+            "V-LINK OBDII",
+            "vLinker FS",
+            "OBD-II",
+            "Vgate iCar Pro",
+            "ELM327 v1.5",
+        ] {
+            assert!(obd_name(yes), "{yes}");
+        }
+        for no in [
+            "Ricardo's speaker",
+            "Pixel Buds",
+            "CP2102 USB to UART Bridge Controller",
+            "FT232R USB UART",
+            "Silicon Labs",
+            "probdx",
+            "",
+        ] {
+            assert!(!obd_name(no), "{no}");
         }
     }
 
     #[test]
     fn paired_obd_adapters_are_found_by_name() {
-        let list = "Device AA:BB:CC:DD:EE:01 OBDLink MX+ 46448\nDevice AA:BB:CC:DD:EE:02 Pixel Buds\nDevice AA:BB:CC:DD:EE:03 vLinker FS\n\
-                    Device not-a-mac OBDII\nDevice AA:BB:CC:DD:EE:04 V-LINK OBDII\n";
+        let list = "Device AA:BB:CC:DD:EE:01 OBDLink MX+ 00000\nDevice AA:BB:CC:DD:EE:02 Pixel Buds\nDevice AA:BB:CC:DD:EE:03 vLinker FS\n\
+                    Device not-a-mac OBDII\nDevice AA:BB:CC:DD:EE:04 V-LINK OBDII\nDevice AA:BB:CC:DD:EE:05 Ricardo's speaker\n";
         let found = paired_candidates(list);
         assert_eq!(
             found.iter().map(|c| c.spec.as_str()).collect::<Vec<_>>(),
@@ -328,12 +441,12 @@ mod tests {
                 "bt:AA:BB:CC:DD:EE:04"
             ]
         );
-        assert_eq!(found[0].label, "OBDLink MX+ 46448 (Bluetooth)");
+        assert_eq!(found[0].label, "OBDLink MX+ 00000 (Bluetooth)");
         assert!(paired_candidates("").is_empty());
     }
 
-    /// ICA-233: the recognized OBD cables plugged in (a made-up sysfs tree in the temporary folder), each at its kind's
-    /// speed and named by what it says it is; a tuner is no adapter.
+    /// ICA-233: the USB-serial devices plugged in (a made-up sysfs tree in the temporary folder), each at its kind's
+    /// speed and named by what it says it is: sure only when that names an OBD adapter; a tuner is none.
     #[test]
     fn usb_adapters_are_the_obd_cables_plugged_in() {
         let root = std::env::temp_dir().join(format!("icarus-app-usb-{}", std::process::id()));
@@ -341,6 +454,13 @@ mod tests {
         for (dev, vendor, product, name, port) in [
             ("1-1", "0403", "6015", "OBDLink EX", Some("ttyUSB0")),
             ("1-2", "5059", "4040", "SCT MB103", None),
+            (
+                "1-3",
+                "10c4",
+                "ea60",
+                "CP2102 USB to UART Bridge Controller",
+                Some("ttyUSB1"),
+            ),
         ] {
             let d = root.join(dev);
             std::fs::create_dir_all(&d).unwrap();
@@ -358,7 +478,17 @@ mod tests {
             }
         }
         let c = usb_candidates(&icarus_obd::devices::scan(&root));
-        assert_eq!(c, [usb("ttyUSB0", "OBDLink EX")]);
+        assert_eq!(
+            c,
+            [
+                usb("ttyUSB0", "OBDLink EX"),
+                Candidate {
+                    spec: "/dev/ttyUSB1@38400".into(),
+                    label: "CP2102 USB to UART Bridge Controller on ttyUSB1".into(),
+                    sure: false
+                }
+            ]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -372,7 +502,13 @@ mod tests {
                 vec![bt("AA:BB:CC:DD:EE:01")],
             )
         };
-        let two_usb = || (vec![usb("ttyUSB0", "A"), usb("ttyUSB1", "B")], Vec::new());
+        let two_usb = || {
+            (
+                vec![usb("ttyUSB0", "OBDLink EX"), usb("ttyUSB1", "OBDLink SX")],
+                Vec::new(),
+            )
+        };
+        let bare = || (vec![usb("ttyUSB0", "CP2102 USB to UART")], Vec::new());
         let chosen = |spec: &str, auto, named| Chosen {
             spec: spec.into(),
             auto,
@@ -405,30 +541,45 @@ mod tests {
             chosen("sim", false, false),
             "two plugged in: the person chooses"
         );
+        assert_eq!(
+            choose(None, None, bare),
+            chosen("sim", false, false),
+            "a bare chip is never started with by itself"
+        );
         assert_eq!(choose(None, None, none), chosen("sim", false, false));
     }
 
-    /// ICA-233, the owner's case: the remembered Bluetooth adapter is off and one USB adapter is plugged in: that one is
-    /// taken, and the words say which and why.
+    /// ICA-233, the owner's case: the remembered Bluetooth adapter is off and one OBD adapter is plugged in: that one
+    /// is taken after a moment, and the words say which and why. A bare chip beside it is not taken, only named.
     #[test]
     fn a_remembered_adapter_that_is_off_gives_way_to_the_one_plugged_in() {
         let tried = "bt:AA:BB:CC:DD:EE:01";
         let ex = usb("ttyUSB0", "OBDLink EX");
+        let chip = usb("ttyUSB1", "CP2102 USB to UART");
         match after_failure(
             tried,
             "host is down",
-            std::slice::from_ref(&ex),
+            &[ex.clone(), chip.clone()],
             &[bt("AA:BB:CC:DD:EE:01")],
             false,
+            &[],
         ) {
             After::Switch(c, words) => {
                 assert_eq!(c, ex);
                 assert_eq!(
                     words,
                     "bt:AA:BB:CC:DD:EE:01 did not answer (host is down). One adapter is plugged in: connecting to \
-                     OBDLink EX on ttyUSB0."
+                     OBDLink EX on ttyUSB0 in 2 s."
                 );
             }
+            other => panic!("{other:?}"),
+        }
+        // the bare chip alone: never taken, named for picking
+        match after_failure(tried, "host is down", std::slice::from_ref(&chip), &[], false, &[]) {
+            After::Nothing(w) => assert!(
+                w.contains("does not name itself an OBD adapter is plugged in (CP2102 USB to UART on ttyUSB1)"),
+                "{w}"
+            ),
             other => panic!("{other:?}"),
         }
         // the adapter tried is not its own way out, at another speed either
@@ -436,34 +587,39 @@ mod tests {
             spec: "/dev/ttyUSB0@38400".into(),
             ..ex.clone()
         };
-        assert_eq!(
-            after_failure("/dev/ttyUSB0", "no answer", &[same], &[], false),
-            After::Nothing(nothing_else(
-                "/dev/ttyUSB0 did not answer (no answer)",
-                &[],
-                &[]
-            ))
-        );
+        assert!(matches!(
+            after_failure("/dev/ttyUSB0", "no answer", &[same], &[], false, &[]),
+            After::Nothing(_)
+        ));
+        // nor one tried already in this round (the review: two that do not answer never take turns)
+        assert!(matches!(
+            after_failure(tried, "down", std::slice::from_ref(&ex), &[], false, std::slice::from_ref(&ex.spec)),
+            After::Nothing(w) if w.contains(&format!("trying {tried} again every 10 s"))
+        ));
     }
 
     /// Several plugged in: offered, not picked; none at all: what was tried, in words.
     #[test]
     fn several_are_offered_and_none_is_said() {
-        let two = [usb("ttyUSB0", "A"), usb("ttyUSB1", "B")];
-        match after_failure("bt:AA:BB:CC:DD:EE:01", "down", &two, &[], false) {
+        let two = [usb("ttyUSB0", "OBDLink EX"), usb("ttyUSB1", "OBDLink SX")];
+        match after_failure("bt:AA:BB:CC:DD:EE:01", "down", &two, &[], false, &[]) {
             After::Choose(c, words) => {
                 assert_eq!(c.len(), 2);
-                assert!(words.contains("2 adapters are plugged in (A on ttyUSB0; B on ttyUSB1)"));
+                assert!(words.contains(
+                    "2 adapters are plugged in (OBDLink EX on ttyUSB0; OBDLink SX on ttyUSB1)"
+                ));
                 assert!(words.contains("choose one in the adapter list"));
             }
             other => panic!("{other:?}"),
         }
-        match after_failure("bt:AA:BB:CC:DD:EE:01", "down", &[], &[], false) {
+        match after_failure("bt:AA:BB:CC:DD:EE:01", "down", &[], &[], false, &[]) {
             After::Nothing(words) => {
                 assert!(words.starts_with(
                     "Waiting for the adapter: bt:AA:BB:CC:DD:EE:01 did not answer (down)."
                 ));
-                assert!(words.contains("no OBD adapter is plugged in on USB"));
+                assert!(words.contains(
+                    "no other adapter that names itself an OBD adapter is plugged in on USB"
+                ));
                 assert!(words.contains("no other Bluetooth OBD adapter is paired"));
             }
             other => panic!("{other:?}"),
@@ -482,33 +638,44 @@ mod tests {
                 "down",
                 &[],
                 &[bt("AA:BB:CC:DD:EE:01"), a.clone()],
-                false
+                false,
+                &[]
             ),
             After::Probe(vec![a.clone()])
         );
         assert!(matches!(
-            after_failure(tried, "down", &[], std::slice::from_ref(&a), true),
+            after_failure(tried, "down", &[], std::slice::from_ref(&a), true, &[]),
             After::Nothing(w) if w.contains("did not answer (OBDLink MX+ (Bluetooth))")
         ));
         assert!(matches!(
-            after_probe(tried, "down", &[(a.clone(), Ok(())), (b.clone(), Err("off".into()))]),
-            After::Switch(c, w) if c == a && w.ends_with("OBDLink MX+ (Bluetooth) answered: connecting to it instead.")
+            after_probe(tried, "down", &[(a.clone(), Ok(())), (b.clone(), Err("off".into()))], &[]),
+            After::Switch(c, w) if c == a && w.ends_with("OBDLink MX+ (Bluetooth) answered: connecting to it instead in 2 s.")
         ));
         assert!(matches!(
-            after_probe(tried, "down", &[(a.clone(), Ok(())), (b.clone(), Ok(()))]),
+            after_probe(tried, "down", &[(a.clone(), Ok(())), (b.clone(), Ok(()))], &[]),
             After::Choose(c, _) if c.len() == 2
         ));
         assert!(matches!(
-            after_probe(tried, "down", &[(a, Err("host is down".into()))]),
+            after_probe(
+                tried,
+                "down",
+                &[(a.clone(), Ok(()))],
+                std::slice::from_ref(&a.spec)
+            ),
+            After::Nothing(_)
+        ));
+        assert!(matches!(
+            after_probe(tried, "down", &[(a, Err("host is down".into()))], &[]),
             After::Nothing(w) if w.contains("OBDLink MX+ (Bluetooth): host is down")
         ));
     }
 
-    /// Plugging in and unplugging, told by the device whatever its speed.
+    /// Plugging in and unplugging, told by the device whatever its speed; a port is the same through a symlink (a GPS
+    /// named by `/dev/serial/by-id/...` is the adapter candidate on the port it leads to).
     #[test]
     fn plugging_in_and_unplugging_are_noticed() {
         let ex = usb("ttyUSB0", "OBDLink EX");
-        let other = usb("ttyUSB1", "B");
+        let other = usb("ttyUSB1", "OBDLink SX");
         assert_eq!(plugged(&[], std::slice::from_ref(&ex)), vec![ex.clone()]);
         assert!(plugged(std::slice::from_ref(&ex), std::slice::from_ref(&ex)).is_empty());
         assert_eq!(
@@ -533,5 +700,24 @@ mod tests {
             "bt:AA:BB:CC:DD:EE:01#2",
             "bt:AA:BB:CC:DD:EE:01"
         ));
+        let dir = std::env::temp_dir().join(format!("icarus-app-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = dir.join("ttyUSB9");
+        std::fs::write(&port, "").unwrap();
+        let by_id = dir.join("usb-made-up-gps-if00-port0");
+        std::os::unix::fs::symlink(&port, &by_id).unwrap();
+        let resolve = |p: &Path| std::fs::canonicalize(p).ok();
+        assert!(same_port(
+            &format!("{}@38400", port.display()),
+            &by_id.display().to_string(),
+            &resolve
+        ));
+        assert!(!same_port(
+            "/dev/ttyUSB0@115200",
+            &by_id.display().to_string(),
+            &resolve
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

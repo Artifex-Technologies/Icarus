@@ -834,6 +834,28 @@ struct SockaddrRc {
     channel: u8,
 }
 
+/// Why an RFCOMM connection failed, in words. An adapter that is busy or refuses the connection (EBUSY, ECONNREFUSED)
+/// has another connection already, another program's or a phone app's: said as one program per adapter says it (rule 11),
+/// so the window takes it as in use, not as asleep, and takes no other adapter in its place (ICA-233 review). Anything
+/// else (down, out of reach, no answer) is the adapter not there.
+pub fn rfcomm_refusal(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(libc::EBUSY) | Some(libc::ECONNREFUSED) => io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "the Bluetooth adapter refused the connection ({e}): it is busy with another connection, another \
+                 program's or a phone app's: one program at a time speaks to an adapter, so close that one first"
+            ),
+        ),
+        _ => io::Error::new(
+            e.kind(),
+            format!(
+                "Bluetooth connect failed ({e}); is the adapter paired, on, and plugged into the car?"
+            ),
+        ),
+    }
+}
+
 /// An RFCOMM (Bluetooth serial) connection to a paired adapter, without the old `rfcomm bind` tool.
 pub fn open_rfcomm(addr: [u8; 6], channel: u8) -> io::Result<FdPort> {
     let fd = unsafe {
@@ -862,8 +884,7 @@ pub fn open_rfcomm(addr: [u8; 6], channel: u8) -> io::Result<FdPort> {
         )
     };
     if r != 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(e.kind(), format!("Bluetooth connect failed ({e}); is the adapter paired, on, and plugged into the car?")));
+        return Err(rfcomm_refusal(io::Error::last_os_error()));
     }
     Ok(FdPort {
         fd,
@@ -1156,6 +1177,27 @@ pub(crate) mod tests {
         assert!(!port.wired_on(&pc));
         unsafe { libc::close(fds[1]) };
         assert!(!Silent.wired(), "a port that cannot tell is not wired");
+    }
+
+    /// ICA-233 review: a Bluetooth adapter that is busy or refuses the connection is in use (said as one program per
+    /// adapter says it); one that is down is not there. Made-up errors, no device.
+    #[test]
+    fn a_busy_bluetooth_adapter_is_in_use() {
+        for errno in [libc::EBUSY, libc::ECONNREFUSED] {
+            let e = rfcomm_refusal(io::Error::from_raw_os_error(errno));
+            assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+            assert!(
+                e.to_string()
+                    .contains("one program at a time speaks to an adapter"),
+                "{e}"
+            );
+        }
+        let down = rfcomm_refusal(io::Error::from_raw_os_error(libc::EHOSTDOWN));
+        assert!(
+            down.to_string().starts_with("Bluetooth connect failed")
+                && !down.to_string().contains("speaks to an adapter"),
+            "{down}"
+        );
     }
 
     /// Who has a port open, read from a made-up /proc: the processes whose open files lead to it, by name, also when it is

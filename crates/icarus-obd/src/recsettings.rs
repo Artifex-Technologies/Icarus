@@ -20,13 +20,17 @@ pub struct RecSettings {
     pub watch: WatchSettings,
 }
 
-/// A named list of module values a recording reads every sweep: each a part of a value's name, matched against the
-/// vehicle's module-data set as whole words (`drive::watched`).
+/// A named list of module values a recording watches: each a part of a value's name, matched against the vehicle's
+/// module-data set as whole words (`drive::watched`). `values` are read every sweep (`Modules::watching`); `slow` ones
+/// about every `drive::SLOW_EVERY`, in the place of the request read in turn (`Modules::watching_slow`), so they cost
+/// the every-sweep values nothing: values that change slowly or need no moment of their own (a misfire count, a
+/// temperature, a drive mode).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WatchList {
     pub name: String,
     pub values: Vec<String>,
+    pub slow: Vec<String>,
 }
 
 /// The watch lists: the built-in ones (`built_in`), mine, and the one every recording watches unless told otherwise.
@@ -37,6 +41,9 @@ pub struct WatchSettings {
     pub default: String,
     /// My lists, and my own version of a built-in one (a list of mine with a built-in's name takes its place).
     pub lists: Vec<WatchList>,
+    /// The values watched before watch lists (ICA-218's `record-watch` file) were looked at once (`take_old`): never
+    /// again, so a "my list" deleted stays deleted.
+    pub migrated: bool,
 }
 
 /// The built-in lists' names.
@@ -44,35 +51,39 @@ pub const EVERYDAY: &str = "everyday";
 pub const HILLS: &str = "hills";
 pub const SNOW: &str = "snow";
 
-/// What each built-in list adds to the recorder's defaults (`drive::WATCH_DEFAULT`): everyday the all-cylinders
-/// misfire count; hills, besides, the transmission fluid temperature; snow, besides everyday, the four wheel speeds and
-/// the four-wheel-drive state. Written as value names are commonly written, not as any one set has them: a name the
-/// vehicle's set does not have is said when a recording starts (`Modules::watch_lines`).
-const EVERYDAY_MORE: &[&str] = &["all cylinders misfire count"];
-const HILLS_MORE: &[&str] = &["transmission fluid temperature"];
-const SNOW_MORE: &[&str] = &[
+/// What the built-in lists add to the recorder's defaults (`drive::WATCH_DEFAULT`, read every sweep, so knock and the
+/// gear keep their pace): every sweep, snow's four wheel speeds (wheel slip is a moment); more slowly, everyday's
+/// all-cylinders misfire count, hills' transmission fluid temperature and snow's four-wheel-drive state. Written as
+/// value names are commonly written, not as any one set has them: a name the vehicle's set does not have is said when a
+/// recording starts (`Modules::watch_lines`).
+const EVERYDAY_SLOW: &[&str] = &["all cylinders misfire count"];
+const HILLS_SLOW: &[&str] = &["transmission fluid temperature"];
+const SNOW_FAST: &[&str] = &[
     "fl wheel speed",
     "fr wheel speed",
     "rl wheel speed",
     "rr wheel speed",
-    "4wd",
 ];
+const SNOW_SLOW: &[&str] = &["4wd"];
 
 /// The built-in lists: everyday, hills and snow.
 pub fn built_in() -> Vec<WatchList> {
-    let list = |name: &str, more: &[&str]| WatchList {
+    let strings = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let list = |name: &str, fast: &[&str], slow: &[&str]| WatchList {
         name: name.into(),
-        values: WATCH_DEFAULT
-            .iter()
-            .chain(EVERYDAY_MORE)
-            .chain(more)
-            .map(|v| v.to_string())
+        values: strings(WATCH_DEFAULT)
+            .into_iter()
+            .chain(strings(fast))
+            .collect(),
+        slow: strings(EVERYDAY_SLOW)
+            .into_iter()
+            .chain(strings(slow))
             .collect(),
     };
     vec![
-        list(EVERYDAY, &[]),
-        list(HILLS, HILLS_MORE),
-        list(SNOW, SNOW_MORE),
+        list(EVERYDAY, &[], &[]),
+        list(HILLS, &[], HILLS_SLOW),
+        list(SNOW, SNOW_FAST, SNOW_SLOW),
     ]
 }
 
@@ -91,16 +102,36 @@ fn same_name(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
-/// A list's values from text, one a line: a line beginning with `#` a comment (a `#` within a name is part of it), and
-/// `none` alone (or nothing at all) watching nothing (`drive::watch_names`).
-pub fn values_of(text: &str) -> Vec<String> {
-    drive::watch_names(
-        text.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(str::to_string)
-            .collect(),
-    )
+/// What a slow entry starts with in a list's text.
+pub const SLOW_PREFIX: &str = "slow:";
+
+/// A list's values from text, one a line: `slow: NAME` a slow one, a line beginning with `#` a comment (a `#` within a
+/// name is part of it), and `none` alone (or nothing at all) watching nothing every sweep (`drive::watch_names`).
+/// (values every sweep, slow ones).
+pub fn values_of(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut fast, mut slow) = (Vec::new(), Vec::new());
+    for l in text.lines().map(str::trim) {
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        match l.strip_prefix(SLOW_PREFIX) {
+            Some(s) if !s.trim().is_empty() => slow.push(s.trim().to_string()),
+            Some(_) => {}
+            None => fast.push(l.to_string()),
+        }
+    }
+    (drive::watch_names(fast), slow)
+}
+
+/// A list's text, as `values_of` reads it: the values every sweep (`none` when there are none), then the slow ones.
+pub fn text_of(list: &WatchList) -> String {
+    let mut lines: Vec<String> = if list.values.is_empty() {
+        vec!["none".into()]
+    } else {
+        list.values.clone()
+    };
+    lines.extend(list.slow.iter().map(|s| format!("{SLOW_PREFIX} {s}")));
+    lines.join("\n")
 }
 
 /// The name my values from before watch lists keep (ICA-218's `record-watch` file), when they were not the defaults.
@@ -114,12 +145,13 @@ impl WatchSettings {
             .map(
                 |b| match self.lists.iter().find(|l| same_name(&l.name, &b.name)) {
                     Some(mine) => Listed {
+                        changed: mine.values != b.values || mine.slow != b.slow,
                         list: WatchList {
                             name: b.name,
                             values: mine.values.clone(),
+                            slow: mine.slow.clone(),
                         },
                         built_in: true,
-                        changed: mine.values != b.values,
                     },
                     None => Listed {
                         list: b,
@@ -171,10 +203,7 @@ impl WatchSettings {
         if name.is_empty() {
             return Err("a watch list needs a name".into());
         }
-        let list = WatchList {
-            name,
-            values: list.values,
-        };
+        let list = WatchList { name, ..list };
         match self
             .lists
             .iter_mut()
@@ -207,9 +236,13 @@ impl WatchSettings {
         Ok(())
     }
 
-    /// The lists I had before watch lists: the names in the old `record-watch` file (`old`), kept as `MY_LIST` and
-    /// marked the default when they were not the defaults and nothing of the lists is kept yet.
+    /// The values watched before watch lists: the names in the old `record-watch` file (`old`), kept as `MY_LIST` and
+    /// marked the default when they were not the defaults and nothing of the lists is kept yet. Once: `migrated` is set
+    /// whatever it found, and kept with the lists at their next save.
     fn take_old(&mut self, old: Option<Vec<String>>) {
+        if std::mem::replace(&mut self.migrated, true) {
+            return;
+        }
         let Some(names) = old else { return };
         let defaults: Vec<String> = WATCH_DEFAULT.iter().map(|w| w.to_string()).collect();
         if !self.lists.is_empty() || !self.default.is_empty() || names == defaults {
@@ -218,6 +251,7 @@ impl WatchSettings {
         self.lists.push(WatchList {
             name: MY_LIST.into(),
             values: names,
+            slow: Vec::new(),
         });
         self.default = MY_LIST.into();
     }
@@ -344,30 +378,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The built-in lists are the recorder's defaults and more; a list of mine is kept and found by its name in any
-    /// case; my version of a built-in one takes its place and goes back when removed; the default is the one marked, else
-    /// everyday; and the lists are written and read back with the GPS setting.
+    /// The built-in lists: the recorder's defaults every sweep (knock and the gear keep their pace), the slower entries
+    /// apart; a list of mine is kept and found by its name in any case; my version of a built-in one takes its place
+    /// and goes back when removed; the default is the one marked, else everyday; and the lists are written and read back
+    /// with the GPS setting.
     #[test]
     fn watch_lists_are_kept_and_found() {
-        let everyday = |w: &WatchSettings| w.find(EVERYDAY).unwrap().values;
         let mut w = WatchSettings::default();
-        let e = everyday(&w);
-        assert_eq!(&e[..WATCH_DEFAULT.len()], WATCH_DEFAULT);
+        let e = w.find(EVERYDAY).unwrap();
+        assert_eq!(e.values, WATCH_DEFAULT, "every sweep: the defaults alone");
+        assert_eq!(e.slow, ["all cylinders misfire count"]);
+        let hills = w.find("Hills").unwrap();
+        assert_eq!(hills.values, e.values);
         assert_eq!(
-            e.last().map(String::as_str),
-            Some("all cylinders misfire count")
+            hills.slow,
+            [
+                "all cylinders misfire count",
+                "transmission fluid temperature"
+            ]
         );
-        let hills = w.find("Hills").unwrap().values;
-        assert_eq!(hills[..e.len()], e[..]);
-        assert_eq!(&hills[e.len()..], ["transmission fluid temperature"]);
-        let snow = w.find(SNOW).unwrap().values;
-        assert_eq!(snow.len(), e.len() + 5);
-        assert!(snow.contains(&"4wd".to_string()) && snow.contains(&"rl wheel speed".to_string()));
+        let snow = w.find(SNOW).unwrap();
+        assert_eq!(snow.values.len(), e.values.len() + 4);
+        assert!(snow.values.contains(&"rl wheel speed".to_string()));
+        assert_eq!(snow.slow, ["all cylinders misfire count", "4wd"]);
         assert_eq!(w.default_list().name, EVERYDAY, "nothing marked: everyday");
         // a list of my own, made the default
         w.keep(WatchList {
             name: " towing ".into(),
-            values: vec!["gear".into(), "transmission fluid temperature".into()],
+            values: vec!["gear".into()],
+            slow: vec!["transmission fluid temperature".into()],
         })
         .unwrap();
         assert!(w.keep(WatchList::default()).is_err(), "a list needs a name");
@@ -381,6 +420,7 @@ mod tests {
         w.keep(WatchList {
             name: "Everyday".into(),
             values: vec!["gear".into()],
+            slow: vec![],
         })
         .unwrap();
         let listed = w.lists();
@@ -389,11 +429,22 @@ mod tests {
         assert_eq!(listed[0].list.name, EVERYDAY);
         assert!(!listed[3].built_in && listed[3].list.name == "towing");
         w.remove(EVERYDAY);
-        assert_eq!(everyday(&w), e, "back to the built-in values");
+        assert_eq!(w.find(EVERYDAY).unwrap(), e, "back to the built-in values");
         // a default of mine removed: everyday again
         w.remove("towing");
         assert_eq!(w.default_list().name, EVERYDAY);
         assert!(w.default.is_empty());
+        // a list's text, and back
+        let (fast, slow) = values_of(
+            "4wd\n# a comment\nCylinder #1 misfire count\nslow: oil temperature\nslow:\n",
+        );
+        assert_eq!(fast, ["4wd", "Cylinder #1 misfire count"]);
+        assert_eq!(slow, ["oil temperature"]);
+        assert_eq!(values_of(&text_of(&e)), (e.values.clone(), e.slow.clone()));
+        assert_eq!(
+            values_of("none\nslow: gear"),
+            (vec![], vec!["gear".to_string()])
+        );
         // written and read back beside the GPS setting
         let d = scratch("lists");
         let p = d.join("icarus/recording.toml");
@@ -402,40 +453,53 @@ mod tests {
         s.watch
             .keep(WatchList {
                 name: "snow".into(),
-                values: values_of("4wd\n# a comment\nCylinder #1 misfire count\n"),
+                values: fast,
+                slow,
             })
             .unwrap();
         s.watch.set_default(SNOW).unwrap();
         s.save_in(&p).unwrap();
         let back = RecSettings::load_in(&p).unwrap();
         assert_eq!(back, s);
-        assert_eq!(
-            back.watch.default_list().values,
-            ["4wd", "Cylinder #1 misfire count"]
-        );
-        assert!(values_of("none\n").is_empty() && values_of("").is_empty());
+        assert_eq!(back.watch.default_list().slow, ["oil temperature"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The values watched before watch lists (ICA-218's file) become "my list", the default, when they were not the
-    /// recorder's defaults and no list is kept yet; never over lists I keep.
+    /// recorder's defaults and no list is kept yet; never over lists I keep; and once only, so a "my list" deleted is not
+    /// made again at the next start (the review's finding).
     #[test]
-    fn the_values_watched_before_become_my_list() {
+    fn the_values_watched_before_become_my_list_once() {
         let mut w = WatchSettings::default();
         w.take_old(Some(WATCH_DEFAULT.iter().map(|x| x.to_string()).collect()));
-        assert_eq!(w, WatchSettings::default(), "the defaults: nothing to keep");
+        assert!(
+            w.lists.is_empty() && w.migrated,
+            "the defaults: nothing to keep"
+        );
+        let mut w = WatchSettings::default();
         w.take_old(Some(vec!["gear".into()]));
         assert_eq!(w.default_list().name, MY_LIST);
         assert_eq!(w.default_list().values, ["gear"]);
+        // deleted, kept so, and the old file read again at the next start: not made again
+        w.remove(MY_LIST);
+        let d = scratch("migrated");
+        let p = d.join("icarus/recording.toml");
+        RecSettings {
+            watch: w,
+            ..Default::default()
+        }
+        .save_in(&p)
+        .unwrap();
+        let mut again = RecSettings::load_in(&p).unwrap().watch;
+        again.take_old(Some(vec!["gear".into()]));
+        assert!(again.find(MY_LIST).is_none(), "{again:?}");
         let mut kept = WatchSettings {
             default: HILLS.into(),
             ..Default::default()
         };
         kept.take_old(Some(vec!["gear".into()]));
         assert!(kept.lists.is_empty() && kept.default == HILLS);
-        let mut none = WatchSettings::default();
-        none.take_old(None);
-        assert_eq!(none, WatchSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `--gps SOURCE` overrides the saved setting for one run, `--gps none` turns it off; without it, the saved one,

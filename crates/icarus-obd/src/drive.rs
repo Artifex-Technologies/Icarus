@@ -8,8 +8,10 @@
 //! `# calibration:` line when the vehicle gave its calibration IDs and verification numbers at connect (`calibration::line`,
 //! ICA-113), a `# began:` line (local time, in every part), a `# fuel:` line when the vehicle has a fuel log (the tank it
 //! runs on and its estimated blend, `fuel::line_for`, ICA-211), a `# gps:` line (ICA-234: the GPS followed and whether it
-//! had a fix as the part began, that it did not open, or that none was chosen, so a recording without positions says
-//! so), the header, then one row per sweep. A sweep reads the fast standard
+//! had a fix as the part began, that it did not open, that the recording settings did not read, or that none was
+//! chosen, so a recording without positions says so), in a second part and later a `# part N of the drive that began in
+//! ...` line, the header, then one row per sweep. (A `# fuel:` line worked out when the file is read,
+//! `fuel::with_line_at_read`, goes where this writes it: before `# gps:`.) A sweep reads the fast standard
 //! values (`FAST`: what fuel
 //! trims, timing, air flow, the throttle and the mixture are read from) every time, two of the other values the vehicle
 //! offers in turn, and, no more often than `MODULE_STEP`, one request of the vehicle's module data (ICA-44: transmission
@@ -154,6 +156,9 @@ pub const WATCH_SLOWEST_EVERY: f64 = 60.0;
 /// second, and the start says whether there is one. Never longer: a missing fix never holds a drive up.
 pub const GPS_FIX_WAIT: Duration = Duration::from_secs(2);
 
+/// About how often a slower watched request is read (`Modules::watching_slow`), in the place of the request read in turn.
+pub const SLOW_EVERY: Duration = Duration::from_secs(2);
+
 /// The rows-per-second line comes once the recording has run this long (seconds).
 pub const RATE_AFTER_S: f64 = 10.0;
 
@@ -210,6 +215,28 @@ pub fn watch_names(names: Vec<String>) -> Vec<String> {
     }
 }
 
+/// Watched names as `Modules::watching` takes them: trimmed, each once (by its words), empty ones left out; and how many
+/// were `none`.
+fn names_of<S: AsRef<str>>(watch: &[S]) -> (Vec<String>, usize) {
+    let mut names: Vec<String> = Vec::new();
+    let mut nones = 0;
+    for n in watch.iter().map(|n| n.as_ref().trim()) {
+        if words(n).is_empty() {
+            continue;
+        }
+        if is_none(n) {
+            nones += 1;
+        } else if !names.iter().any(|x| words(x) == words(n)) {
+            names.push(n.to_string());
+        }
+    }
+    (names, nones)
+}
+
+/// A watched request as chosen: where its module is asked, its index into `Modules::items`, and the watched names it
+/// carries.
+type Watched = (Place, usize, Vec<String>);
+
 /// The module requests a recording reads: those of the chosen set that its gates let through for this vehicle. Those
 /// carrying a watched value are read every sweep (`watching`, ICA-218), the rest in turn.
 pub struct Modules {
@@ -231,6 +258,12 @@ pub struct Modules {
     /// What is watched, in words; why each watched name that found no request did not (in words); whether a `none`
     /// among other names was ignored.
     watching: Vec<String>,
+    /// The slower watched requests (`watching_slow`): indices into `items`, where the next one starts, when one was last
+    /// read, and what they are in words.
+    slow: Vec<usize>,
+    slow_at: usize,
+    slow_last: Option<Instant>,
+    slow_watching: Vec<String>,
     unmatched: Vec<String>,
     none_ignored: bool,
     /// Modules that answered busy (7F xx 21), by where they are asked, left alone until then: (until, busy answers in a
@@ -276,6 +309,10 @@ impl Modules {
             priority: Vec::new(),
             prio_at: 0,
             watching: Vec::new(),
+            slow: Vec::new(),
+            slow_at: 0,
+            slow_last: None,
+            slow_watching: Vec::new(),
             unmatched: Vec::new(),
             none_ignored: false,
             resting: Default::default(),
@@ -291,24 +328,55 @@ impl Modules {
     /// often by its definition (`every`), then the shortest answer, so a long record carrying the name among twenty other
     /// values is not read every sweep; a request whose `every` is `WATCH_SLOWEST_EVERY` or more is never watched.
     pub fn watching<S: AsRef<str>>(mut self, watch: &[S]) -> Modules {
-        let mut names: Vec<&str> = Vec::new();
-        let mut nones = 0;
-        for n in watch.iter().map(|n| n.as_ref().trim()) {
-            if words(n).is_empty() {
-                continue;
-            }
-            if is_none(n) {
-                nones += 1;
-            } else if !names.iter().any(|x| words(x) == words(n)) {
-                names.push(n);
-            }
-        }
+        let (names, nones) = names_of(watch);
         // `none` turns watching off only as the only name (`watch_names` makes that an empty list)
         self.none_ignored = nones > 0 && !names.is_empty();
+        let (chosen, unmatched) = self.find_watched(&names);
+        self.watching = self.words_of(&chosen);
+        self.priority = chosen.iter().map(|c| c.1).collect();
+        self.prio_at = 0;
+        self.unmatched = unmatched;
+        self.slow.retain(|i| !self.priority.contains(i));
+        self
+    }
+
+    /// Reads requests carrying a value named by one of `slow` about every `SLOW_EVERY`, each in turn among them, in the
+    /// place of the request read in turn when one is due (a watch list's slower entries): no request more in a sweep,
+    /// so the rows a second and the values read every sweep keep their pace; the values read in turn come a little less
+    /// often. The same choice of request as `watching`; a name only in a request read every sweep already is said so.
+    pub fn watching_slow<S: AsRef<str>>(mut self, slow: &[S]) -> Modules {
+        let (names, _) = names_of(slow);
+        let (chosen, unmatched) = self.find_watched(&names);
+        let (with_fast, own): (Vec<_>, Vec<_>) = chosen
+            .into_iter()
+            .partition(|c| self.priority.contains(&c.1));
+        for (_, i, ws) in &with_fast {
+            let (m, r) = self.item(*i);
+            self.unmatched.push(format!(
+                "{} come(s) with a value read every sweep ({} {}), so every sweep",
+                ws.iter()
+                    .map(|w| format!("\"{w}\""))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                m.module.label(),
+                r.label()
+            ));
+        }
+        self.slow_watching = self.words_of(&own);
+        self.slow = own.iter().map(|c| c.1).collect();
+        self.slow_at = 0;
+        self.unmatched.extend(unmatched);
+        self
+    }
+
+    /// For each of `names`, one request a module: the one asked most often by its definition (`every`), then the
+    /// shortest answer; never one whose `every` is `WATCH_SLOWEST_EVERY` or more. (where, item, the names it carries),
+    /// by module; and why each name that found nothing did not, in words.
+    fn find_watched(&self, names: &[String]) -> (Vec<Watched>, Vec<String>) {
         let set = self.set_name().to_string();
-        let mut chosen: Vec<(Place, usize, Vec<&str>)> = Vec::new();
+        let mut chosen: Vec<Watched> = Vec::new();
         let mut unmatched = Vec::new();
-        for w in &names {
+        for w in names {
             // the best request carrying it on each module: (module, item, (every, answer length))
             let mut best: Vec<(Place, usize, (f64, usize))> = Vec::new();
             let mut slow: Vec<String> = Vec::new();
@@ -352,14 +420,19 @@ impl Modules {
             }
             for (at, i, _) in best {
                 match chosen.iter_mut().find(|c| c.1 == i) {
-                    Some(c) => c.2.push(w),
-                    None => chosen.push((at, i, vec![w])),
+                    Some(c) => c.2.push(w.clone()),
+                    None => chosen.push((at, i, vec![w.clone()])),
                 }
             }
         }
         // by module (a set may name one module in more than one file): the header switched once for its requests
         chosen.sort_by_key(|c| (c.0, c.1));
-        self.watching = chosen
+        (chosen, unmatched)
+    }
+
+    /// The chosen requests in words: `"Knock correction (700 22 1F01)"` (the watched values of each, and where).
+    fn words_of(&self, chosen: &[Watched]) -> Vec<String> {
+        chosen
             .iter()
             .map(|(_, i, ws)| {
                 let (m, r) = self.item(*i);
@@ -371,11 +444,7 @@ impl Modules {
                     .collect();
                 format!("{} ({} {})", hits.join(", "), m.module.label(), r.label())
             })
-            .collect();
-        self.priority = chosen.iter().map(|c| c.1).collect();
-        self.prio_at = 0;
-        self.unmatched = unmatched;
-        self
+            .collect()
     }
 
     pub fn set_name(&self) -> &str {
@@ -391,7 +460,7 @@ impl Modules {
     /// names that found nothing.
     pub fn watch_lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        let rest = self.items.len() - self.priority.len();
+        let rest = self.items.len() - self.priority.len() - self.slow.len();
         let n = self.priority.len();
         if n == 0 {
             out.push(format!(
@@ -409,6 +478,15 @@ impl Modules {
             out.push(format!(
                 "Module data watched, read {pace} ({n} request(s); the other {rest} in turn): {}.",
                 self.watching.join("; ")
+            ));
+        }
+        if !self.slow.is_empty() {
+            out.push(format!(
+                "Module data watched more slowly, one about every {} s in the place of the request read in turn ({} \
+                 request(s)): {}.",
+                SLOW_EVERY.as_secs(),
+                self.slow.len(),
+                self.slow_watching.join("; ")
             ));
         }
         for u in &self.unmatched {
@@ -444,9 +522,13 @@ impl Modules {
         // a watched request every sweep: its definition's `every` (OBDb's polling hint, often 1 s) gives way to the
         // pacer's own floor, which still holds
         let paced;
-        let r = if self.priority.contains(&i) {
+        let r = if self.priority.contains(&i) || self.slow.contains(&i) {
             let mut w = def.clone();
-            w.every = Some(moddata::MIN_EVERY.as_secs_f64());
+            w.every = Some(if self.slow.contains(&i) {
+                SLOW_EVERY.as_secs_f64()
+            } else {
+                moddata::MIN_EVERY.as_secs_f64()
+            });
             paced = w;
             &paced
         } else {
@@ -510,7 +592,11 @@ impl Modules {
         // is what a row gains, not a request in turn in every row besides
         let turn = self.priority.is_empty() || !self.turn_last;
         if turn {
-            out.extend(self.step(link, notes));
+            // a slower watched request takes the turn's place when one is due
+            match self.slow_step(link, notes) {
+                Some(x) => out.push(x),
+                None => out.extend(self.step(link, notes)),
+            }
         }
         self.turn_last = turn && !out.is_empty();
         if out.iter().any(|x| failed(&x.1)) {
@@ -552,11 +638,34 @@ impl Modules {
         for _ in 0..self.items.len() {
             let i = self.at % self.items.len();
             self.at += 1;
-            if !self.asked[i] || self.priority.contains(&i) {
+            if !self.asked[i] || self.priority.contains(&i) || self.slow.contains(&i) {
                 continue;
             }
             if let Some(o) = self.ask(i, link, notes) {
                 self.last = Some(Instant::now());
+                return Some((i, o));
+            }
+        }
+        None
+    }
+
+    /// The next slower watched request, when one is due (one about every `SLOW_EVERY`): (its index, what it did).
+    fn slow_step(
+        &mut self,
+        link: &mut dyn Link,
+        notes: &mut Vec<String>,
+    ) -> Option<(usize, Result<Vec<u8>, Outcome>)> {
+        if self.slow.is_empty() || self.slow_last.is_some_and(|t| t.elapsed() < SLOW_EVERY) {
+            return None;
+        }
+        for _ in 0..self.slow.len() {
+            let i = self.slow[self.slow_at % self.slow.len()];
+            self.slow_at += 1;
+            if !self.asked[i] {
+                continue;
+            }
+            if let Some(o) = self.ask(i, link, notes) {
+                self.slow_last = Some(Instant::now());
                 return Some((i, o));
             }
         }
@@ -661,6 +770,9 @@ pub struct Plan {
     /// (said in `gps_missing` and the file's `# gps:` line) rather than stopping the recording: a missing GPS never holds
     /// a drive up (ICA-234).
     pub gps: Option<String>,
+    /// Why the recording settings (`recsettings`, where the GPS is chosen) did not read, when no GPS was named for this
+    /// recording and they did not: said at the start and in the `# gps:` line, never taken for "none chosen".
+    pub settings_error: Option<String>,
     /// Where the files go (~/Documents/Icarus/logs: `drivelog::folders`).
     pub dir: PathBuf,
     /// Keep the computer from sleeping (the lid closed included) while recording (false in tests).
@@ -735,7 +847,8 @@ pub struct Recorder {
     _awake: Option<crate::power_guard::Inhibit>,
     /// Why the computer could not be kept awake, when it could not (said once, when the recording starts).
     pub awake_missing: Option<String>,
-    /// Why the GPS asked for is not followed, when it is not (it did not open).
+    /// Why the GPS asked for is not followed, when it is not (it did not open), or why none could be chosen (the
+    /// recording settings did not read, `Plan::settings_error`).
     pub gps_missing: Option<String>,
     /// The first row's time and the rows before it, and whether the rows-per-second line was said (ICA-218).
     rate_from: Option<(f64, usize)>,
@@ -755,7 +868,14 @@ impl Recorder {
 
     /// `start`, with a value read in turn that never answers in its first `prune_after` seconds no longer asked (ICA-87).
     pub fn start_pruning(plan: Plan, prune_after: f64) -> Result<Recorder, String> {
-        let mut gps_missing = None;
+        let mut gps_missing = plan
+            .settings_error
+            .as_ref()
+            .filter(|_| plan.gps.is_none())
+            .map(|e| {
+                format!("the recording settings did not read ({e}), so no GPS is followed: recording without positions")
+                    .replace(['\r', '\n'], " ")
+            });
         let gps = match plan.gps.as_deref().map(gps::Follower::start).transpose() {
             Ok(g) => g,
             Err(e) => {
@@ -1368,6 +1488,9 @@ pub trait Driver {
     fn say(&mut self, line: &str);
     /// What the modules did with each request since the last call (the vehicle's record, ICA-70).
     fn outcomes(&mut self, _vin: Option<&str>, _link: &dyn Link, _o: Vec<crate::record::Outcome>) {}
+    /// The loop let go of the link `open` gave (the adapter stopped answering): what was held with it can go too
+    /// (`icarus record`'s vehicle lock, `vlock`).
+    fn let_go(&mut self) {}
 }
 
 /// Records until `d.stop()` says to end (and, with `auto`, drive after drive); every file written, oldest first. The
@@ -1489,6 +1612,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         if glitches >= cfg.glitches {
                             d.say(&format!("The adapter stopped answering ({e})."));
                             link = None;
+                            d.let_go();
                         }
                         continue;
                     }
@@ -1531,6 +1655,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         return Err(e);
                     }
                     link = None;
+                    d.let_go();
                     last_try = Some(Instant::now());
                 }
             }
@@ -1576,6 +1701,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         "The adapter stopped answering ({e}): the recording goes on when it is back."
                     ));
                     link = None;
+                    d.let_go();
                 } else {
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -1707,6 +1833,7 @@ mod tests {
             stand_in: None,
             modules: modules.then(sim_modules),
             gps: None,
+            settings_error: None,
             dir: dir.to_path_buf(),
             keep_awake: false,
             vin: j1979::vin(link).ok().flatten(),
@@ -2419,6 +2546,25 @@ mod tests {
             ))
         );
         receiver.join().unwrap();
+        // the recording settings did not read (ICA-234 review): said as such, with a notice, never as "none chosen"
+        let mut p = plan(&mut elm, &dir.join("unread"), false);
+        p.settings_error = Some("recording.toml: a made-up error".into());
+        let r = Recorder::start(p).unwrap();
+        let (said, notice) = r.gps_start();
+        assert!(
+            said.contains("the recording settings did not read (recording.toml: a made-up error)"),
+            "{said}"
+        );
+        assert_eq!(notice, Some("Recording without GPS"));
+        let path = r.close().unwrap().remove(0);
+        let (_, hashes) = header(&path);
+        assert_eq!(
+            hashes.last().map(String::as_str),
+            Some(
+                "# gps: the recording settings did not read (recording.toml: a made-up error), so no GPS is \
+                 followed: recording without positions"
+            )
+        );
         // none chosen: said, as it was not before
         let r = Recorder::start(plan(&mut elm, &dir.join("none"), false)).unwrap();
         assert!(r.gps_start().0.starts_with("GPS: none chosen"));
@@ -2899,6 +3045,48 @@ mod tests {
         // watching nothing puts every request back in turn
         let m = m.watching::<&str>(&[]);
         assert!(m.priority.is_empty() && m.watch_lines()[0].contains("nothing watched"));
+    }
+
+    /// Watch lists' slower entries (the review of the watch lists: knock and the gear keep their every-sweep pace): a
+    /// slow request is read in the place of the request in turn, beside the watched one, never as one more in the sweep's
+    /// two; one that rides in a request read every sweep already is said so; one the set does not have is named.
+    #[test]
+    fn slower_watched_values_take_the_turns_place() {
+        let mut m = sim_modules().watching(&["gear"]).watching_slow(&[
+            "intake air temperature",
+            "transmission fluid temperature",
+            "a made-up value",
+        ]);
+        let lines = m.watch_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Module data watched more slowly")
+                    && l.contains("intake air temperature (700 22 ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains(
+                "\"transmission fluid temperature\" come(s) with a value read every sweep (701 22 1F11)"
+            )),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("no value of the set sim is named \"a made-up value\"")),
+            "{lines:?}"
+        );
+        let (slow, fast) = (m.slow.clone(), m.priority.clone());
+        assert_eq!((slow.len(), fast.len()), (1, 1));
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut notes = Vec::new();
+        let asked: Vec<usize> = m.phase(&mut elm, &mut notes).iter().map(|x| x.0).collect();
+        assert_eq!(
+            asked,
+            [slow[0], fast[0]],
+            "the slow one in the turn's place, then the watched one"
+        );
     }
 
     /// Review of ICA-218: two sweeps in quick succession (a fast adapter) do not send a watched request twice within the

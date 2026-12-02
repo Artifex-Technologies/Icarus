@@ -11,7 +11,7 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Area | What Icarus has |
 | --- | --- |
 | Codes | every module (UDS, KWP2000), meanings, where to start, parts and look-up links, freeze frame, a UDS module's own snapshot records beside its codes (ICA-176), readiness (since the clear and this drive cycle, PID 41), the OBD standard the vehicle meets (PID 1C) and the monitors' in-use counters (09 08 / 0B; ICA-173), a "codes recently cleared?" verdict (ICA-174), a misfire summary (ICA-175), reports, clearing (report first), Mode 06 test results (CAN); a health check (`obd health`, the Vehicle page's card; ICA-214): failed codes, monitors, misfire counts and total fuel trims per bank (warm, closed loop; a cruise only when steady) with the signed gap between banks, each beside the vehicle's own earlier checks (`Logs/health-history.jsonl`, one JSON line a check; none for a blank VIN), drift said in words (5 points or more), reads only |
-| Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (a named watch list kept in `recording.toml`: everyday, hills and snow built in, mine beside them, one marked for every recording; `--watch-list NAME`, `--watch NAME`; matched as whole words, an entry the set does not have named at the start, one request a module and name) every sweep, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
+| Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (a named watch list kept in `recording.toml`: everyday, hills and snow built in, mine beside them, one marked for every recording; `--watch-list NAME`, `--watch NAME`; matched as whole words, an entry the set does not have named at the start, one request a module and name) every sweep, a list's slower entries (`slow:`, such as everyday's misfire count) about every 2 s in the place of the request in turn, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
 | Bidirectional | actuator tests, fenced (hold-to-run, conditions, airbag ban, key modules fenced by address) |
 | Configuration | tires/gears calculator, speedometer check (at a steady speed, `gps speed`; the reported speed against GPS over a whole recorded drive, `logs speedo`, ICA-116), battery and charging check |
 | Maintenance | each vehicle's maintenance log in its folder (`maintenance.toml`, plain and hand-editable: services by kind with date, odometer and note; intervals per kind in miles and/or months), what is due by miles or months, `icarus garage service` and the Garage page's Maintenance card (ICA-185); the odometer typed in, a vehicle's reading (A6, the module-data set's odometer, a recording's) only offered to confirm, never changed; before and after a service (`garage service compare`, the card's Before and after): the last drives before it pooled against the first after (each row counted once, each drive once: copies and decoded-again files taken once), by when each part began (the recorder's `# began:` line in every part), by ICA-210's comparison under the service's name, a side under the minimum rows said plainly, misfire counts when recorded, over the drives that carry them; another vehicle's drives left out by the recording's `# vehicle:` line (its garage folder's name, never the VIN); worked out beside the window, which never waits on the files (ICA-215) |
@@ -229,8 +229,9 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     what they keep: no cross-process marker yet); and it does not undo what was kept before it was on (the window
     connects by itself at start and keeps that vehicle: ticking Guest afterwards names its folder, and
     `icarus-app --guest` is how to be a guest from the first connection).
-    Icarus's own settings (the window's level, the devices that only listen, the watch lists, the GPS setting) are not the vehicle's
-    and are saved as always. `--guest` holds for the run; the window's switch changes only between connections (the worker holds it and refuses a change while one is open), so
+    Icarus's own settings (the window's level, the devices that only listen, the watch lists) are not the vehicle's
+    and are saved as always; the GPS choice made in a guest session holds for that session only and is not kept (a later
+    recording, the `icarus-record` service's included, would open it), and the connection log is not written. `--guest` holds for the run; the window's switch changes only between connections (the worker holds it and refuses a change while one is open), so
     a connection made as a guest stays one to its end. Tests: every writer refused or skipped with the home and a
     library as they were (`guest.rs`), every link read-only, and a whole session through the window's worker on the
     simulated vehicle (connect, scan, report shown, health check, module data, a recording and a learning watch tried,
@@ -281,28 +282,48 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 
 ## Which adapter the window connects to (ICA-233)
 
-`crates/icarus-app/src/autoconn.rs` decides, `scout.rs` looks, `connlog.rs` keeps the record. The rules it keeps:
+`crates/icarus-app/src/autoconn.rs` decides, `scout.rs` looks, `connlog.rs` keeps the record, and
+`crates/icarus-obd/src/vlock.rs` keeps two Icarus programs off one vehicle. The rules it keeps:
 
 - **Order at start**: named (`--adapter`, `ICARUS_ADAPTER`), remembered (`~/.config/icarus/adapter`), the one OBD adapter
-  plugged in on USB, a paired Bluetooth OBD adapter, else the simulated vehicle, not connected to by itself.
-- **What counts as there.** A USB adapter is one `devices::KNOWN` marks as an OBD adapter's chip (`Known::speed`) with a
-  serial port, opened at that speed (`Found::adapter`; a connection still tries the other usual speeds). A paired
-  Bluetooth adapter counts only once it answers: an RFCOMM connection opened and closed (`scout::ThisComputer::reach`),
-  nothing sent, asked at most once a minute. A device set to listen only is never a candidate.
-- **When the adapter tried does not answer** (`after_failure`, `after_probe`): one other adapter there is connected to,
-  with the words saying which and why; several are offered in the adapter list, not picked; none is said with what was
-  tried, and the first is tried again every 10 s. An adapter named for the run, typed and connected, or picked in the
-  list is tried again rather than replaced. An adapter another program holds ("one program per adapter", rule 11) is
-  said to be in use, and no other adapter is taken in its place.
-- **Plugging in and out** is seen by reading sysfs every 2 s on the scout's thread (the window never waits): an adapter
-  plugged in while nothing is connected is connected to (one) or offered (several); the adapter in use unplugged ends
+  plugged in on USB, a paired Bluetooth OBD adapter (from the scout's list, off the window's thread), else the simulated
+  vehicle, not connected to by itself.
+- **Only an adapter that names itself one is opened by itself** (`Candidate::sure`, `autoconn::obd_name`: whole words
+  such as OBDLink, ELM327, OBD-II, vLinker). A USB-serial chip `devices::KNOWN` marks as one an OBD adapter can be on
+  (`Known::speed`, `Found::adapter`) counts only when its product string names an adapter; a bare CP210x or FT232R is
+  listed and opened only when picked, since the same chips are in J2534 flashers, microcontroller boards (which a port
+  opened resets), GPS receivers and radio sticks. A paired Bluetooth adapter counts only once it answers: an RFCOMM
+  connection opened and closed (`scout::ThisComputer::reach`), nothing sent, asked at most once a minute. A device set
+  to listen only, and the GPS source's port (`autoconn::same_port`, through symlinks), are never candidates. HUPCL is not
+  cleared on open: a bare chip is opened only when picked, and the kernel raises DTR at the open itself, so clearing it
+  would not spare a board its reset.
+- **A round of tries** starts with the named, picked or remembered adapter (`origin`), the only one tried again every 10 s.
+  When it does not answer (`after_failure`, `after_probe`), one other adapter there is taken two seconds later
+  (`SWITCH_WAIT`), with the words saying which and why; several are offered, not picked; none is said with what was
+  tried. One taken that way is tried once in the round (`tried`, cleared by a connection or something plugged in), so
+  two that do not answer never take turns. An adapter named for the run, typed and connected, or picked is tried again
+  rather than replaced, also when another is plugged in.
+- **Remembered only when I chose it** (`autoconn::remember`): an adapter I named, typed or picked, or the first one ever
+  connected; never one taken in another's place, since the `icarus-record` service reads the same file. While on such
+  an adapter and not recording, the window goes back to the remembered one when it is plugged in again or, for a
+  Bluetooth one, answers again (asked once a minute).
+- **One program per adapter, one Icarus program per vehicle.** An adapter another program holds (a serial port's lock;
+  an RFCOMM connection refused as busy, `port::rfcomm_refusal`) is said to be in use, and no other adapter is taken in
+  its place. The window holds the vehicle lock (`vlock`) while connected, connecting or recording, and `icarus record`
+  while its adapter is open (`Driver::let_go` lets it go with the link); every automatic connect of the window asks it,
+  and waits saying who holds it; a pick is refused with the reason; `icarus record` waits while the window holds it. A
+  recording another program is writing (`drivelog::recording_now`) keeps the window's automatic connects waiting too.
+- **Plugging in and out** is seen by reading sysfs every 2 s on the scout's thread (the window never waits; the paired
+  list comes after the first look at USB, through `systree`'s door, which ends `bluetoothctl` after a few seconds): an
+  adapter plugged in while nothing is connected is taken (one) or offered (several); the adapter in use unplugged ends
   the connection, unless a recording holds it, which opens it again by itself (ICA-112).
 - **The adapter list** (the sidebar, between Settings and the connection light) disconnects cleanly before it connects
-  to the one picked, keeps it as the remembered one (`autoconn::remember`: never a stand-in, never in a guest session),
-  and is off while a recording runs or a connection is being made.
+  to the one picked, keeps it as the remembered one (never a stand-in, never in a guest session), waits for a probe in
+  flight to answer, and is off while a recording runs or a connection is being made.
 - **The connection log** (`$XDG_STATE_HOME/icarus/connections.log`): each attempt, its outcome (the adapter's name and
-  protocol, never the VIN: every run of 17 VIN characters is masked), an unplugging and each probe's answer; 64 KiB at
-  most; not written in a guest session. Settings shows its last lines.
+  protocol, never the VIN: every run of 17 VIN characters is masked), an unplugging and each probe's answer; the same
+  line again counted on one line (`connlog::fold`); 64 KiB at most; not written in a guest session. Settings shows its
+  last lines.
 - **Tests** look at a made-up computer only (`scout::made_up::Desk`, a sysfs tree written into the temporary folder),
   never at this one's USB, Bluetooth or `bluetoothctl`.
 
@@ -311,21 +332,31 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 - **A setting, not a session's choice.** The GPS source and "record GPS" are kept in `~/.config/icarus/recording.toml`
   (`recsettings::RecSettings`, written whole or not at all; a file that does not read is said and left as it is). The
   window's Record drive and `icarus record` follow it; `--gps SOURCE` overrides it for one run, `--gps none` turns it
-  off for one run (`recsettings::gps_for_run`). The window never offers the GPS source's port as an OBD adapter.
+  off for one run (`recsettings::gps_for_run`). A source given to the window for one run (`--gps`, `ICARUS_GPS`) is used
+  and never kept, unless I change it on the Tools page. The window never offers the GPS source's port as an OBD adapter.
 - **Said, never silent.** A recording says at its start whether it has positions (`Recorder::gps_start`: the window's
-  recording lines and a notice, `icarus record`'s start lines) and every part carries a `# gps:` line after `# fuel:`
-  (the last `#` line before the header; it is per part, like `# began:` and `# fuel:`, since the fix can come and go):
-  the GPS in words and whether it had a fix as the part began, that it did not open and why, or that none was chosen.
-  The start waits up to `drive::GPS_FIX_WAIT` (2 s) for a fix and no longer: a GPS missing or without a fix never holds
-  a drive up, and the drive is recorded without positions.
+  recording lines and a notice, `icarus record`'s start lines), and every part carries a `# gps:` line: the GPS in words
+  and whether it had a fix as the part began, that it did not open and why, that the recording settings did not read
+  (`Plan::settings_error`, with a notice: never taken for "none chosen"), or that none was chosen. The start waits up to
+  `drive::GPS_FIX_WAIT` (2 s) for a fix and no longer: a GPS missing or without a fix never holds a drive up, and the
+  drive is recorded without positions.
+- **The header lines, in the order written:** `# adapter:`, `# stand-in:` (a stand-in only), `# vehicle:` (a named
+  vehicle), `# module data:` (with module data), `# calibration:` (when read), `# began:`, `# fuel:` (a vehicle with a
+  fuel log), `# gps:`, and in a second part and later `# part N of the drive that began in ...`. A `# fuel:` line worked
+  out when a file is read (`fuel::with_line_at_read`) goes where the recorder writes it: before `# gps:`.
 - **Elevation** is recorded with latitude, longitude and GPS speed (`gps::COLUMNS`, GGA's height above mean sea level,
-  in meters as every value in the file is metric).
-- **A phone on the USB tether** (`phone[:PORT]`): the gateway of a USB tether interface found in the routing table
-  (`gps::tether_in`, tested on routing-table text written for the test; else the default route's, said as such), read
-  over TCP as `tcp:` reads one (`gps::open_phone`), on port 10110 (IANA's NMEA 0183 port) unless named. Nothing
-  answering is said in plain words (no app running, another port, not tethered). The stream is only read: Icarus sends
-  the phone nothing, and positions go only into the recording on this computer.
-- **Guest mode** keeps the setting as any of Icarus's own settings (rule 13); a guest's drive is not recorded, so no
+  in meters as every value in the file is metric; shown in feet where US units are chosen, `units::customary`).
+- **A GPS shared over the network** (`tcp:HOST:PORT`) that does not answer is said as a GPS, not as an adapter
+  (`gps::open_tcp`).
+- **A phone on the USB tether** (`phone[:PORT]`): the gateway, in the routing table (`gps::tether_in`, tested on
+  routing-table text written for the test), of an interface whose driver is a phone tether's (`gps::TETHER_DRIVERS`:
+  ipheth, rndis_host, cdc_ncm, cdc_ether; read from sysfs by `gps::net_driver_in`, tested on a made-up tree). Never a
+  router's or a public network's default route: with no tether, "not tethered". Read over TCP on port 10110 (IANA's
+  NMEA 0183 port) unless named (`gps::open_phone`). Nothing answering is said in plain words (no app running, another
+  port, not tethered). The stream is only read: Icarus sends the phone nothing, and positions go only into the recording
+  on this computer.
+- **Guest mode**: the GPS choice made in a guest session holds for that session only and is not kept, so a later
+  recording (the service's included) never opens a source a guest named; a guest's drive is not recorded, so no
   position is written.
 
 ## Checking the setup (ICA-216)
@@ -829,9 +860,11 @@ map lists it and one that is locked.
 ## Known limitations
 
 - The window's choice of adapter (ICA-233) is tested on a made-up computer only; a USB adapter is recognized by its
-  chip's USB IDs, so a cable on a chip `devices::KNOWN` does not list is neither offered nor noticed when unplugged.
+  chip's USB IDs, so a cable on a chip `devices::KNOWN` does not list is neither offered nor noticed when unplugged, and
+  an OBD adapter whose USB product string does not name it is connected to only when picked.
 - A phone on the USB tether as the GPS (`phone`) is tested on a stand-in on this computer's loopback only: no phone
-  app has been tried with Icarus. The tether interface is told by its name, not by its driver.
+  app has been tried with Icarus. A USB Ethernet adapter or dock on the cdc_ether or cdc_ncm driver with a gateway
+  would be taken for a tether; the source says which interface and driver it took.
 
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
   no module data).

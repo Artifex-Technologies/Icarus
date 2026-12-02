@@ -8,8 +8,9 @@
 //!
 //! `phone` finds the phone itself (ICA-234): USB tethering makes the phone this computer's gateway on a USB network
 //! interface, so the gateway's address is read from the routing table (`/proc/net/route`, through `tether_in`, which a
-//! test gives routing-table text written for it) and the phone's NMEA stream is read from it over TCP, as `tcp:` reads
-//! one, on `PHONE_PORT` unless another port is named.
+//! test gives routing-table text written for it), taken only on an interface whose driver is a tether's
+//! (`TETHER_DRIVERS`, read from sysfs by `net_driver_in`; never a router's default route), and the phone's NMEA stream is
+//! read from it over TCP on `PHONE_PORT` unless another port is named.
 //!
 //! Written for Icarus from the published sentence layouts; Knio/pynmea2 (MIT) was the reference for which fields each
 //! sentence has. Every sentence's checksum is checked; one that does not add up is dropped, never half-read. Talker IDs
@@ -18,6 +19,7 @@
 use crate::port::{Port, Target};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// One satellite as GSV reports it.
@@ -321,8 +323,12 @@ impl Source {
             let port = port?;
             let route = std::fs::read_to_string("/proc/net/route")
                 .map_err(|e| format!("the routing table could not be read ({e})"))?;
-            let t = tether_in(&route)?;
+            let class_net = Path::new("/sys/class/net");
+            let t = tether_in(&route, &|i| net_driver_in(class_net, i))?;
             return open_phone(&t, port, PHONE_LIMIT).map(|s| (s, t.said(port)));
+        }
+        if let Some(hostport) = spec.strip_prefix("tcp:") {
+            return open_tcp(hostport, PHONE_LIMIT).map(|s| (s, spec.to_string()));
         }
         let full = if spec.starts_with('/') && !spec.contains('@') {
             format!("{spec}@9600")
@@ -392,51 +398,46 @@ pub fn phone_port(spec: &str) -> Option<Result<u16, String>> {
     )
 }
 
-/// Where a tethered phone was found: this computer's interface toward it and its address there (the gateway).
+/// Where a tethered phone was found: this computer's interface toward it, the interface's driver, and the phone's
+/// address there (the gateway).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tether {
     pub iface: String,
+    pub driver: String,
     pub gateway: Ipv4Addr,
-    /// The interface is named as a USB network interface is (`usb_net`); otherwise it is the default route's.
-    pub usb: bool,
 }
 
 impl Tether {
-    /// "phone on the tether (usb0, a USB tether interface; 192.0.2.1:10110)".
+    /// "phone on the tether (usb0, driver rndis_host; 192.0.2.1:10110)".
     pub fn said(&self, port: u16) -> String {
         format!(
-            "phone on the tether ({}, {}; {}:{port})",
-            self.iface,
-            if self.usb {
-                "a USB tether interface"
-            } else {
-                "the default route: no USB tether interface was found"
-            },
-            self.gateway
+            "phone on the tether ({}, driver {}; {}:{port})",
+            self.iface, self.driver, self.gateway
         )
     }
 }
 
-/// Whether a network interface is named as Linux names a USB network interface: `usb0` and `rndis0` (the drivers' own
-/// names), `enx` and the adapter's address (systemd's name by address), or a name by path with a USB port in it
-/// (`enp0s20f0u1`: the `u` and a number after the bus position).
-pub fn usb_net(name: &str) -> bool {
-    if ["usb", "rndis", "enx"].iter().any(|p| name.starts_with(p)) {
-        return true;
+/// The drivers Linux gives a phone's USB tether: an iPhone's (`ipheth`), and the ones Android phones use (RNDIS, and
+/// the USB communications classes NCM and ECM). A USB Ethernet adapter or a dock may use the last two as well, so a
+/// tether is also asked to have a gateway, and the phone source says which interface it took.
+pub const TETHER_DRIVERS: [&str; 4] = ["ipheth", "rndis_host", "cdc_ncm", "cdc_ether"];
+
+/// The driver of network interface `iface`, from sysfs (`class_net` is `/sys/class/net`; a test gives a tree of its
+/// own): the name its `device/driver` link leads to.
+pub fn net_driver_in(class_net: &Path, iface: &str) -> Option<String> {
+    if iface.is_empty() || iface.contains('/') || iface.starts_with('.') {
+        return None;
     }
-    let Some(rest) = name.strip_prefix("en") else {
-        return false;
-    };
-    let b = rest.as_bytes();
-    (1..b.len()).any(|i| b[i] == b'u' && b.get(i + 1).is_some_and(u8::is_ascii_digit))
+    let to = std::fs::read_link(class_net.join(iface).join("device/driver")).ok()?;
+    Some(to.file_name()?.to_string_lossy().into_owned())
 }
 
-/// The tethered phone from the routing table's text (`/proc/net/route`): the gateway of a USB tether interface
-/// (`usb_net`), its default route first, then the lowest metric; else the default route's gateway, whatever its
-/// interface, said as such. Why not, in words, when there is no gateway at all.
-pub fn tether_in(route: &str) -> Result<Tether, String> {
-    // (usb first, default route first, metric, the tether)
-    let mut best: Option<((bool, bool, u32), Tether)> = None;
+/// The tethered phone from the routing table's text (`/proc/net/route`) and each interface's driver (`driver`): the
+/// gateway of an interface whose driver is a tether's (`TETHER_DRIVERS`), its default route first, then the lowest
+/// metric. Never another interface's gateway (a router, a public Wi-Fi): with no tether, why in words.
+pub fn tether_in(route: &str, driver: &dyn Fn(&str) -> Option<String>) -> Result<Tether, String> {
+    // (default route first, metric, the tether)
+    let mut best: Option<((bool, u32), Tether)> = None;
     for line in route.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 7 {
@@ -454,25 +455,51 @@ pub fn tether_in(route: &str) -> Result<Tether, String> {
         if flags & 0x3 != 0x3 || gw == 0 {
             continue;
         }
-        let usb = usb_net(f[0]);
-        if !usb && dest != 0 {
+        let Some(d) = driver(f[0]).filter(|d| TETHER_DRIVERS.contains(&d.as_str())) else {
             continue;
-        }
-        let key = (!usb, dest != 0, metric);
+        };
+        let key = (dest != 0, metric);
         let t = Tether {
             iface: f[0].to_string(),
+            driver: d,
             gateway: Ipv4Addr::from(gw.to_ne_bytes()),
-            usb,
         };
         if best.as_ref().is_none_or(|b| key < b.0) {
             best = Some((key, t));
         }
     }
     best.map(|b| b.1).ok_or_else(|| {
-        "no gateway in the routing table: the phone is not tethered (turn USB tethering on in the phone's settings, \
-         with its cable plugged in)"
+        "not tethered: no USB tether interface (an iPhone's or an Android phone's) has a gateway in the routing table \
+         (turn USB tethering on in the phone's settings, with its cable plugged in)"
             .to_string()
     })
+}
+
+/// A GPS shared over the network at `hostport` (`tcp:HOST:PORT`), connected to within `limit`, with words of its own
+/// when nothing answers (an adapter's speak of its Wi-Fi network).
+fn open_tcp(hostport: &str, limit: Duration) -> Result<Source, String> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = hostport
+        .to_socket_addrs()
+        .map_err(|e| format!("tcp:{hostport}: {e}"))?
+        .collect();
+    let mut last = None;
+    for a in &addrs {
+        match std::net::TcpStream::connect_timeout(a, limit) {
+            Ok(s) => {
+                return Ok(Source::Port(
+                    Box::new(crate::port::TcpPort::new(s)),
+                    Vec::new(),
+                ))
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let why = last.map_or("it names no address".to_string(), |e| e.to_string());
+    Err(format!(
+        "could not reach the GPS at {hostport} ({why}): is the device sharing its GPS reachable from this computer, \
+         with its sharing on and on that port?"
+    ))
 }
 
 /// The phone's GPS stream at `t`'s gateway on `port`, connected to within `limit`. When nothing answers, why in plain
@@ -813,48 +840,90 @@ mod tests {
         t
     }
 
-    /// ICA-234: the phone on the tether is the gateway of the USB tether interface, before the default route of Wi-Fi;
-    /// without one, the default route's gateway, said as such; without any gateway, why in words. Made-up addresses from
-    /// the documentation ranges.
+    /// ICA-234: the phone on the tether is the gateway of an interface whose driver is a tether's, before Wi-Fi's default
+    /// route; a USB Ethernet adapter on another driver, or only a router's default route, is no phone ("not tethered");
+    /// a route without a gateway is none. Made-up addresses from the documentation ranges, made-up drivers.
     #[test]
     fn the_tethered_phone_is_found_in_the_routing_table() {
+        let drivers = |i: &str| {
+            match i {
+                "usb0" | "enp0s20f0u1" => Some("rndis_host"),
+                "eth1" => Some("ipheth"),
+                "enx001122334455" => Some("r8152"),
+                "wlan0" => Some("iwlwifi"),
+                _ => None,
+            }
+            .map(str::to_string)
+        };
         let wifi = ("wlan0", [0, 0, 0, 0], [198, 51, 100, 1], 600);
         let tether = ("usb0", [0, 0, 0, 0], [192, 0, 2, 1], 100);
-        let t = tether_in(&route(&[wifi, tether])).unwrap();
+        let t = tether_in(&route(&[wifi, tether]), &drivers).unwrap();
         assert_eq!(
             t,
             Tether {
                 iface: "usb0".into(),
+                driver: "rndis_host".into(),
                 gateway: Ipv4Addr::new(192, 0, 2, 1),
-                usb: true
             }
         );
         assert_eq!(
             t.said(PHONE_PORT),
-            "phone on the tether (usb0, a USB tether interface; 192.0.2.1:10110)"
+            "phone on the tether (usb0, driver rndis_host; 192.0.2.1:10110)"
         );
-        // named by its USB path, with a worse metric than Wi-Fi: still the tether
+        // any name, told by its driver, with a worse metric than Wi-Fi: still the tether
         let by_path = ("enp0s20f0u1", [0, 0, 0, 0], [192, 0, 2, 129], 900);
         assert_eq!(
-            tether_in(&route(&[wifi, by_path])).unwrap().iface,
+            tether_in(&route(&[wifi, by_path]), &drivers).unwrap().iface,
             "enp0s20f0u1"
         );
-        let only_wifi = tether_in(&route(&[wifi])).unwrap();
-        assert!(!only_wifi.usb && only_wifi.gateway == Ipv4Addr::new(198, 51, 100, 1));
-        assert!(only_wifi
-            .said(10110)
-            .contains("no USB tether interface was found"));
+        let iphone = ("eth1", [0, 0, 0, 0], [192, 0, 2, 9], 100);
+        assert_eq!(
+            tether_in(&route(&[iphone]), &drivers).unwrap().driver,
+            "ipheth"
+        );
+        // a router's default route, or a USB Ethernet adapter's, is no phone
+        let dongle = ("enx001122334455", [0, 0, 0, 0], [198, 51, 100, 7], 100);
+        for rows in [vec![wifi], vec![dongle], vec![wifi, dongle]] {
+            assert!(tether_in(&route(&rows), &drivers)
+                .unwrap_err()
+                .starts_with("not tethered"));
+        }
         // a route without a gateway (the tether's own network) is no gateway
         let local = ("usb0", [192, 0, 2, 0], [0, 0, 0, 0], 100);
-        assert!(tether_in(&route(&[local]))
+        assert!(tether_in(&route(&[local]), &drivers)
             .unwrap_err()
-            .contains("the phone is not tethered"));
-        assert!(usb_net("usb0") && usb_net("enx001122334455") && usb_net("enp0s20u2"));
-        assert!(!usb_net("wlan0") && !usb_net("enp3s0") && !usb_net("wlp0s20f3"));
+            .starts_with("not tethered"));
         assert_eq!(phone_port("phone"), Some(Ok(PHONE_PORT)));
         assert_eq!(phone_port("phone:50000"), Some(Ok(50000)));
         assert!(phone_port("phone:x").unwrap().is_err());
         assert_eq!(phone_port("/dev/ttyACM0"), None);
+    }
+
+    /// ICA-234: an interface's driver read from a made-up sysfs tree in the temporary folder (its `device/driver` link).
+    #[test]
+    fn a_network_interface_is_known_by_its_driver() {
+        let root = std::env::temp_dir().join(format!("icarus-gps-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let class_net = root.join("class/net");
+        std::fs::create_dir_all(class_net.join("usb0/device")).unwrap();
+        std::fs::create_dir_all(root.join("bus/usb/drivers/rndis_host")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("bus/usb/drivers/rndis_host"),
+            class_net.join("usb0/device/driver"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(class_net.join("lo")).unwrap();
+        assert_eq!(
+            net_driver_in(&class_net, "usb0").as_deref(),
+            Some("rndis_host")
+        );
+        assert_eq!(
+            net_driver_in(&class_net, "lo"),
+            None,
+            "no device: no driver"
+        );
+        assert_eq!(net_driver_in(&class_net, "../usb0"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-234: the phone's stream read over TCP (a stand-in on this computer's loopback, sending made-up sentences at
@@ -880,8 +949,8 @@ mod tests {
         });
         let here = Tether {
             iface: "lo".into(),
+            driver: "made-up".into(),
             gateway: Ipv4Addr::LOCALHOST,
-            usb: false,
         };
         let mut src = open_phone(&here, port, PHONE_LIMIT).unwrap();
         let mut fx = Fix::default();
@@ -901,6 +970,12 @@ mod tests {
         assert!(
             e.contains("nothing takes connections on port")
                 && e.contains("no app sharing its GPS is running on the phone"),
+            "{e}"
+        );
+        // a GPS shared at tcp:HOST:PORT that does not answer is said as a GPS, not as an adapter (ICA-234 review)
+        let e = Source::open("tcp:127.0.0.1:0").err().unwrap();
+        assert!(
+            e.starts_with("could not reach the GPS at 127.0.0.1:0") && !e.contains("adapter"),
             "{e}"
         );
     }

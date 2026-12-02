@@ -10,6 +10,8 @@ pub fn customary(unit: &str, v: f64) -> Option<(f64, &'static str)> {
         "kPa" => (v * 0.145038, "psi"),
         "L/h" => (v * 0.264172, "gal/h"),
         "Nm" => (v * 0.737562, "lb-ft"),
+        // a height (GPS elevation, ICA-234), kept in meters in a recording
+        "m" => (v * 3.28084, "ft"),
         _ => return None,
     })
 }
@@ -75,6 +77,8 @@ mod tests {
         assert_eq!(both("V", 13.8, 1), "13.8 V");
         assert_eq!(both("", 3.0, 0), "3");
         assert!(customary("rpm", 800.0).is_none());
+        // ICA-234: a GPS elevation in feet, as recorded in meters
+        assert_eq!(both("m", 1000.0, 0), "3281 ft (1000 m)");
     }
 
     #[test]

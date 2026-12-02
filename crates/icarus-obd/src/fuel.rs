@@ -569,8 +569,9 @@ pub fn line_at_read(lib: &Path, path: Option<&Path>, text: &str) -> Option<Strin
     line_in(&dir, described.as_ref(), &began.text())
 }
 
-/// A recording's text with its `# fuel:` line as worked out now (`line_at_read`): the line replaced, or added after its
-/// other `#` lines; unchanged when it cannot be worked out.
+/// A recording's text with its `# fuel:` line as worked out now (`line_at_read`): the line replaced, or added where the
+/// recorder writes it (after `# began:`, before the `# gps:` and `# part N` lines that follow it in a part), else after
+/// the other `#` lines; unchanged when it cannot be worked out.
 pub fn with_line_at_read(lib: &Path, path: Option<&Path>, text: String) -> String {
     let Some(line) = line_at_read(lib, path, &text) else {
         return text;
@@ -586,6 +587,12 @@ pub fn with_line_at_read(lib: &Path, path: Option<&Path>, text: String) -> Strin
                 out.push('\n');
                 put = true;
             }
+        }
+        // where the recorder puts it: before the lines that follow it in a part (ICA-234's `# gps:`, `# part N`)
+        if head && !put && (l.starts_with("# gps:") || l.starts_with("# part ")) {
+            out.push_str(&line);
+            out.push('\n');
+            put = true;
         }
         if head && l.starts_with(PREFIX) {
             if !put {
@@ -1095,6 +1102,19 @@ gallons = 12.5
         assert!(line_of(&t)
             .unwrap()
             .starts_with("# fuel: tank 87 E10; filled 2026-11-10, 15 gal; blend 88 E7"));
+        // added where the recorder writes it: after began, before the GPS and part lines (ICA-234 review)
+        let t = with_line_at_read(
+            &lib,
+            None,
+            rec("# vehicle: Made-up Truck\n# began: 2026-11-11 07:00:00\n# gps: none chosen: no positions in this recording\n# part 2 of the drive that began in drive-x.csv (the engine started again)\n"),
+        );
+        let hashes: Vec<&str> = t.lines().take_while(|l| l.starts_with('#')).collect();
+        assert!(
+            hashes[3].starts_with("# fuel: tank 87 E10")
+                && hashes[4].starts_with("# gps: ")
+                && hashes[5].starts_with("# part 2"),
+            "{hashes:?}"
+        );
         // no vehicle line, but in the vehicle's own Logs folder
         let own = truck.join("Logs/drive-x.csv");
         let t = with_line_at_read(&lib, Some(&own), rec("# began: 2026-11-05 08:00:00\n"));

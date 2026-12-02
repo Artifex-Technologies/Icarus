@@ -271,8 +271,9 @@ Guest mode only adds a refusal: it lifts no check, no fence, no caution, and it 
 line with nothing of the vehicle in them: that there was a guest session and what was a guest's ("a connection in the
 window", "icarus obd codes", "the open window was handed --guest"), and "write refused: guest session" for each write
 it refused. No VIN, no module, no name, no adapter address; nothing else is logged while it is on. Icarus's own
-settings (Basic or Advanced, which devices only listen, the watch lists, the GPS setting) are not the vehicle's and are
-saved as always.
+settings (Basic or Advanced, which devices only listen, the watch lists) are not the vehicle's and are saved as always;
+a GPS source chosen in a guest session holds for that session only and is not kept, so no later recording (the
+service's included) opens it.
 
 What it does not do:
 
@@ -827,13 +828,14 @@ icarus gps speed --gps /dev/ttyACM0 --adapter A  # GPS speed against the vehicle
 **My phone as the GPS, over the USB tether.** The phone needs USB tethering on (its cable plugged into the computer) and
 an app that shares its GPS as NMEA 0183 sentences over the network (a TCP server on the phone); I have not tried any such
 app with Icarus yet. With tethering on, the phone is this computer's gateway on a USB network interface, so `phone` finds
-it by itself: it reads the routing table (`/proc/net/route`), takes the gateway of a USB tether interface (`usb0`,
-`rndis0`, `enx...`, or a name by USB path such as `enp0s20f0u1`; else the default route's gateway, said as such), says
-which interface and address it chose, and reads the stream from there on port 10110 (the port registered for NMEA 0183
-data), or the port the app uses (`phone:PORT`). When nothing answers it says why in plain words: the phone answered but
-nothing takes connections on that port (no GPS-sharing app running, or the app on another port), nothing answered at all
-(the phone not tethered, or no app running), or no gateway in the routing table (not tethered). Icarus only reads the
-stream: it sends the phone nothing.
+it by itself: it reads the routing table (`/proc/net/route`), takes the gateway of an interface whose driver is a phone
+tether's (an iPhone's `ipheth`; `rndis_host`, `cdc_ncm` or `cdc_ether` for an Android phone), never a router's default
+route, says which interface, driver and address it chose, and reads the stream from there on port 10110 (the port
+registered for NMEA 0183 data), or the port the app uses (`phone:PORT`). When nothing answers it says why in plain words:
+the phone answered but nothing takes connections on that port (no GPS-sharing app running, or the app on another port),
+nothing answered at all (the phone not tethered, or no app running), or no tether interface with a gateway ("not
+tethered"). Icarus only reads the stream: it sends the phone nothing. A GPS at `tcp:HOST:PORT` that does not answer is
+said as a GPS (is the device sharing its GPS reachable, on that port?).
 
 `icarus gps` diagnoses the receiver and its antenna: no sentences (wrong device or baud rate), garbled ones (a loose cable),
 no satellites heard after a minute (the antenna disconnected, its cable damaged, or no view of the sky), only weak signals
@@ -843,16 +845,17 @@ no speed while GPS has it moving has lost its speed signal. The window has both 
 Use in the speedometer check). Positions are shown only with `--position`, and written only into a recording made with
 GPS on purpose: `icarus obd live ... --csv FILE --gps SOURCE`, or a recording with the GPS setting on, add latitude,
 longitude, GPS speed and elevation columns (empty while there is no fresh fix; elevation in meters, as every value in
-the file is metric). Nothing is sent anywhere.
+the file is metric, and shown in feet where US units are chosen). Nothing is sent anywhere.
 
 **Recording with GPS is a setting.** The Tools page's GPS source and Live data's "with GPS positions" are kept (in
 `~/.config/icarus/recording.toml`), and every recording follows them: the window's Record drive and `icarus record`, by
 hand or as the service. `icarus record --gps SOURCE` uses another source for one run, and `--gps none` records without
-GPS for one run. Each recording says at its start whether it has positions (the window's recording lines and a notice,
-`icarus record`'s start lines) and writes it in its `# gps:` line: the GPS and whether it had a fix as the part began,
-that the GPS chosen did not open, or that none was chosen. A GPS that is missing or has no fix never holds a drive up:
-the drive is recorded without positions, and says so. The setting is Icarus's own, not a vehicle's, so it is kept in a
-guest session too (where nothing is recorded anyway).
+GPS for one run; a source given to the window for one run (`icarus-app --gps SOURCE`, `ICARUS_GPS`) is used and not kept
+unless I change it on the Tools page. Each recording says at its start whether it has positions (the window's recording
+lines and a notice, `icarus record`'s start lines) and writes it in its `# gps:` line: the GPS and whether it had a fix as
+the part began, that the GPS chosen did not open, that the recording settings did not read (with a notice), or that none
+was chosen. A GPS that is missing or has no fix never holds a drive up: the drive is recorded without positions, and says
+so. A GPS chosen in a guest session holds for that session only and is not kept, so no later recording opens it.
 
 ## The bus
 
@@ -1291,24 +1294,45 @@ switch"), `--guest` (a friend's vehicle: nothing kept, nothing changed: "Guest m
 
 ### Which adapter the window connects to
 
-The window starts with the adapter I name (`--adapter`, `ICARUS_ADAPTER`), else the one that connected last, else the one
-OBD adapter plugged in on USB, else a paired Bluetooth OBD adapter. When the one it tries does not answer (my Bluetooth
-adapter powered off with the engine) it does not just wait: one OBD adapter plugged in on USB (a cable Icarus recognizes
-by its USB IDs, opened at the speed its kind comes set to: 115200 for an OBDLink cable, 38400 for an ELM327 cable's chip)
-is connected to instead, and the status line says which and why; with several plugged in it asks me to choose; with none,
-it asks my other paired Bluetooth OBD adapters whether they answer (a connection opened and closed, nothing sent) and takes
-the one that does; with nothing there it says what it tried, and tries the first one again every 10 s. An adapter I named
-or picked is tried again rather than replaced. A device set to listen only (Settings) is never connected to.
+The window starts with the adapter I name (`--adapter`, `ICARUS_ADAPTER`), else the remembered one, else the one OBD
+adapter plugged in on USB, else a paired Bluetooth OBD adapter. Only an adapter that names itself one is ever connected
+to by itself: a USB device whose product string names an OBD adapter ("OBDLink EX"), opened at the speed its kind comes
+set to (115200 for an OBDLink cable), or a paired Bluetooth device whose name does. A bare USB-serial cable (a CP210x or
+FT232R chip with no such name: the same chips are in J2534 flashers, microcontroller boards, GPS receivers and radio
+sticks) is listed and opened only when I pick it.
 
-The adapter list, beside Settings and above the connection light, shows the OBD adapters plugged in on USB, the paired
-Bluetooth ones and the remembered one (marked; the simulated vehicle too at Advanced). Picking one disconnects cleanly,
-connects to it, and keeps it as the one to start with. Plugging an adapter in is noticed within a couple of seconds and,
-with nothing connected, it is connected to; unplugging the one in use ends the connection (a recording instead goes on
-when it is back, as through any adapter drop). An adapter another program holds (`icarus record` from a terminal, or its
-service) is said to be in use, and the window does not take it or another adapter in its place.
+When the adapter a round of tries starts with does not answer (my Bluetooth adapter powered off with the engine), the
+window does not just wait: the one other OBD adapter plugged in on USB is connected to two seconds later, and the status
+line says which and why; with several plugged in it asks me to choose; with none, it asks my other paired Bluetooth OBD
+adapters whether they answer (a connection opened and closed, nothing sent; at most once a minute) and takes the one
+that does; with nothing there it says what it tried. An adapter taken that way is tried once in the round: when it does
+not answer either, only the first is tried again, every 10 s, so two adapters that do not answer never take turns. An
+adapter taken in another's place is for this session only: it is not remembered (the `icarus-record` service reads the
+remembered one), and when the remembered adapter is plugged in again, or the remembered Bluetooth adapter answers again
+(asked once a minute), the window goes back to it, unless it is recording. An adapter I named, typed or picked is tried
+again rather than replaced, also when another is plugged in (the window says it is there). A device set to listen only
+(Settings), or the GPS source's port, also when the GPS is named by a `/dev/serial/by-id/...` link, is never connected to.
+
+The adapter list, beside Settings and above the connection light, shows the USB-serial devices plugged in (a bare one
+marked as opened only when picked), the paired Bluetooth OBD adapters and the remembered one (marked; the simulated
+vehicle too at Advanced). Picking one disconnects cleanly, connects to it, and keeps it as the one to start with; picked
+while the paired adapters are being asked whether they answer, it waits for their answers rather than meet the question
+on the adapter. Plugging an adapter in is noticed within a couple of seconds; unplugging the one in use ends the
+connection (a recording instead goes on when it is back, as through any adapter drop). The paired adapters are listed
+off the window's own thread, and `bluetoothctl` is ended when it has not answered in a few seconds (it waits for ever
+when the Bluetooth service is not running).
+
+One Icarus program on the vehicle at a time: the window while it is connected or recording, and `icarus record` while it
+has its adapter open, hold a lock (`$XDG_RUNTIME_DIR/icarus/vehicle.lock`) that says who holds it. While `icarus record`
+(or its service) has the vehicle, the window does not connect by itself to any adapter and says who has it, and an
+adapter I pick is refused with the reason; while the window has it, `icarus record` waits. A recording another program
+is writing (`icarus obd live --csv`) keeps the window waiting the same way. An adapter another program holds (a serial
+port's lock, or a Bluetooth adapter that refuses the connection because another program or a phone app is connected to
+it) is said to be in use, and the window takes no other adapter in its place.
 
 Every connect attempt and how it ended goes in `~/.local/state/icarus/connections.log` (64 KiB at most, the older half
-dropped past that; no VIN; nothing written in a guest session), and Settings shows its last lines.
+dropped past that; the same line again, a sleeping adapter's every try, is one line with a count; no VIN; nothing written
+in a guest session), and Settings shows its last lines.
 
 ## What it does today
 
@@ -1384,12 +1408,15 @@ time through module data's gates and pacer. Each module request's raw answer is 
 values, so `icarus record redecode` decodes an old drive again once the set is improved. Each part file begins with
 `#` lines in one order: the adapter, the vehicle's garage folder name (never the VIN), the module-data set, the
 calibration the modules reported when it connected (`# calibration:`, "Comparing drives"), when the part began, the
-tank it runs on, and the GPS (`# gps:`: the GPS followed and whether it had a fix as the part began, that it did not
-open, or that none was chosen; "GPS"). `--auto` (what the service runs)
+tank it runs on (a fuel line worked out when the file is read goes here too), the GPS (`# gps:`: the GPS followed and
+whether it had a fix as the part began, that it did not open, that the settings did not read, or that none was chosen;
+"GPS"), and in a second part and later which drive it is a part of (`# part N of the drive that began in ...`). `--auto` (what the service runs)
 waits for the adapter (`--adapter`, `ICARUS_ADAPTER`, else the one the window connected to last), starts once the engine
 runs, and ends the drive once the engine has been off, or the adapter gone, for `--off-after` seconds (120); an engine
-started again within that time goes into a part file of the same drive. The adapter is held by one program at a time:
-while the service has it, the window says it is in use. A glitch does not end a recording: a failed sweep is tried again,
+started again within that time goes into a part file of the same drive. The adapter is held by one program at a time,
+and the vehicle by one Icarus program at a time: while the service has its adapter open, the window connects to no
+adapter and says who has the vehicle; while the window is connected, the service waits ("Which adapter the window
+connects to"). A glitch does not end a recording: a failed sweep is tried again,
 and after a few the adapter is opened again and the same file goes on. A tone and a desktop notification say when a
 recording starts, stalls (no rows for 10 s), resumes and stops (with its row count); `--quiet` or `ICARUS_QUIET=1` silences
 them for `icarus record`, and the window's Settings for the window. `sim:drive` is a simulated drive (engine off, running,
@@ -1399,20 +1426,27 @@ then off) for trying it.
 are read every sweep, so knock, a shift or wheel slip can be tied to a moment. The lists are named and kept with the
 GPS setting (`~/.config/icarus/recording.toml`), and one is marked for every recording:
 
-| List | Watches |
-| --- | --- |
-| everyday | knock feedback, the gear, lock-up, the shift lever's switches, sport mode and sport shift, and the all-cylinders misfire count |
-| hills | everyday's, and the transmission fluid temperature |
-| snow | everyday's, the four wheel speeds and the four-wheel-drive state |
+| List | Every sweep | About every 2 s |
+| --- | --- | --- |
+| everyday | knock feedback, the gear, lock-up, the shift lever's switches, sport mode and sport shift | the all-cylinders misfire count |
+| hills | everyday's | everyday's, and the transmission fluid temperature |
+| snow | everyday's, and the four wheel speeds | everyday's, and the four-wheel-drive state |
+
+Every value read every sweep slows the others on the list: the requests carrying them take turns, two a sweep, and each
+costs the rows a second a little. So the slower entries (a line `slow: NAME` in a list) are read about every 2 s in
+the place of the value read in turn instead: no request more in a sweep, so knock and the gear keep their pace and the
+rows a second are unchanged; the other values read in turn come a little less often (where one in turn goes every other
+row at about 3 rows a second, about one turn in three goes to a slow entry). Snow's four wheel speeds are read every
+sweep and so share the two a sweep with knock and the gear.
 
 Settings (Watch lists) shows each list, edits it (a built-in list I change is my version of it, until Back to its
 built-in values), makes a new list from the one shown, deletes my own, and marks the one for every recording; Live data
 picks the list for the next recording. `icarus record --watch-list NAME` picks one for a run; `--watch NAME` adds names
-to it, or alone watches only those names (as before watch lists). Each entry is matched against the vehicle's
-module-data set as whole words of a value's name; an entry the set does not have is named when the recording starts,
-not dropped silently, and the start says which list it reads. Every value on a list slows the others on it: the
-requests carrying them take turns, two a sweep, and each costs the rows a second a little. The values I watched before
-watch lists, when they were not the defaults, are kept as "my list" and marked for every recording.
+to read every sweep, or alone watches only those names (as before watch lists). Each entry is matched against the
+vehicle's module-data set as whole words of a value's name; an entry the set does not have is named when the recording
+starts, not dropped silently, as is one that rides in a request read every sweep already, and the start says which list
+it reads. The values I watched before watch lists, when they were not the defaults, are kept as "my list" and marked for
+every recording, once: a "my list" deleted stays deleted.
 
 ### How fast an adapter logs
 

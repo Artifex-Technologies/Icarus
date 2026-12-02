@@ -1,6 +1,7 @@
 //! Looking for adapters while the window runs (ICA-233), on a thread of its own so the window never waits: the OBD adapters
 //! plugged in on USB every couple of seconds (a sysfs read, so plugging one in or out is noticed without restarting the
-//! window), the paired Bluetooth OBD adapters now and then (`bluetoothctl devices Paired`), and, when asked, whether
+//! window), the paired Bluetooth OBD adapters after the first look at USB and now and then (`bluetoothctl devices
+//! Paired`, ended when it has not answered in a few seconds: it waits for ever without bluetoothd), and, when asked, whether
 //! paired Bluetooth adapters answer (an RFCOMM connection opened and closed at once: nothing is sent through it). What
 //! it sees goes to the window (`Sight`); the window decides (`autoconn`). A test gives a `Look` of its own.
 
@@ -35,11 +36,12 @@ impl Look for ThisComputer {
     }
 
     fn paired(&mut self) -> Vec<Candidate> {
-        std::process::Command::new("bluetoothctl")
-            .args(["devices", "Paired"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map(|o| autoconn::paired_candidates(&String::from_utf8_lossy(&o.stdout)))
+        // through the doctor's read-only door, which ends `bluetoothctl` when it has not answered in a few seconds (it
+        // waits for ever when bluetoothd is not running)
+        use icarus_obd::systree::SystemTree;
+        icarus_obd::systree::ThisSystem
+            .output("bluetoothctl", &["devices", "Paired"])
+            .map(|o| autoconn::paired_candidates(&o))
             .unwrap_or_default()
     }
 
@@ -88,8 +90,13 @@ impl Scout {
                 repaint();
                 ok
             };
-            let (mut usb, mut paired) = (look.usb(), look.paired());
-            if !send(Sight::Usb(usb.clone())) || !send(Sight::Paired(paired.clone())) {
+            // USB first: a slow Bluetooth listing never holds up noticing what is plugged in
+            let mut usb = look.usb();
+            if !send(Sight::Usb(usb.clone())) {
+                return;
+            }
+            let mut paired = look.paired();
+            if !send(Sight::Paired(paired.clone())) {
                 return;
             }
             let mut looks = 0u32;
@@ -140,7 +147,7 @@ impl Scout {
 }
 
 /// A made-up computer for the tests: the adapters plugged in and paired, and which paired ones answer, each changed by
-/// the test while the scout runs.
+/// the test while the scout runs; and a gate the paired listing waits behind (a Bluetooth service that does not answer).
 #[cfg(test)]
 pub mod made_up {
     use super::*;
@@ -152,6 +159,10 @@ pub mod made_up {
         pub paired: Arc<Mutex<Vec<Candidate>>>,
         /// The paired adapters that answer, by spec.
         pub answering: Arc<Mutex<Vec<String>>>,
+        /// The paired listing waits while the test holds this.
+        pub slow_paired: Arc<Mutex<()>>,
+        /// Asking whether an adapter answers waits while the test holds this.
+        pub slow_reach: Arc<Mutex<()>>,
     }
 
     impl Look for Desk {
@@ -159,9 +170,11 @@ pub mod made_up {
             self.usb.lock().unwrap().clone()
         }
         fn paired(&mut self) -> Vec<Candidate> {
+            let _wait = self.slow_paired.lock().unwrap();
             self.paired.lock().unwrap().clone()
         }
         fn reach(&mut self, c: &Candidate) -> Result<(), String> {
+            let _wait = self.slow_reach.lock().unwrap();
             if self.answering.lock().unwrap().contains(&c.spec) {
                 Ok(())
             } else {
@@ -186,6 +199,14 @@ mod tests {
         }
     }
 
+    fn bt(mac: &str) -> Candidate {
+        Candidate {
+            spec: format!("bt:{mac}"),
+            label: "OBDLink MX+ (Bluetooth)".into(),
+            sure: true,
+        }
+    }
+
     /// ICA-233: what is plugged in is sent at once and again when it changes (plugged in, unplugged), and a probe says
     /// which paired adapters answer.
     #[test]
@@ -199,6 +220,7 @@ mod tests {
         let ex = Candidate {
             spec: "/dev/ttyUSB0@115200".into(),
             label: "OBDLink EX on ttyUSB0".into(),
+            sure: true,
         };
         desk.usb.lock().unwrap().push(ex.clone());
         assert_eq!(
@@ -215,10 +237,6 @@ mod tests {
             "the unplug",
             |x| matches!(x, Sight::Usb(v) if v.is_empty()),
         );
-        let bt = |mac: &str| Candidate {
-            spec: format!("bt:{mac}"),
-            label: "OBDLink MX+ (Bluetooth)".into(),
-        };
         desk.answering
             .lock()
             .unwrap()
@@ -232,5 +250,25 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The review's finding: a Bluetooth listing that does not answer (bluetoothd not running) never holds up the first
+    /// look at USB; the paired adapters come once it answers.
+    #[test]
+    fn a_slow_bluetooth_listing_does_not_hold_up_usb() {
+        let desk = Desk::default();
+        desk.paired.lock().unwrap().push(bt("AA:BB:CC:DD:EE:01"));
+        let gate = desk.slow_paired.lock().unwrap();
+        let s = Scout::start(desk.clone(), Duration::from_millis(10), || {});
+        assert_eq!(
+            until(&s, "the first look at USB", |_| true),
+            Sight::Usb(vec![]),
+            "USB first, while the listing waits"
+        );
+        drop(gate);
+        assert_eq!(
+            until(&s, "the paired adapters", |x| matches!(x, Sight::Paired(_))),
+            Sight::Paired(vec![bt("AA:BB:CC:DD:EE:01")])
+        );
     }
 }

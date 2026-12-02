@@ -1801,6 +1801,7 @@ mod tests {
                     stand_in: link.stand_in(),
                     modules: None,
                     gps: None,
+                    settings_error: None,
                     dir: self.dir.clone(),
                     keep_awake: false,
                     vin: j1979::vin(link).ok().flatten(),

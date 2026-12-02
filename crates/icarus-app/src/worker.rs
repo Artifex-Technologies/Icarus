@@ -94,10 +94,13 @@ pub struct RecordStart {
     /// A GPS followed (the saved GPS setting, ICA-234: the Tools page's source, with "with GPS positions" on), its
     /// columns in the file only.
     pub gps: Option<String>,
+    /// Why the recording settings did not read, when no GPS is followed and they did not (said by the recording).
+    pub settings_error: Option<String>,
     /// No sound or notification (the window's settings).
     pub quiet: bool,
-    /// The module values read every sweep (the window's settings, ICA-218; empty: all in turn).
+    /// The module values read every sweep (the watch list's, ICA-218; empty: all in turn), and the slower ones.
     pub watch: Vec<String>,
+    pub watch_slow: Vec<String>,
 }
 
 /// What the recording is doing, for the Live data page.
@@ -1157,7 +1160,8 @@ fn start_recording(
                     c.scope,
                     Pacer::new(Instant::now, std::thread::sleep, never).with_gap(moddata::MIN_GAP),
                 )
-                .watching(&how.watch),
+                .watching(&how.watch)
+                .watching_slow(&how.watch_slow),
             )
         }
         Err(why) => {
@@ -1175,6 +1179,7 @@ fn start_recording(
         stand_in: icarus_obd::link::Link::stand_in(e),
         modules,
         gps: how.gps.clone(),
+        settings_error: how.settings_error.clone(),
         // the GPS setting (ICA-234): one that does not open, or has no fix, is said and never holds the drive up
         dir,
         keep_awake: !cfg!(test),
@@ -1702,6 +1707,8 @@ pub(crate) mod tests {
             .collect();
         let how = RecordStart {
             gps: None,
+            settings_error: None,
+            watch_slow: vec![],
             quiet: true,
             watch: vec![],
         };
@@ -1775,6 +1782,8 @@ pub(crate) mod tests {
         until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
         ctx.send(Cmd::Record(Some(RecordStart {
             gps: None,
+            settings_error: None,
+            watch_slow: vec![],
             quiet: true,
             watch: icarus_obd::drive::WATCH_DEFAULT
                 .iter()
@@ -1865,6 +1874,8 @@ pub(crate) mod tests {
         );
         ctx.send(Cmd::Record(Some(RecordStart {
             gps: None,
+            settings_error: None,
+            watch_slow: vec![],
             quiet: true,
             watch: vec![],
         })))
@@ -1927,6 +1938,8 @@ pub(crate) mod tests {
         until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
         ctx.send(Cmd::Record(Some(RecordStart {
             gps: None,
+            settings_error: None,
+            watch_slow: vec![],
             quiet: true,
             watch: icarus_obd::drive::WATCH_DEFAULT
                 .iter()
@@ -2781,6 +2794,8 @@ pub(crate) mod tests {
             until(&erx, "the settings", &|e| matches!(e, Event::Settings(_)));
             ctx.send(Cmd::Record(Some(RecordStart {
                 gps: None,
+                settings_error: None,
+                watch_slow: vec![],
                 quiet: true,
                 watch: vec![],
             })))
