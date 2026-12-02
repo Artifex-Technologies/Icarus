@@ -471,11 +471,32 @@ impl Open<'_, '_> {
 
 impl Drop for Open<'_, '_> {
     fn drop(&mut self) {
-        if !self.closed {
-            if let Err(warn) = self.close() {
-                eprintln!("{warn}");
-            }
+        if self.closed {
+            return;
         }
+        // the send is caught: a second panic (the link that panicked panicking again) must never unwind out of a
+        // destructor, which would abort the program while it unwinds (ICA-189 review)
+        let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close()));
+        let warn = match tried {
+            Ok(Ok(())) => return,
+            Ok(Err(warn)) => warn,
+            Err(_) => {
+                self.closed = true;
+                let warn = format!(
+                    "WARNING: {} may still be in the extended session: sending 10 01 failed (the link panicked). It \
+                     leaves the session by itself a few seconds after the last request (its S3 timer, about 5 s); if \
+                     in doubt, switch the ignition off and on",
+                    self.label
+                );
+                crate::audit::log(&format!(
+                    "session reads on {}: 10 01 not sent (the link panicked)",
+                    self.label
+                ));
+                warn
+            }
+        };
+        // `close` put its own line in the action log; the warning is said where a guard has nowhere else to put it
+        eprintln!("{warn}");
     }
 }
 
@@ -911,6 +932,75 @@ mod tests {
         assert_eq!(engine.first(), Some(&vec![0x10, 0x03]), "{engine:02X?}");
         assert_eq!(engine.last(), Some(&vec![0x10, 0x01]), "{engine:02X?}");
         no_programming(&log);
+    }
+
+    /// A link that panics when asked to send `panics_on` (and passes everything else to the simulated vehicle).
+    struct Panicky {
+        inner: Elm,
+        panics_on: Vec<u8>,
+    }
+
+    impl Link for Panicky {
+        fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, crate::elm::ObdError> {
+            self.inner.request(data)
+        }
+        fn request_to(
+            &mut self,
+            tx: u32,
+            rx: u32,
+            data: &[u8],
+        ) -> Result<Vec<Answer>, crate::elm::ObdError> {
+            if data == self.panics_on.as_slice() {
+                panic!("the link itself failed on {data:02X?}");
+            }
+            self.inner.request_to(tx, rx, data)
+        }
+        fn protocol(&self) -> crate::elm::Protocol {
+            self.inner.protocol()
+        }
+        fn adapter(&self) -> String {
+            self.inner.adapter()
+        }
+        fn voltage(&mut self) -> Option<f64> {
+            self.inner.voltage()
+        }
+        fn set_ext(&mut self, ext: Option<u8>) -> Result<(), crate::elm::ObdError> {
+            Link::set_ext(&mut self.inner, ext)
+        }
+    }
+
+    /// ICA-189 second review: a panic inside the session whose guard's 10 01 panics too (the link panicking again) does
+    /// not abort the program: the guard catches it, and the first panic is the one that comes out.
+    #[test]
+    fn a_second_panic_in_the_guard_never_aborts() {
+        crate::lock::switch_for_test(&[]);
+        switch_for_test(&[VIN]);
+        let set = sim_set();
+        let m = engine_with_more(&set);
+        fn panics() -> Option<String> {
+            panic!("a bug between 10 03 and 10 01")
+        }
+        let mut link = Panicky {
+            inner: Elm::connect(Box::new(SimCar::engine_off())).unwrap(),
+            panics_on: vec![0x10, 0x01],
+        };
+        link.inner.take_sent();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut p = Pacer::new(now, no_sleep, panics);
+            read_module(&mut link, &mut p, &set.gates, &m, &scope(), None)
+        }));
+        let first = caught.unwrap_err();
+        assert_eq!(
+            first.downcast_ref::<&str>().copied(),
+            Some("a bug between 10 03 and 10 01"),
+            "the first panic comes out, the guard's is caught"
+        );
+        let engine = to_engine(&sent(&mut link.inner));
+        assert_eq!(
+            engine,
+            [vec![0x10, 0x03]],
+            "the 10 01 never went: the link panicked"
+        );
     }
 
     /// ICA-189 review: a 10 03 answered with another session echoed (50 01) is not taken as the session opened: no read
