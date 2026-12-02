@@ -155,6 +155,14 @@ impl Rom {
         Ok(())
     }
 
+    /// Puts `bytes` at `address` as they are: bytes kept before an edit put back (a block edit refused partway, an edit
+    /// undone or redone, `history`). Only within icarus-core, as `write` is.
+    pub(crate) fn put(&mut self, address: usize, bytes: &[u8]) -> Result<(), RomError> {
+        let r = self.span(address, bytes.len())?;
+        self.data[r].copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// The byte ranges that differ from the original, merged when they touch.
     pub fn changes(&self) -> Vec<std::ops::Range<usize>> {
         diff(&self.original, &self.data)

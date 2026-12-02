@@ -2,6 +2,7 @@
 //! communication with a vehicle happens here (that is `icarus-obd`), so everything in this crate is safe to try on a file.
 
 pub mod a2l;
+pub mod block;
 pub mod checksum;
 pub mod dbc;
 pub mod def;

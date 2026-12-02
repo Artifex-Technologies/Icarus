@@ -141,7 +141,8 @@ byte) include them, and the edited cell's own formula; any one of them resting o
 element that only uses the edited value in its formula adds no refusal: the edited value itself is shown right, and what
 that element shows changes as with any linked value. `step` also refuses a step that changes nothing: past the end of
 the cell's type, or through a formula that gives the same value whatever is stored (as `set` does). `Rom::write` is
-icarus-core's own, so these three are the only way a value is written into an image.
+icarus-core's own, so these three are the only way a value is written into an image; the operations on many cells and
+the edit history below go through them, or put back bytes an edit through them wrote or found.
 
 The mark that a check is done is `def::CHECKS_DONE` in icarus-core, a list of backlog rows, empty today: a check is lifted
 by listing it there, which lifts every refusal naming it, the window's and the command line's together. The tests take a
@@ -151,6 +152,40 @@ A version is applied as it was kept, byte for byte (`Version::apply`, `Rom::load
 refusals do not stop it; `Definition::unchecked_notes` names each element it changes that an edit would be refused for
 now, with the open check, and the Maps page (when a version is shown, and when "Edit from it" takes it as the edits) and
 `icarus version image ... --def DEF` say them.
+
+**Many cells at once** (ICA-137, `crates/icarus-core/src/block.rs`). `Definition::edit_cells` does one operation to a
+rectangle of a table's cells (`Block`, both corners included; a single value is a block of one): set, step, add,
+multiply by a percentage (`Scale(110)` is a tenth more), interpolate, smooth, or values pasted. The new value of every
+cell is worked out first from the values before the operation, then each cell is written through `Definition::set` (or
+`step` for a step), so the definition's limits and ICA-199's refusals hold for every cell and each is stored as the
+nearest value it can hold. A value past what the cell's type can store is refused too, not held at the type's end (a
+single cell's `set` still holds it there and says so). When any cell is refused, every cell written before it is put
+back from the bytes kept first, and the reason names the cell by its axes: the whole operation is refused and nothing
+changes. What it returns, the cells that changed with their values before and after, is one entry in the edit history.
+
+- **Interpolate horizontally**: in each chosen row, the first and last chosen cells are kept and each cell between
+  them becomes `first + (last - first) * w`, where `w` is how far along its column is: by the column axis's
+  breakpoints (`(x - x_first) / (x_last - x_first)`) when the axis has numbers (stored, linked, or labels that are
+  numbers) that rise or fall steadily across the chosen columns, else by position (`(c - c_first) / (c_last -
+  c_first)`). It needs three cells in a row; fewer is refused (nothing between the ends).
+- **Interpolate vertically**: the same down each chosen column, by the row axis.
+- **Interpolate the plane**: the four corners of the rectangle are kept; every other cell is bilinear between them,
+  `lerp(lerp(top-left, top-right, u), lerp(bottom-left, bottom-right, u), w)`, with `u` and `w` the column's and row's
+  weights as above. The edges come out as straight lines between their corners. It needs two rows and two columns and
+  a cell besides the corners.
+- **Smooth**: each chosen cell becomes the weighted mean of itself and the eight cells around it, weights 1-2-1 each way
+  (4 the cell, 2 each of the four beside it, 1 each corner: the 3 x 3 binomial kernel), using the values before the
+  operation (no cell sees another's smoothed value). Cells outside the choice are read, never written. At the table's
+  edge the cells that do not exist are left out and the rest share the weight (a corner of a map: 4-2-2-1 over 9; a
+  curve: 1-2-1 along it). No cell is kept as it was: the ends of the choice are smoothed too.
+
+**Copying and pasting as text.** `Definition::tsv` writes a table, or a block of it, as tab-separated text with its
+axes: the first line the values' unit and then the column breakpoints, each line after it a row's breakpoint and then
+its values, as the definition shows them. `Definition::from_tsv` reads that back: the first field is not read, and the
+file's column and row breakpoints must be the table's, all of them or a run of them in order (a number written
+another way, 2000.0 for 2000, is the same number); the block they name is where the values go, as one paste through
+`edit_cells`. Breakpoints that do not match are refused, naming both lists, and so are a row with too few or too many
+values and a value that is not a number.
 
 **The Maps page is tested as I use it** (ICA-136, `crates/icarus-app/src/maps/window_tests.rs`). egui_kittest (egui's
 own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process

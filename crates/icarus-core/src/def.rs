@@ -682,7 +682,11 @@ impl Definition {
 
     /// An axis's breakpoints in real units and the decimals they are shown with; None for an axis that has none
     /// (positions only, or labels written in the definition).
-    fn axis_numbers(&self, rom: &Rom, axis: &Axis) -> Result<Option<(Vec<f64>, u8)>, DefError> {
+    pub(crate) fn axis_numbers(
+        &self,
+        rom: &Rom,
+        axis: &Axis,
+    ) -> Result<Option<(Vec<f64>, u8)>, DefError> {
         Ok(match axis {
             Axis::Index(_) | Axis::Labels(_) => None,
             Axis::Stored(d) => Some((self.values(rom, d)?.concat(), d.decimals)),
