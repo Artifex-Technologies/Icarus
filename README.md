@@ -1606,8 +1606,8 @@ answered a fixed distance away: GM's body modules (requests `240`-`24F`, answers
 by its number. 29-bit modules and GM's body range are read only, with no Clear button.
 A module written down with `bus = "ms-can"` (Ford's medium-speed CAN on pins 3 and 11) is asked through an OBDLink: Icarus
 switches the STN chip to that bus (`STP53`) for that module's requests only and back to the vehicle's own protocol
-(`ATSP6`) afterwards, whatever happened (a failed way back is tried again before the next request); a plain ELM327 lists
-such a module as not reachable, with the reason. A request longer than one CAN frame goes as `STPX` on an OBDLink and is
+(`ATTP6`, tried and not written into the adapter as its default) afterwards, whatever happened (a failed way back is
+tried again before the next request); a plain ELM327 lists such a module as not reachable, with the reason. A request longer than one CAN frame goes as `STPX` on an OBDLink and is
 refused on a plain ELM327. These STN commands are from the STN11xx/STN22xx reference and have been tested on the
 simulator only (`elm::STN_UNVERIFIED`).
 A module's codes are asked for in every read-only form in turn (UDS `19 02` with the status masks FF, 2F, 09 and 08;

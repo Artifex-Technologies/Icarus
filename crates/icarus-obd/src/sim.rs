@@ -3120,7 +3120,7 @@ mod tests {
             );
         }
         assert!(
-            sent.contains("ATSP6") && sent.contains("ATCSM1"),
+            sent.contains("ATTP6") && sent.contains("ATCSM1"),
             "the protocol set, and silent: {sent:?}"
         );
     }

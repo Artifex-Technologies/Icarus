@@ -2212,9 +2212,9 @@ mod tests {
         let positions: Vec<usize> = order.iter().map(|c| at(c)).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{log:?}");
         assert_eq!(positions[0], 0, "the switch comes first: {log:?}");
-        assert_eq!(log.last().map(String::as_str), Some("ATSP6\r"), "{log:?}");
+        assert_eq!(log.last().map(String::as_str), Some("ATTP6\r"), "{log:?}");
         assert_eq!(log.iter().filter(|l| l.starts_with("STP53")).count(), 1);
-        assert_eq!(log.iter().filter(|l| l.starts_with("ATSP")).count(), 1);
+        assert_eq!(log.iter().filter(|l| l.starts_with("ATTP")).count(), 1);
         // back on the main bus: the broadcast's header is said again before the next broadcast, which the engine answers
         assert_eq!(
             crate::j1979::vin(&mut elm).unwrap().as_deref(),
@@ -2232,7 +2232,7 @@ mod tests {
             Err(ObdError::NoData)
         });
         assert!(e.is_err());
-        assert_eq!(taken(&sent), ["STP53\r", "ATSP6\r"]);
+        assert_eq!(taken(&sent), ["STP53\r", "ATTP6\r"]);
     }
 
     #[test]
@@ -2272,7 +2272,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("refused") && e.contains("STP53"), "{e}");
-        assert_eq!(taken(&sent), ["STP53\r", "ATSP6\r"]);
+        assert_eq!(taken(&sent), ["STP53\r", "ATTP6\r"]);
         assert!(!elm.reach().ms_can && bcm.unreachable(elm.reach()).is_some());
         assert!(
             present(&mut elm, 0x7E0, 0x7E8).unwrap(),
@@ -2280,14 +2280,14 @@ mod tests {
         );
         // the way back refused once: the next request says it again before anything else
         let (mut port, sent) = Recorder::new(SimCar::ford(true));
-        (port.unknown, port.once) = (Some("ATSP6"), true);
+        (port.unknown, port.once) = (Some("ATTP6"), true);
         let mut elm = Elm::connect(Box::new(port)).unwrap();
         taken(&sent);
         assert!(at_module(&mut elm, &bcm, |l| present(l, 0x726, 0x72E)).is_err());
         taken(&sent);
         assert!(present(&mut elm, 0x7E0, 0x7E8).unwrap());
         let log = taken(&sent);
-        assert_eq!(log.first().map(String::as_str), Some("ATSP6\r"), "{log:?}");
+        assert_eq!(log.first().map(String::as_str), Some("ATTP6\r"), "{log:?}");
         assert!(
             log.iter().position(|l| l == "ATSH7E0\r") > Some(0),
             "{log:?}"

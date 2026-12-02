@@ -711,7 +711,9 @@ impl Elm {
     }
 
     /// Sets the adapter up to listen only (ICA-80): reset, its formatting and the protocol given (an ELM327 protocol number:
-    /// 6 is ISO 15765-4 CAN, 11-bit, 500 kbit/s, what most vehicles since 2008 use), and nothing else. No request goes onto
+    /// 6 is ISO 15765-4 CAN, 11-bit, 500 kbit/s, what most vehicles since 2008 use), and nothing else. The protocol is
+    /// only tried (`ATTP`), never set (`ATSP` with a protocol writes it into the adapter's memory as its default, the
+    /// ELM327 data sheet says, at every watch). No request goes onto
     /// the bus, not even the protocol search `connect` makes with its first request. Watch with `monitor` or `monitor_ids`,
     /// which make the adapter silent first (it acknowledges nothing).
     pub fn listen(port: Box<dyn Port>, protocol: u8) -> Result<Elm, ObdError> {
@@ -729,7 +731,7 @@ impl Elm {
                 "no protocol {protocol:X} to listen on"
             )));
         }
-        let mut elm = Elm::setup(port, &format!("ATSP{protocol:X}"), reset)?;
+        let mut elm = Elm::setup(port, &format!("ATTP{protocol:X}"), reset)?;
         elm.protocol = Protocol::from_number(protocol);
         Ok(elm)
     }
@@ -1854,8 +1856,9 @@ pub const WIDE29: (u32, u32) = (0x18DA_F100, 0x1FFF_FF00);
 pub struct StnCommands {
     /// Switches to Ford's medium-speed CAN: ISO 15765, 11-bit IDs, 125 kbit/s, on OBD pins 3 and 11 (`STP 53`).
     pub ms_can: &'static str,
-    /// Back to the vehicle's own OBD-II protocol on pins 6 and 14: ISO 15765-4 CAN, 11-bit, 500 kbit/s (`ATSP 6`, the
-    /// ELM327's own command, which the STN takes). Switching to MS-CAN is offered only on that protocol.
+    /// Back to the vehicle's own OBD-II protocol on pins 6 and 14: ISO 15765-4 CAN, 11-bit, 500 kbit/s (`ATTP 6`, the
+    /// ELM327's own command, which the STN takes: the protocol tried, not written into the adapter's memory as `ATSP 6`
+    /// would at every switch). Switching to MS-CAN is offered only on that protocol.
     pub main_bus: &'static str,
     /// One request longer than a CAN frame, which the STN sends as ISO-TP frames itself: the header, the data, one answer
     /// expected (`STPX`). `{H}` and `{D}` are the header's and the data's hex digits.
@@ -1868,7 +1871,7 @@ pub struct StnCommands {
 /// table's fault rather than the vehicle's. Everything Icarus sends to switch buses or send long requests is here.
 pub const STN_UNVERIFIED: StnCommands = StnCommands {
     ms_can: "STP53",
-    main_bus: "ATSP6",
+    main_bus: "ATTP6",
     long_request: "STPX H:{H},D:{D},R:1",
 };
 
