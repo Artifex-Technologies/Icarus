@@ -28,6 +28,9 @@ pub struct Outcome {
     pub ext: Option<u8>,
     pub request: Vec<u8>,
     pub got: Got,
+    /// For an answer to an identity read, a checksum of it (`identity_sum`): another one than the record kept means the
+    /// module was reflashed or replaced (ICA-229).
+    pub sum: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -46,6 +49,17 @@ pub struct Entry {
     /// An answer's length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<usize>,
+    /// An identity read's last answer as a checksum (`identity_sum`, 16 hex digits), never the value itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<String>,
+    /// How many reads in a row it answered otherwise than the read before (`sum_changes`): 2 or more, a value that
+    /// changes by itself.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sum_changes: u8,
+    /// The module changed since this refusal (its calibration or its identity, ICA-229): the read is asked again
+    /// before it is spared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module_changed: bool,
     pub count: u32,
     /// Seconds since 1970, the first and the last time.
     pub first: u64,
@@ -60,6 +74,10 @@ pub struct Record {
     pub requests: BTreeMap<String, Entry>,
 }
 
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
 fn id_text(id: u32) -> String {
     if id > 0x7FF {
         format!("{id:08X}")
@@ -68,24 +86,77 @@ fn id_text(id: u32) -> String {
     }
 }
 
+/// A module as the record names it: "7E0", or "750/2A" behind a gateway.
+pub fn module_name(tx: u32, ext: Option<u8>) -> String {
+    match ext {
+        Some(a) => format!("{}/{a:02X}", id_text(tx)),
+        None => id_text(tx),
+    }
+}
+
+/// The identity reads whose answer is kept as a checksum: UDS's identification values (`uds::IDENTITY`: part, software
+/// and hardware numbers, the supplier, the system name) but the VIN, which tells nothing of the module. A reflash
+/// changes the software's, a swap the part's and hardware's. Only an answer that echoes the identifier asked (`62 hi
+/// lo ...`) is summed: a late answer to the identifier before is not this one's.
+pub fn identity_sum(request: &[u8], answer: &[u8]) -> Option<u64> {
+    let [0x22, hi, lo] = request else {
+        return None;
+    };
+    let did = u16::from_be_bytes([*hi, *lo]);
+    if did == 0xF190 || !crate::uds::IDENTITY.iter().any(|(d, _)| *d == did) {
+        return None;
+    }
+    if answer.get(..3) != Some(&[0x62, *hi, *lo][..]) {
+        return None;
+    }
+    // FNV-1a, 64 bits: enough to tell one answer from another, and no value kept
+    Some(answer.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3)
+    }))
+}
+
+/// How many reads in a row an identity value has now answered otherwise than the read before, given the checksum kept
+/// (`was`: the sum and this count) and the one just read. 1 is a change, which asks the module's refusals again; 2 or
+/// more is a value that changes by itself (a counter, a time stamp), whose changes say nothing of the module and are
+/// left alone until it reads the same twice in a row.
+pub fn sum_changes(was: Option<(u64, u8)>, now: u64) -> u8 {
+    match was {
+        Some((s, n)) if s != now => n.saturating_add(1),
+        _ => 0,
+    }
+}
+
 impl Record {
-    /// Takes in what one connection learned (`adapter`, `protocol` as said, `now` in seconds since 1970).
+    /// Takes in what one connection learned (`adapter`, `protocol` as said, `now` in seconds since 1970). An identity
+    /// read answered otherwise than the record last saw (`sum`) means the module changed: its refusals that this
+    /// connection did not ask again are marked so (`changed`), and asked again next time.
     pub fn add(&mut self, outcomes: &[Outcome], adapter: &str, protocol: &str, now: u64) {
+        let mut asked = std::collections::BTreeSet::new();
+        let mut changed = std::collections::BTreeSet::new();
         for o in outcomes {
-            let module = match o.ext {
-                Some(a) => format!("{}/{a:02X}", id_text(o.tx)),
-                None => id_text(o.tx),
-            };
+            let module = module_name(o.tx, o.ext);
             let request: String = o.request.iter().map(|b| format!("{b:02X}")).collect();
-            let e = self
-                .requests
-                .entry(format!("{module} {request}"))
-                .or_insert_with(|| Entry {
-                    module,
-                    request,
-                    first: now,
-                    ..Default::default()
-                });
+            let key = format!("{module} {request}");
+            asked.insert(key.clone());
+            let e = self.requests.entry(key).or_insert_with(|| Entry {
+                module: module.clone(),
+                request,
+                first: now,
+                ..Default::default()
+            });
+            if let (Got::Data(_), Some(sum)) = (&o.got, o.sum) {
+                let was = e
+                    .sum
+                    .as_deref()
+                    .and_then(|s| u64::from_str_radix(s, 16).ok())
+                    .map(|s| (s, e.sum_changes));
+                e.sum_changes = sum_changes(was, sum);
+                if e.sum_changes == 1 {
+                    changed.insert(module);
+                }
+                e.sum = Some(format!("{sum:016X}"));
+            }
+            e.module_changed = false;
             let (got, code, reason, bytes) = match o.got {
                 Got::Data(n) => ("data", None, None, Some(n)),
                 Got::Refused(c) => (
@@ -105,6 +176,40 @@ impl Record {
             e.adapter = adapter.into();
             e.protocol = protocol.into();
         }
+        for module in changed {
+            self.mark_changed(&module, &asked);
+        }
+    }
+
+    /// Marks the lasting refusals of reads of `module` (`module_name`) but those in `asked` as from before the module
+    /// changed; how many.
+    fn mark_changed(&mut self, module: &str, asked: &std::collections::BTreeSet<String>) -> usize {
+        let mut n = 0;
+        for (k, e) in self.requests.iter_mut() {
+            let lasting = e.got == "refused" && e.code.is_some_and(lasting);
+            if e.module == module && lasting && !e.module_changed && !asked.contains(k) {
+                e.module_changed = true;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The module at `tx` (behind a gateway, `ext`) changed (`calibration` saw another calibration): what it refused
+    /// for good is asked again before it is spared. How many reads that was.
+    pub fn ask_again(&mut self, tx: u32, ext: Option<u8>) -> usize {
+        self.mark_changed(&module_name(tx, ext), &Default::default())
+    }
+
+    /// The identity reads' checksums as kept (`identity_sum`), each with its `sum_changes`, by request.
+    pub fn sums(&self) -> Vec<(Asked, (u64, u8))> {
+        self.requests
+            .values()
+            .filter_map(|e| {
+                let sum = u64::from_str_radix(e.sum.as_deref()?, 16).ok()?;
+                Some((asked(e)?, (sum, e.sum_changes)))
+            })
+            .collect()
     }
 
     /// A module's entries, by request.
@@ -132,26 +237,30 @@ pub fn lasting(code: u8) -> bool {
 /// A request as the record keys it: (request ID, address byte, request).
 pub type Asked = (u32, Option<u8>, Vec<u8>);
 
+/// An entry's request as the record keys it, when its module and bytes read back.
+fn asked(e: &Entry) -> Option<Asked> {
+    let (id, ext) = match e.module.split_once('/') {
+        Some((i, a)) => (i, Some(u8::from_str_radix(a, 16).ok()?)),
+        None => (e.module.as_str(), None),
+    };
+    let tx = u32::from_str_radix(id, 16).ok()?;
+    let req: Vec<u8> = (0..e.request.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&e.request[2 * i..2 * i + 2], 16).ok())
+        .collect();
+    (req.len() * 2 == e.request.len()).then_some((tx, ext, req))
+}
+
 impl Record {
-    /// The reads this vehicle refused for good, with the refusal's code.
+    /// The reads this vehicle refused for good, with the refusal's code; not those of a module that changed since
+    /// (`module_changed`).
     pub fn refused_for_good(&self) -> Vec<(Asked, u8)> {
         let mut out = Vec::new();
-        for e in self.requests.values() {
+        for e in self.requests.values().filter(|e| !e.module_changed) {
             let Some(code) = e.code.filter(|c| e.got == "refused" && lasting(*c)) else {
                 continue;
             };
-            let (id, ext) = match e.module.split_once('/') {
-                Some((i, a)) => (i, u8::from_str_radix(a, 16).ok()),
-                None => (e.module.as_str(), None),
-            };
-            let Ok(tx) = u32::from_str_radix(id, 16) else {
-                continue;
-            };
-            let req: Vec<u8> = (0..e.request.len() / 2)
-                .filter_map(|i| u8::from_str_radix(&e.request[2 * i..2 * i + 2], 16).ok())
-                .collect();
-            if req.len() * 2 == e.request.len() && is_read(&req) {
-                out.push(((tx, ext, req), code));
+            if let Some(a) = asked(e).filter(|a| is_read(&a.2)) {
+                out.push((a, code));
             }
         }
         out
@@ -204,17 +313,27 @@ pub fn merge_in(
     crate::guest::writes("the vehicle's record")?;
     let mut r = load_in(file);
     r.add(outcomes, adapter, protocol, now);
-    let text = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
+    save_in(file, &r)
+}
+
+/// Writes `r` to `file` through a file beside it, renamed over.
+fn save_in(file: &Path, r: &Record) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Whether `vin`'s record is kept at all: not for a guest's vehicle (ICA-172), a replayed capture or a VIN that names
+/// no vehicle; quietly, since it is asked at every connect.
+fn kept_for(vin: &str) -> bool {
+    !crate::guest::on() && (vin == crate::sim::VIN || crate::garage::storable(vin))
+}
+
 /// Adds `outcomes` to `vin`'s record.
 pub fn merge(vin: &str, outcomes: &[Outcome], adapter: &str, protocol: &str) -> Result<(), String> {
-    // what a guest's modules answered is not kept (ICA-172): nothing to say every few seconds; nor a replayed capture's,
-    // nor those of a VIN that names no vehicle
-    if crate::guest::on() || (vin != crate::sim::VIN && !crate::garage::storable(vin)) {
+    // what a guest's modules answered is not kept: nothing to say every few seconds
+    if !kept_for(vin) {
         return Ok(());
     }
     let now = std::time::SystemTime::now()
@@ -222,6 +341,22 @@ pub fn merge(vin: &str, outcomes: &[Outcome], adapter: &str, protocol: &str) -> 
         .map(|d| d.as_secs())
         .unwrap_or(0);
     merge_in(&path(vin)?, outcomes, adapter, protocol, now)
+}
+
+/// The modules at `places` (request ID, address byte) changed (ICA-229: another calibration): in `vin`'s record, what
+/// each refused for good is to be asked again (`Record::ask_again`). How many reads that was; nothing is written when
+/// none, or when the record is not kept (`merge`'s rule).
+pub fn ask_again(vin: &str, places: &[(u32, Option<u8>)]) -> Result<usize, String> {
+    if !kept_for(vin) {
+        return Ok(0);
+    }
+    let file = path(vin)?;
+    let mut r = load_in(&file);
+    let n = places.iter().map(|(tx, ext)| r.ask_again(*tx, *ext)).sum();
+    if n > 0 {
+        save_in(&file, &r)?;
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -267,6 +402,132 @@ mod tests {
                 && !is_read(&[0x10, 0x03])
                 && !is_read(&[0x27, 0x01])
         );
+    }
+
+    /// ICA-229: an engine computer whose software number reads otherwise than the record kept (reflashed, its
+    /// calibration not read, as on `icarus obd module`) has what it refused before asked again on that same connection;
+    /// what it still refuses is spared again on the next. A refusal the connection did not ask again is kept as from
+    /// before the change, and asked the next time.
+    #[test]
+    fn an_identity_that_changed_asks_again_what_was_refused() {
+        let file = crate::test_home().join("record-ica229.json");
+        let _ = std::fs::remove_file(&file);
+        let read = |car: crate::sim::SimCar, now: u64| {
+            let mut elm = Elm::connect(Box::new(car)).unwrap();
+            elm.remember(&load_in(&file));
+            let (values, _) = crate::uds::module_identity_notes(&mut elm, 0x7E0, 0x7E8).unwrap();
+            merge_in(&file, &elm.take_outcomes(), "sim", "CAN", now).unwrap();
+            let version = values.iter().any(|v| v.0 == "software version");
+            (elm.spared, version)
+        };
+        assert_eq!(read(crate::sim::SimCar::new(), 1), (0, false));
+        let (before, _) = read(crate::sim::SimCar::new(), 2);
+        assert!(before > 0, "spared as before");
+        let kept = load_in(&file);
+        assert!(
+            kept.requests["7E0 22F188"]
+                .sum
+                .as_ref()
+                .is_some_and(|s| s.len() == 16),
+            "a checksum, not the value: {:?}",
+            kept.requests["7E0 22F188"]
+        );
+        assert_eq!(
+            read(crate::sim::SimCar::new().reflashed(), 3),
+            (0, true),
+            "asked again on the connection that saw the change, and answered"
+        );
+        let (again, _) = read(crate::sim::SimCar::new().reflashed(), 4);
+        assert!(again > 0 && again < before, "{again} of {before}");
+        let _ = std::fs::remove_file(&file);
+        // a refusal not asked again on the connection that saw the change waits for the next
+        let out = |request: &[u8], got: Got, sum: Option<u64>| Outcome {
+            tx: 0x7E0,
+            ext: None,
+            request: request.to_vec(),
+            got,
+            sum,
+        };
+        let mut r = Record::default();
+        r.add(
+            &[
+                out(&[0x22, 0x12, 0x34], Got::Refused(0x31), None),
+                out(&[0x22, 0xF1, 0x88], Got::Data(9), Some(1)),
+            ],
+            "sim",
+            "CAN",
+            1,
+        );
+        assert_eq!(r.refused_for_good().len(), 1);
+        r.add(
+            &[out(&[0x22, 0xF1, 0x88], Got::Data(9), Some(2))],
+            "sim",
+            "CAN",
+            2,
+        );
+        assert!(r.refused_for_good().is_empty(), "asked again next time");
+        r.add(
+            &[out(&[0x22, 0x12, 0x34], Got::Refused(0x31), None)],
+            "sim",
+            "CAN",
+            3,
+        );
+        assert_eq!(r.refused_for_good().len(), 1, "refused again: spared again");
+        // the calibration's way in: the module named by its request ID
+        assert_eq!(r.ask_again(0x7E0, None), 1);
+        assert!(r.refused_for_good().is_empty());
+        assert_eq!(
+            identity_sum(&[0x22, 0xF1, 0x90], &[0x62, 0xF1, 0x90, b'x']),
+            None,
+            "never the VIN"
+        );
+    }
+
+    /// ICA-229 review: an identity value that changes by itself (a counter, a time stamp; here the simulated engine's
+    /// software number, read otherwise on every connection) asks the module's refusals again once, when it first
+    /// changes, and not again while it keeps changing. And a late answer to another identifier is not summed as the
+    /// one asked.
+    #[test]
+    fn an_identity_that_changes_by_itself_asks_again_only_once() {
+        let file = crate::test_home().join("record-ica229-unstable.json");
+        let _ = std::fs::remove_file(&file);
+        let read = |car: crate::sim::SimCar, now: u64| {
+            let mut elm = Elm::connect(Box::new(car)).unwrap();
+            elm.remember(&load_in(&file));
+            crate::uds::module_identity_notes(&mut elm, 0x7E0, 0x7E8).unwrap();
+            merge_in(&file, &elm.take_outcomes(), "sim", "CAN", now).unwrap();
+            elm.spared
+        };
+        assert_eq!(read(crate::sim::SimCar::new(), 1), 0);
+        assert!(read(crate::sim::SimCar::new(), 2) > 0, "spared");
+        assert_eq!(
+            read(crate::sim::SimCar::new().reflashed(), 3),
+            0,
+            "the first change: asked again"
+        );
+        assert!(
+            read(crate::sim::SimCar::new(), 4) > 0,
+            "changed again at once: a value that changes by itself, spared as before"
+        );
+        assert!(read(crate::sim::SimCar::new().reflashed(), 5) > 0);
+        assert!(load_in(&file).requests["7E0 22F188"].sum_changes >= 2);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            (sum_changes(None, 7), sum_changes(Some((7, 3)), 7)),
+            (0, 0),
+            "the first read, and the same value again, are no change"
+        );
+        assert_eq!(
+            (sum_changes(Some((7, 0)), 8), sum_changes(Some((8, 1)), 9)),
+            (1, 2)
+        );
+        // the answer must echo the identifier asked: a late F187 in F188's place is not F188's
+        assert_eq!(
+            identity_sum(&[0x22, 0xF1, 0x88], &[0x62, 0xF1, 0x87, b'1']),
+            None
+        );
+        assert!(identity_sum(&[0x22, 0xF1, 0x88], &[0x62, 0xF1, 0x88, b'1']).is_some());
+        assert_eq!(identity_sum(&[0x22, 0xF1, 0x88], &[0x7F, 0x22, 0x31]), None);
     }
 
     /// ICA-70: a scan of the simulated vehicle's engine module leaves each request with its outcome in the record: the

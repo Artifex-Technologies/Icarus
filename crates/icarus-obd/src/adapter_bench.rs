@@ -267,6 +267,9 @@ impl Link for Timed<'_> {
     fn remember(&mut self, record: &crate::record::Record) {
         self.link.remember(record)
     }
+    fn forget(&mut self, tx: u32, ext: Option<u8>) {
+        self.link.forget(tx, ext)
+    }
     fn spared(&self) -> usize {
         self.link.spared()
     }

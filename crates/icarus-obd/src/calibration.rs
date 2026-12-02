@@ -628,6 +628,34 @@ impl Kept {
             b.last_seen
         ))
     }
+
+    /// The modules whose calibration is not the one they had in the set last seen (each by the ID it answers from):
+    /// none when the set is that one, or a part of it.
+    pub fn changed_modules(&self) -> Vec<&str> {
+        let Some(b) = &self.before else {
+            return vec![];
+        };
+        self.now
+            .modules
+            .iter()
+            .filter(|m| {
+                !b.modules
+                    .iter()
+                    .any(|o| o.module == m.module && o.ids == m.ids && o.cvns == m.cvns)
+            })
+            .map(|m| m.module.as_str())
+            .collect()
+    }
+}
+
+/// The request ID of the OBD-II module that answers from `answer`: 7E0-7E7 for 7E8-7EF, 18DAxxF1 for 18DAF1xx.
+fn request_id(answer: &str) -> Option<u32> {
+    let rx = u32::from_str_radix(answer.trim(), 16).ok()?;
+    match rx {
+        0x7E8..=0x7EF => Some(rx - 8),
+        r if r & 0xFFFF_FF00 == 0x18DA_F100 => Some(0x18DA_00F1 | (r & 0xFF) << 8),
+        _ => None,
+    }
 }
 
 /// Keeps what a connection read at `at` ("YYYY-MM-DD HH:MM:SS", local time) in the history in `dir`, the folder locked
@@ -780,13 +808,42 @@ pub struct Connected {
 
 /// The calibrations read from the vehicle now and kept in its folder: what a connection does once (the window,
 /// `icarus record`); a recording started on that connection takes the line from here and does not ask again.
+///
+/// A module whose calibration changed (a reflash, another module) may answer now what it refused before (ICA-229):
+/// what the vehicle's record keeps it refused for good is asked again, from this connection on (`Link::forget`) and on
+/// the next ones (`record::ask_again`), once; refused again, it is spared again.
 pub fn read_and_keep(link: &mut dyn Link, vin: Option<&str>) -> Connected {
     let read = read(link);
     match keep(vin, &read) {
-        Ok(Some(k)) => Connected {
-            said: k.changed(),
-            line: Some(k.line),
-        },
+        Ok(Some(k)) => {
+            let places: Vec<(u32, Option<u8>)> = k
+                .changed_modules()
+                .into_iter()
+                .filter_map(request_id)
+                .map(|tx| (tx, None))
+                .collect();
+            for (tx, ext) in &places {
+                link.forget(*tx, *ext);
+            }
+            let kept = match vin {
+                Some(v) if !places.is_empty() => crate::record::ask_again(v, &places),
+                _ => Ok(0),
+            };
+            let again = match kept {
+                Ok(0) => None,
+                Ok(n) => Some(format!(
+                    " The {n} read(s) it refused before are asked again."
+                )),
+                Err(e) => Some(format!(
+                    " What it refused before is asked again on this connection; the vehicle's record was not \
+                     updated: {e}"
+                )),
+            };
+            Connected {
+                said: k.changed().map(|s| s + again.as_deref().unwrap_or("")),
+                line: Some(k.line),
+            }
+        }
         Ok(None) => Connected {
             line: read.line(),
             said: None,
@@ -1152,6 +1209,69 @@ mod tests {
         let k = keep_in(&d, &first, "2026-11-03 08:00:00").unwrap();
         assert!(!k.new && k.incomplete);
         assert_eq!(load(&d).unwrap().seen.len(), 1);
+    }
+
+    /// ICA-229 review: a calibration's module is named by the ID it answers from; the request ID its refusals are kept
+    /// under is the OBD-II pairing's, and nothing else is taken for one.
+    #[test]
+    fn the_request_id_of_a_calibrations_module() {
+        assert_eq!(request_id("7E8"), Some(0x7E0));
+        assert_eq!(request_id("7EF"), Some(0x7E7));
+        assert_eq!(request_id("18DAF110"), Some(0x18DA_10F1));
+        for not in ["7E0", "700", "758", "7F0", "18DA10F1", "", "not an ID"] {
+            assert_eq!(request_id(not), None, "{not:?}");
+        }
+    }
+
+    /// ICA-229's done on the simulated vehicle (a made-up VIN, its folder in the test home): the reads the engine
+    /// computer refused for good are spared on the next connection; once it reads another calibration at connect (a
+    /// reflash), they are asked again, the software version it has now is answered, and what it still refuses is spared
+    /// again on the connection after.
+    #[test]
+    fn a_reflashed_module_is_asked_again_what_it_refused_before() {
+        const VIN: &str = "ZZFICARUSRFLSH001";
+        let folder = folder(VIN).unwrap();
+        assert!(folder.starts_with(crate::test_home()), "{folder:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+        // as the window connects: the record remembered, the calibration read and kept; then the software version
+        // (22 F189) by itself, before anything else of the module is read, and the engine's identity
+        let connect = |car: crate::sim::SimCar| {
+            let mut elm = crate::elm::Elm::connect(Box::new(car.with_vin(VIN))).unwrap();
+            elm.remember(&crate::record::load_in(&crate::record::path(VIN).unwrap()));
+            let c = read_and_keep(&mut elm, Some(VIN));
+            let version = crate::uds::read_data(&mut elm, 0x7E0, 0x7E8, 0x22, 0xF189).unwrap();
+            let spared = elm.spared;
+            crate::uds::module_identity_notes(&mut elm, 0x7E0, 0x7E8).unwrap();
+            crate::record::merge(VIN, &elm.take_outcomes(), "sim", "CAN").unwrap();
+            (c.said, (version, spared), elm.spared)
+        };
+        let refused = crate::uds::DataAnswer::Refused(0x31);
+        let (said, (version, _), spared) = connect(crate::sim::SimCar::new());
+        assert_eq!(
+            (said, version, spared),
+            (None, refused.clone(), 0),
+            "the first connection asks everything"
+        );
+        let (said, version, before) = connect(crate::sim::SimCar::new());
+        assert_eq!((said, version), (None, (refused, 1)), "spared");
+        let (said, version, spared) = connect(crate::sim::SimCar::new().reflashed());
+        let said = said.unwrap_or_default();
+        assert!(
+            said.contains("The calibration changed") && said.contains("asked again"),
+            "{said}"
+        );
+        assert_eq!(
+            version,
+            (crate::uds::DataAnswer::Data(b"2.0".to_vec()), 0),
+            "asked again once the calibration was read, and answered"
+        );
+        assert_eq!(spared, 0, "every read it refused is asked again");
+        let (said, _, spared) = connect(crate::sim::SimCar::new().reflashed());
+        assert!(
+            said.is_none() && spared > 0 && spared < before,
+            "asked once: what it still refuses is spared again ({spared} of {before})"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// ICA-113's done: connecting to the simulated vehicle leaves its calibration in its folder (the state folder's `sim`,

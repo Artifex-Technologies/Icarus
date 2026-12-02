@@ -899,6 +899,7 @@ mod tests {
                 ext: None,
                 request: vec![0x22, 0x12, 0x34],
                 got: crate::record::Got::Data(5),
+                sum: None,
             };
             assert_eq!(crate::record::merge(vin, &[outcome], "x", "CAN"), Ok(()));
             assert!(crate::record::path(vin).is_err());

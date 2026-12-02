@@ -906,7 +906,16 @@ command line after each command that asked single modules (it reads the VIN once
 refuses, and why, is data a later connection learns from: a read it refused for good (service not supported, sub-function
 not supported, an identifier that does not exist there) is not asked again, and the same refusal comes back without asking;
 a busy or conditional refusal is asked again, and nothing about security access, tests, clearing or writing is ever
-skipped. `--fresh` (or the Modules page's every-request-ID scan) asks everything again. It stays on this computer: nothing of it goes into this
+skipped. `--fresh` (or the Modules page's every-request-ID scan) asks everything again. A module reflashed or replaced
+may have what it refused before, so it is asked again once, by itself: when the calibration read at connect (the window,
+`icarus record`) is another than the one last seen, the refusals of the modules whose calibration changed are asked
+again; and when a module's identity (its part, software or hardware number) answers otherwise than the record last saw,
+the module's refusals are asked again from there on. For that the record keeps each identity answer as a checksum, never
+the value; a value that changes again on the next read (a counter, a time stamp) changes by itself, and is not taken
+for a new module until it reads the same twice in a row. What a module still refuses is spared again from the next
+connection. An older Icarus that rewrites `record.json` (a fallback build) keeps none of this: the checksums and the
+marks of what is to be asked again are dropped, so a module changed before that is not asked again unless its
+calibration or identity changes again (`--fresh` asks everything). It stays on this computer: nothing of it goes into this
 repository.
 
 ## Module settings

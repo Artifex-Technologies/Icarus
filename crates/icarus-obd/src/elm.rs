@@ -457,6 +457,9 @@ pub struct Elm {
     /// Reads this vehicle refused for good on an earlier connection (`remember`, ICA-71): (request ID, address byte,
     /// request) -> the refusal's code. Not sent again: the refusal comes back as before.
     refused: std::collections::HashMap<crate::record::Asked, u8>,
+    /// The identity reads' answers as checksums (`record::identity_sum`), each with its `record::sum_changes`: the
+    /// record's (`remember`), then this connection's.
+    sums: std::collections::HashMap<crate::record::Asked, (u64, u8)>,
     /// How many requests the record spared on this connection.
     pub spared: usize,
     /// The make named for a bench ECU on this connection (ICA-222, `benchmake::bind`): kept only when its VIN was blank
@@ -589,6 +592,7 @@ impl Elm {
             sent: Default::default(),
             outcomes: Vec::new(),
             refused: Default::default(),
+            sums: Default::default(),
             spared: 0,
             bench: None,
             count: Count::default(),
@@ -975,24 +979,49 @@ impl Elm {
                     })
                     .collect();
                 match mine.iter().find_map(|a| a.refusal()) {
-                    Some((_, code)) => Some(crate::record::Got::Refused(code)),
-                    None => mine.first().map(|a| crate::record::Got::Data(a.data.len())),
+                    Some((_, code)) => Some((crate::record::Got::Refused(code), None)),
+                    None => mine.first().map(|a| {
+                        (
+                            crate::record::Got::Data(a.data.len()),
+                            crate::record::identity_sum(data, &a.data),
+                        )
+                    }),
                 }
             }
-            Err(ObdError::NoData) | Err(ObdError::Timeout(_)) => Some(crate::record::Got::Silent),
+            Err(ObdError::NoData) | Err(ObdError::Timeout(_)) => {
+                Some((crate::record::Got::Silent, None))
+            }
             Err(_) => None,
         };
-        if let Some(got) = got {
+        if let Some((got, sum)) = got {
+            // an identity answered otherwise than the record last saw (ICA-229): the module was reflashed or replaced,
+            // so what it refused before is asked again from here on; not for a value that changes by itself
+            // (`record::sum_changes`)
+            let asked = (tx, self.want_ext, data.to_vec());
+            if let Some(sum) = sum {
+                let changes = crate::record::sum_changes(self.sums.get(&asked).copied(), sum);
+                self.sums.insert(asked, (sum, changes));
+                if changes == 1 {
+                    self.forget(tx, self.want_ext);
+                }
+            }
             if self.outcomes.len() < 10_000 {
                 self.outcomes.push(crate::record::Outcome {
                     tx,
                     ext: self.want_ext,
                     request: data.to_vec(),
                     got,
+                    sum,
                 });
             }
         }
         r
+    }
+
+    /// Forgets what the module at `tx` (behind a gateway, `ext`) refused for good on earlier connections (`remember`):
+    /// those reads are sent again (ICA-229: a module reflashed or replaced).
+    pub fn forget(&mut self, tx: u32, ext: Option<u8>) {
+        self.refused.retain(|k, _| (k.0, k.1) != (tx, ext));
     }
 
     /// The make named for a bench ECU on this connection (ICA-222), if one is kept (`benchmake::bind`).
@@ -1005,9 +1034,11 @@ impl Elm {
         self.bench = make;
     }
 
-    /// Learns from the vehicle's record (ICA-71): the reads it refused for good are not sent again on this connection.
+    /// Learns from the vehicle's record (ICA-71): the reads it refused for good are not sent again on this connection,
+    /// unless the module's identity is answered otherwise than the record last saw (ICA-229).
     pub fn remember(&mut self, r: &crate::record::Record) {
         self.refused = r.refused_for_good().into_iter().collect();
+        self.sums = r.sums().into_iter().collect();
     }
 
     /// What the requests to single modules brought back since the last call (ICA-70).
@@ -1066,6 +1097,7 @@ impl Elm {
                     ext: None,
                     request: data.to_vec(),
                     got,
+                    sum: None,
                 });
             }
             return Ok(heard);

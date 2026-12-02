@@ -321,6 +321,18 @@ is wrong for my drives. The tests are written at two rows a second.
   read ("(CVN not read)", "7E9 (not read)"), so the drive is not passed off as verified; such a drive is grouped with
   the one whole set it is a part of. A whole read after a first read in part fills the entry in. The change is said
   whenever the set is not the one last seen, a return to an earlier set included.
+- **A changed module is asked again what it refused** (ICA-229). The vehicle's record spares a read a module refused
+  for good (ICA-71), and it outlives a reflash or a module swap, after which the read may work. So when the set read
+  at connect is another than the one last seen, each module whose calibration differs (by its answer ID: 7E0-7E7 for
+  7E8-7EF, 18DAxxF1 for 18DAF1xx) has its refusals asked again, on this connection (`Link::forget`) and the next ones
+  (`record::ask_again`, an entry marked `module_changed`). The same when a module's identity read (`uds::IDENTITY` but
+  the VIN) answers otherwise than the record last saw: the record keeps each such answer as a 64-bit checksum
+  (`record::identity_sum`, only of an answer that echoes the identifier asked), never the value, and the link drops
+  that module's spared refusals the moment it sees another. A value that changes on two reads in a row changes by
+  itself (a counter, a time stamp: `record::sum_changes`): the first change asks the refusals again, the later ones
+  ask nothing until it reads the same twice in a row, so such a value cannot keep a module from being spared. Asked
+  again once: refused again, it is spared again. Only the sparing is dropped; the request still goes
+  through every gate and allow-list the caller's read goes through, and all of them are reads.
 - **Full throttle** (`drivelog/wot.rs`). A stretch is found by the pedal or by the throttle plate, either one: the
   engine computer of a drive-by-wire engine may hold the plate short of wide open with the pedal down, and a pedal
   sensor's reading need not reach 90 % on the floor, so each alone can miss a pull; both are reported for every
@@ -516,8 +528,8 @@ caught once (`actuator::catch_interrupt_once`), so the command ends and the tape
 not at all, and without `--record-replace` it is a hard link or a rename that replaces nothing, so a file that
 appeared meanwhile stays. Masking is `capture::mask_vins` and `mask_serials` and no more: it hides the identifiers
 Icarus knows as identity, not everything that tells one vehicle from another, so a recording is private until read
-through. The vehicle's record (`record.rs`) keeps only each answer's length, which is why a session could not be
-replayed from it.
+through. The vehicle's record (`record.rs`) keeps only each answer's length (and an identity answer's checksum,
+below), which is why a session could not be replayed from it.
 
 `sim:replay=FILE` (`SimCar::replaying`) is the simulated vehicle, VIN and all, answering service 01 from a drive
 recording through `drivelog::series`: a column is taken when it is one of the simulated engine's values, read by the
@@ -625,6 +637,10 @@ map lists it and one that is locked.
 
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
   no module data). The identification block asks again the few identifiers the identity read has just asked.
+- A changed module is asked again what the vehicle's record spared it (ICA-229), not what its `module-data.toml`
+  keeps as refused: `icarus obd data --all` asks those again. A calibration names a module by its OBD-II answer ID
+  only, so a module's other request ID (Toyota's engine at 700 beside 7E0) learns of the change by its own identity
+  read.
 - Everything is tested against the simulated vehicle and adapter (`sim`), and a replay only on captures written for
   the tests; nothing has been tried on a real vehicle yet, and
   each make's module addresses are marked "not yet checked".

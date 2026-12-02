@@ -1732,6 +1732,7 @@ mod tests {
             ext: None,
             request,
             got: Got::Refused(0x12),
+            sum: None,
         };
         r.add(
             &[refused(vec![0x3E, 0x00]), refused(vec![0x3E, 0x01])],

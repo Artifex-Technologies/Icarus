@@ -1047,6 +1047,9 @@ impl Link for Recorder {
     fn remember(&mut self, record: &crate::record::Record) {
         self.link.remember(record)
     }
+    fn forget(&mut self, tx: u32, ext: Option<u8>) {
+        self.link.forget(tx, ext)
+    }
     fn spared(&self) -> usize {
         self.link.spared()
     }
@@ -1692,6 +1695,7 @@ OK
             ext: None,
             request: vec![0x22, 0x12, 0x34],
             got: crate::record::Got::Data(5),
+            sum: None,
         };
         assert_eq!(
             crate::record::merge(vin, &[outcome], ADAPTER, "CAN"),

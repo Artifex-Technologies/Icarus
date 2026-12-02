@@ -418,6 +418,7 @@ mod tests {
             ext: None,
             request: vec![0x22, 0xF1, 0x90],
             got: record::Got::Data(20),
+            sum: None,
         };
         assert!(
             record::merge(FRIEND, std::slice::from_ref(&outcome), "sim", "CAN").is_ok(),

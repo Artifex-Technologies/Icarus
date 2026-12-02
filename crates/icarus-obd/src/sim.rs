@@ -283,6 +283,9 @@ pub struct SimCar {
     data_busy: bool,
     /// A module that answers every data read (22) with "busy, repeat request" (7F 22 21): `busy_module`.
     busy_data: Option<u32>,
+    /// The engine computer was reflashed (`reflashed`): another calibration and software number, and a software
+    /// version it answers where it refused before.
+    reflashed: bool,
     /// The engine runs (`sim`), or the ignition is on with the engine off (`sim:off`).
     engine_on: bool,
     /// Whether the engine runs, asked before each command (`with_engine`, `drive`): a drive's engine off, then running,
@@ -699,6 +702,7 @@ impl SimCar {
             meter_busy: true,
             data_busy: true,
             busy_data: None,
+            reflashed: false,
             engine_on: true,
             engine_from: None,
             dies_in: None,
@@ -1250,6 +1254,17 @@ impl SimCar {
     pub fn busy_module(self, tx: u32) -> SimCar {
         SimCar {
             busy_data: Some(tx),
+            ..self
+        }
+    }
+
+    /// The same vehicle after its engine computer was reflashed (ICA-229): another calibration ID and verification
+    /// number (09 04, 09 06), another software number (22 F188), and a software version (22 F189) it answers where it
+    /// refused it before. Made up.
+    #[cfg(test)]
+    pub(crate) fn reflashed(self) -> SimCar {
+        SimCar {
+            reflashed: true,
             ..self
         }
     }
@@ -2095,8 +2110,14 @@ impl SimCar {
             ([0x22, 0x20, 0x21], true) if tx == 0x752A => {
                 Some(vec![0x62, 0x20, 0x21, 1, 2, 3, 4, 0x01, 0x5E, 0x01, 0x60])
             }
+            ([0x22, 0xF1, 0x88], true) if tx == engine && self.reflashed => {
+                Some([&[0x62, 0xF1, 0x88][..], b"ICARUS-SW-0002"].concat())
+            }
             ([0x22, 0xF1, 0x88], true) => {
                 Some([&[0x62, 0xF1, 0x88][..], b"ICARUS-SW-0001"].concat())
+            }
+            ([0x22, 0xF1, 0x89], true) if tx == engine && self.reflashed => {
+                Some([&[0x62, 0xF1, 0x89][..], b"2.0"].concat())
             }
             ([0x22, 0xF1, 0x90], true) if tx == engine => {
                 Some([&[0x62, 0xF1, 0x90][..], self.vin.as_bytes()].concat())
@@ -2224,14 +2245,19 @@ impl SimCar {
                 ))
             }
             [0x09, 0x04] => {
-                msgs.push((
-                    "7E8",
-                    [&[0x49, 0x04, 0x01][..], b"ICARUS-SIM-CAL01"].concat(),
-                ));
+                let engine: &[u8] = if self.reflashed {
+                    b"ICARUS-SIM-CAL02"
+                } else {
+                    b"ICARUS-SIM-CAL01"
+                };
+                msgs.push(("7E8", [&[0x49, 0x04, 0x01][..], engine].concat()));
                 msgs.push((
                     "7E9",
                     [&[0x49, 0x04, 0x01][..], b"ICARUS-SIM-TCM01"].concat(),
                 ));
+            }
+            [0x09, 0x06] if self.reflashed => {
+                msgs.push(("7E8", vec![0x49, 0x06, 0x01, 0x20, 0x00, 0x00, 0x02]))
             }
             [0x09, 0x06] => msgs.push(("7E8", vec![0x49, 0x06, 0x01, 0x1C, 0xA5, 0x0F, 0x3E])),
             // in-use performance tracking (ICA-173), 20 counters: the conditions met and the ignition cycles, then each

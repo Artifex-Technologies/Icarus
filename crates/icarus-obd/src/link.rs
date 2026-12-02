@@ -146,6 +146,9 @@ pub trait Link {
     }
     /// Learns from the vehicle's record (ICA-71): reads it refused for good are not asked again. Links that cannot ignore it.
     fn remember(&mut self, _record: &crate::record::Record) {}
+    /// Forgets what the module at `tx` (behind a gateway, `ext`) refused for good (`remember`): those reads are sent
+    /// again, once the gates have let them through as always (ICA-229: a module reflashed or replaced).
+    fn forget(&mut self, _tx: u32, _ext: Option<u8>) {}
     /// How many requests this link has answered from what it remembers (`remember`) instead of sending them: the
     /// refusal the vehicle gave before comes back and nothing goes onto the bus. Whoever keeps what went out (a
     /// session's recording) leaves those out. None on a link that sends everything it is asked.
@@ -214,6 +217,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     fn remember(&mut self, record: &crate::record::Record) {
         (**self).remember(record)
     }
+    fn forget(&mut self, tx: u32, ext: Option<u8>) {
+        (**self).forget(tx, ext)
+    }
     fn spared(&self) -> usize {
         (**self).spared()
     }
@@ -281,6 +287,9 @@ impl Link for Elm {
     }
     fn remember(&mut self, record: &crate::record::Record) {
         Elm::remember(self, record)
+    }
+    fn forget(&mut self, tx: u32, ext: Option<u8>) {
+        Elm::forget(self, tx, ext)
     }
     fn spared(&self) -> usize {
         self.spared
