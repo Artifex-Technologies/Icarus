@@ -866,9 +866,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let phone = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            for l in SimGps::new().cycle {
-                s.write_all(format!("{l}\r\n").as_bytes()).unwrap();
-            }
+            // one set of sentences, sent whole before Icarus reads any (it closes the connection once it has a fix)
+            let set: String = SimGps::new()
+                .cycle
+                .iter()
+                .map(|l| format!("{l}\r\n"))
+                .collect();
+            s.write_all(set.as_bytes()).unwrap();
             // nothing comes from Icarus: the read ends when Icarus closes the connection
             s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             let mut b = [0u8; 64];
@@ -892,12 +896,8 @@ mod tests {
         );
         drop(src);
         assert_eq!(phone.join().unwrap(), 0, "Icarus sent the phone nothing");
-        // nothing listens there any more
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let e = open_phone(&here, closed, PHONE_LIMIT).err().unwrap();
+        // a port nothing takes connections on: 0, which nothing can listen on (a freed port could be another test's by now)
+        let e = open_phone(&here, 0, PHONE_LIMIT).err().unwrap();
         assert!(
             e.contains("nothing takes connections on port")
                 && e.contains("no app sharing its GPS is running on the phone"),
