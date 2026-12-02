@@ -1476,10 +1476,15 @@ of OBD-II's own services. The rules it keeps:
    saw no errors on the bus (an `ERR..`, `BUS ERROR` or `CAN ERROR` line: the bus may run at another rate, and nothing
    is then tried at 500 kbit/s, which is said), `22 F400` is asked on protocol 6 (CAN, 11-bit, 500 kbit/s) and then 7
    (29-bit). Each protocol is only tried (`ATTP`): `ATSP` with a protocol writes it into the adapter's memory as its
-   default (the ELM327 data sheet), which every try would wear and other programs would find. A positive answer is
+   default at once (the ELM327 data sheet), which every try would wear and other programs would find. `ATTP` makes no
+   write of its own, but with the adapter's memory function on (`AT M1`, or its pin 5 high at power-up) a tried
+   protocol found valid is stored as the new default all the same (the data sheet's "TP h" and "M0 and M1"). Icarus
+   never sends `ATM0` or `ATM1` (`elm::MEMORY_COMMANDS`): the ELM327 data sheet makes the setting last until a reset,
+   but the OBDLink reference (FRPM) does not say whether an OBDLink keeps it. A positive answer is
    confirmed by asking `01 00` again on that protocol: answered now (a module still starting at the first search), the
    vehicle is an OBD-II one on that protocol; still no data, `Link::obd_on_uds` is turned on for the connection. Any
-   error on the way counts as not found; with nothing found the search is set back (`ATSP0`, which writes nothing),
+   error on the way counts as not found; with nothing found the search is set back (`ATSP0`, which since the ELM327's
+   v1.3 writes nothing itself; with memory on, the protocol its search finds later is stored, the search kept on),
    asked again once when the adapter does not take it (a "STOPPED" after a late answer), and the error is the one the
    search gave (and says so when the adapter never took it back). Only the ELM327 link finds out; the CAN interface,
    J2534 and replay links read OBD-II's own services.

@@ -92,14 +92,18 @@ icarus doctor --adapter /dev/ttyUSB0 --reset-protocol
 
 Earlier builds of Icarus set the protocol with `ATSP n` for a bus watch and on the way back from Ford's MS-CAN, and the
 ELM327 data sheet says `SP h` saves the protocol "as the new default", with no automatic search after that (Icarus tries a
-protocol with `ATTP` there now, which saves nothing). `ATSP00` is the data sheet's "erase the Stored Protocol": since the
+protocol with `ATTP` there now, which makes no write of its own; but with the adapter's memory function on, `AT M1` or
+its pin 5 high at power-up, the data sheet says a tried protocol that proves valid is stored as the new default all the
+same, and so is a protocol the automatic search finds). Icarus never sends `ATM0` to turn that off: the ELM327 data sheet
+makes the setting last only until a reset, but the OBDLink reference does not say whether an OBDLink keeps it, and it
+must not stay behind for other programs. `ATSP00` is the data sheet's "erase the Stored Protocol": since the
 ELM327's v1.3, `SP 0` sets automatic without writing its memory, and "if you really want to change what is stored in the
 internal EEPROM, you must now use the new AT SP 00 command". It is an adapter setting, not a vehicle write: nothing goes
 to the vehicle, and none needs to be connected (an OBDLink EX or MX+ still takes its power from the OBD port). An answer
 of `OK` means it took it; `?` means the adapter does not know the command (an ELM327 before v1.3, or a clone), and its
-stored protocol is as it was. Whether an STN chip (an OBDLink) keeps it the way the ELM327 data sheet describes is not
-checked; the answer says so. It is refused, with nothing sent, for anything but an ELM327 or STN adapter (a CAN
-interface, an SLCAN adapter, a J2534 cable such as the OpenPort, a capture played back), for a device set to listen only,
+stored protocol is as it was. The OBDLink reference (FRPM) says `ATSP00` clears an OBDLink's saved protocol the same
+way; that is not yet seen on a real OBDLink, and the answer says so. It is refused, with nothing sent, for anything
+but an ELM327 or STN adapter (a CAN interface, an SLCAN adapter, a J2534 cable such as the OpenPort, a capture played back), for a device set to listen only,
 in a read-only session (`--read-only`, `ICARUS_READ_ONLY`, a guest session: those are about changes to a vehicle, and
 this is the adapter's memory, so keeping to them here is Icarus's own conservative choice), and while a recording or
 another program may have the adapter, as for `--adapter` above. The simulated adapter (`--adapter sim`) takes it too, and is said to be a stand-in.
@@ -185,7 +189,8 @@ past the ones the public table names: they are shown by their place ("counters 2
 **Vehicles on OBD over UDS** (SAE J1979-2, ISO 27145). Newer vehicles answer OBD-II's questions with UDS's reading
 services: nothing answers `01 00`, so the adapter's search finds no vehicle, and they answer `22 F400` instead. When
 that happens on connecting for `icarus obd info`, `codes` or `live`, Icarus asks `22 F400` on CAN (11-bit, then
-29-bit IDs, each protocol only tried, never written into the adapter as its default), asks `01 00` once more to be sure
+29-bit IDs, each protocol only tried with `ATTP`, never set with `ATSP`; an adapter with its memory function on still
+stores a tried protocol that answers as its default), asks `01 00` once more to be sure
 (a vehicle that answers it now is an OBD-II one whose engine computer was still starting), and reads the vehicle that
 way: `icarus obd live` reads each value as `22 F4xx` with the same formulas as service 01, `icarus obd info` the
 VIN and each module's calibration IDs, CVNs and name as `22 F802`, `F804`, `F806` and `F80A`, the check-engine light
@@ -1865,7 +1870,8 @@ answered a fixed distance away: GM's body modules (requests `240`-`24F`, answers
 by its number. 29-bit modules and GM's body range are read only, with no Clear button.
 A module written down with `bus = "ms-can"` (Ford's medium-speed CAN on pins 3 and 11) is asked through an OBDLink: Icarus
 switches the STN chip to that bus (`STP53`) for that module's requests only and back to the vehicle's own protocol
-(`ATTP6`, tried and not written into the adapter as its default) afterwards, whatever happened (a failed way back is
+(`ATTP6`, tried, not set with `ATSP6`; with the adapter's memory function on, it is stored as the default all the
+same) afterwards, whatever happened (a failed way back is
 tried again before the next request); a plain ELM327 lists such a module as not reachable, with the reason. A request longer than one CAN frame goes as `STPX` on an OBDLink and is
 refused on a plain ELM327. These STN commands are from the STN11xx/STN22xx reference and have been tested on the
 simulator only (`elm::STN_UNVERIFIED`).

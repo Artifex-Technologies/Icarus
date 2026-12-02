@@ -198,9 +198,23 @@ const NOT_ELM: &str = "not an ELM327 or STN adapter (a CAN interface, an SLCAN a
 /// performed for an SP 0 (or an SP A0, or SP 0A) command, but the command will still reset the protocol to 0 for you. If
 /// you really want to change what is stored in the internal EEPROM, you must now use the new AT SP 00 command." It also
 /// says SP 00 "should not normally be used when connecting to a vehicle": it is an adapter setting, sent only when I ask
-/// for it (`icarus doctor --adapter A --reset-protocol`), never at a connect. Whether an STN chip (an OBDLink) keeps it
-/// the same way is unverified: the data sheet is Elm Electronics' own, and the STN's reference was not checked for it.
+/// for it (`icarus doctor --adapter A --reset-protocol`), never at a connect. The OBDLink Family Reference and
+/// Programming Manual (FRPM, for the STN chips) says the same of an OBDLink: "If a protocol has already been saved to
+/// NVM, 'ATSP00' can be used to clear the NVM saved value and reset the protocol to Automatic." Not yet seen on a real
+/// OBDLink.
 pub const ERASE_STORED_PROTOCOL: &str = "ATSP00";
+
+/// The memory function's commands, `ATM0` (memory off) and `ATM1` (on): Icarus never sends either (ICA-238). With the
+/// memory function on, the ELM327 data sheet (ELM327DSI, "M0 and M1" and "TP h") says each valid protocol found, and a
+/// protocol tried with `ATTP` that proves valid, is stored as the adapter's new default. Turning memory off first would
+/// stop that, but only if `ATM0` is not itself kept. The ELM327 data sheet makes the setting volatile: its default "is
+/// determined by the voltage level at pin 5 during power up (or system reset)", and "Memory can always be enabled or
+/// disabled with the AT M1 and AT M0 commands". The OBDLink FRPM gives "ATM 1|0 Memory on*/off" (on by default) and
+/// "By default, memory is on, and OBDLink records the last detected protocol in non-volatile memory", and does not say
+/// whether `ATM0` is kept: its list of what is saved in non-volatile memory (STRSTNVM) does not name it, but nothing
+/// says it is not. An OBDLink is what I use, so an `ATM0` that might stay in its memory for every other program is not
+/// sent. A tried protocol may therefore still be stored; `ERASE_STORED_PROTOCOL` sets it back when I ask.
+pub const MEMORY_COMMANDS: [&str; 2] = ["ATM0", "ATM1"];
 
 /// What an ELM327 or STN adapter answered to `ERASE_STORED_PROTOCOL` (ICA-236).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -823,13 +837,16 @@ impl Elm {
     /// 500 kbit/s, 11-bit IDs (protocol 6) and then 29-bit (7), the only buses J1979-2 runs on through the OBD port as I
     /// know it (from memory, not from its text).
     ///
-    /// Each protocol is only tried (`ATTP`): `ATSP` with a protocol would write it into the adapter's memory as its
-    /// default (the ELM327 data sheet), wearing it with every try and leaving it there for other programs. A positive
-    /// answer is confirmed by asking `01 00` again on that protocol: a vehicle that answers it now (a module that was
-    /// still starting at the first search) is an OBD-II vehicle on that protocol (`Found::ObdIi`), and only one that
-    /// still gives nothing is taken for OBD on UDS (`Found::Uds`, `obd_on_uds` on). Any error on the way (a timeout, a
-    /// refused command) counts as not found; with nothing found the automatic search is set back (`ATSP0`, which writes
-    /// nothing) and its answer checked, asked once more after a "STOPPED" (a late answer cut short).
+    /// Each protocol is only tried (`ATTP`), never set: `ATSP` with a protocol writes it into the adapter's memory as its
+    /// default at once (the ELM327 data sheet), at every try. `ATTP` makes no write of its own, but the data sheet's "TP h"
+    /// and "M0 and M1" say that with the adapter's memory function on (AT M1, or its pin 5 high at power-up) a protocol
+    /// tried and found valid is stored as the new default all the same; Icarus does not change that setting (see
+    /// `MEMORY_COMMANDS`). A positive answer is confirmed by asking `01 00` again on that protocol: a vehicle that answers
+    /// it now (a module that was still starting at the first search) is an OBD-II vehicle on that protocol
+    /// (`Found::ObdIi`), and only one that still gives nothing is taken for OBD on UDS (`Found::Uds`, `obd_on_uds` on).
+    /// Any error on the way (a timeout, a refused command) counts as not found; with nothing found the automatic search is
+    /// set back (`ATSP0`, which since the ELM327's v1.3 writes nothing itself) and its answer checked, asked once more
+    /// after a "STOPPED" (a late answer cut short).
     fn find_obd_on_uds(&mut self) -> Found {
         const ASK: [u8; 3] = [0x22, 0xF4, 0x00];
         let reads = crate::uds::check_read_only(&ASK).is_ok() && self.read_only_check(&ASK).is_ok();
@@ -880,8 +897,9 @@ impl Elm {
 
     /// Sets the adapter up to listen only (ICA-80): reset, its formatting and the protocol given (an ELM327 protocol number:
     /// 6 is ISO 15765-4 CAN, 11-bit, 500 kbit/s, what most vehicles since 2008 use), and nothing else. The protocol is
-    /// only tried (`ATTP`), never set (`ATSP` with a protocol writes it into the adapter's memory as its default, the
-    /// ELM327 data sheet says, at every watch). No request goes onto
+    /// only tried (`ATTP`), never set (`ATSP` with a protocol writes it into the adapter's memory as its default at once,
+    /// the ELM327 data sheet says, at every watch). With the adapter's memory function on, a tried protocol found valid
+    /// is stored as its default all the same (`MEMORY_COMMANDS`). No request goes onto
     /// the bus, not even the protocol search `connect` makes with its first request. Watch with `monitor` or `monitor_ids`,
     /// which make the adapter silent first (it acknowledges nothing).
     pub fn listen(port: Box<dyn Port>, protocol: u8) -> Result<Elm, ObdError> {
@@ -915,9 +933,10 @@ impl Elm {
     /// says writes the protocol into the adapter's memory at once as its default; see `ERASE_STORED_PROTOCOL`). The data
     /// sheet's TP h is SP h without that immediate write, but with the adapter's memory function on (AT M1, or its pin 5
     /// high at power-up) a protocol tried and found valid is stored as the new default all the same: Icarus does not
-    /// change that setting. The adapter must take `ATTP6` and then say it is on protocol 6 itself (`ATDPN` answering
-    /// `6`): a search's `A6`, or any other, is refused in the check's own words, as `ObdError::ReadOnly`. It runs once,
-    /// after the serial speed is found (`bench_serial`), so no refusal is taken for an adapter at the wrong speed.
+    /// change that setting (`MEMORY_COMMANDS`). The adapter must take `ATTP6` and then say it is on protocol 6 itself
+    /// (`ATDPN` answering `6`): a search's `A6`, or any other, is refused in the check's own words, as
+    /// `ObdError::ReadOnly`. It runs once, after the serial speed is found (`bench_serial`), so no refusal is taken for
+    /// an adapter at the wrong speed.
     pub(crate) fn bench_protocol(mut self) -> Result<Elm, ObdError> {
         let refused =
             |why: String| ObdError::ReadOnly(format!("bench check: {why}: the check stops here"));
@@ -2080,8 +2099,9 @@ pub struct StnCommands {
     /// Switches to Ford's medium-speed CAN: ISO 15765, 11-bit IDs, 125 kbit/s, on OBD pins 3 and 11 (`STP 53`).
     pub ms_can: &'static str,
     /// Back to the vehicle's own OBD-II protocol on pins 6 and 14: ISO 15765-4 CAN, 11-bit, 500 kbit/s (`ATTP 6`, the
-    /// ELM327's own command, which the STN takes: the protocol tried, not written into the adapter's memory as `ATSP 6`
-    /// would at every switch). Switching to MS-CAN is offered only on that protocol.
+    /// ELM327's own command, which the STN takes: the protocol tried, with no write of its own as `ATSP 6` would make at
+    /// every switch; with the adapter's memory function on, protocol 6 found valid is stored as its default all the
+    /// same, `MEMORY_COMMANDS`). Switching to MS-CAN is offered only on that protocol.
     pub main_bus: &'static str,
     /// One request longer than a CAN frame, which the STN sends as ISO-TP frames itself: the header, the data, one answer
     /// expected (`STPX`). `{H}` and `{D}` are the header's and the data's hex digits.
@@ -3102,6 +3122,36 @@ pub(crate) mod tests {
             .filter(|c| c.starts_with("ATSP") || c.starts_with("ATTP"))
             .cloned()
             .collect()
+    }
+
+    /// ICA-238: the adapter's memory function is never turned on or off (`MEMORY_COMMANDS`): not at a connection, a
+    /// search for OBD over UDS with its tries (ATTP6, ATTP7), a bus watch or a bench check. Whether an OBDLink keeps
+    /// ATM0 in its memory is not known, so it is not sent.
+    #[test]
+    fn the_memory_function_is_never_changed() {
+        let never = |log: &std::sync::Mutex<Vec<String>>, what: &str| {
+            let l = log.lock().unwrap();
+            assert!(l.iter().any(|c| c == "ATZ"), "{what}: {l:?}");
+            assert!(
+                l.iter().all(|c| !MEMORY_COMMANDS.contains(&c.as_str())),
+                "{what}: {l:?}"
+            );
+        };
+        let (port, log) = rigged(SimCar::new(), |_| None);
+        Elm::connect(port).unwrap();
+        never(&log, "connect");
+        let (port, log) = rigged(SimCar::on_uds_obd(), |_| None);
+        Elm::connect_or_uds(port).unwrap();
+        assert_eq!(protocol_commands(&log), ["ATSP0", "ATTP6"]);
+        never(&log, "OBD over UDS");
+        let (port, log) = rigged(SimCar::new(), |_| None);
+        Elm::listen(port, 6).unwrap();
+        assert_eq!(protocol_commands(&log), ["ATTP6"]);
+        never(&log, "listen");
+        let (port, log) = rigged(SimCar::new(), |_| None);
+        Elm::bench(port).unwrap();
+        assert_eq!(protocol_commands(&log), ["ATTP6"]);
+        never(&log, "bench");
     }
 
     /// ICA-188: a vehicle that answers 01 00 connects as before, with nothing else sent onto the bus and OBD over UDS

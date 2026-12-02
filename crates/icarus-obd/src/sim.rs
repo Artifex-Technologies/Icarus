@@ -415,6 +415,18 @@ pub struct SimCar {
     /// (ATTP6): ATDPN answers with an "A" first, as an ELM327's automatic option stays on once its search has found the
     /// protocol.
     auto: bool,
+    /// The memory function (ICA-238; the ELM327 data sheet's "M0 and M1"): on at power-up and after every reset, as an
+    /// ELM327 with its pin 5 high (an OBDLink's default is on too), off after `ATM0` until the next reset or `ATM1`.
+    memory: bool,
+    /// The protocol kept in the adapter's memory as its default (its EEPROM): "0", the automatic search, from the
+    /// factory; a number set by `ATSP n` whatever the memory function says, or tried by `ATTP n` and found valid with it
+    /// on; "A" and a number when a search found that protocol with it on (the search stays on). `ATSP 0` (`A0`, `0A`)
+    /// writes nothing; `ATSP 00` writes "0". A reset starts on it.
+    stored: String,
+    /// The protocol set or tried by its number, not by a search (None while searching): what a try found valid stores.
+    tried: Option<String>,
+    /// No answer yet since the protocol was set, tried or reset: the first answer is when it is found valid.
+    unproven: bool,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -782,6 +794,10 @@ impl SimCar {
             uds_obd: false,
             searching: true,
             auto: true,
+            memory: true,
+            stored: "0".into(),
+            tried: None,
+            unproven: true,
         }
     }
 
@@ -930,6 +946,25 @@ impl SimCar {
     #[cfg(test)]
     pub(crate) fn speeds(&self) -> Option<(u32, u32)> {
         self.serial.as_ref().map(|s| (s.adapter, s.host))
+    }
+
+    /// The protocol the simulated vehicle answers on, as ATDPN gives its number: 7 (29-bit CAN) for the Honda, else 6.
+    fn protocol_digit(&self) -> &'static str {
+        if self.make == Make::Honda {
+            "7"
+        } else {
+            "6"
+        }
+    }
+
+    /// After a reset (ICA-238): the adapter starts on the protocol kept as its default, a search for "0" or "A" and a
+    /// number, that protocol alone for a number, none of it found valid yet.
+    fn start_on_stored(&mut self) {
+        let s = &self.stored;
+        self.searching = s == "0" || (s.len() == 2 && s.contains('A'));
+        self.auto = self.searching;
+        self.tried = (!self.searching).then(|| s.clone());
+        self.unproven = true;
     }
 
     /// A speed change asked for (`STBR`, `ATBRD`): to `baud`, if the adapter is on a modelled serial line and can make it.
@@ -2521,8 +2556,9 @@ impl SimCar {
                 (self.caf, self.csm, self.cmm) = (true, !self.loud, u8::from(self.loud));
                 (self.header, self.filter, self.priority) = (self.functional(), None, 0x18);
                 self.ms = false;
-                self.searching = true;
-                self.auto = true;
+                // memory on again (pin 5 high), and the protocol kept as the default taken up
+                self.memory = true;
+                self.start_on_stored();
                 // a full reset puts the serial speed back too (the ELM327 datasheet: a speed set by AT BRD lasts until
                 // AT Z; the warm start AT WS keeps it)
                 if let Some(line) = self.serial.as_mut().filter(|_| c == "ATZ") {
@@ -2531,6 +2567,11 @@ impl SimCar {
                 vec!["".into(), ELM_ID.into()]
             }
             "ATI" => vec![ELM_ID.into()],
+            // the memory function on or off (ICA-238): Icarus never sends either (`elm::MEMORY_COMMANDS`)
+            "ATM0" | "ATM1" => {
+                self.memory = c.ends_with('1');
+                ok
+            }
             _ if c.starts_with("STBR") && !c.starts_with("STBRT") && self.stn => {
                 self.change_speed(c[4..].parse().ok());
                 return;
@@ -2555,8 +2596,11 @@ impl SimCar {
             // the protocol it is on: "A" first when the automatic search chose it (ATSP0; still so once the search has
             // found it), the number alone after a protocol was set or tried by itself (ATTP6)
             "ATDPN" => {
-                let n = if self.make == Make::Honda { "7" } else { "6" };
-                vec![format!("{}{n}", if self.auto { "A" } else { "" })]
+                vec![format!(
+                    "{}{}",
+                    if self.auto { "A" } else { "" },
+                    self.protocol_digit()
+                )]
             }
             "ATMA" | "STMA" | "STM" => {
                 if c != "ATMA" && !self.stn {
@@ -2708,16 +2752,28 @@ impl SimCar {
                 Some(v) => format!("{v:.1}V"),
                 None => "?".into(),
             }],
-            // set a protocol (ATSP, kept by a real adapter as its default) or try one (ATTP, not kept): both put the
-            // adapter on an OBD-II protocol, the main bus. 0 is the automatic search (00 too: ATSP00 writes it as the
-            // stored protocol), and A before or after a protocol a search that tries that one first; A alone is
-            // protocol A, J1939
+            // set a protocol (ATSP, written as the default whatever the memory function says) or try one (ATTP, no
+            // write of its own; stored once found valid with the memory function on): both put the adapter on an
+            // OBD-II protocol, the main bus. 0 is the automatic search (00 too: ATSP00 writes it as the stored
+            // protocol), and A before or after a protocol a search that tries that one first; A alone is protocol A,
+            // J1939
             _ if c.starts_with("ATSP") || c.starts_with("ATTP") => {
                 let p = &c[4..];
                 self.ms = false;
                 self.searching = matches!(p, "0" | "00")
                     || (p.len() == 2 && (p.starts_with('A') || p.ends_with('A')));
                 self.auto = self.searching;
+                self.tried = (!self.searching).then(|| p.to_string());
+                self.unproven = true;
+                if c.starts_with("ATSP") {
+                    match p {
+                        // since the ELM327's v1.3 these set the search without writing it
+                        "0" | "A0" | "0A" => {}
+                        "00" => self.stored = "0".into(),
+                        _ if self.searching => self.stored = format!("A{}", p.replace('A', "")),
+                        _ => self.stored = p.to_string(),
+                    }
+                }
                 ok
             }
             _ if c.starts_with("ATL") || c.starts_with("ATST") || c.starts_with("ATAT") => ok,
@@ -2755,6 +2811,13 @@ impl SimCar {
                 } else if lines != ["NO DATA"] && lines != ["?"] {
                     // an answer: the search found its protocol and keeps it
                     self.searching = false;
+                    // the protocol found valid: with the memory function on it becomes the default (ICA-238)
+                    if std::mem::take(&mut self.unproven) && self.memory {
+                        self.stored = match &self.tried {
+                            Some(p) => p.clone(),
+                            None => format!("A{}", self.protocol_digit()),
+                        };
+                    }
                 }
                 lines
             }
@@ -3074,7 +3137,8 @@ mod tests {
 
     /// ATDPN as an ELM327 answers it: "A6" while the automatic search chose the protocol, before and after the search
     /// has found it (the automatic option stays on), "6" after the protocol was tried by itself (ATTP6), and "A6" again
-    /// after ATSP0 or a reset.
+    /// after ATSP0 or a reset. ICA-238: the try is made with the memory function off (ATM0), so the reset goes back to
+    /// the search; with it on, a try found valid is what the reset starts on.
     #[test]
     fn atdpn_keeps_the_a_after_an_automatic_search() {
         let mut s = SimCar::new();
@@ -3090,10 +3154,53 @@ mod tests {
         };
         assert_eq!(dpn(&mut s, ""), "A6");
         assert_eq!(dpn(&mut s, "ATSP0\r0100\r"), "A6", "the search found it");
-        assert_eq!(dpn(&mut s, "ATTP6\r"), "6");
+        assert_eq!(dpn(&mut s, "ATM0\rATTP6\r"), "6");
         assert_eq!(dpn(&mut s, "0100\r"), "6");
         assert_eq!(dpn(&mut s, "ATSP0\r"), "A6");
         assert_eq!(dpn(&mut s, "ATTP6\rATZ\rATE0\r"), "A6");
+        // memory on again after the reset: the try found valid is stored, and the next reset starts on it
+        assert_eq!(dpn(&mut s, "ATTP6\r0100\rATZ\rATE0\r"), "6");
+        assert_eq!(dpn(&mut s, "ATSP00\rATZ\rATE0\r"), "A6");
+    }
+
+    /// ICA-238: the memory function as the ELM327 data sheet gives it ("M0 and M1", "TP h", "SP h", "SP 00"). On from
+    /// the start and after every reset; a protocol tried with ATTP is stored as the default only once an answer shows it
+    /// valid and only with memory on; ATSP with a number stores it whatever the memory function says; ATSP0 writes
+    /// nothing, ATSP00 writes the search; a search found valid with memory on is stored as "A" and its number.
+    #[test]
+    fn a_tried_protocol_is_stored_only_with_memory_on() {
+        let mut s = SimCar::new();
+        let send = |s: &mut SimCar, cmds: &str| {
+            s.send(format!("ATE0\r{cmds}").as_bytes()).unwrap();
+            let mut b = [0u8; 4096];
+            while s.recv(&mut b, Duration::ZERO).unwrap() > 0 {}
+        };
+        assert!(s.memory, "on from the start");
+        assert_eq!(s.stored, "0", "the automatic search, from the factory");
+        // memory off: a try found valid is not stored
+        send(&mut s, "ATM0\rATTP6\r0100\r");
+        assert!(!s.memory);
+        assert_eq!(s.stored, "0");
+        // the reset turns memory back on; a try is not stored until it is found valid
+        send(&mut s, "ATZ\rATTP6\r");
+        assert!(s.memory);
+        assert_eq!(s.stored, "0", "tried, not yet found valid");
+        send(&mut s, "0100\r");
+        assert_eq!(s.stored, "6", "found valid with memory on");
+        // ATSP0 writes nothing; ATSP00 writes the search
+        send(&mut s, "ATSP0\r");
+        assert_eq!(s.stored, "6");
+        send(&mut s, "ATSP00\r");
+        assert_eq!(s.stored, "0");
+        // ATSP with a number is written at once, memory off or not
+        send(&mut s, "ATM0\rATSP7\r");
+        assert_eq!(s.stored, "7");
+        // memory turned on again by ATM1: the search found valid is stored with the search kept on
+        send(&mut s, "ATSP00\rATM1\rATSP0\r0100\r");
+        assert_eq!(s.stored, "A6");
+        // only the first answer after a try counts: memory turned on after it stores nothing
+        send(&mut s, "ATSP00\rATM0\rATTP6\r0100\rATM1\r0100\r");
+        assert_eq!(s.stored, "0");
     }
 
     /// ICA-80: a second simulated adapter listening on the same bus sees another adapter's requests and their answers, and
