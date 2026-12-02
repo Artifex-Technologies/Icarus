@@ -750,6 +750,21 @@ mod tests {
         assert!(log.contains(&"atr 16".to_string()), "{log:?}");
     }
 
+    /// ICA-151: the bench ECM (`sim:bench`) behind the cable: both calibrations and the donor VIN read, the rest of the
+    /// bus silent.
+    #[test]
+    fn a_bench_ecm_over_an_openport() {
+        let (cable, _) = Cable::new(SimCar::bench(crate::simecu::Bench::default()));
+        let mut l = PassThruLink::connect(OpenPort::open(cable).unwrap()).unwrap();
+        let ids = crate::j1979::calibration_ids(&mut l).unwrap();
+        assert_eq!(ids.len(), 2, "the Main and the Sub CPU: {ids:?}");
+        assert_eq!(
+            crate::j1979::vin(&mut l).unwrap().as_deref(),
+            Some(crate::simecu::DONOR_VIN)
+        );
+        assert!(l.request_to(0x7C0, 0x7C8, &[0x22, 0xF1, 0x87]).is_err());
+    }
+
     #[test]
     fn a_refusal_is_said_with_its_j2534_name() {
         let (cable, _) = Cable::new(SimCar::new());

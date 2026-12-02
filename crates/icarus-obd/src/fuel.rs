@@ -645,6 +645,12 @@ pub fn which_vehicle(vin: Option<&str>) -> Result<(String, PathBuf), String> {
         if v == crate::sim::VIN {
             return Err("the simulated vehicle has no folder, so no fuel log".into());
         }
+        // a stand-in's VIN (the simulated bench ECM's, a replay's masked one), a blank one or one that is not a VIN
+        // names no folder: none is made for it (ICA-151)
+        if crate::garage::no_vehicle(&v) {
+            let why = crate::garage::unsavable(&v).err().unwrap_or_default();
+            return Err(format!("{why} (no vehicle folder)"));
+        }
         return Ok((v.clone(), folder(&v)));
     }
     let all = crate::garage::vehicles();
@@ -770,6 +776,24 @@ mod tests {
             note: String::new(),
             before: None,
         }
+    }
+
+    /// ICA-151: a VIN that names no vehicle (the simulated bench ECM's donor VIN, a replay's masked one, a blank one, one
+    /// that is not a VIN) gets no folder from a fuel, experiment or garage command, and the simulated vehicle none either.
+    #[test]
+    fn a_vin_that_names_no_vehicle_gets_no_folder() {
+        for vin in [
+            crate::simecu::DONOR_VIN,
+            "5tficarusbench001",
+            crate::replay::MASKED_VIN,
+            "00000000000000000",
+            "../../etc/passwd!",
+        ] {
+            let why = which_vehicle(Some(vin)).unwrap_err();
+            assert!(why.contains("no vehicle folder"), "{vin}: {why}");
+        }
+        assert!(which_vehicle(Some(crate::sim::VIN)).is_err());
+        assert_eq!(line_for(Some(crate::simecu::DONOR_VIN)), None);
     }
 
     #[test]

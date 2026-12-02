@@ -319,10 +319,15 @@ pub fn ensure_in(lib: &Path, vin: &str, name: Option<&str>) -> std::io::Result<P
 /// Whether `vin` can name a vehicle in the garage: seventeen characters, each a letter or a digit, and not one
 /// character repeated (`benchmake::blank`: a bench ECU's zeros or F's, a replay's asterisks). Anything else names no
 /// vehicle: a filler VIN would give every blank ECU one folder, and a VIN is used as a folder's name and a key in my
-/// files, so what a module sends in its place (`../`, a dot, a slash) must never get that far.
+/// files, so what a module sends in its place (`../`, a dot, a slash) must never get that far. Nor the simulated bench
+/// ECM's donor VIN (`simecu::DONOR_VIN`, ICA-151): well-formed, but a stand-in's, and nothing it answers is a
+/// vehicle's fact.
 pub fn storable(vin: &str) -> bool {
     let v = vin.trim();
-    v.len() == 17 && v.bytes().all(|b| b.is_ascii_alphanumeric()) && !crate::benchmake::blank(v)
+    v.len() == 17
+        && v.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !crate::benchmake::blank(v)
+        && !v.eq_ignore_ascii_case(crate::simecu::DONOR_VIN)
 }
 
 /// Whether `vin` is no vehicle's: the simulated vehicle's, or one that cannot name a vehicle (`storable`: a replayed
@@ -339,6 +344,11 @@ pub fn unsavable(vin: &str) -> Result<(), String> {
         Ok(())
     } else if crate::replay::vin_is_masked(vin) {
         Err("this is a replayed capture (its VIN is masked), not a vehicle: nothing is saved for it".into())
+    } else if vin.trim().eq_ignore_ascii_case(crate::simecu::DONOR_VIN) {
+        Err(
+            "this is the simulated bench ECM (sim:bench), not a vehicle: nothing is saved for it"
+                .into(),
+        )
     } else {
         Err(
             "this VIN is blank or not a VIN (17 letters and digits), so nothing is saved under it"

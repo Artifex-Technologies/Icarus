@@ -10,7 +10,7 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 
 | Area | What Icarus has |
 | --- | --- |
-| Codes | every module (UDS, KWP2000), meanings, where to start, parts and look-up links, freeze frame, a UDS module's own snapshot records beside its codes (ICA-176), readiness (since the clear and this drive cycle, PID 41), the OBD standard the vehicle meets (PID 1C) and the monitors' in-use counters (09 08 / 0B; ICA-173), a "codes recently cleared?" verdict (ICA-174), a misfire summary (ICA-175), reports, clearing (report first), Mode 06 test results (CAN); a health check (`obd health`, the Vehicle page's card; ICA-214): failed codes, monitors, misfire counts and total fuel trims per bank (warm, closed loop; a cruise only when steady) with the signed gap between banks, each beside the vehicle's own earlier checks (`Logs/health-history.jsonl`, one JSON line a check; none for a blank VIN), drift said in words (5 points or more), reads only |
+| Codes | every module (UDS, KWP2000), meanings, where to start, parts and look-up links, freeze frame, a UDS module's own snapshot records beside its codes (ICA-176), readiness (since the clear and this drive cycle, PID 41), the OBD standard the vehicle meets (PID 1C) and the monitors' in-use counters (09 08 / 0B; ICA-173), a "codes recently cleared?" verdict (ICA-174), a misfire summary (ICA-175), reports, clearing (report first), Mode 06 test results (CAN); a health check (`obd health`, the Vehicle page's card; ICA-214): failed codes, monitors, misfire counts and total fuel trims per bank (warm, closed loop; a cruise only when steady) with the signed gap between banks, each beside the vehicle's own earlier checks (`Logs/health-history.jsonl`, one JSON line a check; none for a blank VIN or one that names no vehicle), drift said in words (5 points or more), reads only |
 | Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (a named watch list kept in `recording.toml`: everyday, hills and snow built in, mine beside them, one marked for every recording; `--watch-list NAME`, `--watch NAME`; matched as whole words, an entry the set does not have named at the start, one request a module and name) every sweep, a list's slower entries (`slow:`, such as everyday's misfire count) one every 2 s or so in turn among them, in the place of the request in turn, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
 | Bidirectional | actuator tests, fenced (hold-to-run, conditions, airbag ban, key modules fenced by address) |
 | Configuration | tires/gears calculator, speedometer check (at a steady speed, `gps speed`; the reported speed against GPS over a whole recorded drive, `logs speedo`, ICA-116), battery and charging check |
@@ -741,6 +741,52 @@ below), which is why a session could not be replayed from it.
 recording through `drivelog::series`: a column is taken when it is one of the simulated engine's values, read by the
 time gone by on a clock the caller gives (the computer's from `Target::open`, a counted one in the tests), an empty
 cell or one that is not a number holding the last value, and encoded back to bytes by `j1979::Pid::encode`.
+
+## A bench ECM, simulated (ICA-151)
+
+`crates/icarus-obd/src/simecu.rs`, `--adapter sim:bench[:OPTION,...]`: a spare engine computer on a bench harness, for
+trying the bench rules before a real one is on my bench. The rules it keeps:
+
+1. **One place, every link.** It sits behind the simulated vehicle's module dispatch (`SimCar::bench`): the engine's
+   addresses and OBD-II's broadcast go to it, so the simulated ELM327, `canlink::SimBus` and `passthru::SimPassThru`
+   (and the OpenPort's and the Mongoose's stand-in cables) all reach it, and every safeguard above them runs
+   unchanged.
+2. **Only the engine computer on the bench.** The Main CPU answers on 7E0/7E8 and 700, a Sub CPU (fitted unless
+   `nosub`) on 7E1/7E9 and 701, each with its own calibration ID and CVN; without a Sub CPU the Main CPU gives both.
+   In the `bench` variant every other address is silent (7B0, 780, 7C0, 7C4, the gateway at 750), and a bus watch
+   shows only the engine computer's own message (0 rpm), no other module and no other tool talking to it; the `vehicle`
+   variant is the same engine computer in the simulated vehicle, its other modules answering as `sim` has them but for
+   the transmission: its addresses (7E1/7E9, 701) are the Sub CPU's, or silent without one, and a bus watch there shows
+   no other tool's requests to the engine computer. Icarus names 7E9 by its address, so the Sub CPU shows as the
+   "transmission", its own module name (09 0A, "ECM2-EngineCtrlSub") beside it.
+3. **Reads only.** A request that would change something is refused, never answered positively (`simecu::SERVICES`),
+   checked in ISO 14229-1's order through the simulated vehicle's own `sim::iso_refusal` (an unknown service 11, a
+   service kept to another session 7F, too short 13, an unknown sub-function 12, a wrong length 13). Then: another
+   session 12 (it has none), clearing codes (14, and OBD-II's 04) and a reset (11) 22 (conditions not correct, as an
+   engine computer answers when its conditions are not met), and security access, communication control, writing,
+   output control, routines, the transfer services, writing memory and code setting 7F, service not supported in
+   active session: that one is this simulation's choice, keeping every such service to a session it does not have,
+   not a rule of the standard's. To a request sent to every module (7DF) the refusals 11, 12, 31, 7E and 7F are left
+   unsaid, as ISO 14229-1 has it as I remember it (not checked against its text); OBD-II's 04 there is still refused
+   22.
+4. **What can be set**: the VIN (a made-up donor's, seventeen zero bytes, or seventeen bytes of FF; the last two read
+   as no VIN), the two calibrations, the codes (B2799 and three open circuits by default; service 03 gives the P codes,
+   the engine's own `19 02` every one), and the supply the adapter measures (13.5 V; sagging 0.3 V a reading from
+   12.8 V; 16.4 V; or read at the connect and never again, so a write's own reading gets none).
+5. **A bench session keeps nothing as a vehicle's fact**, by the rules a real bench ECU follows (ICA-222's bench make,
+   rule 2 of a capture played back). The donor VIN is well-formed and names Toyota, so the Read-Only switch and a bench
+   make treat it as any such VIN (a bench make is refused as needless, the VIN giving the make); but it is a
+   stand-in's, so `garage::storable` names it no vehicle: no folder, no calibration, code or health history, no record,
+   no module-data state beyond the run, no name, tires or Read-Only entry, no fuel log, experiment or gearing
+   (`fuel::which_vehicle`, which `icarus fuel`, `logs experiment` and `garage gears`/`calibrations` ask, refuses every
+   VIN that names no vehicle). A blank or unprintable VIN reads as none, so
+   nothing is kept by VIN, and a bench make named for it is kept on the link, for that connection only. The adapter
+   is never remembered (`port::stands_in`), and a drive recorded on it carries `# stand-in:` (`Link::stand_in`).
+6. **Made up.** Its calibration IDs, CVNs, part numbers and donor VIN are invented; its addresses are OBD-II's and the
+   simulated vehicle's own. Three of its codes are SAE J2012's own; B2799 is in the range J2012 leaves to the maker,
+   and its meaning (the engine immobilizer system) is Toyota's.
+
+The programming side (sessions, security access, erasing and downloading, boot mode, faults on demand) is not in it.
 
 ## Discovery reads (ICA-125)
 

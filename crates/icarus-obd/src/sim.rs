@@ -400,6 +400,9 @@ pub struct SimCar {
     no_count: bool,
     /// A recorded drive the engine's live values come from (`replaying`); every other value is the simulation's own.
     replay: Option<DriveReplay>,
+    /// A bench engine computer in place of the engine's (`bench`, `sim:bench`): it answers the engine's addresses and
+    /// OBD-II's broadcast, and on the bench nothing else answers.
+    bench: Option<crate::simecu::BenchEcu>,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -475,11 +478,11 @@ const SUPPORTED_ONLY_TRANSMISSION: &[u8] = &[
 /// A UDS service the simulated modules know: its identifier, the shortest request it takes (the identifier and, for a
 /// service with sub-functions, the sub-function), its sub-functions (none: a service without them), and whether only the
 /// extended session (10 03) takes it at all.
-struct UdsService {
-    sid: u8,
-    min_len: usize,
-    subs: &'static [u8],
-    extended_only: bool,
+pub(crate) struct UdsService {
+    pub(crate) sid: u8,
+    pub(crate) min_len: usize,
+    pub(crate) subs: &'static [u8],
+    pub(crate) extended_only: bool,
 }
 
 /// The services every simulated UDS module takes (diagnostic session control, ECU reset, clearing and reading codes,
@@ -636,7 +639,7 @@ const FIRST_RECORD: usize = 2 + 2 + 20;
 
 /// Services whose sub-function byte carries ISO 14229-1's "suppress positive response" bit (80): with it set, the module
 /// does what it is asked and answers only a refusal.
-const SUPPRESSIBLE: &[u8] = &[0x10, 0x11, 0x31, 0x3E];
+pub(crate) const SUPPRESSIBLE: &[u8] = &[0x10, 0x11, 0x31, 0x3E];
 
 /// How a simulated UDS module refuses `req` before it looks at what is asked, in ISO 14229-1's order of checks (its
 /// general server response behaviour): the service unknown (11); not in the active session (7F); shorter than the service
@@ -644,7 +647,7 @@ const SUPPRESSIBLE: &[u8] = &[0x10, 0x11, 0x31, 0x3E];
 /// the message's length wrong for that sub-function or service (13). Security access (33) never comes first: no simulated
 /// service needs it. What a service checks after these, in ISO's order (its conditions 22, the request sequence 24, a
 /// value out of range 31), is its own answer's. `req` has the suppress bit taken off its sub-function already.
-fn iso_refusal(svc: Option<&UdsService>, req: &[u8], extended: bool) -> Option<u8> {
+pub(crate) fn iso_refusal(svc: Option<&UdsService>, req: &[u8], extended: bool) -> Option<u8> {
     let Some(svc) = svc else { return Some(0x11) };
     if svc.extended_only && !extended {
         return Some(0x7F);
@@ -762,6 +765,7 @@ impl SimCar {
             engine_only: false,
             no_count: false,
             replay: None,
+            bench: None,
         }
     }
 
@@ -788,6 +792,25 @@ impl SimCar {
                 std::sync::Arc::new(move || start.elapsed().as_secs_f64()),
             )
             .map_err(|why| format!("not a drive recording to replay: {why}"))
+    }
+
+    /// A bench engine computer (`sim:bench`, ICA-151, `simecu`): set up as `setup` says, the ignition on and no engine
+    /// turning. In its `vehicle` variant the simulated vehicle's other modules answer around it.
+    pub fn bench(setup: crate::simecu::Bench) -> SimCar {
+        SimCar {
+            bench: Some(crate::simecu::BenchEcu::new(setup)),
+            engine_on: false,
+            ..SimCar::new()
+        }
+    }
+
+    /// What an adapter measures at the OBD port's battery pin now (`ATRV`, a J2534 device's battery reading): the
+    /// simulated vehicle's 12.6 V, or a bench's supply (`simecu::Supply`; None when the reading fails).
+    pub(crate) fn battery_volts(&mut self) -> Option<f64> {
+        match self.bench.as_mut() {
+            Some(b) => b.measure(),
+            None => Some(12.6),
+        }
     }
 
     /// A replayed drive's value of `pid` as the engine answers it (the bytes that read nearest to it), when the
@@ -1383,7 +1406,8 @@ impl SimCar {
         out
     }
 
-    fn bitmap(pids: &[u8], base: u8) -> [u8; 4] {
+    /// A service 01/09 support map: the four bytes after `base` listing `pids`.
+    pub(crate) fn bitmap(pids: &[u8], base: u8) -> [u8; 4] {
         let mut m = [0u8; 4];
         for &p in pids {
             if p > base && (p as u16) <= base as u16 + 32 {
@@ -1397,18 +1421,28 @@ impl SimCar {
     /// What the bus carries in one tick (5 ms): wheel speeds and an engine message every tick, a status message every 10, a
     /// door switch every 20 (it flips every 400), and every 400 ticks another tool changing a cluster setting and an ABS
     /// setting, then running a throttle test and an ABS pump test, for the analyser to learn.
-    fn bus_tick(&self, t: u64) -> Vec<String> {
+    ///
+    /// With a bench engine computer (`bench`), the engine message says 0 rpm and no tool talks to the engine's
+    /// addresses (it answers no write); on the bench (`simecu::Variant::Bench`) the engine message is all there is.
+    pub(crate) fn bus_tick(&self, t: u64) -> Vec<String> {
         if self.make == Make::Truck {
             return j1939_tick(t);
         }
         let mut out = Vec::new();
-        let rpm = (790.0 + 40.0 * (t as f64 * 0.05).sin()) as u16;
-        out.push(format!("0B4 00 00 00 00 00 00 00 {:02X}", t as u8));
-        out.push(format!(
+        let rpm = match self.bench {
+            Some(_) => 0,
+            None => (790.0 + 40.0 * (t as f64 * 0.05).sin()) as u16,
+        };
+        let engine = format!(
             "2C4 {:02X} {:02X} 00 1C 00 00 00 00",
             (rpm >> 8) as u8,
             rpm as u8
-        ));
+        );
+        if self.bench.as_ref().is_some_and(|b| b.alone()) {
+            return vec![engine];
+        }
+        out.push(format!("0B4 00 00 00 00 00 00 00 {:02X}", t as u8));
+        out.push(engine);
         if self.busy {
             // a busy bus's other nodes, every tick
             for k in 0..8u32 {
@@ -1464,7 +1498,10 @@ impl SimCar {
         ];
         if (100..100 + script.len() as u64 * 10).contains(&step) && (step - 100).is_multiple_of(10)
         {
-            out.push(script[((step - 100) / 10) as usize].to_string());
+            let line = script[((step - 100) / 10) as usize];
+            if self.bench.is_none() || !line.starts_with("7E") {
+                out.push(line.to_string());
+            }
         }
         out
     }
@@ -1758,6 +1795,14 @@ impl SimCar {
     /// (`iso_refusal`, ICA-153) and answers nothing to a request with the suppress-positive bit that it carries out; a
     /// KWP2000 module refuses anything else as "not supported" (11). Silence where no module is.
     fn module(&mut self, tx: u32, req: &[u8]) -> Option<Vec<u8>> {
+        if let Some(b) = self.bench.as_mut() {
+            if b.owns(tx) {
+                return b.module(tx, req);
+            }
+            if b.alone() {
+                return None;
+            }
+        }
         let refuse = |code: u8| Some(vec![0x7F, req[0], code]);
         if self.busy_data == Some(tx) && req.first() == Some(&0x22) {
             return refuse(0x21);
@@ -2168,6 +2213,9 @@ impl SimCar {
         if self.ms {
             return msgs; // OBD-II is on the main bus only
         }
+        if let Some(b) = self.bench.as_mut() {
+            return b.broadcast(req);
+        }
         match req {
             [0x01, pids @ ..] if pids.len() > 1 => {
                 // several PIDs (CAN, up to six): one answer per module with each PID it has, in the order asked
@@ -2500,7 +2548,10 @@ impl SimCar {
             _ if c.starts_with("ATFCSH") || c.starts_with("ATFCSD") || c.starts_with("ATFCSM") => {
                 ok
             }
-            "ATRV" => vec!["12.6V".into()],
+            "ATRV" => vec![match self.battery_volts() {
+                Some(v) => format!("{v:.1}V"),
+                None => "?".into(),
+            }],
             _ if c.starts_with("ATSP") => {
                 self.ms = false; // an OBD-II protocol: the main bus
                 ok

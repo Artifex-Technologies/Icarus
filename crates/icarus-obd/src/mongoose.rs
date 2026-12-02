@@ -641,6 +641,23 @@ mod tests {
         );
     }
 
+    /// ICA-151: the bench ECM (`sim:bench`) behind the cable: both calibrations and the donor VIN read, the rest of the
+    /// bus silent.
+    #[test]
+    fn a_bench_ecm_over_a_mongoose() {
+        let mut cable = Cable::new();
+        cable.bus = SimBus::new(SimCar::bench(crate::simecu::Bench::default()));
+        let m = Mongoose::open(cable, 500_000).unwrap();
+        let mut l = CanLink::connect(m, "/dev/ttyACM0").unwrap();
+        let ids = crate::j1979::calibration_ids(&mut l).unwrap();
+        assert_eq!(ids.len(), 2, "the Main and the Sub CPU: {ids:?}");
+        assert_eq!(
+            crate::j1979::vin(&mut l).unwrap().as_deref(),
+            Some(crate::simecu::DONOR_VIN)
+        );
+        assert!(l.request_to(0x7C0, 0x7C8, &[0x22, 0xF1, 0x87]).is_err());
+    }
+
     #[test]
     fn no_battery_voltage_is_said() {
         let mut c = Cable::new();

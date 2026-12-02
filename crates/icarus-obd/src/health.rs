@@ -823,6 +823,14 @@ pub fn keep(c: Check) -> Health {
             "blank VIN, so the check was not kept (it could be any bench ECU's)",
         );
     }
+    // a VIN that names no vehicle but is not blank (the simulated bench ECM's donor VIN, one that is not a VIN) would
+    // otherwise be kept beside the simulated vehicle's own checks, and compared with them (ICA-151)
+    if vin != crate::sim::VIN && !crate::garage::storable(&vin) {
+        return unkept(
+            c,
+            "this VIN names no vehicle (a stand-in's, or not a VIN), so the check was not kept",
+        );
+    }
     match path(&vin).and_then(|p| keep_in(&p, &c).map(|s| (p, s))) {
         Ok((p, said)) => Health {
             check: c,

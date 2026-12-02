@@ -46,6 +46,7 @@ pub trait Port {
 ///   `sim:engine`                   the simulated car with the engine alone answering OBD-II (ICA-118)
 ///   `sim:revving`                  the simulated car with its engine revved up and down, 800 to 2,800 rpm (ICA-128)
 ///   `sim:replay=FILE`              the simulated car answering its live values from a recorded drive (ICA-127)
+///   `sim:bench[:OPTION,...]`       a bench engine computer, alone or in the simulated car (ICA-151, `simecu::Bench::parse`)
 ///   `replay:FILE`                  a capture played back: a real vehicle's recorded answers, no vehicle (ICA-127)
 ///   `/dev/ttyUSB0` or `/dev/ttyUSB0@115200`   a USB adapter (38400 baud unless given)
 ///   `bt:AA:BB:CC:DD:EE:FF` or `...#2`         a paired Bluetooth adapter, RFCOMM channel 1 unless given
@@ -100,6 +101,8 @@ pub enum Target {
     /// `sim:replay=FILE`: the simulated vehicle answering its OBD-II live values from the drive recording in that file
     /// (`SimCar::replaying`), everything else as `sim`.
     SimReplay(std::path::PathBuf),
+    /// `sim:bench[:OPTION,...]`: a bench engine computer (`simecu`), set up as the options say.
+    SimBench(crate::simecu::Bench),
 }
 
 /// Whether `spec`, an adapter as written, is a stand-in for one: every simulated vehicle (`sim` and each `sim:` form:
@@ -307,7 +310,8 @@ impl Target {
             Target::Sim { .. }
             | Target::J2534(J2534Device::Sim)
             | Target::Replay(_)
-            | Target::SimReplay(_) => true,
+            | Target::SimReplay(_)
+            | Target::SimBench(_) => true,
             Target::Serial { path, .. }
             | Target::Slcan { path, .. }
             | Target::J2534(J2534Device::OpenPort(Some(path)) | J2534Device::Mongoose(path)) => {
@@ -362,6 +366,15 @@ impl Target {
                 }
                 return Ok(target(file.into()));
             }
+        }
+        if let Some(options) = s.strip_prefix("sim:bench").and_then(|r| {
+            if r.is_empty() {
+                Some(r)
+            } else {
+                r.strip_prefix(':')
+            }
+        }) {
+            return crate::simecu::Bench::parse(options).map(Target::SimBench);
         }
         if matches!(
             s,
@@ -509,6 +522,7 @@ impl Target {
             Target::SimReplay(file) => {
                 Box::new(crate::sim::SimCar::replaying_file(file).map_err(io::Error::other)?)
             }
+            Target::SimBench(setup) => Box::new(crate::sim::SimCar::bench(setup.clone())),
             Target::Serial { path, baud } => Box::new(open_serial(path, *baud)?),
             Target::Bluetooth { addr, channel } => Box::new(open_rfcomm(*addr, *channel)?),
             Target::Tcp(hostport) => {

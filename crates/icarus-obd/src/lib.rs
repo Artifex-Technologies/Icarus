@@ -64,6 +64,7 @@ pub mod roles;
 pub mod service;
 pub mod settings;
 pub mod sim;
+pub mod simecu;
 pub mod slcan;
 pub mod snapshot;
 pub mod socketcan;

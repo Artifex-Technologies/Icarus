@@ -345,3 +345,22 @@ pub fn cmd_calibrations(a: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// ICA-151: `icarus garage gears VIN ...` and `garage calibrations VIN` by the simulated bench ECM's donor VIN or a
+    /// blank VIN name no vehicle: refused before anything is written, no folder made.
+    #[test]
+    fn a_garage_command_refuses_a_vin_that_names_no_vehicle() {
+        for vin in [icarus_obd::simecu::DONOR_VIN, "00000000000000000"] {
+            let words = [vin.to_string(), "3.5".into(), "2.1".into()];
+            let why = super::cmd_gears(&words).unwrap_err();
+            assert!(why.contains("no vehicle folder"), "{vin}: {why}");
+            let why = super::cmd_calibrations(&words[..1]).unwrap_err();
+            assert!(why.contains("no vehicle folder"), "{vin}: {why}");
+        }
+        assert!(!icarus_obd::garage::vehicles()
+            .iter()
+            .any(|(v, _, _)| v == icarus_obd::simecu::DONOR_VIN));
+    }
+}

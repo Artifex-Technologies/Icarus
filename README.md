@@ -1614,6 +1614,7 @@ The adapter `A` is one of:
 | `sim:j2534` | the simulated vehicle behind a simulated J2534 device |
 | `replay:FILE` | no vehicle: a capture played back, a real vehicle's recorded answers (see Playing a capture back) |
 | `sim:replay=FILE` | the simulated vehicle answering its live values from a drive recording |
+| `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
 
 `ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
 `--guest` makes it a guest session (read-only, and nothing of the vehicle kept).
@@ -1696,6 +1697,38 @@ value the simulated engine offers (`"Engine speed [rpm]"`, `"Vehicle speed [km/h
 of the time gone by since connecting, an empty cell holding the value before it and the last row staying once the
 drive is over; every other column is left alone, and every other value is the simulation's own. It shows a real drive
 moving through the gauges, the charts and a new recording.
+
+### A simulated bench ECM
+
+`sim:bench` is a spare engine computer on a bench harness, so I can try what Icarus does with one before mine is on the
+bench. Only the engine computer answers: OBD-II's engine addresses (7E0, answering from 7E8) and 700, with a Sub CPU on
+7E1/7E9 and 701 (an engine computer with a Main and a Sub calibration). Everything else on the bus is silent, and a bus
+watch shows only the engine computer's own message. Icarus names 7E9 by its address, so the Sub CPU shows as the
+"transmission", with its own module name (ECM2-EngineCtrlSub) beside it. Options go after a colon, separated by commas:
+
+| Option | |
+| --- | --- |
+| `vehicle` | the same engine computer fitted in the simulated vehicle: its other modules (7B0, 780, 7C0, 7C4, the gateway at 750) answer as `sim` has them (`bench`, the default, has them silent), except its transmission, whose addresses (7E1/7E9, 701) are the Sub CPU's |
+| `vin=donor`, `vin=blank`, `vin=unprintable` | the VIN it gives: a made-up donor's (the default), seventeen zero bytes, or seventeen bytes none of which print; the last two read as no VIN |
+| `nosub` | no Sub CPU: the Main CPU gives both calibrations from 7E8 |
+| `volts=steady`, `volts=sag`, `volts=high`, `volts=fail` | the supply as the adapter measures it: 13.5 V (the default); 12.8 V sagging 0.3 V at each reading; 16.4 V; or read once at the connect and never again |
+| `codes=none`, `codes=B2799+P0118` | the codes it keeps; by default B2799 (a maker's code: Toyota's engine immobilizer system) and three of the standard's that a harness with its sensors unplugged sets (P0113, P0118, P0335) |
+
+```sh
+icarus obd info --adapter sim:bench                          # both calibration IDs and CVNs, the donor VIN
+icarus obd codes --adapter sim:bench:vin=blank,volts=sag     # a blank VIN and a sagging supply
+icarus obd scan --adapter sim:bench:vehicle --make toyota    # the engine computer in the simulated vehicle
+```
+
+It answers reads only. Anything that would change it is refused, never taken: another session with "sub-function not
+supported" (it has only the default one), clearing codes or a reset with "conditions not correct", and security
+access, writing, output tests, routines and programming with "service not supported in active session" (my choice for
+the simulation: it keeps all of those to a session it does not have). Asked of every module at once (7DF), it leaves
+the refusals unsaid that ISO 14229-1 leaves unsaid there. Its calibration IDs, CVNs, part numbers and donor VIN are
+made up. It is a stand-in like `sim`: never the adapter remembered for next time, a drive recorded on it is nobody's
+drive, and nothing it answers is kept as a vehicle's: its donor VIN gets no vehicle folder, no calibration, code or
+health history, no fuel log, gearing or Read-Only entry, and a blank VIN keeps nothing by VIN at all. A bench make (`--make`, the window's Bench make) is kept only on a connection whose
+VIN reads blank, as on a real bench ECM; the donor VIN names Toyota, so none is needed there.
 
 Through a CAN interface Icarus speaks ISO 15765-2 (ISO-TP) itself over raw frames, with no ELM327 in between and no kernel
 `can-isotp` module: OBD-II's broadcast on `7DF` (or `18DB33F1`; it tries 11-bit CAN, then 29-bit), each module at its own

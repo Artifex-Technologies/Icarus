@@ -376,7 +376,7 @@ impl PassThru for SimPassThru {
     }
 
     fn battery_voltage(&mut self) -> Result<Option<f64>, ObdError> {
-        Ok(Some(12.6))
+        Ok(self.car.battery_volts())
     }
 
     /// The simulation reaches no vehicle, so it counts as wired, as `Target::wired` says of `sim:j2534`.

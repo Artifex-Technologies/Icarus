@@ -102,7 +102,8 @@ pub fn identify_target(target: &crate::port::Target) -> Result<AdapterInfo, Stri
         | Target::Bluetooth { .. }
         | Target::Tcp(_)
         | Target::Replay(_)
-        | Target::SimReplay(_) => {
+        | Target::SimReplay(_)
+        | Target::SimBench(_) => {
             return identify_port(target.open().map_err(|e| e.to_string())?);
         }
         _ => {
