@@ -1163,9 +1163,9 @@ pub struct Rise {
     pub drives: usize,
     /// How many readings those drives hold.
     pub readings: usize,
-    /// It fell back in at least one drive (a count that starts again): `count` is then no total.
-    pub fell: bool,
-    /// The readings above zero of the drives in which it fell back.
+    /// In how many of those drives it fell back (a count that starts again): any, and `count` is no total.
+    pub fell_in: usize,
+    /// When it fell back in any drive: the readings above zero of every drive that carries it, in order.
     pub above: Vec<f64>,
 }
 
@@ -1181,22 +1181,34 @@ fn listed(v: &[f64]) -> String {
     }
 }
 
-/// The misfire counts before and after, in lines. A count that only rises: how much, over which drives. One that falls
-/// back: its readings above zero among how many readings, and no total. Counts read on neither side: one line at the end.
-pub fn misfire_lines_of(misfires: &[Misfire]) -> Vec<String> {
-    let side = |v: &Option<Rise>| match v {
-        Some(r) if r.fell => format!(
-            "{} among {} readings over {} ({}; it falls back, so no total)",
+/// The misfire counts before and after, in lines, `pooled` the drives each side pooled. A count that only rises: how
+/// much, over which drives. One that falls back in any drive: the readings above zero of every drive that carries it,
+/// among how many readings, in how many drives it falls back, and no total. Each side says how many of its drives carry
+/// the count when not all do. Counts read on neither side: one line at the end.
+pub fn misfire_lines_of(misfires: &[Misfire], pooled: (usize, usize)) -> Vec<String> {
+    let carry = |r: &Rise, pooled: usize| {
+        if r.drives < pooled {
+            format!("{} of {pooled} drives", r.drives)
+        } else {
+            drives_text(r.drives)
+        }
+    };
+    let side = |v: &Option<Rise>, pooled: usize| match v {
+        Some(r) if r.fell_in > 0 => format!(
+            "{} among {} readings over {} ({}; {} of {} {} back, so no total)",
             listed(&r.above),
             r.readings,
             hours(r.seconds),
-            drives_text(r.drives)
+            carry(r, pooled),
+            r.fell_in,
+            r.drives,
+            if r.fell_in == 1 { "falls" } else { "fall" }
         ),
         Some(r) => format!(
             "{:.0} over {} ({})",
             r.count,
             hours(r.seconds),
-            drives_text(r.drives)
+            carry(r, pooled)
         ),
         None => "not recorded".into(),
     };
@@ -1209,8 +1221,8 @@ pub fn misfire_lines_of(misfires: &[Misfire]) -> Vec<String> {
             format!(
                 "{}: before {}, after {}",
                 m.name,
-                side(&m.before),
-                side(&m.after)
+                side(&m.before, pooled.0),
+                side(&m.after, pooled.1)
             )
         })
         .collect();
@@ -1366,11 +1378,16 @@ pub fn before_after(
                 r.seconds += secs;
                 r.drives += 1;
                 r.readings += c.readings;
-                if c.fell {
-                    r.fell = true;
-                    r.above.extend(c.above);
-                }
+                r.fell_in += usize::from(c.fell);
+                // every drive's, so a drive where it only rose is not left out once another falls back (ICA-232)
+                r.above.extend(c.above);
             }
+        }
+    }
+    // a count that only rose is given as its rise, and its readings are not listed
+    for r in counts.values_mut().flat_map(|s| s.iter_mut().flatten()) {
+        if r.fell_in == 0 {
+            r.above.clear();
         }
     }
     Ok(BeforeAfter {
@@ -1477,7 +1494,7 @@ impl BeforeAfter {
                          vehicle's module data, would be compared here)."
                 .into()];
         }
-        misfire_lines_of(&self.misfires)
+        misfire_lines_of(&self.misfires, (self.before.len(), self.after.len()))
     }
 
     /// The whole of it in words, the table under the event's name; `warm` is the coolant temperature as shown.
@@ -2080,6 +2097,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// ICA-232 follow-up: a count that falls back in one drive before the service and only rises in another lists the
+    /// readings above zero of both (not of the falling drive alone, beside the readings of both), says in how many of
+    /// them it falls back, and how many of the side's pooled drives carry it at all. Made-up counts.
+    #[test]
+    fn a_count_that_falls_back_in_one_drive_lists_every_drives_readings() {
+        let dir = scratch("falls-in-one");
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        // `drive`'s rows, with the misfire count read as `counts` says
+        let counted = |counts: &[f64]| {
+            let base = drive(counts.len(), 20.0, 1.0, Some(0.0));
+            let mut lines = base.lines();
+            let mut out: Vec<String> = lines.by_ref().take(2).map(str::to_string).collect();
+            for (l, c) in lines.zip(counts) {
+                let (row, _) = l.rsplit_once(',').unwrap();
+                out.push(format!("{row},{c:.0}"));
+            }
+            out.join("\n") + "\n"
+        };
+        let rises = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        let falls = [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for (n, t) in [
+            ("drive-2026-11-20_080000.csv", counted(&rises)),
+            ("drive-2026-11-21_080000.csv", counted(&falls)),
+            ("drive-2026-11-22_080000.csv", drive(12, 20.0, 1.0, None)),
+            (
+                "drive-2026-11-30_080000.csv",
+                drive(12, 20.0, 1.0, Some(1.0)),
+            ),
+        ] {
+            std::fs::write(logs.join(n), t).unwrap();
+        }
+        let ev = Event {
+            name: "spark plugs".into(),
+            when: When::parse("2026-11-29").unwrap(),
+            services: vec![],
+        };
+        let ba = before_after(
+            &ev,
+            &drivelog::list(std::slice::from_ref(&logs)),
+            3,
+            compare::MIN_ROWS,
+        )
+        .unwrap();
+        assert_eq!((ba.before.len(), ba.after.len()), (3, 1));
+        let before = ba.misfires[0].before.as_ref().unwrap();
+        assert_eq!((before.drives, before.fell_in, before.readings), (2, 1, 24));
+        assert_eq!(
+            before.above,
+            [1.0, 2.0, 3.0, 3.0, 2.0],
+            "both drives' readings"
+        );
+        let after = ba.misfires[0].after.as_ref().unwrap();
+        assert!(after.above.is_empty(), "only rises: no readings listed");
+        let lines = ba.misfire_lines();
+        assert!(
+            lines[0].contains(
+                "before 1, 2, 3, 3 and 2 among 24 readings over 0 min (2 of 3 drives; 1 of 2 falls back, so no total)"
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with("after 1 over 0 min (1 drive)"),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pooled_drives_count_each_row_once() {
         let dir = scratch("pooled");
@@ -2133,7 +2218,7 @@ mod tests {
         );
         assert_eq!(ba.seconds.0, 17.0, "both drives before, 5.5 + 11.5 s");
         assert!(
-            ba.misfire_lines()[0].contains("before 2 over 0 min (1 drive)"),
+            ba.misfire_lines()[0].contains("before 2 over 0 min (1 of 2 drives)"),
             "{:?}",
             ba.misfire_lines()
         );
@@ -2435,7 +2520,7 @@ mod tests {
             ..Rise::default()
         };
         let falls = Rise {
-            fell: true,
+            fell_in: 1,
             above: vec![4.0, 2.0],
             ..rise(2.0, 1)
         };
@@ -2444,17 +2529,24 @@ mod tests {
             before,
             after,
         };
-        let lines = misfire_lines_of(&[
-            m("Cylinder #1 misfire count", None, None),
-            m("Cylinder #2 misfire count", None, None),
-            m(
-                "Cylinder #3 misfire count",
-                Some(rise(3.0, 2)),
-                Some(rise(0.0, 1)),
-            ),
-            m("Misfire count, all cylinders", Some(falls), None),
-        ]);
+        let lines = misfire_lines_of(
+            &[
+                m("Cylinder #1 misfire count", None, None),
+                m("Cylinder #2 misfire count", None, None),
+                m(
+                    "Cylinder #3 misfire count",
+                    Some(rise(3.0, 2)),
+                    Some(rise(0.0, 1)),
+                ),
+                m("Misfire count, all cylinders", Some(falls), None),
+            ],
+            (2, 2),
+        );
         assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("(2 drives), after 0 over ") && lines[0].ends_with("(1 of 2 drives)"),
+            "how many of the side's drives carry it: {lines:?}"
+        );
         assert!(
             lines[0].starts_with("Cylinder #3 misfire count: before 3 over ")
                 && lines[0].contains("2 drives"),

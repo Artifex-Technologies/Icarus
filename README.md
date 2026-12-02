@@ -650,8 +650,10 @@ Icarus reads an odometer and never changes one.
 as "Before spark plugs" (every row counted once, so a long drive weighs more than a short one) against the first 3 after
 it as "After spark plugs", with misfire counts before and after when the recordings carry them (a module-data value whose
 name says misfire count; how much each rose over the drives that carry it, and how long those drives were). A count
-that falls back during a drive is one that starts again, so no total is given for it: its readings above zero are
-listed among how many readings there were. A count the vehicle never answered is listed as not recorded, not as 0. When a
+that falls back during a drive is one that starts again, so no total is given for it: the readings above zero of every
+drive that carries it are listed among how many readings there were, with in how many of those drives it falls back.
+A side says how many of its drives carry a count when not all do ("2 of 3 drives"). A count the vehicle never answered
+is listed as not recorded, not as 0. When a
 recording began is read from its `# began:` line (the recorder writes one in every part, so a part recorded after a stop
 for the plugs counts after them), else from the stamp in a first part's name (`drive-2026-11-27_183005.csv`), else from
 when the file was last written less its last row's time. Only the drives chosen are read whole. A drive is counted once:
