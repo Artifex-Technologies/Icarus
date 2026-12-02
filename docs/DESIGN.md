@@ -599,10 +599,14 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   fails (a charger's night costs a dozen openings an hour), and at once when the battery rises `CHARGER_RISE` (0.3 V)
   over its reading when the charger was taken (the engine's charge; the charger is no longer taken and the tries are
   counted again) or reaches the charging level from under it. Opened with no vehicle answering, the held adapter carries
-  no connection: a write confirmed before is refused, and the drive's code check asks nothing. Every opening the worker
-  makes by itself asks the gate first (`devices::may_open_by_itself`, as the window's own tries do, ICA-233) and keeps
-  to the listen-only roles; the live values' adapter that does not open again in three tries (gone, or refused by the gate)
-  is let go and the window told the connection is gone, so its own tries, switching and unplug handling take over.
+  no connection: a write confirmed before is refused, and the drive's code check asks nothing. The worker opens again
+  only the device it last connected to, one the window's gate let through or I chose (typed, picked, named): opening
+  that again is not opening a device by itself, so the gate (`devices::may_open_by_itself`, ICA-233) is not asked, and
+  an adapter I picked on a bare USB-serial chip goes on recording through a drop. It opens no other device, ever; a new
+  one is the window's to connect, through its gate. Each opening still keeps to the listen-only roles and, with no
+  recording of the window's (while it records, the lock is its own), to the recording lock: another program recording
+  keeps it closed. The live values' adapter that does not open again in three tries (gone, or kept closed so) is let go
+  and the window told the connection is gone, so its own tries, switching and unplug handling take over.
   `icarus record --auto` waiting for the engine took CAN ERROR for a dead adapter at any voltage (three looks, then the
   adapter let go and opened every few seconds); it is the vehicle asleep now, as NO DATA is, unless the battery shows
   the engine running and is not taken for a charger's; and while CAN ERROR goes on it opens the adapter again every

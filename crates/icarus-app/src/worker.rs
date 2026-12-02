@@ -368,7 +368,6 @@ pub fn run(
         Outside {
             open: &open,
             open_quiet: &open_quiet,
-            gate: &icarus_obd::devices::may_open_by_itself,
             floor: &icarus_obd::lock::session_allows_changes,
             pace: Pace::real(),
             desktop: Box::new(icarus_obd::notify::System),
@@ -427,9 +426,6 @@ pub(crate) struct Outside<'a> {
     pub open: &'a dyn Fn(&str) -> Result<Elm, String>,
     /// Opens it set up on a protocol (its number) with nothing sent, the vehicle not answering (ICA-237).
     pub open_quiet: &'a dyn Fn(&str, u8) -> Result<Elm, String>,
-    /// Whether the adapter may be opened again by the worker itself, without my say (ICA-233:
-    /// `devices::may_open_by_itself`).
-    pub gate: &'a dyn Fn(&str) -> Result<(), String>,
     /// The session floor (ICA-192).
     pub floor: Floor<'a>,
     /// The clock and pause the worker times itself by.
@@ -459,7 +455,6 @@ pub(crate) fn run_with(
             open_quiet: &|_, _| {
                 Err("this test opens its adapter only with the vehicle answering".into())
             },
-            gate: &|_| Ok(()),
             floor,
             pace: Pace::real(),
             desktop: Box::new(TestDesk::default()),
@@ -521,7 +516,6 @@ pub(crate) fn run_paced(
     let Outside {
         open,
         open_quiet: open_quietly,
-        gate,
         floor,
         pace,
         desktop,
@@ -1575,12 +1569,27 @@ pub(crate) fn run_paced(
                     continue;
                 }
                 reopened = t;
-                // a device set to listen only since (the Settings page's device list) is not opened again to talk
-                // through, as `Cmd::Connect` would not open it (ICA-80); and by itself only a device that names itself
-                // an OBD adapter, as the window's tries are (ICA-233: `devices::may_open_by_itself`)
+                // only the device this worker last connected to (`spec`, the one the window gated or I chose): never
+                // another, so the gate for what is opened by itself (ICA-233: `devices::may_open_by_itself`) has nothing
+                // to ask here. Still, a device set to listen only since (the Settings page's device list) is not opened
+                // again to talk through, as `Cmd::Connect` would not open it (ICA-80); and with no recording of this
+                // window's, a real adapter is not opened while another program records (the recording lock, ICA-233;
+                // while this window records, the lock is its own)
                 let refused = crate::devices::Roles::load()
                     .may_talk(&spec)
-                    .and_then(|()| gate(&spec))
+                    .and_then(|()| {
+                        if recorder.is_none()
+                            && !icarus_obd::port::is_simulated(&spec)
+                            && icarus_obd::reclock::held()
+                        {
+                            Err(format!(
+                                "{}: another program records this vehicle",
+                                icarus_obd::reclock::BUSY
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .err();
                 reopens.tried();
                 // a new connection: no bench make carries over (ICA-222)
@@ -2851,8 +2860,6 @@ pub(crate) mod tests {
         /// through an adapter opened before this time on the clock, or opened with nothing sent; one opened as a
         /// connection from then on answers.
         heals: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
-        /// The worker's gate (`devices::may_open_by_itself`) refuses the adapter.
-        gate_refuses: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// The vehicle falls asleep at the first request after the on-board tests' (service 06), and when on the clock.
         sleep_after_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
         in_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3004,13 +3011,6 @@ pub(crate) mod tests {
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Elm::listen(Napping::new(&q, true), protocol).map_err(|e| e.to_string())
                 };
-                let g = nap.clone();
-                let gate = move |spec: &str| -> Result<(), String> {
-                    if g.gate_refuses.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err(format!("{spec} is now a made-up board, which does not name itself an OBD adapter"));
-                    }
-                    Ok(())
-                };
                 let pace = Pace {
                     now: Box::new(move || *c1.lock().unwrap()),
                     sleep: Box::new(move |d| {
@@ -3026,7 +3026,6 @@ pub(crate) mod tests {
                     Outside {
                         open: &open,
                         open_quiet: &open_quiet,
-                        gate: &gate,
                         floor: &|| Ok(()),
                         pace,
                         desktop: Box::new(nap.desk.clone()),
@@ -3639,8 +3638,8 @@ pub(crate) mod tests {
 
     /// ICA-237 review: the live values' adapter, let go for the engine shown running, is opened again by the worker;
     /// one that does not come back (gone) is let go after a few tries and the window told the connection is gone, so its
-    /// own tries, switching and unplug handling take over (ICA-233). And the worker opens it again only through the gate
-    /// (`devices::may_open_by_itself`): a port that holds a device not naming itself an adapter is not opened at all.
+    /// own tries, switching and unplug handling take over (ICA-233). And while another program records (the recording
+    /// lock held), the worker does not open the adapter again at all, and lets it go saying why.
     #[test]
     fn a_live_adapter_that_does_not_come_back_is_let_go() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -3648,8 +3647,10 @@ pub(crate) mod tests {
         let nap = Nap::new();
         nap.can_error.store(true, SeqCst);
         let (ctx, erx, worker) = nap.worker();
+        // a made-up USB adapter's port: a real one as far as the recording lock goes (the harness opens the simulated
+        // vehicle at it)
         let reading = |erx: &mpsc::Receiver<Event>| {
-            ctx.send(Cmd::Connect("sim".into())).unwrap();
+            ctx.send(Cmd::Connect(BARE_CHIP.into())).unwrap();
             until(erx, "connection", &|e| matches!(e, Event::Connected(_)));
             ctx.send(Cmd::Live(vec![0x0C])).unwrap();
             until(erx, "a value", &|e| matches!(e, Event::Reading { .. }));
@@ -3673,21 +3674,65 @@ pub(crate) mod tests {
             "said why"
         );
         assert_eq!(nap.quiet_opens.load(SeqCst), 0);
-        // the gate: never opened again by the worker
+        // another program records now (it holds the recording lock): never opened again by the worker
         nap.dead.store(false, SeqCst);
         nap.set(true, 12.6);
         reading(&erx);
         let opened = nap.opens.lock().unwrap().len();
-        nap.gate_refuses.store(true, SeqCst);
+        let elsewhere = icarus_obd::reclock::take().unwrap();
         let seen = until(&erx, "the window told", &|e| {
             matches!(e, Event::Disconnected)
         });
         assert!(
-            seen.iter().any(|e| matches!(e, Event::Status(s) if s.contains("does not name itself an OBD adapter"))),
+            seen.iter().any(|e| matches!(e, Event::Status(s) if s.contains("another program records this vehicle"))),
             "said why"
         );
         assert_eq!(nap.opens.lock().unwrap().len(), opened, "not opened");
         assert_eq!(nap.quiet_opens.load(SeqCst), 0);
+        drop(elsewhere);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// A made-up adapter's port, on a bare USB-serial chip whose product string names no OBD adapter: the window's gate
+    /// (`devices::may_open_by_itself`) would not open it by itself, so it is connected only when I pick it.
+    const BARE_CHIP: &str =
+        "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0";
+
+    /// ICA-237 review: an adapter I picked, on a chip that does not name itself an OBD adapter (so the gate would not open
+    /// it by itself), drops while a drive is recorded: the worker opens that same device again, as it opens any it
+    /// connected to (the gate is for a device nobody chose, and the worker opens no other), and the recording goes on.
+    #[test]
+    fn a_picked_adapter_is_opened_again_mid_recording() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-picked-reopen");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect(BARE_CHIP.into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(record_start()).unwrap();
+        let first = next_file(&erx);
+        let opened = nap.opens.lock().unwrap().len();
+        nap.dead.store(true, SeqCst);
+        until(
+            &erx,
+            "the adapter dropped",
+            &|e| matches!(e, Event::Status(s) if s.contains("stopped answering")),
+        );
+        nap.dead.store(false, SeqCst);
+        until(&erx, "opened again", &|e| matches!(e, Event::Connected(_)));
+        assert!(nap.opens.lock().unwrap().len() > opened);
+        until(&erx, "rows after it", &|e| {
+            matches!(e, Event::Recording(Rec::Rows(_)))
+        });
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { paths, .. })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(paths, &vec![first], "one recording through the drop");
         drop(ctx);
         worker.join().unwrap();
     }
