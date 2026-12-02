@@ -405,6 +405,12 @@ pub struct SimCar {
     bench: Option<crate::simecu::BenchEcu>,
     /// Modules that keep another VIN than the vehicle's at 22 F190 (`with_module_vin`): (request ID, that VIN).
     module_vins: Vec<(u32, String)>,
+    /// The vehicle is on OBD over UDS (`on_uds_obd`, `sim:j1979-2`, ICA-188): its modules answer the reads SAE J1979-2
+    /// has in place of OBD-II's services, and nothing to OBD-II's own.
+    uds_obd: bool,
+    /// The adapter searches for the protocol with the next request (ATSP0, and after ATZ), as an ELM327 does: on OBD
+    /// over UDS a request nothing answers then ends in "UNABLE TO CONNECT".
+    searching: bool,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -769,6 +775,22 @@ impl SimCar {
             replay: None,
             bench: None,
             module_vins: Vec::new(),
+            uds_obd: false,
+            searching: true,
+        }
+    }
+
+    /// The same vehicle on OBD over UDS (SAE J1979-2, `sim:j1979-2`, ICA-188): the engine and the transmission answer
+    /// to every module at once only `22 F4xx` (the live values service 01 would give, the same bytes), `22 F8xx` (the
+    /// vehicle information of service 09: VIN, calibration IDs, CVNs, names), and service 19's `42`, `55` and `56` of the
+    /// emissions group (codes by status and severity, permanent codes, codes by readiness group), and nothing to OBD-II's
+    /// own services, so an adapter searching for the protocol with `01 00` finds none. The modules' own addresses answer
+    /// as `sim`'s do. The codes and readiness are made up (`uds_obd_broadcast`); the layouts are J1979-2's as I remember
+    /// them, from memory and not from its text.
+    pub fn on_uds_obd() -> SimCar {
+        SimCar {
+            uds_obd: true,
+            ..SimCar::new()
         }
     }
 
@@ -2246,6 +2268,9 @@ impl SimCar {
         if let Some(b) = self.bench.as_mut() {
             return b.broadcast(req);
         }
+        if self.uds_obd {
+            return self.uds_obd_broadcast(req);
+        }
         match req {
             [0x01, pids @ ..] if pids.len() > 1 => {
                 // several PIDs (CAN, up to six): one answer per module with each PID it has, in the order asked
@@ -2380,6 +2405,96 @@ impl SimCar {
         msgs
     }
 
+    /// Answers to a request to every module on OBD over UDS (`on_uds_obd`). Made up: the engine has P0171 stored, with
+    /// the check-engine light asked for and permanent, and P0128 pending with failure type 1C; by readiness group, misfire,
+    /// the fuel system and the oxygen sensor complete, the catalyst and the evaporative system not complete since the
+    /// clear nor this drive cycle (a test not completed since the clear has not completed this cycle either); it has no
+    /// secondary air. The transmission gives its speed, calibration ID and name. A request a module does not take is not
+    /// answered, as a module says nothing of what it does not support to a request sent to every module.
+    fn uds_obd_broadcast(&mut self, req: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        // status bytes (ISO 14229-1): confirmed and failing with the light asked for; pending; not completed since the
+        // clear and this drive cycle; completed
+        const STORED: u8 = 0xAF;
+        const PENDING: u8 = 0x24;
+        const NOT_RUN: u8 = 0x50;
+        const DONE: u8 = 0x00;
+        let engine_codes: &[([u8; 3], u8)] =
+            &[([0x01, 0x71, 0x00], STORED), ([0x01, 0x28, 0x1C], PENDING)];
+        let group: &[(u8, [u8; 3], u8)] = &[
+            (0x01, [0x03, 0x00, 0x00], DONE),
+            (0x02, [0x01, 0x71, 0x00], STORED),
+            (0x04, [0x04, 0x20, 0x00], NOT_RUN),
+            (0x06, [0x04, 0x42, 0x00], NOT_RUN),
+            (0x09, [0x01, 0x30, 0x00], DONE),
+        ];
+        let records = |list: &mut Vec<u8>, codes: &mut dyn Iterator<Item = ([u8; 3], u8)>| {
+            for (c, s) in codes {
+                list.extend(c);
+                list.push(s);
+            }
+        };
+        let mut msgs = Vec::new();
+        match req {
+            [0x22, dids @ ..] if !dids.is_empty() && dids.len() % 2 == 0 => {
+                for (id, engine) in [("7E8", true), ("7E9", false)] {
+                    let mut d = vec![0x62];
+                    for did in dids.chunks(2) {
+                        let data = match (did[0], did[1], engine) {
+                            (0xF4, pid, true) => self.engine_pid(pid),
+                            (0xF4, 0x00, false) => Some(Self::bitmap(TCM_PIDS, 0).to_vec()),
+                            (0xF4, pid, false) if TCM_PIDS.contains(&pid) => {
+                                Some(vec![self.tcm_speed()])
+                            }
+                            (0xF8, 0x02, true) => Some(self.vin.as_bytes().to_vec()),
+                            (0xF8, 0x04, true) => Some(b"ICARUS-SIM-CAL01".to_vec()),
+                            (0xF8, 0x04, false) => Some(b"ICARUS-SIM-TCM01".to_vec()),
+                            (0xF8, 0x06, true) => Some(vec![0x1C, 0xA5, 0x0F, 0x3E]),
+                            (0xF8, 0x0A, true) => Some(b"ECM\0-EngineControl\0".to_vec()),
+                            (0xF8, 0x0A, false) => Some(b"TCM\0-TransmisCtrl\0\0".to_vec()),
+                            _ => None,
+                        };
+                        if let Some(data) = data {
+                            d.extend(did);
+                            d.extend(data);
+                        }
+                    }
+                    if d.len() > 1 {
+                        msgs.push((id, d));
+                    }
+                }
+            }
+            // codes by status and severity: each code its severity (none given, 00), three bytes and its status
+            [0x19, 0x42, 0x33, mask, _] => {
+                let mut d = vec![0x59, 0x42, 0x33, 0xFF, 0xE0, 0x04];
+                for (c, s) in engine_codes.iter().filter(|(_, s)| s & mask != 0) {
+                    d.push(0x00);
+                    d.extend(c);
+                    d.push(*s);
+                }
+                msgs.push(("7E8", d));
+                msgs.push(("7E9", vec![0x59, 0x42, 0x33, 0xFF, 0xE0, 0x04]));
+            }
+            [0x19, 0x55, 0x33] => {
+                let mut d = vec![0x59, 0x55, 0x33, 0xFF, 0x04];
+                records(&mut d, &mut engine_codes.iter().take(1).copied());
+                msgs.push(("7E8", d));
+            }
+            [0x19, 0x56, 0x33, g] => {
+                let mut d = vec![0x59, 0x56, 0x33, 0xFF, 0x04, *g];
+                records(
+                    &mut d,
+                    &mut group
+                        .iter()
+                        .filter(|(id, _, _)| id == g)
+                        .map(|(_, c, s)| (*c, *s)),
+                );
+                msgs.push(("7E8", d));
+            }
+            _ => {}
+        }
+        msgs
+    }
+
     fn handle(&mut self, cmd: &str) {
         if let Some(running) = &self.engine_from {
             self.engine_on = running();
@@ -2401,6 +2516,7 @@ impl SimCar {
                 (self.caf, self.csm, self.cmm) = (true, !self.loud, u8::from(self.loud));
                 (self.header, self.filter, self.priority) = (self.functional(), None, 0x18);
                 self.ms = false;
+                self.searching = true;
                 // a full reset puts the serial speed back too (the ELM327 datasheet: a speed set by AT BRD lasts until
                 // AT Z; the warm start AT WS keeps it)
                 if let Some(line) = self.serial.as_mut().filter(|_| c == "ATZ") {
@@ -2582,8 +2698,12 @@ impl SimCar {
                 Some(v) => format!("{v:.1}V"),
                 None => "?".into(),
             }],
-            _ if c.starts_with("ATSP") => {
-                self.ms = false; // an OBD-II protocol: the main bus
+            // set a protocol (ATSP, kept by a real adapter as its default) or try one (ATTP, not kept): both put the
+            // adapter on an OBD-II protocol, the main bus. 0 is the automatic search, and A before a protocol a search
+            // that tries that one first
+            _ if c.starts_with("ATSP") || c.starts_with("ATTP") => {
+                self.ms = false;
+                self.searching = &c[4..] == "0" || c[4..].starts_with('A');
                 ok
             }
             _ if c.starts_with("ATL") || c.starts_with("ATST") || c.starts_with("ATAT") => ok,
@@ -2614,6 +2734,13 @@ impl SimCar {
                 };
                 if let Some(n) = count.filter(|n| *n > 0) {
                     lines.truncate(n);
+                }
+                // a search that finds no module answering on any protocol (OBD over UDS answers no 01 00)
+                if self.uds_obd && self.searching && lines == ["NO DATA"] {
+                    lines = vec!["SEARCHING...".into(), "UNABLE TO CONNECT".into()];
+                } else if lines != ["NO DATA"] && lines != ["?"] {
+                    // an answer: the search found its protocol and keeps it
+                    self.searching = false;
                 }
                 lines
             }

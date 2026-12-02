@@ -3,7 +3,7 @@
 
 use icarus_core::def::{fmt_num, Definition, Kind};
 use icarus_core::rom::{self, Rom};
-use icarus_obd::elm::Elm;
+use icarus_obd::elm::{Elm, Search};
 use icarus_obd::j1979::{self, DtcKind};
 use icarus_obd::link::Link;
 use icarus_obd::port::Target;
@@ -1291,16 +1291,21 @@ fn free_to_record(spec: &str, lock: Option<&std::path::Path>) -> Result<(), Stri
 /// The link to the vehicle: an ELM327/STN adapter, a Linux CAN interface (`can0`, spoken to over SocketCAN), or a J2534
 /// cable (`openport`) through Icarus's own driver for it.
 fn connect(args: &Args) -> Result<Box<dyn Link>, String> {
-    connect_as(args, &icarus_obd::roles::Roles::load())
+    connect_as(args, &icarus_obd::roles::Roles::load(), Search::ObdIi)
 }
 
 /// `connect`, with the devices' roles as `roles` holds them: never through a device set to listen only (ICA-80, the
-/// window's Settings), as the window and `icarus record` refuse it; the commands that only listen do not come here.
-fn connect_as(args: &Args, roles: &icarus_obd::roles::Roles) -> Result<Box<dyn Link>, String> {
+/// window's Settings), as the window and `icarus record` refuse it; the commands that only listen do not come here. An
+/// ELM327 adapter searches as `search` says: OBD on UDS only for the commands that read it (ICA-188).
+fn connect_as(
+    args: &Args,
+    roles: &icarus_obd::roles::Roles,
+    search: Search,
+) -> Result<Box<dyn Link>, String> {
     let (spec, target) = adapter_target(args)?;
     roles.may_talk(&spec)?;
     eprintln!("connecting to {spec}...");
-    let (link, note) = open_link(&spec, &target)?;
+    let (link, note) = open_link(&spec, &target, search)?;
     if let Some(n) = note {
         eprintln!("note: {n}");
     }
@@ -1311,12 +1316,17 @@ fn connect_as(args: &Args, roles: &icarus_obd::roles::Roles) -> Result<Box<dyn L
 pub(crate) fn open_link(
     spec: &str,
     target: &Target,
+    search: Search,
 ) -> Result<(Box<dyn Link>, Option<String>), String> {
-    let (link, note) = open_unrecorded(spec, target)?;
+    let (link, note) = open_unrecorded(spec, target, search)?;
     Ok((recorded(link)?, note))
 }
 
-fn open_unrecorded(spec: &str, target: &Target) -> Result<(Box<dyn Link>, Option<String>), String> {
+fn open_unrecorded(
+    spec: &str,
+    target: &Target,
+    search: Search,
+) -> Result<(Box<dyn Link>, Option<String>), String> {
     if let Target::J2534(dev) = target {
         return icarus_obd::passthru::open_link(dev)
             .map(|l| (l, None))
@@ -1335,7 +1345,7 @@ fn open_unrecorded(spec: &str, target: &Target) -> Result<(Box<dyn Link>, Option
             .map_err(|x| x.to_string());
     }
     let (elm, note) =
-        icarus_obd::elm::connect_target(target).map_err(|e| format!("{spec}: {e}"))?;
+        icarus_obd::elm::connect_target_as(target, search).map_err(|e| format!("{spec}: {e}"))?;
     Ok((Box::new(elm) as Box<dyn Link>, note))
 }
 
@@ -1520,8 +1530,14 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             free_to_record(&spec, icarus_obd::reclock::path().as_deref())?;
         }
     }
+    // only the commands that can read a vehicle on OBD over UDS look for one (ICA-188): every other command, a report's
+    // reads included, reads OBD-II's own services and would take such a vehicle's silence for "no codes"
+    let search = match a.first().map(String::as_str) {
+        Some("info" | "codes" | "live") => Search::AlsoUds,
+        _ => Search::ObdIi,
+    };
     let with = |f: &dyn Fn(&mut dyn Link) -> Result<(), String>| {
-        let mut link = connect(&args)?;
+        let mut link = connect_as(&args, &icarus_obd::roles::Roles::load(), search)?;
         if bench {
             bench_make(&mut *link, &args)?;
         }
@@ -2192,7 +2208,8 @@ fn e(x: icarus_obd::elm::ObdError) -> String {
     x.to_string()
 }
 
-fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
+/// The first lines of `icarus obd info`: the adapter, the battery, the protocol, and why no writes when there are none.
+fn info_header(elm: &mut dyn Link) {
     println!("Adapter:   {}", elm.adapter());
     if let Some(v) = elm.voltage() {
         println!("Battery:   {v:.1} V at the OBD port");
@@ -2203,6 +2220,13 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
     } else if lock::session_read_only() {
         println!("Writes:    none: this session is read-only (--read-only or ICARUS_READ_ONLY=1)");
     }
+}
+
+fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
+    if elm.obd_on_uds() {
+        return obd_info_uds(elm);
+    }
+    info_header(elm);
     println!(
         "VIN:       {}",
         j1979::vin(elm)
@@ -2264,6 +2288,121 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
             println!("\nFuel system: {}", j1979::fuel_system(x.data[2]));
         }
     }
+    Ok(())
+}
+
+/// `icarus obd info` of a vehicle on OBD over UDS (SAE J1979-2, ICA-188, `j1979_2`): its modules with their names,
+/// calibration IDs and CVNs (22 F8xx), each module's codes asking for the check-engine light and its readiness by group
+/// (service 19).
+fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
+    use icarus_obd::j1979_2;
+    info_header(elm);
+    println!(
+        "OBD:       on UDS (SAE J1979-2): live values, vehicle information, codes and readiness are read with UDS's \
+         reading services"
+    );
+    println!(
+        "VIN:       {}",
+        j1979::vin(elm)
+            .map_err(e)?
+            .unwrap_or_else(|| "(not given)".into())
+    );
+    let names = j1979_2::ecu_names(elm).map_err(e)?;
+    let cals = j1979_2::calibration_ids(elm).map_err(e)?;
+    let cvns = j1979_2::cvns(elm).map_err(e)?;
+    let sup = j1979_2::supported(elm).map_err(e)?;
+    let codes = j1979_2::codes(elm).map_err(e)?;
+    let ready = j1979_2::readiness(elm).map_err(e)?;
+    println!("\nModules:");
+    for (from, module, _) in &sup {
+        let name = names
+            .iter()
+            .find(|n| &n.0 == from)
+            .and_then(|n| n.2.first().cloned())
+            .unwrap_or_default();
+        println!(
+            "  {from}  {module}{}",
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(": {name}")
+            }
+        );
+        if let Some(c) = cals.iter().find(|c| &c.0 == from) {
+            println!("        calibration: {}", c.2.join(", "));
+        }
+        if let Some(c) = cvns.iter().find(|c| &c.0 == from) {
+            println!("        verification number (CVN): {}", c.1.join(", "));
+        }
+    }
+    // every module found by any of the reads, in the order first seen
+    let mut modules: Vec<(String, &'static str)> = Vec::new();
+    let seen = sup
+        .iter()
+        .map(|m| (m.0.clone(), m.1))
+        .chain(codes.modules.iter().map(|m| (m.0.clone(), m.1)))
+        .chain(codes.refused.iter().map(|r| (r.from.clone(), r.module)))
+        .chain(ready.modules.iter().map(|m| (m.0.clone(), m.1)))
+        .chain(ready.refused.iter().map(|r| (r.from.clone(), r.module)));
+    for m in seen {
+        if !modules.iter().any(|x| x.0 == m.0) {
+            modules.push(m);
+        }
+    }
+    for (from, module) in &modules {
+        println!("\n{module} ({from}):");
+        match (
+            codes.modules.iter().find(|c| &c.0 == from),
+            codes.refused.iter().find(|r| &r.from == from),
+        ) {
+            (Some((_, _, list)), _) => {
+                let light = list.iter().filter(|c| c.light()).count();
+                let confirmed = list.iter().filter(|c| c.confirmed()).count();
+                println!(
+                    "  check-engine light {}, {confirmed} confirmed code(s)",
+                    if light > 0 {
+                        format!("asked for by {light} code(s)")
+                    } else {
+                        "not asked for".to_string()
+                    }
+                );
+            }
+            (None, Some(r)) => println!(
+                "  check-engine light and codes not read: {} (19 42)",
+                r.words()
+            ),
+            (None, None) => println!("  check-engine light and codes: no answer to 19 42"),
+        }
+        if let Some(r) = ready.refused.iter().find(|r| &r.from == from) {
+            println!("  readiness not read in full: {} (19 56)", r.words());
+        }
+        let groups = ready
+            .modules
+            .iter()
+            .find(|m| &m.0 == from)
+            .map(|m| &m.2[..])
+            .unwrap_or_default();
+        for g in groups {
+            println!(
+                "  {:<28} {}; this drive cycle: {}",
+                g.name,
+                if g.complete {
+                    "complete"
+                } else {
+                    "not yet run since codes were cleared"
+                },
+                if g.this_cycle {
+                    "complete"
+                } else {
+                    "not complete yet"
+                }
+            );
+        }
+    }
+    println!(
+        "\nReadiness by group (service 19 56): the groups' names are as I remember SAE J1979-2's list, not checked \
+         against it."
+    );
     Ok(())
 }
 
@@ -2387,35 +2526,107 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
         }
     }
     let mut readings: Vec<icarus_obd::history::Reading> = Vec::new();
+    // a vehicle on OBD over UDS (ICA-188): its codes by service 19, each with its failure type beside it
+    let uds = elm.obd_on_uds();
+    let none = || icarus_obd::j1979_2::Read {
+        modules: vec![],
+        refused: vec![],
+    };
+    let (uds_codes, uds_permanent) = if uds {
+        (
+            icarus_obd::j1979_2::codes(elm).map_err(e)?,
+            icarus_obd::j1979_2::permanent(elm).map_err(e)?,
+        )
+    } else {
+        (none(), none())
+    };
+    // a module that refused a read is said, never taken for one with no codes, and keeps the history from a read in part
+    let mut refused_any = false;
     for (kind, label, key) in [
         (DtcKind::Stored, "Stored (confirmed)", "stored"),
         (DtcKind::Pending, "Pending (seen once)", "pending"),
         (DtcKind::Permanent, "Permanent", "permanent"),
     ] {
-        let list = j1979::dtcs(elm, kind).map_err(e)?;
+        // each code with what is said beside it (on OBD over UDS, its failure type), and the modules that refused
+        let mut refusals: Vec<String> = Vec::new();
+        let list: j1979::PerModule<Vec<(String, String)>> = if uds {
+            let of_kind = |c: &icarus_obd::j1979_2::Code| match kind {
+                DtcKind::Stored => c.confirmed(),
+                DtcKind::Pending => c.pending() && !c.confirmed(),
+                DtcKind::Permanent => true,
+            };
+            let from = if kind == DtcKind::Permanent {
+                &uds_permanent
+            } else {
+                &uds_codes
+            };
+            refusals = from.refused.iter().map(|r| r.words()).collect();
+            from.modules
+                .iter()
+                .map(|(f, m, codes)| {
+                    let codes = codes
+                        .iter()
+                        .filter(|c| of_kind(c))
+                        .map(|c| (c.code.clone(), c.words()))
+                        .collect();
+                    (f.clone(), *m, codes)
+                })
+                .collect()
+        } else {
+            j1979::dtcs(elm, kind)
+                .map_err(e)?
+                .into_iter()
+                .map(|(f, m, codes)| {
+                    (
+                        f,
+                        m,
+                        codes.into_iter().map(|c| (c, String::new())).collect(),
+                    )
+                })
+                .collect()
+        };
         readings.push((
             key.to_string(),
             list.iter()
                 .flat_map(|(from, module, codes)| {
                     codes
                         .iter()
-                        .map(move |c| (format!("{module} ({from})"), c.clone()))
+                        .map(move |c| (format!("{module} ({from})"), c.0.clone()))
                 })
                 .collect(),
         ));
         let any = list.iter().any(|l| !l.2.is_empty());
-        println!("{label}: {}", if any { "" } else { "none" });
+        println!(
+            "{label}: {}",
+            if any || !refusals.is_empty() {
+                ""
+            } else {
+                "none"
+            }
+        );
+        for r in &refusals {
+            println!("  not read: {r}");
+        }
+        refused_any |= !refusals.is_empty();
         for (from, module, codes) in list.iter().filter(|l| !l.2.is_empty()) {
             println!("  {module} ({from}):");
-            for c in codes {
-                print_code(c, "", profile, vehicle.as_ref(), &fit, "    ");
+            for (c, states) in codes {
+                print_code(c, states, profile, vehicle.as_ref(), &fit, "    ");
             }
         }
     }
-    if let Err(why) = icarus_obd::history::record(vin.as_deref(), &readings) {
+    if refused_any {
+        eprintln!("note: the code history is not saved from a read a module refused");
+    } else if let Err(why) = icarus_obd::history::record(vin.as_deref(), &readings) {
         eprintln!("note: the code history could not be saved: {why}");
     }
-    for f in j1979::freeze_frame(elm).map_err(e)? {
+    // the freeze frame is service 02's; OBD on UDS keeps its own as each code's snapshot records, not read here
+    let frames = if uds {
+        vec![]
+    } else {
+        j1979::freeze_frame(elm).map_err(e)?
+    };
+    for f in frames {
         println!(
             "\nFreeze frame, {} ({}){}: what the engine was doing when the code set",
             f.module,
@@ -4077,7 +4288,13 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         }
         let t0 = Instant::now();
         // up to six values a request on CAN; the engine's answer when it gives one, else the first module's
-        let all = j1979::read_many(elm, &asked).map_err(|x| x.to_string())?;
+        // a vehicle on OBD over UDS (ICA-188) is read as 22 F4xx, by the same formulas
+        let all = if elm.obd_on_uds() {
+            icarus_obd::j1979_2::read_many(elm, &asked)
+        } else {
+            j1979::read_many(elm, &asked)
+        }
+        .map_err(|x| x.to_string())?;
         let value = |p: u8| {
             all.iter()
                 .find(|(q, _)| *q == p)
@@ -5145,11 +5362,11 @@ mod tests {
         roles.set_listen(&port.display().to_string(), true);
         let by_id = format!("{}@115200", link.display());
         let args = parse_args(&["--adapter".into(), by_id], &["adapter"]).unwrap();
-        let why = connect_as(&args, &roles).err().unwrap();
+        let why = connect_as(&args, &roles, Search::ObdIi).err().unwrap();
         assert!(why.contains("set to listen only"), "{why}");
         let sim = parse_args(&["--adapter".into(), "sim".into()], &["adapter"]).unwrap();
         assert!(
-            connect_as(&sim, &roles).is_ok(),
+            connect_as(&sim, &roles, Search::ObdIi).is_ok(),
             "another adapter as before"
         );
         let _ = std::fs::remove_dir_all(&d);

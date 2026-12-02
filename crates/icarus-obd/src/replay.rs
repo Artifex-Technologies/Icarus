@@ -1059,6 +1059,9 @@ impl Link for Recorder {
     fn keep_bench_make(&mut self, make: Option<String>) -> bool {
         self.link.keep_bench_make(make)
     }
+    fn obd_on_uds(&self) -> bool {
+        self.link.obd_on_uds()
+    }
 }
 
 #[cfg(test)]

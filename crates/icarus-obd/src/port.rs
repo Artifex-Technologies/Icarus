@@ -45,6 +45,7 @@ pub trait Port {
 ///   `sim:drive`                    the simulated car on a short drive: engine off, running, off (ICA-208)
 ///   `sim:engine`                   the simulated car with the engine alone answering OBD-II (ICA-118)
 ///   `sim:revving`                  the simulated car with its engine revved up and down, 800 to 2,800 rpm (ICA-128)
+///   `sim:j1979-2`                  the simulated car on OBD over UDS (SAE J1979-2): no 01 00, 22 F400 instead (ICA-188)
 ///   `sim:replay=FILE`              the simulated car answering its live values from a recorded drive (ICA-127)
 ///   `sim:bench[:OPTION,...]`       a bench engine computer, alone or in the simulated car (ICA-151, `simecu::Bench::parse`)
 ///   `replay:FILE`                  a capture played back: a real vehicle's recorded answers, no vehicle (ICA-127)
@@ -74,6 +75,9 @@ pub enum Target {
         /// `sim:revving`: the engine revved up and down instead of idling (`SimCar::revving`), so engine speed moves
         /// enough for `icarus obd suggest` to match by how it moves.
         revving: bool,
+        /// `sim:j1979-2`: the vehicle on OBD over UDS (SAE J1979-2, `SimCar::on_uds_obd`, ICA-188): it answers `22 F4xx`,
+        /// `22 F8xx` and service 19's emissions-group reads, and nothing to `01 00`.
+        j1979_2: bool,
     },
     Serial {
         path: String,
@@ -106,7 +110,7 @@ pub enum Target {
 }
 
 /// Whether `spec`, an adapter as written, is a stand-in for one: every simulated vehicle (`sim` and each `sim:` form:
-/// `sim:off`, `sim:drive`, `sim:engine`, `sim:j1939`, `sim:listen`, `sim:j2534`, `sim:replay=FILE`), a capture played back
+/// `sim:off`, `sim:drive`, `sim:engine`, `sim:j1939`, `sim:j1979-2`, `sim:listen`, `sim:j2534`, `sim:replay=FILE`), a capture played back
 /// (`replay:FILE`), or an adapter emulator on this computer (`tcp:` to a loopback address or `localhost`). Never the
 /// adapter to remember for next time, or to connect to again by itself; never kept from the window by a recording.
 pub fn stands_in(spec: &str) -> bool {
@@ -385,6 +389,7 @@ impl Target {
                 | "sim:drive"
                 | "sim:engine"
                 | "sim:revving"
+                | "sim:j1979-2"
         ) {
             return Ok(Target::Sim {
                 engine_on: s != "sim:off",
@@ -393,6 +398,7 @@ impl Target {
                 drive: s == "sim:drive",
                 engine_only: s == "sim:engine",
                 revving: s == "sim:revving",
+                j1979_2: s == "sim:j1979-2",
             });
         }
         if let Some(rest) = s.strip_prefix("slcan:") {
@@ -507,6 +513,7 @@ impl Target {
                     "a J2534 cable is reached through Icarus's own driver for it: the commands that ask the vehicle (icarus obd, scan, module, live...) take it; the window and bus watching need an ELM327 adapter or a CAN interface for now",
                 ))
             }
+            Target::Sim { j1979_2: true, .. } => Box::new(crate::sim::SimCar::on_uds_obd()),
             Target::Sim { j1939: true, .. } => Box::new(crate::sim::SimCar::truck()),
             Target::Sim {
                 engine_only: true, ..
@@ -1633,6 +1640,7 @@ pub(crate) mod tests {
                 drive: false,
                 engine_only: false,
                 revving: false,
+                j1979_2: false,
             }
         );
         assert_eq!(
@@ -1644,8 +1652,23 @@ pub(crate) mod tests {
                 drive: false,
                 engine_only: false,
                 revving: false,
+                j1979_2: false,
             }
         );
+        // ICA-188: the simulated vehicle on OBD over UDS, a stand-in like every `sim:` form
+        assert_eq!(
+            Target::parse("sim:j1979-2").unwrap(),
+            Target::Sim {
+                engine_on: true,
+                listen: false,
+                j1939: false,
+                drive: false,
+                engine_only: false,
+                revving: false,
+                j1979_2: true,
+            }
+        );
+        assert!(stands_in("sim:j1979-2") && is_simulated("sim:j1979-2"));
         assert_eq!(
             Target::parse("/dev/ttyUSB0").unwrap(),
             Target::Serial {

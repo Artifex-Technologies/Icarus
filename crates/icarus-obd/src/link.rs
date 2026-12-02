@@ -165,6 +165,12 @@ pub trait Link {
     fn keep_bench_make(&mut self, _make: Option<String>) -> bool {
         false
     }
+    /// Whether the vehicle is on OBD over UDS (SAE J1979-2, ICA-188): it answered `22 F400` where it gave nothing to
+    /// `01 00` when the link connected, so its OBD-II reads go through `j1979_2`. Only the ELM327 link finds out; every
+    /// other link reads OBD-II's own services.
+    fn obd_on_uds(&self) -> bool {
+        false
+    }
 }
 
 /// A boxed link is a link (the command line picks the kind of link when it connects: an adapter or a CAN interface).
@@ -228,6 +234,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     }
     fn keep_bench_make(&mut self, make: Option<String>) -> bool {
         (**self).keep_bench_make(make)
+    }
+    fn obd_on_uds(&self) -> bool {
+        (**self).obd_on_uds()
     }
 }
 
@@ -300,5 +309,8 @@ impl Link for Elm {
     fn keep_bench_make(&mut self, make: Option<String>) -> bool {
         Elm::keep_bench_make(self, make);
         true
+    }
+    fn obd_on_uds(&self) -> bool {
+        self.obd_on_uds
     }
 }

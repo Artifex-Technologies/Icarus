@@ -954,7 +954,56 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
    cannot be moved or replaced, so it is passed over, and said (`Loaded::passed_over`): the write goes to the config
    folder and the read takes it from there.
 
+## OBD on UDS (ICA-188)
+
+`crates/icarus-obd/src/j1979_2.rs`: a vehicle whose emissions-related modules answer SAE J1979-2 (ISO 27145) in place
+of OBD-II's own services. The rules it keeps:
+
+1. **Looked for only by the commands that read it, and only where OBD-II finds nothing.** `icarus obd info`, `codes`
+   and `live` connect with `Search::AlsoUds` (`Elm::connect_or_uds`, `elm::connect_target_as`); every other
+   connection (the window, the recorder and its tries again, `icarus mcp`, reports, the rest of `icarus obd`) searches
+   with `01 00` alone, as before, sends nothing more, and where it finds no vehicle says that a newer vehicle on OBD
+   over UDS answers those three commands (`elm::UDS_HINT`), so no reader of OBD-II's services alone takes such a
+   vehicle's silence for "no codes". With `AlsoUds`, only when the search ends in no data or "UNABLE TO CONNECT", and
+   saw no errors on the bus (an `ERR..`, `BUS ERROR` or `CAN ERROR` line: the bus may run at another rate, and nothing
+   is then tried at 500 kbit/s, which is said), `22 F400` is asked on protocol 6 (CAN, 11-bit, 500 kbit/s) and then 7
+   (29-bit). Each protocol is only tried (`ATTP`): `ATSP` with a protocol writes it into the adapter's memory as its
+   default (the ELM327 data sheet), which every try would wear and other programs would find. A positive answer is
+   confirmed by asking `01 00` again on that protocol: answered now (a module still starting at the first search), the
+   vehicle is an OBD-II one on that protocol; still no data, `Link::obd_on_uds` is turned on for the connection. Any
+   error on the way counts as not found; with nothing found the search is set back (`ATSP0`, which writes nothing),
+   asked again once when the adapter does not take it (a "STOPPED" after a late answer), and the error is the one the
+   search gave (and says so when the adapter never took it back). Only the ELM327 link finds out; the CAN interface,
+   J2534 and replay links read OBD-II's own services.
+2. **Reads only.** Every request goes through `j1979_2::ask`, which puts it to `uds::check_read_only` and
+   `lock::changes_vehicle` before it is sent; the link asks the second again underneath. It sends `22 F4xx` (live
+   values), `22 F8xx` (vehicle information) and service 19's `42`, `55` and `56` of the emissions group, to every
+   module at once as OBD-II's requests go. J1979-2's clear is not added to `clear.rs`'s allow-list.
+3. **The same formulas.** `F4xx` is read by `j1979::pid`'s formula for PID `xx`; the VIN (`F802`) goes through
+   `j1979::vins` (and so `j1979::vin`), so the Read-Only switch, the modules' VIN check and everything kept by VIN
+   know the vehicle.
+4. **Codes as service 19 gives them.** Stored are the codes with the confirmed bit, pending the ones with only the
+   pending bit, permanent the ones `19 55` lists; each J2012 code carries its failure type byte, said beside it. The
+   check-engine light is said as asked for by the codes whose status asks for it. Readiness is read a group at a time
+   (`19 56`): a group is complete since the clear when none of its codes has bit 4 set, this drive cycle when none has
+   bit 6; a group a module lists no code in is left out. A module that refuses one of these reads (`7F 19`) is listed
+   with the refusal's meaning (`j1979_2::Read::refused`), never dropped as one with no codes; `obd codes` then saves
+   no code history from that read, and `obd info` says the light for every module any read found.
+5. **From memory, said so.** J1979-2 and ISO 27145 are paid documents I have not read: the identifiers, the layouts of
+   the service 19 answers and the readiness groups' numbers and names are written from public descriptions as I
+   remember them, and each doc comment says so.
+
+`icarus obd live`, `codes` and `info` read such a vehicle; `--adapter sim:j1979-2` (`SimCar::on_uds_obd`) is the
+simulated vehicle on it, a stand-in like every `sim:` form, and the tests run the command on it and on `sim`.
+
 ## Known limitations
+
+- OBD on UDS (ICA-188) is tested on the simulated vehicle only, and written from memory of J1979-2 rather than its text.
+  It is found and read through an ELM327 or STN adapter only, by `icarus obd info`, `codes` and `live`; the window,
+  recordings, reports, the health check and `icarus mcp` read OBD-II's own services and do not connect to such a
+  vehicle, and the freeze frame (a code's snapshot records), Mode 06 and the in-use counters are not read from it. Clearing stays as `clear.rs` has it: OBD-II's `04`, which such a vehicle does not
+  answer, and UDS `14` to one module; J1979-2's own clear request is not on its allow-list. A diesel's readiness groups
+  are not asked.
 
 - The window's choice of adapter (ICA-233) is tested on a made-up computer only; a USB adapter is recognized by its
   chip's USB IDs, so a cable on a chip `devices::KNOWN` does not list is neither offered nor noticed when unplugged, and

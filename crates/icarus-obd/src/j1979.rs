@@ -1041,8 +1041,13 @@ fn text_items(answers: &[Answer], pid: u8, item_len: usize) -> PerModule<Vec<Str
 /// The VIN each module answering service 09 PID 02 gives, by its answer ID ("7E8"), in the order they answered: on most
 /// vehicles the engine computer alone, which keeps it, so a used engine computer not yet given this vehicle's VIN answers
 /// with its donor's (ICA-178, `vincheck`). Each is read as `vin` reads the first: spaces dropped, the last 17 characters
-/// of a longer text. A capture played back gives the masked VIN once (`replay::MASKED_VIN`), as `vin` does.
+/// of a longer text. A capture played back gives the masked VIN once (`replay::MASKED_VIN`), as `vin` does. A vehicle on
+/// OBD over UDS (ICA-188) is asked as SAE J1979-2 has it (`j1979_2::vins`, 22 F802), so the Read-Only switch and what is
+/// kept by VIN know it.
 pub fn vins(elm: &mut dyn Link) -> Result<Vec<(String, String)>, ObdError> {
+    if elm.obd_on_uds() {
+        return crate::j1979_2::vins(elm);
+    }
     let asked = elm.request(&[0x09, 0x02]);
     if elm.stand_in() == Some(crate::link::StandIn::Replay) {
         return match asked {

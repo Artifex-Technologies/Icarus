@@ -36,9 +36,18 @@ pub(crate) enum Reset {
 /// vehicle. The note says which speed answered when it was not the one given (an OBDLink EX at 115200 behind a `/dev/ttyUSB0`
 /// that meant 38400).
 pub fn connect_target(target: &crate::port::Target) -> Result<(Elm, Option<String>), String> {
+    connect_target_as(target, Search::ObdIi)
+}
+
+/// `connect_target`, searching as `search` says (ICA-188: `Search::AlsoUds` for the commands that read a vehicle on
+/// OBD over UDS).
+pub fn connect_target_as(
+    target: &crate::port::Target,
+    search: Search,
+) -> Result<(Elm, Option<String>), String> {
     use crate::port::Target;
     match target {
-        Target::Serial { path, baud } => connect_serial(path, *baud, &mut |b| {
+        Target::Serial { path, baud } => connect_serial(path, *baud, search, &mut |b| {
             Target::Serial {
                 path: path.clone(),
                 baud: b,
@@ -55,10 +64,9 @@ pub fn connect_target(target: &crate::port::Target) -> Result<(Elm, Option<Strin
                 .map_err(|e| e.to_string())
         }
         t => {
-            let connected = t
-                .open()
-                .map_err(|e| e.to_string())
-                .and_then(|port| Elm::connect(port).map_err(|e| e.to_string()));
+            let connected = t.open().map_err(|e| e.to_string()).and_then(|port| {
+                Elm::connect_with(port, Reset::Full, search).map_err(|e| e.to_string())
+            });
             match (connected, t) {
                 (Ok(elm), _) => Ok((elm, None)),
                 // a paired adapter its maker locked to its own app is said to be one (`devices::maker_locked`), by the
@@ -195,9 +203,12 @@ pub fn listen_target(
 fn connect_serial(
     path: &str,
     first: u32,
+    search: Search,
     open: &mut dyn FnMut(u32) -> io::Result<Box<dyn Port>>,
 ) -> Result<(Elm, Option<String>), String> {
-    connect_serial_with(path, first, open, &Elm::connect_with)
+    connect_serial_with(path, first, open, &|p, reset| {
+        Elm::connect_with(p, reset, search)
+    })
 }
 
 /// `connect_serial` with the adapter set up by `how` (`Elm::connect_with`, or `Elm::listen_with` for a listener).
@@ -491,6 +502,8 @@ pub struct Elm {
     bench: Option<String>,
     /// The response-count digit (ICA-118, `count_responses`): off unless turned on.
     count: Count,
+    /// The vehicle is on OBD over UDS (SAE J1979-2, ICA-188): found when it connected (`find_obd_on_uds`).
+    pub(crate) obd_on_uds: bool,
 }
 
 /// The response-count digit's state on one connection (ICA-118). An ELM327 from v1.3 takes one hex digit after a
@@ -536,19 +549,93 @@ const LINE_ERRORS: [&str; 12] = [
     "?",
 ];
 
+/// Which searches a connection makes (ICA-188).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    /// OBD-II's own (`01 00`) alone, as every connection but the few below makes it: the window, the recorder, `icarus
+    /// mcp`, reports and every automatic try. Finding nothing, it says a newer vehicle on OBD over UDS answers the
+    /// commands that read one.
+    ObdIi,
+    /// OBD-II's, then OBD on UDS (SAE J1979-2) when it finds nothing: only the commands that read such a vehicle
+    /// (`icarus obd info`, `codes`, `live`).
+    AlsoUds,
+}
+
+/// What `Elm::find_obd_on_uds` found.
+enum Found {
+    /// A vehicle on OBD over UDS: the lines of its answer to `22 F400`.
+    Uds(Vec<String>),
+    /// An OBD-II vehicle after all, answering `01 00` on the protocol tried: the lines of that answer.
+    ObdIi(Vec<String>),
+    /// Neither; whether the automatic search was set back.
+    Nothing { restored: bool },
+}
+
+/// Whether the adapter's answer to the search reported errors on the bus (`ERR..`, `BUS ERROR`, `CAN ERROR`): the bus
+/// may run at another rate than the one OBD on UDS would be tried at.
+fn bus_errors(lines: &[String]) -> bool {
+    lines.iter().any(|l| l.to_uppercase().contains("ERR"))
+}
+
+/// What is said where OBD-II's search found no vehicle and OBD on UDS was not tried (`Search::ObdIi`).
+pub const UDS_HINT: &str =
+    "a newer vehicle on OBD over UDS answers `icarus obd info` / `codes` / `live`";
+
 impl Elm {
-    /// Resets the adapter, sets it up, and finds the vehicle's protocol (the vehicle's ignition must be on).
+    /// Resets the adapter, sets it up, and finds the vehicle's protocol (the vehicle's ignition must be on), by
+    /// OBD-II's own search (`Search::ObdIi`).
     pub fn connect(port: Box<dyn Port>) -> Result<Elm, ObdError> {
-        Elm::connect_with(port, Reset::Full)
+        Elm::connect_with(port, Reset::Full, Search::ObdIi)
     }
 
-    /// `connect`, resetting the adapter as `reset` says.
-    pub(crate) fn connect_with(port: Box<dyn Port>, reset: Reset) -> Result<Elm, ObdError> {
+    /// `connect`, trying OBD on UDS when OBD-II's search finds nothing (`Search::AlsoUds`, ICA-188).
+    pub fn connect_or_uds(port: Box<dyn Port>) -> Result<Elm, ObdError> {
+        Elm::connect_with(port, Reset::Full, Search::AlsoUds)
+    }
+
+    /// `connect`, resetting the adapter as `reset` says and searching as `search` says.
+    pub(crate) fn connect_with(
+        port: Box<dyn Port>,
+        reset: Reset,
+        search: Search,
+    ) -> Result<Elm, ObdError> {
         let mut elm = Elm::setup(port, "ATSP0", reset)?;
         // the first request makes the adapter try each protocol until one answers
         elm.protocol = Protocol::Other(0);
         let first = elm.raw_request("0100", Duration::from_secs(15))?;
-        check_errors(&first)?;
+        // nothing answered 01 00 on any protocol: a vehicle on OBD over UDS (SAE J1979-2) answers 22 F400 instead,
+        // asked only where the caller reads such a vehicle, and never after the search saw errors on the bus
+        let first = match (check_errors(&first), search) {
+            (Ok(()), _) => first,
+            (Err(ObdError::NoConnection(m)), Search::ObdIi) => {
+                return Err(ObdError::NoConnection(format!("{m} ({UDS_HINT})")))
+            }
+            (Err(e @ (ObdError::NoData | ObdError::NoConnection(_))), Search::AlsoUds) => {
+                let said = |e: ObdError, why: &str| match e {
+                    ObdError::NoConnection(m) => ObdError::NoConnection(format!("{m} ({why})")),
+                    e => ObdError::NoConnection(format!("{e} ({why})")),
+                };
+                if bus_errors(&first) {
+                    return Err(said(
+                        e,
+                        "the adapter reported errors on the bus while it searched, so OBD over UDS was not tried at \
+                         500 kbit/s",
+                    ));
+                }
+                match elm.find_obd_on_uds() {
+                    Found::Uds(lines) | Found::ObdIi(lines) => lines,
+                    Found::Nothing { restored: true } => return Err(e),
+                    Found::Nothing { restored: false } => {
+                        return Err(said(
+                            e,
+                            "and the adapter did not take ATSP0 after OBD over UDS was tried: unplug it for a few \
+                             seconds to reset it",
+                        ))
+                    }
+                }
+            }
+            (Err(e), _) => return Err(e),
+        };
         let dpn = elm.command("ATDPN", Duration::from_secs(2))?;
         let n = dpn
             .first()
@@ -561,6 +648,66 @@ impl Elm {
             .unwrap_or_default();
         elm.count.one_module = senders.len() == 1;
         Ok(elm)
+    }
+
+    /// After a search that found no vehicle answering `01 00` (ICA-188): whether the vehicle is on OBD over UDS (SAE
+    /// J1979-2), asked `22 F400` (which live values it offers, a read by both read-only checks) on ISO 15765-4 CAN at
+    /// 500 kbit/s, 11-bit IDs (protocol 6) and then 29-bit (7), the only buses J1979-2 runs on through the OBD port as I
+    /// know it (from memory, not from its text).
+    ///
+    /// Each protocol is only tried (`ATTP`): `ATSP` with a protocol would write it into the adapter's memory as its
+    /// default (the ELM327 data sheet), wearing it with every try and leaving it there for other programs. A positive
+    /// answer is confirmed by asking `01 00` again on that protocol: a vehicle that answers it now (a module that was
+    /// still starting at the first search) is an OBD-II vehicle on that protocol (`Found::ObdIi`), and only one that
+    /// still gives nothing is taken for OBD on UDS (`Found::Uds`, `obd_on_uds` on). Any error on the way (a timeout, a
+    /// refused command) counts as not found; with nothing found the automatic search is set back (`ATSP0`, which writes
+    /// nothing) and its answer checked, asked once more after a "STOPPED" (a late answer cut short).
+    fn find_obd_on_uds(&mut self) -> Found {
+        const ASK: [u8; 3] = [0x22, 0xF4, 0x00];
+        let reads = crate::uds::check_read_only(&ASK).is_ok() && self.read_only_check(&ASK).is_ok();
+        for n in [6u8, 7] {
+            if !reads {
+                break;
+            }
+            let tried = self
+                .command(&format!("ATTP{n}"), Duration::from_secs(2))
+                .is_ok_and(|r| r.iter().any(|l| l == "OK"));
+            if !tried {
+                continue;
+            }
+            self.protocol = Protocol::from_number(n);
+            let positive = |lines: &[String], protocol: Protocol, head: &[u8]| {
+                check_errors(lines).is_ok()
+                    && parse_broadcast(lines, protocol)
+                        .is_ok_and(|(answers, _)| answers.iter().any(|a| a.data.starts_with(head)))
+            };
+            let Ok(lines) = self.raw_request("22F400", Duration::from_secs(5)) else {
+                continue;
+            };
+            if !positive(&lines, self.protocol, &[0x62, 0xF4, 0x00]) {
+                continue;
+            }
+            let Ok(again) = self.raw_request("0100", Duration::from_secs(5)) else {
+                continue;
+            };
+            if positive(&again, self.protocol, &[0x41, 0x00]) {
+                return Found::ObdIi(again);
+            }
+            if matches!(check_errors(&again), Err(ObdError::NoData)) {
+                self.obd_on_uds = true;
+                return Found::Uds(lines);
+            }
+        }
+        self.protocol = Protocol::Other(0);
+        let set_back = |elm: &mut Elm| {
+            elm.command("ATSP0", Duration::from_secs(2))
+                .map(|r| r.iter().any(|l| l == "OK"))
+        };
+        let restored = match set_back(self) {
+            Ok(true) => true,
+            _ => matches!(set_back(self), Ok(true)),
+        };
+        Found::Nothing { restored }
     }
 
     /// Sets the adapter up to listen only (ICA-80): reset, its formatting and the protocol given (an ELM327 protocol number:
@@ -620,6 +767,7 @@ impl Elm {
             spared: 0,
             bench: None,
             count: Count::default(),
+            obd_on_uds: false,
         };
         let named = |r: &[String]| r.iter().any(|l| l.to_uppercase().contains("ELM"));
         let mut reset = match how {
@@ -2151,26 +2299,30 @@ mod tests {
     fn a_serial_adapter_is_found_at_another_usual_speed() {
         // an OBDLink EX answers at 115200 only; asked for 38400 first (a bare /dev/ttyUSB0), it is found and said so
         let mut asked = vec![];
-        let (elm, note) = super::connect_serial("/dev/ttyUSB0", 38_400, &mut |b| {
-            asked.push(b);
-            Ok(at_speed(b == 115_200))
-        })
-        .unwrap();
+        let (elm, note) =
+            super::connect_serial("/dev/ttyUSB0", 38_400, super::Search::ObdIi, &mut |b| {
+                asked.push(b);
+                Ok(at_speed(b == 115_200))
+            })
+            .unwrap();
         assert_eq!(asked, [38_400, 115_200]);
         assert!(note.unwrap().contains("answered at 115200 baud, not 38400"));
         assert!(!crate::link::Link::adapter(&elm).is_empty());
         // at its own speed: no note, nothing else tried
         let mut asked = vec![];
-        let (_, note) = super::connect_serial("/dev/ttyUSB0", 115_200, &mut |b| {
-            asked.push(b);
-            Ok(at_speed(b == 115_200))
-        })
-        .unwrap();
+        let (_, note) =
+            super::connect_serial("/dev/ttyUSB0", 115_200, super::Search::ObdIi, &mut |b| {
+                asked.push(b);
+                Ok(at_speed(b == 115_200))
+            })
+            .unwrap();
         assert_eq!((asked, note), (vec![115_200], None));
         // nothing answers at any speed (an OBDLink EX off the vehicle): every speed tried, and why it may be silent
-        let e = super::connect_serial("/dev/ttyUSB0", 38_400, &mut |_| Ok(at_speed(false)))
-            .err()
-            .unwrap();
+        let e = super::connect_serial("/dev/ttyUSB0", 38_400, super::Search::ObdIi, &mut |_| {
+            Ok(at_speed(false))
+        })
+        .err()
+        .unwrap();
         assert!(
             e.contains("38400, 115200, 500000, 230400, 9600, 1000000, 2000000")
                 && e.contains("power from the vehicle")
@@ -2178,7 +2330,7 @@ mod tests {
             "{e}"
         );
         // a port that cannot be opened is said at once
-        let e = super::connect_serial("/dev/ttyUSB9", 38_400, &mut |_| {
+        let e = super::connect_serial("/dev/ttyUSB9", 38_400, super::Search::ObdIi, &mut |_| {
             Err(io::Error::from(io::ErrorKind::NotFound))
         })
         .err()
@@ -2214,7 +2366,7 @@ mod tests {
     /// speeds after).
     fn connect_shared(car: crate::sim::SimCar) -> (Connected, Option<(u32, u32)>) {
         let car = std::sync::Arc::new(std::sync::Mutex::new(car));
-        let r = super::connect_serial("/dev/ttyUSB0", 115_200, &mut |b| {
+        let r = super::connect_serial("/dev/ttyUSB0", 115_200, super::Search::ObdIi, &mut |b| {
             car.lock().unwrap().set_speed(b)?;
             Ok(Box::new(Shared(car.clone())) as Box<dyn crate::port::Port>)
         });
@@ -2572,6 +2724,189 @@ mod tests {
         let a = elm.request(&[0x01, 0x0C]).unwrap();
         assert_eq!(a[0].data[..2], [0x41, 0x0C]);
         assert!(matches!(elm.request(&[0x01, 0x99]), Err(ObdError::NoData)));
+    }
+
+    /// The reply a rigged adapter gives a command, None to let the simulated adapter answer it.
+    type Rig = dyn FnMut(&str) -> Option<String> + Send;
+
+    /// The simulated adapter with some commands answered otherwise (`rig`: the reply for a command, None to let the
+    /// simulated adapter answer it); every command is logged.
+    struct Rigged {
+        car: SimCar,
+        rig: Box<Rig>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        reply: Vec<u8>,
+    }
+
+    impl Port for Rigged {
+        fn send(&mut self, data: &[u8]) -> io::Result<()> {
+            let cmd = String::from_utf8_lossy(data).trim().to_string();
+            if !cmd.is_empty() {
+                self.log.lock().unwrap().push(cmd.clone());
+                if let Some(r) = (self.rig)(&cmd) {
+                    self.reply = format!("{r}\r\r>").into_bytes();
+                    return Ok(());
+                }
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            if !self.reply.is_empty() {
+                let n = self.reply.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.reply[..n]);
+                self.reply.drain(..n);
+                return Ok(n);
+            }
+            self.car.recv(buf, timeout)
+        }
+    }
+
+    /// `car` rigged by `rig`, with the log of every command sent to it.
+    fn rigged(
+        car: SimCar,
+        rig: impl FnMut(&str) -> Option<String> + Send + 'static,
+    ) -> (Box<Rigged>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = Rigged {
+            car,
+            rig: Box::new(rig),
+            log: log.clone(),
+            reply: Vec::new(),
+        };
+        (Box::new(port), log)
+    }
+
+    /// The protocol commands in a log (ATSP, ATTP).
+    fn protocol_commands(log: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("ATSP") || c.starts_with("ATTP"))
+            .cloned()
+            .collect()
+    }
+
+    /// ICA-188: a vehicle that answers 01 00 connects as before, with nothing else sent onto the bus and OBD over UDS
+    /// off. One on OBD over UDS (nothing answers 01 00, the search ends in UNABLE TO CONNECT) is found only when the
+    /// caller asks (`connect_or_uds`): 22 F400 on protocol 6, tried (ATTP6) and never set (ATSP6, which an ELM327
+    /// writes into its memory), then 01 00 again to confirm, and it connects with OBD on UDS on. Asked without it
+    /// (`connect`, every automatic connection), the error says such a vehicle answers the commands that read it.
+    #[test]
+    fn a_vehicle_on_obd_over_uds_is_found_only_when_asked_and_confirmed() {
+        let mut elm = Elm::connect_or_uds(Box::new(SimCar::new())).unwrap();
+        let sent: Vec<Vec<u8>> = elm.take_sent().into_iter().map(|s| s.2).collect();
+        assert_eq!(sent, [vec![0x01, 0x00]]);
+        assert!(!elm.obd_on_uds);
+        let (port, log) = rigged(SimCar::on_uds_obd(), |_| None);
+        let mut elm = Elm::connect_or_uds(port).unwrap();
+        let sent: Vec<Vec<u8>> = elm.take_sent().into_iter().map(|s| s.2).collect();
+        assert_eq!(
+            sent,
+            [vec![0x01, 0x00], vec![0x22, 0xF4, 0x00], vec![0x01, 0x00]]
+        );
+        assert_eq!(protocol_commands(&log), ["ATSP0", "ATTP6"]);
+        assert!(elm.obd_on_uds);
+        assert_eq!(elm.protocol, Protocol::Can11At500);
+        let a = elm.request(&[0x22, 0xF4, 0x0C]).unwrap();
+        assert_eq!(a[0].data[..3], [0x62, 0xF4, 0x0C]);
+        let (port, log) = rigged(SimCar::on_uds_obd(), |_| None);
+        let err = Elm::connect(port).err().unwrap();
+        assert!(
+            err.to_string().contains(
+                "the adapter found no vehicle (a newer vehicle on OBD over UDS answers `icarus obd info` / `codes` / \
+                 `live`)"
+            ),
+            "{err}"
+        );
+        assert_eq!(protocol_commands(&log), ["ATSP0"], "nothing tried");
+    }
+
+    /// ICA-188 review: one answer does not make OBD on UDS. A module still starting at key-on misses the first search,
+    /// and an engine computer that also answers 22 F400 then answers 01 00 when it is asked again: it is an OBD-II
+    /// vehicle on that protocol, with OBD on UDS off.
+    #[test]
+    fn an_obd_ii_vehicle_that_missed_the_first_search_stays_one() {
+        let mut first = true;
+        let (port, log) = rigged(SimCar::new(), move |cmd| match cmd {
+            "0100" if first => {
+                first = false;
+                Some("SEARCHING...\rUNABLE TO CONNECT".into())
+            }
+            "22F400" => Some("7E8 06 62 F4 00 BE 3F A8 13".into()),
+            _ => None,
+        });
+        let elm = Elm::connect_or_uds(port).unwrap();
+        assert!(!elm.obd_on_uds);
+        assert_eq!(elm.protocol, Protocol::Can11At500);
+        assert_eq!(protocol_commands(&log), ["ATSP0", "ATTP6"]);
+    }
+
+    /// ICA-188 review: with nothing there, each protocol is only tried, any refusal or error counts as not found, the
+    /// search is set back (asked once more after a STOPPED) and the error is the search's own; a search that saw
+    /// errors on the bus tries nothing at 500 kbit/s and says why; a set-back the adapter does not take is said.
+    #[test]
+    fn a_probe_that_finds_nothing_sets_the_search_back_and_never_sets_a_protocol() {
+        let (port, log) = rigged(SimCar::new(), |cmd| match cmd {
+            "ATTP6" => Some("?".into()),
+            c if c.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some("SEARCHING...\rUNABLE TO CONNECT".into())
+            }
+            _ => None,
+        });
+        let err = Elm::connect_or_uds(port).err().unwrap();
+        assert!(matches!(err, ObdError::NoConnection(_)), "{err}");
+        assert!(!err.to_string().contains("did not take"), "{err}");
+        assert_eq!(
+            protocol_commands(&log),
+            ["ATSP0", "ATTP6", "ATTP7", "ATSP0"]
+        );
+        // the set-back cut short by a late answer (STOPPED) is asked again
+        let mut setbacks = 0;
+        let (port, log) = rigged(SimCar::new(), move |cmd| match cmd {
+            "ATSP0" => {
+                setbacks += 1;
+                (setbacks == 2).then(|| "STOPPED".to_string())
+            }
+            c if c.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some("SEARCHING...\rUNABLE TO CONNECT".into())
+            }
+            _ => None,
+        });
+        let err = Elm::connect_or_uds(port).err().unwrap();
+        assert!(!err.to_string().contains("did not take"), "{err}");
+        assert_eq!(
+            protocol_commands(&log),
+            ["ATSP0", "ATTP6", "ATTP7", "ATSP0", "ATSP0"]
+        );
+        // a set-back the adapter never takes
+        let mut setbacks = 0;
+        let (port, _) = rigged(SimCar::new(), move |cmd| match cmd {
+            "ATSP0" => {
+                setbacks += 1;
+                (setbacks > 1).then(|| "?".to_string())
+            }
+            c if c.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some("SEARCHING...\rUNABLE TO CONNECT".into())
+            }
+            _ => None,
+        });
+        let err = Elm::connect_or_uds(port).err().unwrap();
+        assert!(err.to_string().contains("did not take ATSP0"), "{err}");
+        // errors on the bus during the search: nothing tried at 500 kbit/s
+        let (port, log) = rigged(SimCar::new(), |cmd| {
+            (cmd == "0100").then(|| "SEARCHING...\rUNABLE TO CONNECT\rERR94".to_string())
+        });
+        let err = Elm::connect_or_uds(port).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("reported errors on the bus while it searched"),
+            "{err}"
+        );
+        assert_eq!(protocol_commands(&log), ["ATSP0"]);
+        // whatever happened, no protocol was ever set: only ATSP0
+        for c in protocol_commands(&log) {
+            assert!(!c.starts_with("ATSP") || c == "ATSP0", "{c}");
+        }
     }
 
     /// The simulated adapter, refusing (`?`) each command put in `balk` once; every command is logged.

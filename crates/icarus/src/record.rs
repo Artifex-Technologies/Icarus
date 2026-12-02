@@ -295,7 +295,7 @@ impl Driver for Cli {
         if self.by_itself {
             (self.gate)(&self.spec)?;
         }
-        let (link, note) = open_link(&self.spec, &self.target)?;
+        let (link, note) = open_link(&self.spec, &self.target, icarus_obd::elm::Search::ObdIi)?;
         if let Some(n) = note {
             self.say(&format!("Note: {n}"));
         }

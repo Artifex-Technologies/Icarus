@@ -159,6 +159,25 @@ ran to a result and how often the driving conditions set for it were counted, wi
 different rules, so the first can be the larger and the ratio above 1. A module that sends 28 counters has four pairs
 past the ones the public table names: they are shown by their place ("counters 21 and 22"), not given a monitor's name.
 
+**Vehicles on OBD over UDS** (SAE J1979-2, ISO 27145). Newer vehicles answer OBD-II's questions with UDS's reading
+services: nothing answers `01 00`, so the adapter's search finds no vehicle, and they answer `22 F400` instead. When
+that happens on connecting for `icarus obd info`, `codes` or `live`, Icarus asks `22 F400` on CAN (11-bit, then
+29-bit IDs, each protocol only tried, never written into the adapter as its default), asks `01 00` once more to be sure
+(a vehicle that answers it now is an OBD-II one whose engine computer was still starting), and reads the vehicle that
+way: `icarus obd live` reads each value as `22 F4xx` with the same formulas as service 01, `icarus obd info` the
+VIN and each module's calibration IDs, CVNs and name as `22 F802`, `F804`, `F806` and `F80A`, the check-engine light
+from the codes that ask for it and readiness by group (`19 56`), and `icarus obd codes` the stored and pending codes
+(`19 42`) and the permanent ones (`19 55`), each code with its failure type beside it; a module that refuses one of
+these reads is said, never taken for one with no codes. Every request is a read, through the same read-only checks as
+every other. A vehicle that answers `01 00` is read as before. Everything else (the window, `icarus record`, `icarus
+mcp`, reports, the health check, the rest of `icarus obd`) reads OBD-II's own services and does not connect to such a
+vehicle: it says no vehicle answered and that the three commands above read a newer one, rather than report it as one
+with no codes. I wrote this from public descriptions of J1979-2 and ISO 27145 as I remember them, not from the
+documents (they are sold, and I have not read them), and tried it on the simulated vehicle only (`--adapter
+sim:j1979-2`): the readiness groups' numbers and names especially are from memory. Not read this way: the freeze frame
+(a code's snapshot records), Mode 06 and the in-use counters; nor does Icarus clear such a vehicle's codes (the clear
+J1979-2 has is not on `obd clear`'s list).
+
 ## Health check
 
 `icarus obd health --adapter A` (or the Health check card on the Vehicle page) answers "how does everything look?" in one
@@ -1713,6 +1732,7 @@ The adapter `A` is one of:
 | `replay:FILE` | no vehicle: a capture played back, a real vehicle's recorded answers (see Playing a capture back) |
 | `sim:replay=FILE` | the simulated vehicle answering its live values from a drive recording |
 | `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
+| `sim:j1979-2` | the simulated vehicle on OBD over UDS (SAE J1979-2): no answer to `01 00`, `22 F400` instead (see Trouble codes) |
 
 `ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
 `--guest` makes it a guest session (read-only, and nothing of the vehicle kept).
