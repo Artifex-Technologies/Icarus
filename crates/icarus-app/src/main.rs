@@ -852,7 +852,7 @@ impl App {
         }
         if let Some((d, b, c)) = app.start.maps.take() {
             (app.maps.def_path, app.maps.bin_path, app.maps.cmp_path) = (d, b, c);
-            app.load_maps();
+            app.maps.load();
             if let (Some(name), Some(def)) = (app.start.map.take(), app.maps.def.as_ref()) {
                 let want = name.to_lowercase();
                 app.maps.selected = def
@@ -5329,7 +5329,7 @@ impl App {
                 self.maps.cmp_path.clear();
                 self.page = Page::Maps;
                 if !self.maps.def_path.is_empty() {
-                    self.load_maps();
+                    self.maps.load();
                 }
             }
             Some(("compare", custom, oem)) => {
@@ -5340,7 +5340,7 @@ impl App {
                 self.maps.cmp_path = custom.display().to_string();
                 self.page = Page::Maps;
                 if !self.maps.def_path.is_empty() {
-                    self.load_maps();
+                    self.maps.load();
                 }
             }
             Some(("definition", p, _)) => {

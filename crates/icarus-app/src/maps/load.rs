@@ -1,13 +1,14 @@
 //! Opening the Maps page's files: the definition, the image, the second image or version to compare, and the
 //! definition's checksum descriptions.
 
-use super::changed_elements;
-use crate::App;
+use super::{changed_elements, Maps};
 use icarus_core::rom::Rom;
 
-impl App {
-    pub(crate) fn load_maps(&mut self) {
-        let m = &mut self.maps;
+impl Maps {
+    /// Opens the files named in the path boxes. When one fails, nothing stays open: not the files that failed, nor those
+    /// open before (definition, images, versions, checksum descriptions).
+    pub(crate) fn load(&mut self) {
+        let m = self;
         m.note.clear();
         m.selected = None;
         let result = (|| -> Result<(), String> {
@@ -89,7 +90,98 @@ impl App {
         })();
         if let Err(e) = result {
             m.def = None;
+            m.rom = None;
+            m.cmp = None;
+            m.changed.clear();
+            m.only_changed = false;
+            m.cell = None;
+            m.specs.clear();
+            m.specs_note.clear();
+            m.versions.clear();
+            m.version_shown = None;
+            m.version_delete = None;
             m.note = e;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maps::versions::{version_act, VersionAct};
+
+    const DEF: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Test</deftitle></XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>Spark</title>
+    <XDFAXIS id="x" uniqueid="0x0"><indexcount>2</indexcount></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>2</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="2" />
+      <decimalpl>1</decimalpl>
+      <MATH equation="X/2"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>"#;
+
+    /// ICA-235: a failed open leaves nothing of the files open before it on the page: not the definition, the images,
+    /// the versions kept beside the image, nor the checksum descriptions.
+    #[test]
+    fn a_failed_open_leaves_nothing_open() {
+        let dir = std::env::temp_dir().join(format!("icarus-app-maps-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = dir.join("test.xdf");
+        std::fs::write(&def, DEF).unwrap();
+        std::fs::write(
+            icarus_core::checksum::file_for(&def),
+            "[[checksum]]\nname = \"c\"\nalgorithm = \"sum8\"\nranges = [\"0x0-0x1D\"]\nstore = \"0x1E\"\n",
+        )
+        .unwrap();
+        let image = dir.join("stock.bin");
+        let mut stock = vec![0u8; 0x20];
+        stock[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]);
+        std::fs::write(&image, &stock).unwrap();
+        let mut tune = stock.clone();
+        tune[0x11] = 32;
+        let second = dir.join("tune.bin");
+        std::fs::write(&second, &tune).unwrap();
+
+        let mut m = Maps::empty();
+        m.def_path = def.display().to_string();
+        m.bin_path = image.display().to_string();
+        m.cmp_path = second.display().to_string();
+        m.load();
+        assert!(
+            m.def.is_some() && m.rom.is_some() && m.cmp.is_some(),
+            "{}",
+            m.note
+        );
+        assert_eq!(m.changed, vec![true]);
+        assert_eq!(m.specs.len(), 1);
+        assert!(!m.specs_note.is_empty());
+        m.version_name = "Tow".into();
+        if let (Some(d), Some(rom)) = (m.def.as_ref(), m.rom.as_mut()) {
+            let icarus_core::def::Kind::Table(t) = &d.element("Spark").unwrap().kind else {
+                panic!("a table")
+            };
+            d.set(rom, &t.z, 0, 0, 11.0).unwrap();
+        }
+        version_act(&mut m, VersionAct::Save).unwrap();
+        version_act(&mut m, VersionAct::Show(0)).unwrap();
+        assert_eq!((m.versions.len(), m.version_shown), (1, Some(0)));
+        m.version_delete = Some(0);
+        m.cell = Some((1, 1));
+
+        m.bin_path = dir.join("missing.bin").display().to_string();
+        m.load();
+        assert!(m.note.starts_with("image: "), "{}", m.note);
+        assert!(m.def.is_none() && m.rom.is_none() && m.cmp.is_none());
+        assert!(m.versions.is_empty() && m.version_shown.is_none() && m.version_delete.is_none());
+        assert!(m.specs.is_empty() && m.specs_note.is_empty());
+        assert!(m.changed.is_empty() && !m.only_changed);
+        assert!(m.selected.is_none() && m.cell.is_none());
+        assert_eq!(std::fs::read(&image).unwrap(), stock, "stock untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

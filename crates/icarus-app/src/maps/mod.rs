@@ -112,6 +112,21 @@ fn changed_elements(def: &Definition, a: &[u8], b: &[u8]) -> Vec<bool> {
     changed
 }
 
+/// Chooses map `i` in the list. Another map than the one chosen drops the chosen cell and the value typed for it, so Set
+/// (or Enter) never puts one map's value into another, and a single value opens at its only cell.
+fn choose_map(
+    selected: &mut Option<usize>,
+    cell: &mut Option<(usize, usize)>,
+    value_text: &mut String,
+    i: usize,
+) {
+    if *selected != Some(i) {
+        *cell = None;
+        value_text.clear();
+    }
+    *selected = Some(i);
+}
+
 impl App {
     pub(crate) fn page_maps(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         egui::Grid::new("paths")
@@ -136,7 +151,7 @@ impl App {
             });
         ui.horizontal(|ui| {
             if ui.button("Open").clicked() {
-                self.load_maps();
+                self.maps.load();
             }
             ui.label(RichText::new(&self.maps.note).weak());
         });
@@ -371,7 +386,7 @@ impl App {
                                 col,
                             );
                             if resp.clicked() {
-                                *selected = Some(i);
+                                choose_map(selected, cell, value_text, i);
                             }
                         }
                     });
@@ -382,9 +397,6 @@ impl App {
                     ui.label("Choose a map on the left.");
                     return;
                 };
-                if *selected != Some(i) {
-                    *cell = None;
-                }
                 let e = &def.elements[i];
                 edit_bar(ui, pal, def, rom, e, cell, value_text, &mut edit);
                 element_view(ui, pal, def, rom, cmp.as_ref(), e, cell, value_text, look);
@@ -464,5 +476,30 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ICA-235: choosing another map drops the cell chosen in the one before and the value typed for it; choosing the
+    /// same map again keeps them.
+    #[test]
+    fn another_map_drops_the_chosen_cell_and_typed_value() {
+        let mut m = Maps::empty();
+        choose_map(&mut m.selected, &mut m.cell, &mut m.value_text, 0);
+        m.cell = Some((1, 1));
+        m.value_text = "21.0".into();
+        choose_map(&mut m.selected, &mut m.cell, &mut m.value_text, 0);
+        assert_eq!(
+            (m.selected, m.cell, m.value_text.as_str()),
+            (Some(0), Some((1, 1)), "21.0")
+        );
+        choose_map(&mut m.selected, &mut m.cell, &mut m.value_text, 1);
+        assert_eq!(
+            (m.selected, m.cell, m.value_text.as_str()),
+            (Some(1), None, "")
+        );
     }
 }
