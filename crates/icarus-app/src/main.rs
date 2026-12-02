@@ -1292,12 +1292,15 @@ impl App {
                         if autoconn::same_device(&self.origin, &self.adapter) {
                             self.origin = c.clone();
                         }
+                        // one I chose (named at start with no device seen then, typed, picked): the device that just
+                        // answered is the one its tries again open after a drop
                         if let Some(v) = self
                             .vouched
                             .as_mut()
                             .filter(|v| autoconn::same_device(&v.0, &self.adapter))
                         {
                             v.0 = c.clone();
+                            v.1 = Some(c.clone());
                         }
                         self.adapter = c;
                     }
@@ -1305,12 +1308,16 @@ impl App {
                         .remembered
                         .as_deref()
                         .is_some_and(|r| autoconn::same_port(r, &self.adapter));
+                    // the remembered port answering under another name is an old-form file (`/dev/ttyUSB0@115200`),
+                    // rewritten to the device's stable name only while one OBD adapter is plugged in: with two, the
+                    // one at that port now (after a reboot) may not be the one I chose
+                    let one_sure = self.seen_usb.iter().filter(|c| c.sure).count() == 1;
                     if self.named || self.remembered.is_none() || remembered_here {
                         if let Some(r) = self
                             .to_remember(self.adapter.trim())
                             .filter(|r| Some(r) != self.remembered.as_ref())
+                            .filter(|_| self.named || !remembered_here || one_sure)
                         {
-                            // an old-form file (`/dev/ttyUSB0@115200`) is rewritten to the device's stable name
                             autoconn::remember(&r);
                             self.remembered = autoconn::remembered();
                         }
@@ -1626,6 +1633,30 @@ impl App {
         }
     }
 
+    /// "Scan my vehicle" (the button): every module's codes, connecting first when the window is not connected.
+    fn scan_pressed(&mut self) {
+        self.error = None;
+        if self.link == Link::On {
+            self.guided = Guided::Scanning;
+            self.scanning = true;
+            self.live_on = false;
+            let _ = self.tx.send(Cmd::Scan {
+                profile: None,
+                sweep: false,
+            });
+        } else {
+            self.guided = Guided::Connecting;
+            self.user_off = false;
+            self.auto = !icarus_obd::port::stands_in(&self.adapter);
+            // what I typed is mine to open, as with Connect; what the field held from memory is asked of the gate
+            if std::mem::take(&mut self.field_typed) {
+                let spec = self.adapter.trim().to_string();
+                self.vouch(&spec);
+            }
+            self.connect_to("Scan my vehicle pressed", true);
+        }
+    }
+
     /// Basic's guided scan (ICA-75): one button from connecting to every module's codes, each in plain words with how soon
     /// it needs attention and what to check first, most urgent first.
     fn guided_scan(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
@@ -1643,21 +1674,7 @@ impl App {
                 )
                 .clicked()
             {
-                self.error = None;
-                if self.link == Link::On {
-                    self.guided = Guided::Scanning;
-                    self.scanning = true;
-                    self.live_on = false;
-                    let _ = self.tx.send(Cmd::Scan {
-                        profile: None,
-                        sweep: false,
-                    });
-                } else {
-                    self.guided = Guided::Connecting;
-                    self.user_off = false;
-                    self.auto = !icarus_obd::port::stands_in(&self.adapter);
-                    self.connect_to("Scan my vehicle pressed", true);
-                }
+                self.scan_pressed();
             }
             if busy {
                 ui.spinner();
@@ -8633,6 +8650,16 @@ mod adapter_choice {
         desk: &scout::made_up::Desk,
         answering: &[String],
     ) -> (App, std::thread::JoinHandle<()>) {
+        window_chosen(remembered, remembered_adapter(remembered), desk, answering)
+    }
+
+    /// `window_answering`, started on `chosen` (an adapter named with --adapter, say), `remembered` the file's.
+    fn window_chosen(
+        remembered: &str,
+        chosen: autoconn::Chosen,
+        desk: &scout::made_up::Desk,
+        answering: &[String],
+    ) -> (App, std::thread::JoinHandle<()>) {
         OFF_BT_ON.store(false, Ordering::SeqCst);
         REM_ON.store(false, Ordering::SeqCst);
         CHIP_OPENED.store(false, Ordering::SeqCst);
@@ -8659,7 +8686,7 @@ mod adapter_choice {
                 tx,
                 rx,
                 handed,
-                chosen: remembered_adapter(remembered),
+                chosen,
                 scout: scout_on(desk),
                 gate: gate_on(desk),
             },
@@ -9435,6 +9462,105 @@ mod adapter_choice {
         let entries = app.adapter_entries();
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0].1.ends_with("(remembered)"), "{entries:?}");
+        end(app, worker, home);
+    }
+
+    /// ICA-233's fourth review: an adapter named at start (`icarus-app --adapter PORT@38400`) on a USB-serial chip whose
+    /// product string does not name it an OBD adapter is opened as named, and after a drop it is tried again: the
+    /// device that answered is the one kept for the tries again (none was seen when it was named).
+    #[test]
+    fn a_named_adapter_on_a_plain_chip_is_tried_again_after_a_drop() {
+        let home = TestHome::new("ica233-named-chip");
+        let (port, link) = port_and_link(&home, "ttyUSB9", "usb-made-up-ELM_clone-if00-port0");
+        let (named, by_id) = (format!("{port}@38400"), format!("{link}@38400"));
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .push(usb(&by_id, "USB-Serial Controller"));
+        let chosen = autoconn::Chosen {
+            spec: named.clone(),
+            auto: true,
+            named: true,
+        };
+        let (mut app, worker) =
+            window_chosen(OFF_BT, chosen, &desk, &[named.clone(), by_id.clone()]);
+        until(&mut app, "the named one", |a| {
+            a.link == Link::On && a.usb_looked
+        });
+        assert_eq!(app.adapter, by_id);
+        assert_eq!(
+            app.vouched,
+            Some((by_id.clone(), Some(by_id.clone()))),
+            "the device that answered is kept"
+        );
+        // the adapter drops (not my Disconnect): tried again by itself, the same device at the port
+        let _ = app.tx.send(Cmd::Disconnect);
+        until(&mut app, "the drop", |a| a.link == Link::Off);
+        app.last_try = Instant::now() - autoconn::RETRY;
+        until(&mut app, "the connection again", |a| {
+            connected_to(a, &by_id)
+        });
+        assert_eq!(tried(&by_id), 1, "opened again by its stable name");
+        end(app, worker, home);
+    }
+
+    /// ICA-233's fourth review: the remembered file in its old form (a port path) is not rewritten while two OBD
+    /// adapters are plugged in (after a reboot the one at that port may be the other), and the connection goes on.
+    #[test]
+    fn an_old_form_remembered_port_is_left_with_two_adapters_plugged_in() {
+        let home = TestHome::new("ica233-old-form-two");
+        let (port, link) = port_and_link(&home, "ttyUSB0", "usb-made-up-OBDLink_SX-if00-port0");
+        let (old, by_id) = (format!("{port}@115200"), format!("{link}@115200"));
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .extend([usb(&by_id, "OBDLink SX"), usb(SECOND_USB, "OBDLink EX")]);
+        let (mut app, worker) = window_answering(&old, &desk, std::slice::from_ref(&old));
+        until(&mut app, "the connection", |a| {
+            a.link == Link::On && a.usb_looked
+        });
+        assert_eq!(
+            app.adapter, by_id,
+            "this session goes on by its stable name"
+        );
+        assert_eq!(
+            autoconn::remembered().as_deref(),
+            Some(old.as_str()),
+            "the old-form file is left as it was"
+        );
+        end(app, worker, home);
+    }
+
+    /// ICA-233's fourth review: "Scan my vehicle" takes an adapter I typed as Connect does (mine to open, the device seen
+    /// then kept for the tries again), so a typed port on a plain USB-serial chip is opened, not refused by the gate.
+    #[test]
+    fn scan_my_vehicle_opens_a_typed_adapter() {
+        let home = TestHome::new("ica233-scan-typed");
+        let (port, link) = port_and_link(&home, "ttyUSB8", "usb-made-up-board-D-if00-port0");
+        let typed = format!("{port}@38400");
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .push(usb(&format!("{link}@38400"), "made-up board D"));
+        let (mut app, worker) = window(OFF_BT, &desk);
+        until(&mut app, "the first look", |a| {
+            a.usb_looked && a.trying.is_none() && a.pending_switch.is_none()
+        });
+        app.adapter = typed.clone();
+        app.field_typed = true;
+        app.scan_pressed();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(!app.field_typed, "the typed adapter taken");
+        assert_eq!(
+            app.vouched,
+            Some((typed.clone(), Some(format!("{link}@38400"))))
+        );
+        until(&mut app, "the typed one tried", |a| {
+            a.trying.is_none() && tried(&typed) == 1
+        });
         end(app, worker, home);
     }
 

@@ -156,6 +156,9 @@ pub const WATCH_SLOWEST_EVERY: f64 = 60.0;
 /// second, and the start says whether there is one. Never longer: a missing fix never holds a drive up.
 pub const GPS_FIX_WAIT: Duration = Duration::from_secs(2);
 
+/// How often `run` looks again whether another program still records the vehicle (the recording lock is held).
+pub const LOCK_LOOK: Duration = Duration::from_secs(1);
+
 /// About how often one of the slower watched requests is read (`Modules::watching_slow`), in the place of the request
 /// read in turn: they take turns, so each comes about this often times their number.
 pub const SLOW_EVERY: Duration = Duration::from_secs(2);
@@ -1460,8 +1463,9 @@ pub struct Config {
     pub glitches: u32,
     /// The value-pruning watch (`prune::WATCH_S`; shorter in tests).
     pub prune_after: f64,
-    /// The recording lock to hold while a drive is recorded (`reclock::path()` for `icarus record`; a test's own; None:
-    /// none).
+    /// The recording lock to hold while a drive is recorded (`reclock::path()` for `icarus record` on a real adapter; a
+    /// test's own; None: none, the simulated vehicle's). While another program holds it the run sends nothing onto the
+    /// bus and waits for it.
     pub lock: Option<PathBuf>,
 }
 
@@ -1502,6 +1506,8 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
     let mut rec: Option<Recorder> = None;
     // the recording lock (`reclock`), held from a recording's start to the drive's end, through adapter drops
     let mut lock: Option<crate::reclock::Held> = None;
+    // that another program records this vehicle was said (once, until this run records)
+    let mut elsewhere_said = false;
     let mut written: Vec<PathBuf> = Vec::new();
     let mut last_try: Option<Instant> = None;
     let mut last_err: Option<String> = None;
@@ -1587,6 +1593,20 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
             continue;
         };
         if rec.is_none() {
+            // another program records this vehicle (the recording lock is held, ICA-233's fourth review): no request
+            // onto the bus at all, a look at the lock each second, and the recording starts once it is free
+            if let Some(p) = cfg.lock.as_deref().filter(|p| crate::reclock::held_in(p)) {
+                if !elsewhere_said {
+                    elsewhere_said = true;
+                    d.say(&format!(
+                        "Another program is recording this vehicle (the recording lock, {}, is held): waiting until it \
+                         ends.",
+                        p.display()
+                    ));
+                }
+                std::thread::sleep(LOCK_LOOK);
+                continue;
+            }
             if cfg.auto {
                 // waiting for the engine: a look now and then
                 if last_look.is_some_and(|t| t.elapsed() < cfg.idle_every) {
@@ -1621,20 +1641,22 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     }
                 }
             }
+            // a recording starts only with the lock (taken from another, it waits above)
+            if let Some(p) = &cfg.lock {
+                match crate::reclock::take_in(p) {
+                    Ok(h) => {
+                        lock = Some(h);
+                        elsewhere_said = false;
+                    }
+                    Err(_) => continue,
+                }
+            }
             match d
                 .plan(&mut **l)
                 .and_then(|p| Recorder::start_pruning(p, cfg.prune_after))
             {
                 Ok(r) => {
                     alive = secs();
-                    if let Some(p) = &cfg.lock {
-                        match crate::reclock::take_in(p) {
-                            Ok(h) => lock = Some(h),
-                            Err(e) => d.say(&format!(
-                                "Note: {e}: recording anyway, and taking it as soon as it is free."
-                            )),
-                        }
-                    }
                     n.started(alive, &r.name());
                     d.say(&format!(
                         "Recording {} values to {}.",
@@ -1676,12 +1698,6 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
             std::thread::sleep(w);
         }
         last_sweep = Some(Instant::now());
-        // the recording lock not taken at the start (busy then): asked again on each sweep, never waited for
-        if lock.is_none() {
-            if let Some(p) = &cfg.lock {
-                lock = crate::reclock::try_take_in(p).ok();
-            }
-        }
         let r = rec.as_mut().expect("recording");
         let now = secs();
         match r.sweep(&mut **l, &[], now) {
@@ -2183,6 +2199,33 @@ mod tests {
         said: Arc<Mutex<Vec<String>>>,
         /// The recording lock the run holds (`Config::lock`), and whether it was held at each try to open the adapter.
         lock_seen: Option<(PathBuf, Arc<Mutex<Vec<bool>>>)>,
+        /// Every line sent to the adapter, and `CONNECTED` once each connection is up.
+        heard: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    /// What `Bench::heard` holds once the adapter has answered its setup.
+    const CONNECTED: &str = "(connected)";
+
+    /// The simulated vehicle, with every line sent to it kept.
+    struct Heard {
+        car: SimCar,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl crate::port::Port for Heard {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            let line = String::from_utf8_lossy(data).trim().to_string();
+            if !line.is_empty() {
+                self.lines.lock().unwrap().push(line);
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            self.car.recv(buf, timeout)
+        }
+        fn stand_in(&self) -> Option<crate::link::StandIn> {
+            self.car.stand_in()
+        }
     }
 
     impl Driver for Bench {
@@ -2203,9 +2246,18 @@ mod tests {
             } else if let Some(v) = self.later_vin {
                 car = car.with_vin(v);
             }
-            Elm::connect(Box::new(car))
-                .map(|e| Box::new(e) as Box<dyn Link>)
-                .map_err(|e| e.to_string())
+            let Some(lines) = &self.heard else {
+                return Elm::connect(Box::new(car))
+                    .map(|e| Box::new(e) as Box<dyn Link>)
+                    .map_err(|e| e.to_string());
+            };
+            let port = Heard {
+                car,
+                lines: lines.clone(),
+            };
+            let elm = Elm::connect(Box::new(port)).map_err(|e| e.to_string())?;
+            lines.lock().unwrap().push(CONNECTED.into());
+            Ok(Box::new(elm))
         }
         fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
             let mut p = plan(link, &self.dir, true);
@@ -2251,6 +2303,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_secs(8),
             said: said.clone(),
             lock_seen: None,
+            heard: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -2319,6 +2372,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_secs(3),
             said: Default::default(),
             lock_seen: None,
+            heard: None,
         };
         let mut n = Notifier::new(true, Box::new(StandIn::every()));
         let e = engine.clone();
@@ -2368,6 +2422,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_secs(6),
             said: said.clone(),
             lock_seen: None,
+            heard: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -2438,6 +2493,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_secs(5),
             said: Default::default(),
             lock_seen: Some((lock.clone(), seen.clone())),
+            heard: None,
         };
         let (r2, o2) = (refuse.clone(), opens.clone());
         let watcher = std::thread::spawn(move || {
@@ -2472,47 +2528,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The third review: a recording that found the lock busy at its start (another recording, or a look at it in the way)
-    /// records anyway and takes the lock on a later sweep once it is free, rather than go the whole drive without it.
+    /// ICA-233's fourth review: while another program holds the recording lock (the window recording through one adapter,
+    /// `icarus record --auto` on another), this run sends nothing onto the bus (no look at the engine, no sweep), says
+    /// once that another program records the vehicle, and starts (taking the lock) once it is free.
     #[test]
-    fn a_recording_takes_the_lock_once_it_is_free() {
-        let dir = scratch("locklater");
+    fn another_recording_is_waited_for_without_a_request() {
+        let dir = scratch("lockother");
         let lock = dir.join("state/icarus/recording.lock");
         let other = crate::reclock::take_in(&lock).unwrap();
-        let opens = Arc::new(AtomicU32::new(0));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
             dir: dir.clone(),
-            opens: opens.clone(),
+            opens: Default::default(),
             refuse: Default::default(),
             die_after: None,
             later_vin: None,
             gps: None,
-            stop_at: Instant::now() + Duration::from_secs(4),
-            said: Default::default(),
+            stop_at: Instant::now() + Duration::from_secs(6),
+            said: said.clone(),
             lock_seen: None,
+            heard: Some(heard.clone()),
         };
-        let (l2, o2) = (lock.clone(), opens.clone());
+        let (l2, h2) = (lock.clone(), heard.clone());
         let watcher = std::thread::spawn(move || {
-            let end = Instant::now() + Duration::from_secs(3);
-            while o2.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !h2.lock().unwrap().iter().any(|x| x == CONNECTED) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(500));
+            // connected, the engine running, and the other recording still on for a while
+            std::thread::sleep(Duration::from_millis(1500));
+            let before_free = {
+                let mut h = h2.lock().unwrap();
+                let lines = h.clone();
+                h.push("(free)".into());
+                lines
+            };
             drop(other);
             let mut taken = false;
             while !taken && Instant::now() < end {
                 taken = crate::reclock::held_in(&l2);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            taken
+            (before_free, taken)
         });
-        let mut cfg = quick(false);
+        let mut cfg = quick(true);
         cfg.lock = Some(lock.clone());
         let mut n = Notifier::new(true, Box::new(StandIn::every()));
         let files = run(&cfg, &mut bench, &mut n).unwrap();
-        assert!(watcher.join().unwrap(), "taken on a later sweep");
-        assert_eq!(files.len(), 1, "recorded all along");
+        let (before_free, taken) = watcher.join().unwrap();
+        let up = before_free
+            .iter()
+            .position(|x| x == CONNECTED)
+            .expect("connected");
+        let asked: Vec<&String> = before_free[up + 1..]
+            .iter()
+            .filter(|x| !x.starts_with("AT") && !x.starts_with("ST"))
+            .collect();
+        assert!(
+            asked.is_empty(),
+            "nothing onto the bus meanwhile: {asked:?}"
+        );
+        let said = said.lock().unwrap().clone();
+        assert_eq!(
+            said.iter()
+                .filter(|x| x.starts_with("Another program is recording this vehicle"))
+                .count(),
+            1,
+            "said once: {said:?}"
+        );
+        assert!(taken, "taken once free");
+        assert_eq!(files.len(), 1, "and the drive recorded then: {files:?}");
+        let after = heard.lock().unwrap().clone();
+        let free = after.iter().position(|x| x == "(free)").unwrap();
+        assert!(
+            after[free..].iter().any(|x| x.starts_with("01")),
+            "read once free"
+        );
         assert!(!crate::reclock::held_in(&lock), "let go at the end");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2536,6 +2629,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_secs(6),
             said: Default::default(),
             lock_seen: None,
+            heard: None,
         };
         let (l2, o2, e2) = (lock.clone(), opens.clone(), engine.clone());
         let watcher = std::thread::spawn(move || {
@@ -2581,6 +2675,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_secs(3),
             said: said.clone(),
             lock_seen: None,
+            heard: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -2618,6 +2713,7 @@ mod tests {
             stop_at: Instant::now() + Duration::from_millis(1500),
             said: said.clone(),
             lock_seen: None,
+            heard: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));

@@ -79,9 +79,12 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              live --csv hold it too). Without --adapter or ICARUS_ADAPTER, the
                                              remembered adapter is opened only while the device there names itself an
                                              OBD adapter; name one by its stable name
-                                             (/dev/serial/by-id/...@115200). With none to use, --auto waits for one. Adapter glitches do not end it; an engine started again goes into a
-                                             part file. A sound and a desktop notification when it starts, stalls (no
-                                             rows for 10 s), resumes and stops, unless --quiet or ICARUS_QUIET=1. GPS
+                                             (/dev/serial/by-id/...@115200). With none to use, --auto waits for one.
+                                             While another program records the vehicle, it waits (no polling) and
+                                             starts once that recording ends. Adapter glitches do not end it; an
+                                             engine started again goes into a part file. A sound and a desktop
+                                             notification when it starts, stalls (no rows for 10 s), resumes and
+                                             stops, unless --quiet or ICARUS_QUIET=1. GPS
                                              positions, elevation and speed as the window's GPS setting says;
                                              --gps SOURCE (as icarus gps takes it) for this run, --gps none for none.
                                              Whether it has positions is said at the start and in the file's # gps:
@@ -1271,10 +1274,29 @@ fn cable(link: &dyn Link, spec: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a recording of `spec` may start, asked before its adapter is opened: not while another recording holds the
+/// recording lock at `lock`; a simulated vehicle or a capture is never kept off.
+fn free_to_record(spec: &str, lock: Option<&std::path::Path>) -> Result<(), String> {
+    match lock {
+        Some(p) if !icarus_obd::port::is_simulated(spec) && icarus_obd::reclock::held_in(p) => Err(format!(
+            "{} (a drive is being recorded: icarus record, or the window's Record drive): not recording here",
+            icarus_obd::reclock::BUSY
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The link to the vehicle: an ELM327/STN adapter, a Linux CAN interface (`can0`, spoken to over SocketCAN), or a J2534
 /// cable (`openport`) through Icarus's own driver for it.
 fn connect(args: &Args) -> Result<Box<dyn Link>, String> {
+    connect_as(args, &icarus_obd::roles::Roles::load())
+}
+
+/// `connect`, with the devices' roles as `roles` holds them: never through a device set to listen only (ICA-80, the
+/// window's Settings), as the window and `icarus record` refuse it; the commands that only listen do not come here.
+fn connect_as(args: &Args, roles: &icarus_obd::roles::Roles) -> Result<Box<dyn Link>, String> {
     let (spec, target) = adapter_target(args)?;
+    roles.may_talk(&spec)?;
     eprintln!("connecting to {spec}...");
     let (link, note) = open_link(&spec, &target)?;
     if let Some(n) = note {
@@ -1362,6 +1384,7 @@ fn listen_elm(args: &Args) -> Result<Elm, String> {
 fn connect_elm(args: &Args) -> Result<Elm, String> {
     not_recorded("this command")?;
     let (spec, target) = adapter_target(args)?;
+    icarus_obd::roles::Roles::load().may_talk(&spec)?;
     eprintln!("connecting to {spec}...");
     let (elm, note) =
         icarus_obd::elm::connect_target(&target).map_err(|e| format!("{spec}: {e}"))?;
@@ -1488,6 +1511,13 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         a.first().map(String::as_str),
         Some("scan" | "module" | "asbuilt")
     );
+    // `obd live --csv` records a real vehicle: refused before the adapter is opened while another recording holds the
+    // lock, so its adapter never goes onto the vehicle in the middle of that recording
+    if a.first().map(String::as_str) == Some("live") && args.opt("csv").is_some() {
+        if let Ok((spec, _)) = adapter_target(&args) {
+            free_to_record(&spec, icarus_obd::reclock::path().as_deref())?;
+        }
+    }
     let with = |f: &dyn Fn(&mut dyn Link) -> Result<(), String>| {
         let mut link = connect(&args)?;
         if bench {
@@ -4914,5 +4944,50 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         car.join().unwrap().unwrap();
         r.unwrap();
+    }
+
+    /// ICA-233's fourth review: `icarus obd ...` never talks through a device set to listen only, also by a link to its
+    /// port, and says so before anything is opened (the port and its link made up in the temporary folder, the roles
+    /// this test's own).
+    #[test]
+    fn obd_commands_never_talk_through_a_listening_device() {
+        let d = std::env::temp_dir().join(format!("icarus-cli-obd-listen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let port = d.join("ttyUSB0");
+        std::fs::write(&port, "").unwrap();
+        let link = d.join("usb-made-up-OBDLink_SX-if00-port0");
+        std::os::unix::fs::symlink(&port, &link).unwrap();
+        let mut roles = icarus_obd::roles::Roles::default();
+        roles.set_listen(&port.display().to_string(), true);
+        let by_id = format!("{}@115200", link.display());
+        let args = parse_args(&["--adapter".into(), by_id], &["adapter"]).unwrap();
+        let why = connect_as(&args, &roles).err().unwrap();
+        assert!(why.contains("set to listen only"), "{why}");
+        let sim = parse_args(&["--adapter".into(), "sim".into()], &["adapter"]).unwrap();
+        assert!(
+            connect_as(&sim, &roles).is_ok(),
+            "another adapter as before"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ICA-233's fourth review: `obd live --csv` of a real vehicle is refused before its adapter is opened while another
+    /// recording holds the lock (a lock of this test's own, in the temporary folder); the simulated vehicle is not kept
+    /// off, and with the lock free it goes ahead.
+    #[test]
+    fn a_csv_waits_for_no_recording_and_says_so_before_connecting() {
+        let d = std::env::temp_dir().join(format!("icarus-cli-csv-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let lock = d.join("recording.lock");
+        let real = "bt:AA:BB:CC:DD:EE:01";
+        assert_eq!(free_to_record(real, Some(&lock)), Ok(()));
+        let other = icarus_obd::reclock::take_in(&lock).unwrap();
+        let why = free_to_record(real, Some(&lock)).unwrap_err();
+        assert!(why.starts_with(icarus_obd::reclock::BUSY), "{why}");
+        assert_eq!(free_to_record("sim:drive", Some(&lock)), Ok(()));
+        drop(other);
+        assert_eq!(free_to_record(real, Some(&lock)), Ok(()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

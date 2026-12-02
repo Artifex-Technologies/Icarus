@@ -174,6 +174,7 @@ fn connect() -> Result<Elm, String> {
             .filter(|a| !a.trim().is_empty()),
         icarus_obd::drive::remembered_adapter,
         icarus_obd::devices::may_open_by_itself,
+        &icarus_obd::roles::Roles::load(),
     )?;
     icarus_obd::elm::connect_target(&Target::parse(&spec)?)
         .map(|(elm, _)| elm)
@@ -186,11 +187,12 @@ fn connect() -> Result<Elm, String> {
 /// this server's definition (ICARUS_ADAPTER), else the one the window remembers (never a stand-in:
 /// `drive::remembered_adapter`), opened by itself only while the device at it names itself an OBD adapter (`gate`:
 /// `devices::may_open_by_itself`, so a J2534 flasher or a board that took the remembered port is never sent ELM327
-/// commands).
+/// commands). Never one set to listen only (`roles`, the window's Settings), named or remembered.
 fn adapter_for(
     named: Option<String>,
     remembered: impl FnOnce() -> Option<String>,
     gate: impl FnOnce(&str) -> Result<(), String>,
+    roles: &icarus_obd::roles::Roles,
 ) -> Result<String, String> {
     if let Some(p) = icarus_obd::drivelog::recording_now() {
         return Err(format!(
@@ -199,6 +201,7 @@ fn adapter_for(
         ));
     }
     if let Some(n) = named {
+        roles.may_talk(&n)?;
         return Ok(n);
     }
     let spec = remembered().ok_or_else(|| {
@@ -206,6 +209,7 @@ fn adapter_for(
          window"
             .to_string()
     })?;
+    roles.may_talk(&spec)?;
     gate(&spec)?;
     Ok(spec)
 }
@@ -902,28 +906,72 @@ mod tests {
             Ok(())
         }
         let old_port = || Some("/dev/ttyUSB0@115200".to_string());
-        assert!(adapter_for(None, old_port, bare_chip)
+        let none = icarus_obd::roles::Roles::default();
+        assert!(adapter_for(None, old_port, bare_chip, &none)
             .unwrap_err()
             .contains("does not name itself an OBD adapter"));
         assert_eq!(
-            adapter_for(None, || Some("bt:AA:BB:CC:DD:EE:01".into()), adapter).as_deref(),
+            adapter_for(None, || Some("bt:AA:BB:CC:DD:EE:01".into()), adapter, &none).as_deref(),
             Ok("bt:AA:BB:CC:DD:EE:01")
         );
         assert_eq!(
-            adapter_for(Some("/dev/ttyUSB0@115200".into()), || None, bare_chip).as_deref(),
+            adapter_for(
+                Some("/dev/ttyUSB0@115200".into()),
+                || None,
+                bare_chip,
+                &none
+            )
+            .as_deref(),
             Ok("/dev/ttyUSB0@115200"),
             "named in the definition: as named"
         );
-        assert!(adapter_for(None, || None, adapter)
+        assert!(adapter_for(None, || None, adapter, &none)
             .unwrap_err()
             .starts_with("no adapter"));
         let recording = icarus_obd::reclock::take().unwrap();
         assert!(
-            adapter_for(Some("bt:AA:BB:CC:DD:EE:01".into()), || None, adapter)
+            adapter_for(Some("bt:AA:BB:CC:DD:EE:01".into()), || None, adapter, &none)
                 .unwrap_err()
                 .starts_with("a drive is being recorded"),
             "refused while a recording holds the lock"
         );
         drop(recording);
+    }
+
+    /// ICA-233's fourth review: an assistant never talks through a device set to listen only (the window's Settings),
+    /// whether this server's definition names it or the window remembers it; another adapter is used as before.
+    #[test]
+    fn an_assistant_never_talks_through_a_listening_device() {
+        fn adapter(_: &str) -> Result<(), String> {
+            Ok(())
+        }
+        let mut roles = icarus_obd::roles::Roles::default();
+        roles.set_listen("bt:AA:BB:CC:DD:EE:03", true);
+        let named = adapter_for(
+            Some("bt:AA:BB:CC:DD:EE:03#1".into()),
+            || None,
+            adapter,
+            &roles,
+        )
+        .unwrap_err();
+        assert!(named.contains("set to listen only"), "{named}");
+        let remembered = adapter_for(
+            None,
+            || Some("bt:AA:BB:CC:DD:EE:03".into()),
+            adapter,
+            &roles,
+        )
+        .unwrap_err();
+        assert!(remembered.contains("set to listen only"), "{remembered}");
+        assert_eq!(
+            adapter_for(
+                None,
+                || Some("bt:AA:BB:CC:DD:EE:01".into()),
+                adapter,
+                &roles
+            )
+            .as_deref(),
+            Ok("bt:AA:BB:CC:DD:EE:01")
+        );
     }
 }

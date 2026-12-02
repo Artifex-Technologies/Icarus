@@ -65,8 +65,7 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     let target = Target::parse(&spec)?;
     let mut cfg = Config {
         auto,
-        // the recording lock (ICA-233 review): held while a drive is recorded, so the window keeps off the vehicle
-        lock: icarus_obd::reclock::path(),
+        lock: lock_for(&spec),
         ..Config::default()
     };
     if let Some(s) = args.opt("off-after") {
@@ -276,6 +275,15 @@ fn pacer() -> Pacer {
         .map(Duration::from_millis)
         .unwrap_or(moddata::MIN_GAP);
     Pacer::new(Instant::now, std::thread::sleep, stop).with_gap(gap)
+}
+
+/// The recording lock a run on `spec` holds while it records (ICA-233 review), so the window keeps off the vehicle and
+/// another recording waits: none for a simulated vehicle or a capture played back (`port::is_simulated`), which keeps
+/// nobody off a real adapter.
+fn lock_for(spec: &str) -> Option<PathBuf> {
+    (!icarus_obd::port::is_simulated(spec))
+        .then(icarus_obd::reclock::path)
+        .flatten()
 }
 
 impl Driver for Cli {
@@ -567,6 +575,80 @@ mod tests {
             .unwrap(),
             vec!["Cylinder #1 misfire count", "none"]
         );
+    }
+
+    /// ICA-233's fourth review: `icarus record` on the simulated vehicle (or a capture) holds no recording lock, so a
+    /// drive recorded on `sim:drive` in a terminal never has the window let go of a real adapter or refuse a recording;
+    /// a real adapter's run holds it (a local emulator's too: it may be bridged to a real adapter). The run itself:
+    /// `icarus record`'s own Cli on `sim:drive`, its file in a temporary folder, ended once it records.
+    #[test]
+    fn a_simulated_recording_holds_no_lock() {
+        for sim in ["sim", "sim:drive", "sim:j1939", "replay:/tmp/made-up.icap"] {
+            assert_eq!(lock_for(sim), None, "{sim}");
+        }
+        for real in [
+            "/dev/serial/by-id/usb-made-up-OBDLink_EX-if00-port0@115200",
+            "bt:AA:BB:CC:DD:EE:01",
+            "tcp:127.0.0.1:35000",
+        ] {
+            assert_eq!(lock_for(real), icarus_obd::reclock::path(), "{real}");
+        }
+        struct Until(Cli, bool);
+        impl Driver for Until {
+            fn open(&mut self) -> Result<Box<dyn Link>, String> {
+                self.0.open()
+            }
+            fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
+                self.0.plan(link)
+            }
+            fn stop(&self) -> Option<String> {
+                self.1.then(|| "recording".into())
+            }
+            fn say(&mut self, line: &str) {
+                self.1 |= line.starts_with("Recording ");
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("icarus-cli-simlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = "sim:drive".to_string();
+        let cfg = Config {
+            lock: lock_for(&spec),
+            ..Config::default()
+        };
+        assert!(cfg.lock.is_none());
+        let mut run = Until(
+            Cli {
+                target: Target::parse(&spec).unwrap(),
+                spec,
+                gps: None,
+                modules: false,
+                settings_error: None,
+                watch: WatchList::default(),
+                profiles: vehicles::builtin(),
+                dir: dir.clone(),
+                pending: vec![],
+                how: None,
+                by_itself: false,
+                gate: icarus_obd::devices::may_open_by_itself,
+            },
+            false,
+        );
+        // no desktop: nothing shown or played on this computer
+        struct Nowhere;
+        impl notify::Desktop for Nowhere {
+            fn has(&self, _: &str) -> bool {
+                false
+            }
+            fn exists(&self, _: &Path) -> bool {
+                false
+            }
+            fn run(&mut self, _: &str, _: &[String]) {}
+        }
+        let mut n = Notifier::new(true, Box::new(Nowhere));
+        let files = drive::run(&cfg, &mut run, &mut n).unwrap();
+        assert_eq!(files.len(), 1, "recorded on the simulated vehicle");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The third review: with no real adapter to use (none named, none remembered, or only a stand-in remembered), the

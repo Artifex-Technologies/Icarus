@@ -1,8 +1,10 @@
 //! The recording lock (ICA-233 reviews): `recording.lock` in Icarus's state folder (`$XDG_STATE_HOME/icarus`, else
 //! `~/.local/state/icarus`, the same for every program), held by whatever records a real vehicle: `icarus record` (by
 //! hand, or the `icarus-record` service) from a recording's start to the drive's end, through adapter drops and reopens,
-//! never while it only waits for the adapter or the engine; the window's own Record drive while it records; `icarus obd
-//! live --csv` while it writes. A simulated vehicle or a replay takes no lock and is never kept off.
+//! never while it only waits for the adapter or the engine (and while another program holds it, it sends nothing onto
+//! the bus and starts once it is free); the window's own Record drive while it records; `icarus obd live --csv` while
+//! it writes (refused before its adapter is opened while another holds it). A simulated vehicle or a replay takes no
+//! lock and is never kept off.
 //!
 //! While another program holds it, the window connects to no real adapter by itself, refuses one picked, and lets go of
 //! a real adapter it is connected to (connecting again when the recording ends): two adapters on one vehicle would put
