@@ -102,7 +102,7 @@ impl Loaded {
         &mut self,
         identity: &mut dyn FnMut(&ModuleDef) -> Result<Option<IdentityValues>, ObdError>,
         explicit: &dyn Fn(Place) -> Option<String>,
-        kept: &dyn Fn(Place) -> Option<String>,
+        kept: &dyn Fn(Place) -> Option<(String, bool)>,
     ) -> Picked {
         let mut places: Vec<Place> = Vec::new();
         for m in &self.variants {
@@ -119,8 +119,17 @@ impl Loaded {
             let among = |c: Option<String>| c.filter(|c| files.iter().any(|m| m.file == *c));
             let label = files[0].module.label();
             let n = files.len();
-            let (pick, how) = if let Some(c) = among(explicit(at)) {
-                (c, "as chosen".to_string())
+            let explicit = among(explicit(at));
+            let (kept, over) = match kept(at) {
+                Some((c, over)) => (among(Some(c)), over),
+                None => (None, false),
+            };
+            let (pick, how) = if let (None, Some(c), true) = (&explicit, &kept, over) {
+                // a choice I kept against what the identity said: it holds until I choose again
+                (
+                    c.clone(),
+                    "chosen for this vehicle over its identity".to_string(),
+                )
             } else {
                 let read = identity(files[0]);
                 let matched: Vec<&str> = files
@@ -133,9 +142,21 @@ impl Loaded {
                     })
                     .map(|m| m.file.as_str())
                     .collect();
-                let kept =
-                    among(kept(at)).filter(|c| matched.len() < 2 || matched.contains(&c.as_str()));
+                let kept = kept.filter(|c| matched.len() < 2 || matched.contains(&c.as_str()));
                 match (matched.as_slice(), kept) {
+                    // a choice made now wins; against the one file the identity matches, it is said and kept as such
+                    ([one], _) if explicit.as_deref().is_some_and(|c| c != *one) => {
+                        out.overridden.push(at);
+                        let c = explicit.clone().unwrap_or_default();
+                        (
+                            c,
+                            format!("as chosen, over its identity, which matches {one}"),
+                        )
+                    }
+                    _ if explicit.is_some() => (
+                        explicit.clone().unwrap_or_default(),
+                        "as chosen".to_string(),
+                    ),
                     ([one], _) => (one.to_string(), "its identity matches it".to_string()),
                     (_, Some(c)) => (c, "as chosen for this vehicle".to_string()),
                     (many, None) => {
@@ -210,7 +231,7 @@ impl Loaded {
             list.iter()
                 .rev()
                 .find(|c| (c.module, c.ext) == at)
-                .map(|c| c.file.clone())
+                .map(|c| (c.file.clone(), c.over_identity))
         };
         let none = State::default();
         let state = if link.stand_in().is_some() {
@@ -220,7 +241,7 @@ impl Loaded {
         };
         self.pick_with(
             &mut |m: &ModuleDef| variant_identity(link, m),
-            &|at| find(run, at),
+            &|at| find(run, at).map(|c| c.0),
             &|at| find(&state.variants, at),
         )
     }
@@ -1121,6 +1142,9 @@ pub struct Picked {
     pub notes: Vec<String>,
     /// Each module none of whose files could be picked: I pick one.
     pub asks: Vec<VariantAsk>,
+    /// Each module whose file I chose now against the one file its identity matches: kept as such
+    /// (`State::choose_variant`'s `over`), so it holds over the identity from then on.
+    pub overridden: Vec<Place>,
 }
 
 /// A module with several files in its set (variants) none of which its identity or an earlier choice picked: none of
@@ -1926,6 +1950,9 @@ pub struct VariantChoice {
     pub file: String,
     /// When it was chosen.
     pub chosen: String,
+    /// Chosen against the one file the module's identity matched: it holds over the identity until I choose again.
+    #[serde(default)]
+    pub over_identity: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -2145,18 +2172,22 @@ impl State {
                 q(&c.file),
                 q(&c.chosen)
             );
+            if c.over_identity {
+                o += "over_identity = true\n";
+            }
         }
         o
     }
 
     /// Keeps `file` as the one chosen for the module at `at` (ICA-184), in place of any earlier choice.
-    pub fn choose_variant(&mut self, at: Place, file: &str, today: &str) {
+    pub fn choose_variant(&mut self, at: Place, file: &str, today: &str, over_identity: bool) {
         self.variants.retain(|c| (c.module, c.ext) != at);
         self.variants.push(VariantChoice {
             module: at.0,
             ext: at.1,
             file: file.to_string(),
             chosen: today.to_string(),
+            over_identity,
         });
     }
 
@@ -4311,12 +4342,14 @@ mod tests {
             }
         };
         let choice = |f: &'static str| move |_: Place| Some(f.to_string());
+        let keep = |f: &'static str, over: bool| move |_: Place| Some((f.to_string(), over));
         let none = |_: Place| None;
+        let no_kept = |_: Place| None;
         let pick = |first: &str,
                     second: &str,
                     part: &str,
                     explicit: &dyn Fn(Place) -> Option<String>,
-                    kept: &dyn Fn(Place) -> Option<String>| {
+                    kept: &dyn Fn(Place) -> Option<(String, bool)>| {
             let mut set = variant_set(first, second);
             let mut asked = 0;
             let ident = read(part);
@@ -4335,28 +4368,41 @@ mod tests {
                 .map(|m| m.file.clone());
             (file, picked, asked)
         };
-        // the identity matches 700_708 alone, but a choice made now is 700.toml: it is read, the module not asked
-        let (f, p, asked) = pick("A", "B", "B", &choice("700.toml"), &none);
+        // the identity matches 700_708 alone, but a choice made now is 700.toml: it is read, said as against the identity,
+        // and marked to be kept as such
+        let (f, p, _) = pick("A", "B", "B", &choice("700.toml"), &no_kept);
+        assert_eq!(f.as_deref(), Some("700.toml"));
+        assert_eq!(
+            p.notes,
+            ["700: 700.toml of its 2 files (variants), as chosen, over its identity, which matches 700_708.toml"]
+        );
+        assert_eq!(p.overridden, [(0x700, None)]);
+        // a choice made now that the identity agrees with, or with nothing to go against: not marked
+        let (f, p, _) = pick("A", "B", "B", &choice("700_708.toml"), &no_kept);
+        assert_eq!(f.as_deref(), Some("700_708.toml"));
+        assert!(p.overridden.is_empty());
+        // a choice kept as made against the identity holds over a single match, the module not asked
+        let (f, p, asked) = pick("A", "B", "B", &none, &keep("700.toml", true));
         assert_eq!((f.as_deref(), asked), (Some("700.toml"), 0));
         assert_eq!(
             p.notes,
-            ["700: 700.toml of its 2 files (variants), as chosen"]
+            ["700: 700.toml of its 2 files (variants), chosen for this vehicle over its identity"]
         );
-        // a single match beats a kept choice
-        let (f, ..) = pick("A", "B", "B", &none, &choice("700.toml"));
+        // a single match beats a kept choice made otherwise
+        let (f, ..) = pick("A", "B", "B", &none, &keep("700.toml", false));
         assert_eq!(f.as_deref(), Some("700_708.toml"));
         // none matched: the kept choice is read
-        let (f, p, _) = pick("A", "B", "C", &none, &choice("700.toml"));
+        let (f, p, _) = pick("A", "B", "C", &none, &keep("700.toml", false));
         assert_eq!(f.as_deref(), Some("700.toml"));
         assert_eq!(
             p.notes,
             ["700: 700.toml of its 2 files (variants), as chosen for this vehicle"]
         );
         // both matched: a kept choice among them counts
-        let (f, ..) = pick("X", "X", "X", &none, &choice("700_708.toml"));
+        let (f, ..) = pick("X", "X", "X", &none, &keep("700_708.toml", false));
         assert_eq!(f.as_deref(), Some("700_708.toml"));
         // a kept choice naming no file of the module's: asked about, nothing read
-        let (f, p, _) = pick("X", "X", "X", &none, &choice("701.toml"));
+        let (f, p, _) = pick("X", "X", "X", &none, &keep("701.toml", true));
         assert_eq!(f, None);
         assert_eq!(p.asks[0].why, "its identity matches 2 of them");
         // nothing to go by
@@ -4364,7 +4410,7 @@ mod tests {
             ("A", "B", "C", "its identity matches none of them"),
             ("X", "X", "X", "its identity matches 2 of them"),
         ] {
-            let (f, p, _) = pick(first, second, part, &none, &none);
+            let (f, p, _) = pick(first, second, part, &none, &no_kept);
             let [ask] = p.asks.as_slice() else {
                 panic!("{p:?}")
             };
@@ -4498,7 +4544,7 @@ mod tests {
             "neither read before a pick"
         );
         let picked = set.pick_with(&mut |_| Ok(None), &|_| None, &|at| {
-            (at == (0x750, Some(0x40))).then(|| "750.40_758.toml".to_string())
+            (at == (0x750, Some(0x40))).then(|| ("750.40_758.toml".to_string(), false))
         });
         assert!(picked.asks.is_empty(), "{picked:?}");
         let read: Vec<(String, u16)> = set
@@ -4526,9 +4572,9 @@ mod tests {
             &Outcome::Refused(0x31),
             "2026-12-01",
         );
-        s.choose_variant((0x700, None), "700.toml", "2026-11-30");
-        s.choose_variant((0x750, Some(0x40)), "750.40_758.toml", "2026-12-01");
-        s.choose_variant((0x700, None), "700_708.toml", "2026-12-01");
+        s.choose_variant((0x700, None), "700.toml", "2026-11-30", false);
+        s.choose_variant((0x750, Some(0x40)), "750.40_758.toml", "2026-12-01", false);
+        s.choose_variant((0x700, None), "700_708.toml", "2026-12-01", true);
         assert_eq!(
             s.variants.len(),
             2,
@@ -4543,7 +4589,7 @@ mod tests {
             "{main}\n{gateway}"
         );
         assert!(
-            kept.contains("[[variant]]\nmodule = 0x700\nfile = \"700_708.toml\"")
+            kept.contains("[[variant]]\nmodule = 0x700\nfile = \"700_708.toml\"\nchosen = \"2026-12-01\"\nover_identity = true\n")
                 && kept.contains("module = 0x750\next = 0x40\nfile = \"750.40_758.toml\""),
             "{kept}"
         );

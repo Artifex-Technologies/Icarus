@@ -1339,6 +1339,7 @@ mod tests {
             checked: false,
             kind: String::new(),
             source: String::new(),
+            same_as: None,
         };
         let car = || SimCar::new().with_module(0x6F0, 0x6F8);
         let mut l = link(car());

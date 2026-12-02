@@ -276,6 +276,7 @@ mod tests {
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         };
         let t = session_text(&a, "the adapter sim:off", "Toyota", &[cluster]);
         assert!(

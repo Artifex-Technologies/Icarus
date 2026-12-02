@@ -500,6 +500,12 @@ pub fn load() -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// The model year of the vehicle with this VIN: the VIN's, its 30-year cycle settled by the year I named it by in the
+/// garage (`vin::model_year`: a digit in position 7 otherwise reads a 2017 as a 1987).
+pub fn model_year(vin: Option<&str>) -> Option<u16> {
+    crate::vin::model_year(vin, vin.and_then(get).and_then(|d| d.year))
+}
+
 pub fn get(vin: &str) -> Option<Described> {
     load()
         .get(&vin.trim().to_uppercase())

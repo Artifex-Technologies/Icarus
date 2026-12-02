@@ -30,7 +30,9 @@ pub struct CodeInfo {
 }
 
 /// What `code` means, with a maker's code read from `profile`'s `[codes]` as it is for any vehicle: a meaning limited to
-/// some years, models or engines is not taken (`explain_for` takes the vehicle).
+/// some years, models or engines is not taken. For the tests: everything that explains a code passes the vehicle
+/// (`explain_for`).
+#[cfg(test)]
 pub fn explain(code: &str, profile: Option<&Profile>) -> Result<CodeInfo, String> {
     explain_for(code, profile, &crate::vehicles::VehicleFit::default())
 }

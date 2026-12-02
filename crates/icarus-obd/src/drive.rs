@@ -1858,9 +1858,7 @@ mod tests {
         let set = moddata::load_set(moddata::SIM_SET, None, &profiles)
             .unwrap()
             .on_vehicle(&profiles, Some("toyota"));
-        let year = crate::vin::decode(crate::sim::VIN)
-            .ok()
-            .and_then(|d| d.year);
+        let year = crate::garage::model_year(Some(crate::sim::VIN));
         let scope = Scope {
             year,
             ..Default::default()
@@ -2096,9 +2094,7 @@ mod tests {
         let paths = r.close().unwrap();
         assert_eq!(paths.len(), 1);
         let text = std::fs::read_to_string(&paths[0]).unwrap();
-        let year = crate::vin::decode(crate::sim::VIN)
-            .ok()
-            .and_then(|d| d.year);
+        let year = crate::garage::model_year(Some(crate::sim::VIN));
         assert!(year.is_some());
         assert_eq!(module_data_of(&text), Some(("sim".into(), year)));
         // which vehicle's garage folder it belongs to, and when it began, in its first lines

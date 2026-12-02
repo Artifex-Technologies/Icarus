@@ -8,7 +8,7 @@ use crate::moddata::{
     self, Loaded, Outcome, Pacer, Place, Scope, State, VariantAsk, VariantChoice,
 };
 use crate::vehicles::{self, Profile};
-use crate::{garage, j1979, report, vin};
+use crate::{garage, j1979, report};
 
 /// The set for this vehicle: `wanted` (`--set`), else the one its state names, else the only one that fits. Nothing is
 /// guessed: with the make, model year or model unknown, a set that names one does not fit (it is named with --set), and
@@ -203,7 +203,7 @@ pub fn choose_for_with(
 fn chosen_set(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, String> {
     let vin_s = j1979::vin(link).map_err(|e| e.to_string())?;
     let vin = vin_s.as_deref();
-    let year = vin.and_then(|v| vin::decode(v).ok()).and_then(|d| d.year);
+    let year = garage::model_year(vin);
     let make = vin
         .and_then(|v| vehicles::for_vin(profiles, v))
         .map(|p| p.id.clone());
@@ -303,7 +303,8 @@ pub fn choose_variant(
     let Some(path) = state_path.filter(|_| link.stand_in().is_none()) else {
         return Ok(false);
     };
-    state.choose_variant(at, file, &report::now()[..10]);
+    // chosen where the identity matched none of the files or several (the Modules page asks only then)
+    state.choose_variant(at, file, &report::now()[..10], false);
     state.save(&path)?;
     Ok(true)
 }

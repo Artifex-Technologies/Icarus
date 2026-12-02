@@ -459,12 +459,7 @@ impl Context {
     /// fence as it stands (`fence::current`).
     pub fn for_vehicle(link: &mut dyn Link, profiles: &[Profile], fence: Fence) -> Context {
         let vin = crate::j1979::vin(link).map_err(|e| e.to_string());
-        let year = vin
-            .as_ref()
-            .ok()
-            .and_then(|v| v.as_deref())
-            .and_then(|v| crate::vin::decode(v).ok())
-            .and_then(|d| d.year);
+        let year = crate::garage::model_year(vin.as_ref().ok().and_then(|v| v.as_deref()));
         let make = crate::benchmake::for_vin(profiles, vin, link.bench_make().as_deref())
             .ok()
             .and_then(|m| m.make);
@@ -558,6 +553,7 @@ mod tests {
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         }
     }
 

@@ -1390,6 +1390,7 @@ mod tests {
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         }
     }
 

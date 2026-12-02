@@ -95,44 +95,58 @@ impl CodeMeaning {
     }
 
     /// Whether it fits the vehicle `v`. A limit the vehicle's year, model or engine is not known for never fits: an
-    /// unknown engine is no engine of a list. A model is the whole of the vehicle's model (`VehicleFit::model`), so
-    /// "Corolla" does not fit a Corolla Cross; an engine is whole words anywhere in its engine ("3.5L" and "V6" both fit
-    /// "3.5L V6").
+    /// unknown engine is no engine of a list. A model fits when its words begin the vehicle's name after the make
+    /// (`model_words`); an engine, when its words are whole words anywhere in that name ("3.5L" and "V6" both fit
+    /// "Tacoma 3.5L V6").
     pub fn fits(&self, v: &VehicleFit) -> bool {
-        let model = |list: &[String]| {
-            list.is_empty()
-                || v.model
-                    .as_deref()
-                    .is_some_and(|m| list.iter().any(|p| words(p) == words(m)))
-        };
         let engine = |list: &[String]| {
             list.is_empty()
-                || v.engine
+                || v.name
                     .as_deref()
-                    .is_some_and(|e| list.iter().any(|p| crate::moddata::model_fits(p, e)))
+                    .is_some_and(|n| list.iter().any(|p| crate::moddata::model_fits(p, n)))
         };
         (self.years.is_empty()
             || v.year
                 .is_some_and(|y| self.years.iter().any(|[a, b]| (*a..=*b).contains(&y))))
-            && model(&self.models)
+            && (self.models.is_empty() || self.model_match(v).is_some())
             && engine(&self.engines)
+    }
+
+    /// How many words of the vehicle's name its longest listed model matches, the name beginning with them; None when
+    /// no listed model does. "Silverado 1500" matches "Silverado 1500 5.3L" with 2, "Tacoma" matches "Tacoma TRD 3.5L"
+    /// with 1, and "F150" matches "F-150 XLT" with 1.
+    pub fn model_match(&self, v: &VehicleFit) -> Option<usize> {
+        let name = model_words(v.name.as_deref()?);
+        self.models
+            .iter()
+            .map(|m| model_words(m))
+            .filter(|m| !m.is_empty() && name.starts_with(m))
+            .map(|m| m.len())
+            .max()
     }
 }
 
-/// A name's words, lowercase, punctuation a break ("F-150" is "f", "150"), as models are compared.
-fn words(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
+/// A name's words as models are compared: split at spaces, each word lowercase with anything not a letter or a digit
+/// left out, so "F-150" and "F150" are one word alike.
+fn model_words(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
         .collect()
 }
 
-/// What a maker's code meaning is chosen by: the vehicle's model year, model and engine, each None when not known.
+/// What a maker's code meaning is chosen by: the vehicle's model year, and its name after the make, each None when not
+/// known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VehicleFit {
     pub year: Option<u16>,
-    pub model: Option<String>,
-    pub engine: Option<String>,
+    /// The vehicle's name in the garage after its year and make ("Corolla Cross 2.0L"): its model, then its engine.
+    pub name: Option<String>,
 }
 
 impl VehicleFit {
@@ -144,35 +158,22 @@ impl VehicleFit {
 
     /// The vehicle with this VIN, named in the garage as `named` ("2022 Toyota Corolla Cross 2.0L": year, make, model,
     /// engine). The model year is the VIN's, its 30-year cycle settled by the named year (`vin::model_year`), else the
-    /// named year. The model is the words after the make up to the first word with a digit in it (an engine size, V6, an
-    /// engine code), the first word aside ("RAV4"); the engine, the words from there on. A trim goes in the garage's own
-    /// field, not in the name.
+    /// named year; the name is what follows the make.
     pub fn with(vin: Option<&str>, named: Option<&crate::garage::Described>) -> VehicleFit {
-        let after_make: Vec<&str> = named
-            .map(|d| {
-                d.model
-                    .split_whitespace()
-                    .chain(d.rest.split_whitespace())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let cut = after_make
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, w)| w.chars().any(|c| c.is_ascii_digit()))
-            .map_or(after_make.len(), |(i, _)| i);
-        let join = |ws: &[&str]| (!ws.is_empty()).then(|| ws.join(" "));
+        let name = named
+            .map(|d| format!("{} {}", d.model, d.rest).trim().to_string())
+            .filter(|n| !n.is_empty());
         VehicleFit {
             year: crate::vin::model_year(vin, named.and_then(|d| d.year)),
-            model: join(&after_make[..cut]),
-            engine: join(&after_make[cut..]),
+            name,
         }
     }
 }
 
 /// The meanings of `code` in profile `p` that fit the vehicle `v`: those limited to it where any is, else those for any
-/// vehicle. Empty when none fits (a code whose every meaning is limited, on a vehicle whose engine is not known).
+/// vehicle; of those limited by model, only those whose listed model matches the most of its name ("Corolla Cross" over
+/// "Corolla" for a Corolla Cross). Empty when none fits (a code whose every meaning is limited, on a vehicle whose
+/// engine is not known).
 pub fn meaning_for<'p>(p: &'p Profile, code: &str, v: &VehicleFit) -> Vec<&'p CodeMeaning> {
     let fit: Vec<&CodeMeaning> = p
         .codes
@@ -181,11 +182,15 @@ pub fn meaning_for<'p>(p: &'p Profile, code: &str, v: &VehicleFit) -> Vec<&'p Co
         .flatten()
         .filter(|m| m.fits(v))
         .collect();
-    if fit.iter().any(|m| m.limited()) {
+    let fit: Vec<&CodeMeaning> = if fit.iter().any(|m| m.limited()) {
         fit.into_iter().filter(|m| m.limited()).collect()
     } else {
         fit
-    }
+    };
+    let longest = fit.iter().filter_map(|m| m.model_match(v)).max();
+    fit.into_iter()
+        .filter(|m| m.models.is_empty() || m.model_match(v) == longest)
+        .collect()
 }
 
 /// `[codes]` as written: each code's meaning as text, one table, or a list of tables (`CodeMeaning`); a field a meaning
@@ -242,6 +247,43 @@ pub struct ModuleAddr {
     /// Where the entry came from (`Profile`'s rule for `source`).
     #[serde(default)]
     pub source: String,
+    /// The request ID of the module this one is, answering at another address (Toyota's engine computer at 700 for its own
+    /// diagnostics and 7E0 for OBD-II): one module when the modules' VINs are counted (`vincheck`). In the built-in
+    /// profiles only: Icarus never writes it into a user's file, which an older Icarus must still read.
+    #[serde(default)]
+    pub same_as: Option<u32>,
+}
+
+/// The answer IDs the profile `p` marks as one module (`ModuleAddr::same_as`): (this one's, the other's), the other's by
+/// its own entry where the profile has one, else its request ID's usual answer ID.
+pub fn aliases(p: &Profile) -> Vec<(u32, u32)> {
+    p.modules
+        .iter()
+        .filter(|m| m.ext.is_none())
+        .filter_map(|m| {
+            let to = m.same_as?;
+            let other = p
+                .modules
+                .iter()
+                .find(|o| o.tx == to && o.ext.is_none())
+                .map(ModuleAddr::rx)
+                .unwrap_or_else(|| {
+                    ModuleAddr {
+                        tx: to,
+                        rx: None,
+                        name: String::new(),
+                        ext: None,
+                        bus: None,
+                        kind: String::new(),
+                        checked: false,
+                        source: String::new(),
+                        same_as: None,
+                    }
+                    .rx()
+                });
+            Some((m.rx(), other))
+        })
+        .collect()
 }
 
 /// ISO 15765-4's 29-bit physical request IDs (normal fixed addressing): 18DA, the module's address, the tester's (F1).
@@ -332,6 +374,7 @@ impl ModuleRange {
                 kind: String::new(),
                 checked: false,
                 source: String::new(),
+                same_as: None,
             })
             .collect()
     }
@@ -869,27 +912,125 @@ fn merge(base: &mut Profile, user: Profile) {
     base.source = user.source;
 }
 
-/// What in `p` an older Icarus would refuse in a user's file, if anything: a `source`, or a code given as more than its
-/// meaning's text.
-fn new_fields(p: &Profile) -> Option<&'static str> {
-    let sourced = p.modules.iter().any(|m| !m.source.is_empty())
-        || p.tests.iter().any(|t| !t.source.is_empty())
-        || p.settings.iter().any(|s| !s.source.is_empty())
-        || p.services.iter().any(|s| !s.source.is_empty());
-    let fitted = p
-        .codes
-        .values()
-        .any(|ms| ms.len() != 1 || ms[0].limited() || !ms[0].source.is_empty());
-    match (sourced, fitted) {
-        (true, _) => Some("a source"),
-        (_, true) => Some("a code with fits or a source"),
-        _ => None,
+/// The fields a user's profile file may hold, as an Icarus from before ICA-177 reads it (refusing any other): the file's
+/// own, then each table's.
+const OLD_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "",
+        &[
+            "name",
+            "wmi",
+            "notes",
+            "local_id_maps",
+            "module",
+            "range",
+            "codes",
+            "bus",
+            "test",
+            "setting",
+            "service",
+        ],
+    ),
+    (
+        "module",
+        &["tx", "rx", "name", "ext", "bus", "kind", "checked"],
+    ),
+    ("range", &["from", "to", "answer_offset", "name"]),
+    (
+        "test",
+        &[
+            "name",
+            "module",
+            "rx",
+            "protocol",
+            "id",
+            "control",
+            "on",
+            "scale",
+            "conditions",
+            "max_seconds",
+            "warning",
+            "watch",
+            "checked",
+        ],
+    ),
+    (
+        "setting",
+        &[
+            "name",
+            "module",
+            "rx",
+            "protocol",
+            "id",
+            "values",
+            "mask",
+            "extended",
+            "conditions",
+            "note",
+            "checked",
+        ],
+    ),
+    (
+        "service",
+        &[
+            "name",
+            "module",
+            "rx",
+            "routine",
+            "params",
+            "extended",
+            "results",
+            "conditions",
+            "max_seconds",
+            "wired",
+            "warning",
+            "checked",
+        ],
+    ),
+];
+
+/// Why `text`, written into a user's profile file, would make an older Icarus refuse the whole file, if it would: a field
+/// it does not know (`source`, `same_as`), or a `[codes]` or `[bus]` value that is not plain text (a code with fits or a
+/// source, even one with only its meaning in a table). Checked on the TOML as written, not as this Icarus reads it.
+fn old_shape(text: &str) -> Option<String> {
+    let t: toml::Table = toml::from_str(text).ok()?;
+    let known = |table: &str| {
+        OLD_FIELDS
+            .iter()
+            .find(|(n, _)| *n == table)
+            .map(|(_, f)| *f)
+    };
+    for k in t.keys() {
+        if !known("").unwrap_or_default().contains(&k.as_str()) {
+            return Some(format!("the field {k:?}"));
+        }
     }
+    for (table, fields) in OLD_FIELDS.iter().filter(|(n, _)| !n.is_empty()) {
+        let entries = match t.get(*table) {
+            Some(toml::Value::Array(a)) => {
+                a.iter().filter_map(|v| v.as_table()).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        };
+        for e in entries {
+            if let Some(k) = e.keys().find(|k| !fields.contains(&k.as_str())) {
+                return Some(format!("a [[{table}]]'s field {k:?}"));
+            }
+        }
+    }
+    for table in ["codes", "bus"] {
+        if let Some(toml::Value::Table(m)) = t.get(table) {
+            if let Some((k, _)) = m.iter().find(|(_, v)| !v.is_str()) {
+                return Some(format!("[{table}] {k} as more than its text"));
+            }
+        }
+    }
+    None
 }
 
 /// Adds a learned test to the user's file for this make (`add_test_to_user_file`), and its `source` (the session it was
 /// learned in) to the side file beside it (`keep_source_in`), so the file itself stays one an older Icarus reads.
-pub fn add_learned_test(profile_id: &str, t: &crate::actuator::TestDef) -> Result<PathBuf, String> {
+pub fn add_learned_test(profile_id: &str, t: &crate::actuator::TestDef) -> Result<Added, String> {
     let entry = crate::bus::to_toml(t);
     add_learned_in(profile_id, &entry, ("test", &t.name, &t.source), user_dir)
 }
@@ -898,7 +1039,7 @@ pub fn add_learned_test(profile_id: &str, t: &crate::actuator::TestDef) -> Resul
 pub fn add_learned_setting(
     profile_id: &str,
     s: &crate::settings::SettingDef,
-) -> Result<PathBuf, String> {
+) -> Result<Added, String> {
     let entry = crate::settings::to_toml(s);
     add_learned_in(
         profile_id,
@@ -908,19 +1049,32 @@ pub fn add_learned_setting(
     )
 }
 
-/// An entry added to the user's file (`add_entry_in`), then its source (`of`: kind, name, source) kept beside it.
+/// A learned entry added to my file: where, and why its source was not kept beside it, if it was not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Added {
+    pub path: PathBuf,
+    /// "its source not kept: ..." (a side file that does not read, or cannot be written): the entry is added all the
+    /// same, so asking again would only find its name taken.
+    pub warning: Option<String>,
+}
+
+/// An entry added to the user's file (`add_entry_in`), then its source (`of`: kind, name, source) kept beside it. Once
+/// the entry is in, nothing fails: a source that cannot be kept is said as a warning.
 fn add_learned_in(
     profile_id: &str,
     entry: &str,
     (kind, name, source): (&str, &str, &str),
     dir: impl FnOnce() -> Option<PathBuf>,
-) -> Result<PathBuf, String> {
-    let p = add_entry_in(profile_id, entry, dir)?;
-    if !source.trim().is_empty() {
-        let folder = p.parent().ok_or("no config folder")?;
-        keep_source_in(folder, profile_id, kind, name.trim(), source)?;
-    }
-    Ok(p)
+) -> Result<Added, String> {
+    let path = add_entry_in(profile_id, entry, dir)?;
+    let warning = (!source.trim().is_empty())
+        .then(|| {
+            let folder = path.parent().ok_or("no config folder".to_string())?;
+            keep_source_in(folder, profile_id, kind, name.trim(), source)
+        })
+        .and_then(|r| r.err())
+        .map(|why| format!("its source not kept: {why}"));
+    Ok(Added { path, warning })
 }
 
 /// Keeps where the entry `name` of `kind` came from in the side file of make `profile_id` in `dir` (`MAKE.more`), written
@@ -972,7 +1126,7 @@ pub fn add_setting_to_user_file(profile_id: &str, entry: &str) -> Result<PathBuf
 pub fn add_service_to_user_file(
     profile_id: &str,
     s: &crate::service::ServiceDef,
-) -> Result<PathBuf, String> {
+) -> Result<Added, String> {
     add_service_in(profile_id, s, user_dir)
 }
 
@@ -981,7 +1135,7 @@ fn add_service_in(
     profile_id: &str,
     s: &crate::service::ServiceDef,
     dir: impl FnOnce() -> Option<PathBuf>,
-) -> Result<PathBuf, String> {
+) -> Result<Added, String> {
     crate::guest::writes("a learned entry")?;
     let s = s.as_learned();
     if s.name.is_empty() {
@@ -1018,9 +1172,10 @@ fn add_entry_in(
         &format!("name = \"check\"\n{entry}"),
     )?;
     // nothing an older Icarus would refuse goes into my file (ICA-177): a source, or a code with fits, goes in MAKE.more
-    if let Some(what) = new_fields(&new) {
+    if let Some(what) = old_shape(entry) {
         return Err(format!(
-            "the new entry: {what} goes in {profile_id}.more beside {profile_id}.toml, which an older Icarus must still read"
+            "the new entry: {what} goes in {profile_id}.more beside {profile_id}.toml (or not at all), which an older \
+             Icarus must still read"
         ));
     }
     if let Some(why) = fenced_entries(&new, &crate::fence::current())
@@ -1366,6 +1521,7 @@ fn obd_range() -> Vec<ModuleAddr> {
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         })
         .collect()
 }
@@ -1394,6 +1550,7 @@ pub fn candidates_on(p: &Profile, protocol: crate::elm::Protocol) -> Vec<ModuleA
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         })
         .collect();
     with_profile(obd, p)
@@ -1633,7 +1790,7 @@ mod tests {
             asked.set(asked.get() + 1);
             Some(dir.clone())
         };
-        let p = add_service_in("toyota", &loose, folder).unwrap();
+        let p = add_service_in("toyota", &loose, folder).unwrap().path;
         assert_eq!((p.clone(), asked.get()), (dir.join("toyota.toml"), 1));
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(
@@ -2263,13 +2420,14 @@ mod sources {
         let mut sv = crate::sim::services()[0].clone();
         sv.name = "Learned relearn".into();
         sv.source = source.into();
-        add_learned_in(
+        let first = add_learned_in(
             "toyota",
             &crate::bus::to_toml(&t),
             ("test", &t.name, &t.source),
             folder,
         )
         .unwrap();
+        assert_eq!(first.warning, None);
         add_learned_in(
             "toyota",
             &crate::settings::to_toml(&st),
@@ -2313,6 +2471,10 @@ mod sources {
         for entry in [
             "[[test]]\nname = \"Hand fan\"\nmodule = 0x7E0\nprotocol = \"uds\"\nid = 0x2002\nsource = \"x\"\n",
             "[codes]\nP1A00 = { meaning = \"m\", engines = [\"ICR-1\"] }\n",
+            // a table with only its meaning: an older Icarus reads codes as text alone
+            "[codes]\nP1A00 = { meaning = \"m\" }\n",
+            "[codes]\nP1A00 = [{ meaning = \"m\" }]\n",
+            "[[module]]\ntx = 0x710\nname = \"m\"\nkind = \"body\"\nsame_as = 0x7E0\n",
         ] {
             let why = add_entry_in("toyota", entry, folder).unwrap_err();
             assert!(why.contains("toyota.more"), "{why}");
@@ -2350,6 +2512,31 @@ mod sources {
             .tests
             .iter()
             .any(|x| x.name == "Learned fan" && x.source.is_empty()));
+        // a learned entry added beside a side file that does not read: added, its source not kept, said as a warning;
+        // the side file left as it was, and the same entry again refused by its name, not added twice
+        let mut t2 = t.clone();
+        t2.name = "Learned pump".into();
+        t2.id = 0xF0F0;
+        let entry = crate::bus::to_toml(&t2);
+        let added =
+            add_learned_in("toyota", &entry, ("test", &t2.name, &t2.source), folder).unwrap();
+        assert!(
+            added
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.starts_with("its source not kept: ")),
+            "{added:?}"
+        );
+        assert!(std::fs::read_to_string(dir.join("toyota.toml"))
+            .unwrap()
+            .contains("name = \"Learned pump\""));
+        assert_eq!(
+            std::fs::read_to_string(more_path(&dir, "toyota")).unwrap(),
+            "bogus = 1\n"
+        );
+        let why =
+            add_learned_in("toyota", &entry, ("test", &t2.name, &t2.source), folder).unwrap_err();
+        assert!(why.contains("is taken"), "{why}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -2436,17 +2623,20 @@ P1A02 = "brake light switch"
         );
     }
 
-    /// ICA-177 review: a model limit is the vehicle's whole model, so "Corolla Cross" fits a Corolla Cross and "Corolla"
-    /// does not (nor the other way round); and the model year is the VIN's with the garage's year settling its cycle, so
-    /// a digit in position 7 does not make a 2017 truck a 1987 one.
+    /// ICA-177 reviews: a model fits when its words begin the vehicle's name after the make, the longest listed model
+    /// winning ("Corolla Cross" over "Corolla" for a Corolla Cross, "Corolla" for a Corolla), "Silverado 1500" fits a
+    /// "Silverado 1500 5.3L", "Tacoma" a "Tacoma TRD 3.5L", and "F150" and "F-150" are alike; the model year is the VIN's
+    /// with the garage's year settling its cycle, so a digit in position 7 does not make a 2017 truck a 1987 one.
     #[test]
-    fn a_model_is_matched_whole_and_the_named_year_settles_the_vins() {
+    fn a_model_is_matched_from_the_start_the_longest_winning_and_the_named_year_settles_the_vins() {
         let p = parse(
             "t",
             "test",
             "name = \"T\"\n[codes]\nP1A10 = [\n  { meaning = \"cross\", models = [\"Corolla Cross\"] },\n  \
              { meaning = \"sedan\", models = [\"Corolla\"] },\n]\n\
-             P1A11 = [{ meaning = \"new\", years = [[2016, 2023]] }, { meaning = \"old\", years = [[1986, 1995]] }]\n",
+             P1A11 = [{ meaning = \"new\", years = [[2016, 2023]] }, { meaning = \"old\", years = [[1986, 1995]] }]\n\
+             P1A12 = [{ meaning = \"truck\", models = [\"Silverado 1500\", \"F150\", \"Tacoma\"] }]\n\
+             P1A13 = [{ meaning = \"ford\", models = [\"F-150\"] }]\n",
         )
         .unwrap();
         let text = |code: &str, v: &VehicleFit| {
@@ -2457,16 +2647,22 @@ P1A02 = "brake light switch"
         };
         let named = |n: &str| VehicleFit::with(None, Some(&Described::parse(n)));
         let cross = named("2022 Toyota Corolla Cross 2.0L");
-        assert_eq!(
-            (cross.model.as_deref(), cross.engine.as_deref()),
-            (Some("Corolla Cross"), Some("2.0L"))
-        );
+        assert_eq!(cross.name.as_deref(), Some("Corolla Cross 2.0L"));
         assert_eq!(text("P1A10", &cross), "cross");
         assert_eq!(text("P1A10", &named("2019 Toyota Corolla 1.8L")), "sedan");
+        for truck in [
+            "2020 Chevrolet Silverado 1500 5.3L",
+            "2018 Ford F-150 XLT 5.0L",
+            "2017 Toyota Tacoma TRD 3.5L",
+        ] {
+            assert_eq!(text("P1A12", &named(truck)), "truck", "{truck}");
+        }
         assert_eq!(
-            named("2020 Toyota RAV4 2.5L").model.as_deref(),
-            Some("RAV4")
+            text("P1A12", &named("2020 Chevrolet Silverado 2500 6.6L")),
+            ""
         );
+        assert_eq!(text("P1A12", &named("2019 Toyota Tundra 5.7L")), "");
+        assert_eq!(text("P1A13", &named("2018 Ford F150 3.5L")), "ford");
         // the VIN reads 1987 (a digit in position 7); the vehicle named a 2017 is a 2017
         let vin = Some("5TFAZ59N1HX000000");
         let tacoma = Described::parse("2017 Toyota Tacoma");

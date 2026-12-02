@@ -1100,6 +1100,7 @@ fn swept(
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         })
         .collect()
 }
@@ -1928,6 +1929,7 @@ mod tests {
             checked: false,
             kind: String::new(),
             source: String::new(),
+            same_as: None,
         };
         let step = ScanGuard::new(&all).scan(&mut elm, &ms).unwrap();
         assert!(matches!(step, Step::Unreachable(_)), "{step:?}");
@@ -2074,6 +2076,7 @@ mod tests {
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         };
         assert_eq!(vsa.rx(), 0x18DA_F128);
         let id = module_identity(&mut elm, vsa.tx, vsa.rx()).unwrap();
@@ -2157,6 +2160,7 @@ mod tests {
             kind: String::new(),
             checked: false,
             source: String::new(),
+            same_as: None,
         }
     }
 

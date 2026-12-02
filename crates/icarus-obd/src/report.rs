@@ -349,7 +349,21 @@ pub fn markdown(d: &Diagnosis) -> String {
     );
     let _ = writeln!(o, "## Vehicle\n");
     let _ = writeln!(o, "| | |\n| --- | --- |");
-    let _ = writeln!(o, "| VIN | {} |", d.vin.as_deref().unwrap_or("(not given)"));
+    // which VIN the modules keep (ICA-178): the vehicle's is the one most modules keep, a module keeping another is
+    // flagged below, and that VIN is never shown in full
+    let rows: Vec<_> = d
+        .modules
+        .iter()
+        .map(|(m, id, _)| (m.rx(), m.ext, id.as_slice()))
+        .collect();
+    let vins = crate::vincheck::of_scan(&d.vins, &rows, d.profile.as_ref());
+    let _ = writeln!(
+        o,
+        "| VIN | {} |",
+        vins.vehicle_vin(d.vin.as_deref())
+            .as_deref()
+            .unwrap_or("(not given)")
+    );
     if let Some(v) = &d.vin_info {
         let _ = writeln!(o, "| Built in | {} |", v.region);
         if let Some(y) = v.year {
@@ -502,13 +516,6 @@ pub fn markdown(d: &Diagnosis) -> String {
     }
     if !d.modules.is_empty() {
         let _ = writeln!(o, "## Modules\n");
-        // which VIN the modules keep (ICA-178): a module keeping another is flagged, and that VIN never shown in full
-        let vins = crate::vincheck::of_scan(
-            &d.vins,
-            d.modules
-                .iter()
-                .map(|(m, id, _)| (m.rx(), m.ext, id.as_slice())),
-        );
         for n in &vins.notes {
             let _ = writeln!(o, "VINs: {n}.\n");
         }
@@ -763,12 +770,7 @@ mod tests {
         let report = |car: SimCar| {
             let mut elm = Elm::connect(Box::new(car)).unwrap();
             let md = markdown(&collect(&mut elm, &vehicles::builtin(), true).unwrap());
-            // the Vehicle table shows the 09 02 answer as it always has; the modules' list never another VIN in full
-            let modules = &md[md.find("## Modules").unwrap()..];
-            assert!(
-                !modules.contains(DONOR),
-                "another vehicle's VIN in full:\n{modules}"
-            );
+            assert!(!md.contains(DONOR), "another vehicle's VIN in full:\n{md}");
             md
         };
         let module = |md: &str, head: &str| {
@@ -793,6 +795,11 @@ mod tests {
             );
         }
         assert!(md.contains("VINs: the VIN this vehicle answers 09 02 with is not the one most"));
+        // the Vehicle table gives the VIN most modules keep, the 09 02 answer (the donor's) masked
+        assert!(
+            md.contains("| VIN | 5TFICARUSSIM00001 (the VIN most modules keep; the 09 02 answer is 5TFICARUSSI******: see VINs below) |"),
+            "{md}"
+        );
         let md = report(
             SimCar::new()
                 .with_module_vin(0x701, crate::sim::VIN)

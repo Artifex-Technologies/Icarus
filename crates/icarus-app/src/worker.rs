@@ -707,6 +707,7 @@ pub(crate) fn run_with(
                             ext: at.1,
                             file,
                             chosen: String::new(),
+                            over_identity: false,
                         },
                     ));
                 }
@@ -1568,6 +1569,7 @@ pub(crate) mod tests {
             ext: None,
             file: file.into(),
             chosen: String::new(),
+            over_identity: false,
         };
         let mut kept = vec![(1, choice("700.toml")), (2, choice("700_708.toml"))];
         assert_eq!(run_choices(&mut kept, Some(2)), [choice("700_708.toml")]);

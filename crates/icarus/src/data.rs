@@ -1316,7 +1316,7 @@ fn open_set(args: &Args) -> Result<Opened, String> {
     let vin = vin_s.as_deref();
     let year = match args.opt("year") {
         Some(y) => Some(y.parse::<u16>().map_err(|_| "--year needs a model year")?),
-        None => vin.and_then(|v| vin::decode(v).ok()).and_then(|d| d.year),
+        None => garage::model_year(vin),
     };
     let make = match args.opt("make") {
         Some(m) => Some(vehicles::find(&all, m)?.id.clone()),
@@ -1389,13 +1389,19 @@ fn open_set(args: &Args) -> Result<Opened, String> {
             ext: at.1,
             file: file.to_string(),
             chosen: today(),
+            over_identity: false,
         });
-        if elm.stand_in().is_none() {
-            state.choose_variant(at, file, &today());
+    }
+    let picked = set.pick_variants(&mut *elm, &state, &run);
+    // kept for the vehicle (not for a stand-in), marked as chosen over the identity where it went against the one file
+    // the identity matched, so it holds over it from then on
+    let chose = !run.is_empty() && elm.stand_in().is_none();
+    if chose {
+        for c in &run {
+            let at = (c.module, c.ext);
+            state.choose_variant(at, &c.file, &today(), picked.overridden.contains(&at));
         }
     }
-    let chose = !run.is_empty() && elm.stand_in().is_none();
-    let picked = set.pick_variants(&mut *elm, &state, &run);
     for n in picked.notes {
         eprintln!("note: {n}");
     }

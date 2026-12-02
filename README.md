@@ -1110,12 +1110,14 @@ module, a second module on one request ID, or one Icarus cannot reach. A module 
 about, and the others are picked all the same.
 
 Which file is read, in order: the one I choose now (the Modules page's button for each file, or `icarus obd data
---variant 700=700_708.toml`), whatever the module's identity says, kept for the vehicle; then the one file the identity
-matches; then the file kept for the vehicle, where the identity matched none of them or the kept one is among those it
-matched. Otherwise none is read, the Modules page asks, and a recording says at its start which modules it leaves out
-and why. The choice is kept in the vehicle's folder, in `Definitions/module-data-variants.toml` (a file of its own, so
-the other two stay as an older Icarus reads them). A guest session, the simulated vehicle, a replayed capture or a
-vehicle whose VIN could not be read keeps it for that connection only (on the command line, for that run).
+--variant 700=700_708.toml`), whatever the module's identity says, kept for the vehicle; a file I chose before against
+the one file the identity matched (said as "chosen for this vehicle over its identity"; `obd data` says when a choice
+goes against it); then the one file the identity matches; then the file kept for the vehicle, where the identity matched
+none of them or the kept one is among those it matched. Otherwise none is read, the Modules page asks, and a recording
+says at its start which modules it leaves out and why. The choice is kept in the vehicle's folder, in
+`Definitions/module-data-variants.toml` (a file of its own, so the other two stay as an older Icarus reads them). A
+guest session, the simulated vehicle, a replayed capture or a vehicle whose VIN could not be read keeps it for that
+connection only (on the command line, for that run).
 
 OBDb's signal sets are CC BY-SA 4.0: Icarus reads your copy and shows "signal data: OBDb (github.com/OBDb), CC BY-SA 4.0"
 wherever those values appear; none of OBDb's data is in this repository.
@@ -1433,14 +1435,21 @@ Which VIN the modules keep is checked by all of them (`obd scan`, `obd module`, 
 Modules page). The VIN a scan tool reads (09 02) is itself one module's, the engine computer's on most vehicles, so it is
 no reference: a used engine computer not yet given this vehicle's VIN answers with its donor's. So each module's 09 02
 answer and each module's stored VIN (22 F190, read with its identity as every scan reads it; nothing more is asked of any
-module, the airbag and key modules included) count alike, one vote a module, and the VIN more than half of them keep is
-the vehicle's. A module that keeps another is flagged "possibly from another vehicle (a swapped or used module)", with
-whether it answers 09 02 with it or keeps it, and how many modules keep the vehicle's. Two modules that disagree, or
-several VINs none of which most modules keep, are said as a disagreement, and no module is accused. When the modules'
-09 02 answers differ, or the 09 02 answer is not the VIN most modules keep (Icarus names the vehicle's folder by the 09 02
-answer), that is said too. A blank VIN (none, all zeros, all F's) or a masked one is no vote: a new module or a bench ECU
-keeps nothing there. A stored VIN that is not the vehicle's is someone else's, so it is shown masked as every VIN Icarus
-shows outside the Vehicle line is (`5TFICARUSSI******`, its serial hidden).
+module, the airbag and key modules included) count alike, one vote a physical module. One computer answering at two
+addresses is one vote: the built-in profile marks them (`same_as`: Toyota's engine computer at 700 is the one at 7E0,
+its transmission computer at 701 the one at 7E1), and two addresses whose identity reads give the same part and
+software numbers are taken for one. A module giving two VINs (its 09 02 answer and the one it keeps) gets no vote, and
+that is said. The VIN more than half of the voting modules keep, with no other as many, is the vehicle's; a module that
+keeps another is flagged "possibly from another vehicle (a swapped or used module)", with whether it answers 09 02 with
+it or keeps it, and how many modules keep the vehicle's. Two modules that disagree, a tie, or several VINs none of which
+most modules keep are said as a disagreement, and no module is accused. When the modules' 09 02 answers differ, or the
+09 02 answer is not the VIN most modules keep (Icarus names the vehicle's folder by the 09 02 answer), that is said too,
+and the report's Vehicle table and the Vehicle page give the VIN most modules keep with the 09 02 answer masked. A
+blank VIN (none, all zeros, all F's) or a masked one is no vote: a new module or a bench ECU keeps nothing there. A
+stored VIN that is not the vehicle's is someone else's, so it is shown masked as every VIN Icarus shows outside the
+Vehicle line is (`5TFICARUSSI******`, its serial hidden). `obd scan` prints each module as it is found, every stored VIN
+masked then (which is the vehicle's is known only once all of them are read), and the check at the end; Ctrl+C or a lost
+adapter ends it with what was found, the check over that, and "scan stopped".
 
 Live values (`obd live`, Live data and Record in the window) go up to six to a request on CAN vehicles, as SAE J1979
 allows: one wait for the modules' answers instead of six, each answer split by the values' known lengths (one that does
@@ -1643,8 +1652,10 @@ such meanings, of which the vehicle picks its own.
 The built-in profiles carry these in place. My own files never do: an older Icarus (the build I roll back to) reads
 `~/.config/icarus/vehicles/MAKE.toml` refusing any field it does not know, and would lose the whole file, the key modules
 it fences among it. So they go in `MAKE.more` beside it, which an older Icarus never reads; the Learning page writes a
-learned entry to `MAKE.toml` and the session it came from to `MAKE.more`, and refuses to put a source or a code with fits
-in `MAKE.toml` itself. A `MAKE.more` that does not read is said and left out, and `MAKE.toml` loads all the same:
+learned entry to `MAKE.toml` and the session it came from to `MAKE.more`, and refuses to put in `MAKE.toml` anything an
+older Icarus does not read (a source, `same_as`, a code as anything but its text, even a table with only its meaning). A
+`MAKE.more` that does not read is said and left out, and `MAKE.toml` loads all the same; a learned entry added beside
+one is added, with "its source not kept" said:
 
 ```toml
 # toyota.more
@@ -1662,16 +1673,17 @@ P1A01 = [
 ```
 
 `years` are model years: the VIN's, with the year I named the vehicle by settling which 30-year cycle its code means (a
-digit in position 7 otherwise reads a 2017 as a 1987). `models` and `engines` go by the name I gave the vehicle in the
-garage, written as year, make, model, engine (`icarus garage VIN "2022 Toyota Corolla Cross 2.0L"`, the trim in its own
-field): the model is the words after the make up to the first word with a digit in it, the first word aside ("RAV4"), and
-the engine is the rest. A model in a fit must be the whole model, so "Corolla" does not fit a Corolla Cross; an engine
-need only be whole words in the engine ("3.5L" or "V6" fit "3.5L V6"). A meaning with a limit fits only a vehicle known
-to be inside it: with the engine not named, no engine-limited meaning is taken, and the code is said to be the maker's
-own with no meaning rather than given another engine's. Where both a limited meaning and one for every vehicle fit, the
-limited one is taken. Every place a code is explained (the Vehicle and Modules pages, `icarus obd codes`, a report,
-`icarus mcp`) chooses by the same vehicle. A profile without these fields loads as it did; a field Icarus does not know is
-refused, as before.
+digit in position 7 otherwise reads a 2017 as a 1987); module data's year limits go by the same year. `models` and
+`engines` go by the name I gave the vehicle in the garage, written as year, make, model, engine (`icarus garage VIN
+"2017 Toyota Tacoma TRD 3.5L"`). A model fits when its words begin the name after the make, the longest listed model
+winning: "Tacoma" fits a "Tacoma TRD 3.5L", "Silverado 1500" a "Silverado 1500 5.3L", and of "Corolla" and "Corolla
+Cross" a Corolla Cross takes the second; a hyphen does not count, so "F150" and "F-150" are alike. An engine need only
+be whole words in the name ("3.5L" or "V6" fit "Tacoma 3.5L V6"). A meaning with a limit fits only a vehicle known to be
+inside it: with the vehicle not named, no model- or engine-limited meaning is taken, and the code is said to be the
+maker's own with no meaning rather than given another vehicle's. Where both a limited meaning and one for every vehicle
+fit, the limited one is taken. Every place a code is explained (the Vehicle and Modules pages, `icarus obd codes`, `icarus
+dtc`, a report, `icarus mcp`) chooses by the same vehicle. A profile without these fields loads as it did; a field Icarus
+does not know is refused, as before.
 
 ```sh
 icarus vin VIN       # where it was built, maker, model year, check digit

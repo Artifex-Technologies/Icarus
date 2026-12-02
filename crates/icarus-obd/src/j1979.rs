@@ -1073,24 +1073,7 @@ pub fn vins(elm: &mut dyn Link) -> Result<Vec<(String, String)>, ObdError> {
 /// (`replay::MASKED_VIN`) whatever its file holds, the request made all the same: a replay is known by its link, so
 /// nothing kept by VIN is kept for one even when the capture has no VIN in it.
 pub fn vin(elm: &mut dyn Link) -> Result<Option<String>, ObdError> {
-    let asked = elm.request(&[0x09, 0x02]);
-    if elm.stand_in() == Some(crate::link::StandIn::Replay) {
-        return match asked {
-            Ok(_) | Err(ObdError::NoData) => Ok(Some(crate::replay::MASKED_VIN.into())),
-            Err(e) => Err(e),
-        };
-    }
-    let answers = match asked {
-        Ok(a) => a,
-        Err(ObdError::NoData) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    Ok(text_items(&answers, 0x02, 64)
-        .into_iter()
-        .flat_map(|t| t.2)
-        .map(|s| s.replace(' ', ""))
-        .find(|s| s.len() >= 17)
-        .map(|s| s[s.len() - 17..].to_string()))
+    Ok(vins(elm)?.into_iter().next().map(|v| v.1))
 }
 
 /// Each module's calibration IDs (service 09 PID 04): the name of the software calibration it runs, which is how a tune or

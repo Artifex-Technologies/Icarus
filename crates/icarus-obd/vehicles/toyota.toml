@@ -20,14 +20,17 @@ name = "transmission (ECT)"
 source = "public sources"
 
 # The engine and transmission computers' own diagnostic addresses (UDS), beside OBD-II's 7E0/7E1: where their own values
-# (a dealer tool's data list) are read.
+# (a dealer tool's data list) are read. The same computers as at 7E0/7E1 (`same_as`), counted once when the modules'
+# VINs are compared.
 [[module]]
 tx = 0x700
+same_as = 0x7E0
 name = "engine (UDS)"
 source = "public: OBDb's Toyota signal sets list it"
 
 [[module]]
 tx = 0x701
+same_as = 0x7E1
 name = "transmission (UDS)"
 source = "public: OBDb's Toyota signal sets list it"
 
@@ -73,7 +76,8 @@ source = "public sources"
 # is listed here: their addresses go in from my own truck's identity reads once I have confirmed them, never guessed. Until
 # then such a module is written down in ~/.config/icarus/vehicles/toyota.toml as a [[module]] with its tx, name and kind.
 
-# The maker's own trouble codes Icarus can explain, each with its source (add more here or in ~/.config/icarus/vehicles/).
+# The maker's own trouble codes Icarus can explain, each with its source. Mine go in ~/.config/icarus/vehicles/toyota.toml
+# as text (`P1234 = "meaning"`), and with fits or a source in toyota.more beside it, which an older Icarus never reads.
 [codes.C1241]
 meaning = "Low battery voltage (or abnormally high) at the skid control (ABS/VSC) module: often a weak battery or poor connection, not the module"
 source = "public sources"

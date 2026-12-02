@@ -2634,7 +2634,9 @@ impl App {
                 .num_columns(2)
                 .spacing(vec2(16.0, 6.0))
                 .show(ui, |ui| {
-                    row(ui, "VIN", info.vin.as_deref().unwrap_or("(not given)"));
+                    // once the modules are scanned, the VIN most of them keep where the 09 02 answer is another (ICA-178)
+                    let vin = modules_vin_check(Some(info), &self.modules).vehicle_vin(info.vin.as_deref());
+                    row(ui, "VIN", vin.as_deref().unwrap_or("(not given)"));
                     row(
                         ui,
                         "Writes",
@@ -4869,10 +4871,7 @@ impl App {
         let s = s.as_learned();
         match icarus_obd::vehicles::add_service_to_user_file(profile_id, &s) {
             Ok(p) => {
-                self.status = format!(
-                    "Added to {}: the Tests page offers it under Service routines.",
-                    p.display()
-                );
+                self.status = added_status(&p, ": the Tests page offers it under Service routines");
                 self.error = None;
                 self.learn_services[i].1 = true;
                 if let Some(info) = self.info.as_mut() {
@@ -5132,7 +5131,7 @@ impl App {
                 // the entry in my file, the session it was learned in beside it (ICA-177)
                 Ok(d) => match icarus_obd::vehicles::add_learned_setting(&id, &d) {
                     Ok(p) => {
-                        self.status = format!("Added to {}.", p.display());
+                        self.status = added_status(&p, "");
                         self.error = None;
                         self.learn_settings[i].added = true;
                         if let Some(info) = self.info.as_mut() {
@@ -5150,7 +5149,7 @@ impl App {
             t.name = t.name.trim().to_string();
             match icarus_obd::vehicles::add_learned_test(&id, &t) {
                 Ok(p) => {
-                    self.status = format!("Added to {}: it is on the Tests page now.", p.display());
+                    self.status = added_status(&p, ": it is on the Tests page now");
                     self.error = None;
                     self.learn_tests[i].1 = true;
                     if let Some(info) = self.info.as_mut() {
@@ -6771,12 +6770,24 @@ fn dot(ui: &mut egui::Ui, col: Color32, filled: bool) {
 /// Which VIN the scanned modules keep (ICA-178, `vincheck`): each module's 09 02 answer as the connection read it and each
 /// module's stored VIN as the scan read it.
 fn modules_vin_check(info: Option<&Info>, modules: &[ModuleView]) -> icarus_obd::vincheck::Check {
+    let rows: Vec<_> = modules
+        .iter()
+        .map(|m| (m.addr.rx(), m.addr.ext, m.identity.as_slice()))
+        .collect();
     icarus_obd::vincheck::of_scan(
         info.map(|i| i.vins.as_slice()).unwrap_or_default(),
-        modules
-            .iter()
-            .map(|m| (m.addr.rx(), m.addr.ext, m.identity.as_slice())),
+        &rows,
+        info.and_then(|i| i.profile.as_ref()),
     )
+}
+
+/// "Added to FILE: ..." for a learned entry added to my vehicles file, with why its source was not kept beside it where it
+/// was not (ICA-177: the entry is in all the same).
+fn added_status(a: &icarus_obd::vehicles::Added, then: &str) -> String {
+    match &a.warning {
+        Some(w) => format!("Added to {}{then}; {w}.", a.path.display()),
+        None => format!("Added to {}{then}.", a.path.display()),
+    }
 }
 
 /// " · from SOURCE" after an entry's checked state on the Tests and Module settings pages (ICA-177); nothing for an entry
@@ -7763,6 +7774,7 @@ mod advanced_detail {
             kind: String::new(),
             checked: true,
             source: String::new(),
+            same_as: None,
         };
         assert_eq!(module_title(&a, false), "engine (ECM)");
         assert_eq!(module_title(&a, true), "7E0/7E8  engine (ECM)");
