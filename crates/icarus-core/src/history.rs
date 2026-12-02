@@ -17,7 +17,8 @@ use crate::rom::{self, Rom};
 pub struct Entry {
     /// As the caller gave it (the window: the local time).
     pub time: String,
-    /// The element's title, or what the edit covered when it is no one element's ("every edit").
+    /// The element's title, or "the image" for an edit of no one element (every edit back to stock, a version taken
+    /// as the edits).
     pub element: String,
     /// The edit in a few words ("add 1.0 deg", "paste", "back to stock").
     pub what: String,
@@ -141,7 +142,7 @@ impl History {
         };
         self.done.push(Entry {
             time: time.into(),
-            element: e.map_or("every edit".into(), |e| e.title.clone()),
+            element: e.map_or("the image".into(), |e| e.title.clone()),
             what: what.into(),
             cells,
             patches,
@@ -450,7 +451,7 @@ mod tests {
         })
         .unwrap();
         assert!(rom.changes().is_empty());
-        assert_eq!(h.entries()[1].element, "every edit");
+        assert_eq!(h.entries()[1].element, "the image");
         assert!(h.entries()[1].cells.is_empty());
         h.undo(&mut rom).unwrap();
         assert_eq!(&rom.bytes()[..4], &[22, 32, 42, 52]);
