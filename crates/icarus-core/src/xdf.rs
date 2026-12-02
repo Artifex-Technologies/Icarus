@@ -39,9 +39,29 @@ struct Defaults {
     float: bool,
 }
 
-pub fn parse(text: &str) -> Result<Parsed, DefError> {
+/// How deep the elements of a definition's XML may nest (an XDF needs 4, a ROM definition 3).
+pub const MAX_DEPTH: usize = 64;
+
+/// A definition's XML read, its nesting bounded (`MAX_DEPTH`). roxmltree itself refuses a DTD and so entities that grow.
+pub(crate) fn read_xml(text: &str) -> Result<Document<'_>, DefError> {
     let doc = Document::parse(text.trim_start_matches('\u{feff}'))
         .map_err(|e| DefError::Bad(format!("not readable XML: {e}")))?;
+    // each node's depth from its parent's, in one pass (the nodes come parent first)
+    let mut depth = vec![0usize; doc.descendants().count()];
+    for n in doc.descendants() {
+        let d = n.parent().map_or(0, |p| depth[p.id().get_usize()] + 1);
+        if d > MAX_DEPTH {
+            return Err(DefError::Bad(format!(
+                "its XML is nested more than {MAX_DEPTH} deep, deeper than any definition"
+            )));
+        }
+        depth[n.id().get_usize()] = d;
+    }
+    Ok(doc)
+}
+
+pub fn parse(text: &str) -> Result<Parsed, DefError> {
+    let doc = read_xml(text)?;
     let root = doc.root_element();
     if root.tag_name().name() != "XDFFORMAT" {
         return Err(DefError::Bad(format!(

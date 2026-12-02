@@ -13,6 +13,7 @@ pub mod history;
 pub mod identity;
 pub mod moddata;
 pub mod rom;
+pub mod romxml;
 pub mod sidecar;
 pub mod table;
 pub mod tires;

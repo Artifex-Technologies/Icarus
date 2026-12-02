@@ -274,10 +274,10 @@ pub(crate) enum Pick {
     Compare,
 }
 
-/// The files of the garage `lib`'s vehicle folders that fit a box: definitions (`.xdf`, `.a2l`) from each folder's
-/// Definitions, images from its OEM tunes and Custom tunes (the `.toml` files beside them left out), and for the box to
-/// compare with, images and versions (`.version.toml`). Each as "vehicle / folder / file" and its path, the vehicles
-/// in the garage's order.
+/// The files of the garage `lib`'s vehicle folders that fit a box: definitions (`.xdf`, `.a2l`, EcuFlash and RomRaider
+/// `.xml`) from each folder's Definitions, images from its OEM tunes and Custom tunes (the `.toml` files beside them left
+/// out), and for the box to compare with, images and versions (`.version.toml`). Each as "vehicle / folder / file" and
+/// its path, the vehicles in the garage's order.
 pub(crate) fn vehicle_files(lib: &Path, pick: Pick) -> Vec<(String, PathBuf)> {
     let mut out = vec![];
     for (vin, name, dir) in icarus_obd::garage::vehicles_in(lib) {
@@ -290,7 +290,11 @@ pub(crate) fn vehicle_files(lib: &Path, pick: Pick) -> Vec<(String, PathBuf)> {
             for (file, _) in icarus_obd::garage::files(&dir, folder) {
                 let lower = file.to_lowercase();
                 let fits = match pick {
-                    Pick::Definition => lower.ends_with(".xdf") || lower.ends_with(".a2l"),
+                    Pick::Definition => {
+                        lower.ends_with(".xdf")
+                            || lower.ends_with(".a2l")
+                            || lower.ends_with(".xml")
+                    }
                     Pick::Image => !lower.ends_with(".toml"),
                     Pick::Compare => !lower.ends_with(".toml") || lower.ends_with(".version.toml"),
                 };

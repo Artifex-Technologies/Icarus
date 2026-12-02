@@ -1,6 +1,7 @@
 //! A definition: what the numbers in a ROM mean. Each element names a place in the image (a table, a single value, or a flag
 //! bit), how its numbers are stored, and the formula from stored number to real unit. The same model is filled from a TunerPro
-//! `.xdf` (see `xdf`) and an ASAM `.a2l` (see `a2l`); `load` reads either.
+//! `.xdf` (see `xdf`), an ASAM `.a2l` (see `a2l`) and an EcuFlash or RomRaider ROM definition (see `romxml`); `load`
+//! reads any of them.
 
 use crate::expr::{Expr, ExprError};
 use crate::rom::{Cell, Rom, RomError};
@@ -15,28 +16,51 @@ pub struct Parsed {
     pub skipped: Vec<String>,
 }
 
-/// Reads a definition file: a TunerPro `.xdf` or an ASAM `.a2l`, told apart by what the file holds (XML, or ASAP2's
-/// `/begin` blocks) rather than by its name. Errors do not repeat the path.
+/// The largest definition file read: an A2L of a whole engine computer runs to tens of megabytes.
+pub const MAX_BYTES: u64 = 256 << 20;
+
+/// Reads a definition file: a TunerPro `.xdf`, an ASAM `.a2l` or an EcuFlash or RomRaider ROM definition (`.xml`, whose
+/// bases are read from the same folder), told apart by what the file holds (XML with an `<XDFFORMAT>` or a `<rom>` root,
+/// or ASAP2's `/begin` blocks) rather than by its name. Only a regular file of at most `MAX_BYTES` is read (never a
+/// device, which could be endless). Errors do not repeat the path.
 pub fn load(path: &Path) -> Result<Parsed, DefError> {
+    let meta = std::fs::metadata(path).map_err(|e| DefError::Missing(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(DefError::Bad("not a regular file".into()));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(DefError::Bad(format!(
+            "{} bytes, more than the {MAX_BYTES} a definition may be",
+            meta.len()
+        )));
+    }
     let bytes = std::fs::read(path).map_err(|e| DefError::Missing(e.to_string()))?;
-    parse_any(&bytes)
+    parse_in(&bytes, path.parent())
 }
 
-/// `load` for bytes already read.
+/// `load` for bytes already read. A ROM definition that names a base is refused here: its bases are looked for beside
+/// the file, so it is read by its path (`load`).
 pub fn parse_any(bytes: &[u8]) -> Result<Parsed, DefError> {
+    parse_in(bytes, None)
+}
+
+fn parse_in(bytes: &[u8], folder: Option<&Path>) -> Result<Parsed, DefError> {
     // A2L files are often Latin-1 rather than UTF-8: each byte is then its own character
     let text = match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
         Err(_) => bytes.iter().map(|b| *b as char).collect(),
     };
     let t = text.trim_start_matches('\u{feff}').trim_start();
-    if t.starts_with('<') {
+    if crate::romxml::looks_like(t) {
+        Ok(crate::romxml::parse(t, folder)?.parsed)
+    } else if t.starts_with('<') {
         crate::xdf::parse(t)
     } else if crate::a2l::looks_like(t) {
         crate::a2l::parse(t)
     } else {
         Err(DefError::Bad(
-            "neither a TunerPro definition (.xdf) nor an ASAM one (.a2l)".into(),
+            "neither a TunerPro definition (.xdf), an ASAM one (.a2l) nor an EcuFlash or RomRaider one (.xml)"
+                .into(),
         ))
     }
 }
@@ -87,16 +111,20 @@ pub enum Unchecked {
     ImageBase,
     /// An A2L address taken as a file offset, the image taken to begin at address 0 (the A2L gives no memory segment).
     ImageStart,
+    /// An EcuFlash or RomRaider 3D table's order of values (a row at a time, or a column at a time with `swapxy`), read
+    /// as public descriptions of the format give it.
+    RomTableOrder,
 }
 
 impl Unchecked {
     /// Every kind, for reading a name back (`from_name`).
-    pub const ALL: [Unchecked; 5] = [
+    pub const ALL: [Unchecked; 6] = [
         Unchecked::LinkedFormula,
         Unchecked::ValueOrder,
         Unchecked::FixedAxis,
         Unchecked::ImageBase,
         Unchecked::ImageStart,
+        Unchecked::RomTableOrder,
     ];
 
     /// Its name in a file Icarus writes (an exported XDF keeps what an element rests on, ICA-148).
@@ -107,6 +135,7 @@ impl Unchecked {
             Unchecked::FixedAxis => "FixedAxis",
             Unchecked::ImageBase => "ImageBase",
             Unchecked::ImageStart => "ImageStart",
+            Unchecked::RomTableOrder => "RomTableOrder",
         }
     }
 
@@ -123,6 +152,9 @@ impl Unchecked {
             | Unchecked::FixedAxis
             | Unchecked::ImageBase
             | Unchecked::ImageStart => "ICA-55",
+            // checked against EcuFlash or RomRaider with a real image and its definition (ICA-147 built the reader;
+            // the check is still mine to make)
+            Unchecked::RomTableOrder => "ICA-147",
         }
     }
 
@@ -147,6 +179,10 @@ impl Unchecked {
             Unchecked::ImageStart => {
                 "its place in the image rests on the image beginning at address 0 (the A2L gives no memory \
                  segment), not yet checked against a maker's tool"
+            }
+            Unchecked::RomTableOrder => {
+                "the order of its values (a row at a time, or a column at a time with swapxy) is read as public \
+                 descriptions of the EcuFlash and RomRaider format give it, not yet checked against either program"
             }
         }
     }

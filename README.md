@@ -1418,7 +1418,7 @@ stored number (a linked value of 0 in `X*Y`) is refused.
 **Edits refused while a check is open.** A value shown wrong would be stored wrong, so an element whose reading rests on
 something not yet checked against the program its format comes from is shown but not edited: `icarus set` and the Maps
 page (Set, - and +, a switch, and every edit of many cells: the whole edit, nothing written) refuse it, saying why and
-naming the check. Two such checks are open:
+naming the check. Three such checks are open:
 
 - **ICA-54**, an XDF element whose values come from a formula that uses another value (a `VAR` of type `link` or
   `address`): its own values, one of its stored axes, or a linked axis whose element has such a formula. I have not yet
@@ -1428,6 +1428,9 @@ naming the check. Two such checks are open:
   `FIX_AXIS_PAR_DIST`, `FIX_AXIS_PAR_LIST`) are read as a vendor guide describes them, and where the image begins (the
   lowest memory segment, or address 0 when the A2L gives none) is Icarus's own reading. The refusal names the most
   particular of these.
+- **ICA-147**, an EcuFlash or RomRaider 3D map of more than one row and column: the order of its values (a row at a
+  time, or a column at a time with `swapxy`) is read as public descriptions of the format give it. I have not yet
+  compared it with EcuFlash or RomRaider on a real image.
 
 An XDF element with neither (a value whose formula is in X alone, even one another formula uses) is edited as before. A
 check is lifted by listing it in `icarus_core::def::CHECKS_DONE`.
@@ -1642,8 +1645,9 @@ icarus diff ORIGINAL.bin TUNED.bin --def DEF      # what a tune changed, map by 
 `diff` is the quickest way to learn from an existing tune: give it the stock image and a modified one, and it names every
 map that changed and shows each cell's old and new value.
 
-A definition (DEF) is a TunerPro `.xdf` or an ASAM MCD-2 MC `.a2l` (ASAP2, what calibration tools use); Icarus tells them
-apart by their contents, and both work the same everywhere (`def`, `show`, `set`, `diff`, the Maps page), except as the
+A definition (DEF) is a TunerPro `.xdf`, an ASAM MCD-2 MC `.a2l` (ASAP2, what calibration tools use) or an EcuFlash or
+RomRaider ROM definition `.xml` (what Subaru tuners share); Icarus tells them apart by their contents, and all work the
+same everywhere (`def`, `show`, `set`, `diff`, the Maps page), except as the
 edits refused while a check is open say (under Editing maps and checksums). From an A2L it
 reads `CHARACTERISTIC`s of type `VALUE`, `CURVE`, `MAP` and `VAL_BLK` (a block of values, `NUMBER` or a two-dimensional
 `MATRIX_DIM`, shown as a table with numbered rows and columns) with their record layouts (`FNC_VALUES` row or column order,
@@ -1653,6 +1657,12 @@ with the values; `FUNCTION`s become categories. The image is taken to start at t
 RAM (`icarus def` prints the offset). Everything else (conversion tables, formulas with functions, bit operators or a second
 input, bit masks, 64-bit integers, point counts stored in the image, rescale and curve axes, three-dimensional blocks,
 `/include`d files, keywords it does not know) leaves that element out, listed with the reason, rather than guessed.
+
+From an EcuFlash or RomRaider definition it reads the `romid`, the bases it includes (from the same folder: `XMLID.xml`
+or any `.xml` file whose `romid` has that id), scalings (expressions both ways, storage type, byte order, units,
+format), and `1D`, `2D` and `3D` tables with stored and static axes. An expression it cannot read, a switch, a list of
+named values or a table that does not say its byte order is left out by name; the rest loads. A RomRaider file of
+many ROMs is refused, since which ROM is meant is not guessed.
 
 `icarus def export DEF --xdf OUT.xdf` writes any definition Icarus reads as a TunerPro XDF, so an A2L's maps open in
 TunerPro and a definition I fixed can be saved. It never writes over DEF and writes the file whole or not at all. An
@@ -2186,7 +2196,7 @@ Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`. The window's t
 
 | Crate | What |
 | --- | --- |
-| `crates/icarus-core` | ROM images (original + edited, diff), definitions (tables, values, switches), formulas, table lookups (linear between breakpoints, the cell in use), the TunerPro `.xdf` and ASAM `.a2l` readers and the `.xdf` writer; module-data definitions, their decoder, the OBDb importer and the capture importers (Bluetooth logs, bus logs); ISO-TP |
+| `crates/icarus-core` | ROM images (original + edited, diff), definitions (tables, values, switches), formulas, table lookups (linear between breakpoints, the cell in use), the TunerPro `.xdf`, ASAM `.a2l` and EcuFlash and RomRaider `.xml` readers and the `.xdf` writer; module-data definitions, their decoder, the OBDb importer and the capture importers (Bluetooth logs, bus logs); ISO-TP |
 | `crates/icarus-obd` | adapters (USB, Bluetooth, Wi-Fi, simulated), the ELM327/STN language, Linux CAN interfaces with Icarus's own ISO-TP, the standard OBD-II services |
 | `crates/icarus` | the `icarus` command |
 | `crates/icarus-app` | the window (egui, Yggdrasil's look from yggdrasil-ui); a worker thread owns the adapter |

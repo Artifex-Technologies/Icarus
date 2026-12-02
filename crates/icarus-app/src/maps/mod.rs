@@ -404,7 +404,7 @@ impl Maps {
             .num_columns(3)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
-                ui.label("Definition (.xdf, .a2l)");
+                ui.label("Definition (.xdf, .a2l, .xml)");
                 ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0));
                 toggle(ui, "Definitions...", Pick::Definition);
                 ui.end_row();

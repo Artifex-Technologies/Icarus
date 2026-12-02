@@ -135,6 +135,9 @@ where every caller goes through them, refuse an edit resting on something its re
   of more than one row and column and a `FIX_AXIS` axis (a vendor guide's description), and where the image begins for
   every element: the lowest memory segment, or address 0 when the A2L gives none. So no A2L element is edited while
   ICA-55 is open.
+- `RomTableOrder` (check ICA-147): an EcuFlash or RomRaider 3D table of more than one row and column, whose order of
+  values (a row at a time, or a column at a time with `swapxy`) is read as public descriptions of the format give it.
+  The check is mine to make with a real image and its definition in EcuFlash or RomRaider.
 
 The edited bytes decide which elements count: every element whose own bytes (its values, its stored axes, a switch's
 byte) include them, and the edited cell's own formula; any one of them resting on an open check refuses the edit. An
@@ -1460,6 +1463,35 @@ saved. The rules:
 The text is ASCII: every other character is written as a character reference, so the file's encoding is never in
 doubt. The sidecar is keyed to a definition's bytes, so an exported XDF starts with no sidecar of its own (favorites
 included).
+
+## EcuFlash and RomRaider definitions (ICA-147)
+
+`crates/icarus-core/src/romxml.rs` reads the ROM definition XML that Subaru and EcuFlash users share (root `<rom>`), and
+RomRaider's form of it (root `<roms>`, several ROMs in one file). `def::load` tells it apart by its root element, so
+`icarus def`, `show`, `set`, `diff`, `def export` and the Maps page take it like an XDF or an A2L. The Maps page's
+Definitions list offers `.xml` files too. The rules:
+
+1. **Bases from the same folder.** A ROM names its base with `<include>XMLID</include>` (EcuFlash) or
+   `<rom base="XMLID">` (RomRaider). The base is looked for in the same file, then as `XMLID.xml` beside it, then in
+   the `romid` of every `.xml` file in that folder. A base's tables and scalings come first, and the ROM adds to them
+   and changes them: a table by its name, an axis by its `type`, its name, or EcuFlash's short names `X` and `Y`. A
+   loop of bases, a base not found, and bases deeper than 16 are refused with the reason. Read from bytes alone (no
+   path), a ROM with a base is refused, since there is no folder to look in.
+2. **Scalings through Icarus's own formula reader.** The expression to the real value (`toexpr`, `expression`) and
+   the one back (`frexpr`, `to_byte`) go through `expr`, as the XDF and A2L formulas do; nothing is evaluated any
+   other way. The two must agree across the cell's range, or the table is left out: EcuFlash stores through the
+   second, Icarus by turning the first around. An expression Icarus cannot read leaves that table out, by name; the
+   rest of the file loads.
+3. **Nothing guessed.** A table wider than a byte that does not say its byte order, a switch of byte patterns, a
+   list of named values (`bloblist`), and any type not listed in romxml.rs are left out with the reason. A base's
+   table the ROM gives no address is not in this ROM: counted (`Loaded::unplaced`), not listed.
+4. **The romid is kept.** `romxml::load` returns `RomId` (`xmlid`, `internalidaddress`, `internalidstring`), so a
+   later check that an image is the ROM a definition is for (ICA-143's) can use it. Nothing uses it yet.
+5. **Bounded.** Every definition file is read only when it is a regular file: at most 256 MiB through `def::load`
+   (an A2L can be large), at most 64 MiB for each ROM definition file and each base. XML of either kind (XDF too) may
+   nest at most 64 deep (`xdf::read_xml`); roxmltree refuses a DTD, so no entity can grow.
+6. **One ROM a file.** A RomRaider file of many ROMs is refused, with the ROMs it describes named: which ROM is meant
+   is not guessed. Picking it by the image's internal id would be ICA-143's check, which is not wired here.
 
 ## Known limitations
 
