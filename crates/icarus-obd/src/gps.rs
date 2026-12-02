@@ -1,8 +1,15 @@
 //! GPS: the NMEA 0183 sentences every GPS receiver speaks (a USB receiver such as a u-blox stick, `/dev/ttyACM0`; a
-//! Bluetooth one, `bt:...`; a phone app that shares its GPS over the network, `tcp:HOST:PORT`; or `sim`), read for three
-//! things: the speedometer check (GPS speed against the vehicle's own, at a steady speed), diagnosing a receiver or
-//! antenna (satellites seen and used, each one's signal strength, the fix and its precision), and later positions in
-//! recordings. Positions stay on this computer: nothing here sends them anywhere or writes them to a file.
+//! Bluetooth one, `bt:...`; a phone app that shares its GPS over the network, `tcp:HOST:PORT`, or over the USB tether,
+//! `phone[:PORT]`; or `sim`), read for three things: the speedometer check (GPS speed against the vehicle's own, at a
+//! steady speed), diagnosing a receiver or antenna (satellites seen and used, each one's signal strength, the fix and its
+//! precision), and positions, elevation and GPS speed in recordings (`Follower`). Positions stay on this computer:
+//! nothing here sends anything to a source (a phone's stream is only read) or sends a position anywhere, and only a
+//! recording, or a CSV named by hand, writes them to a file.
+//!
+//! `phone` finds the phone itself (ICA-234): USB tethering makes the phone this computer's gateway on a USB network
+//! interface, so the gateway's address is read from the routing table (`/proc/net/route`, through `tether_in`, which a
+//! test gives routing-table text written for it) and the phone's NMEA stream is read from it over TCP, as `tcp:` reads
+//! one, on `PHONE_PORT` unless another port is named.
 //!
 //! Written for Icarus from the published sentence layouts; Knio/pynmea2 (MIT) was the reference for which fields each
 //! sentence has. Every sentence's checksum is checked; one that does not add up is dropped, never half-read. Talker IDs
@@ -10,6 +17,7 @@
 
 use crate::port::{Port, Target};
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 /// One satellite as GSV reports it.
@@ -296,19 +304,34 @@ pub enum Source {
 }
 
 impl Source {
-    /// `sim`, `/dev/ttyACM0[@baud]` (9600 unless given), `bt:AA:BB:CC:DD:EE:FF[#channel]` or `tcp:host:port`.
+    /// `sim`, `/dev/ttyACM0[@baud]` (9600 unless given), `bt:AA:BB:CC:DD:EE:FF[#channel]`, `tcp:host:port` or
+    /// `phone[:port]` (a phone on the USB tether: `open_said`).
     pub fn open(spec: &str) -> Result<Source, String> {
+        Self::open_said(spec).map(|(s, _)| s)
+    }
+
+    /// `open`, and the source in words: the spec as given, or for `phone` which interface and address it was found at
+    /// ("phone on the tether (usb0, a USB tether interface; 192.0.2.1:10110)").
+    pub fn open_said(spec: &str) -> Result<(Source, String), String> {
+        let spec = spec.trim();
         if spec == "sim" {
-            return Ok(Source::Sim(SimGps::new()));
+            return Ok((Source::Sim(SimGps::new()), spec.to_string()));
         }
-        let spec = if spec.starts_with('/') && !spec.contains('@') {
+        if let Some(port) = phone_port(spec) {
+            let port = port?;
+            let route = std::fs::read_to_string("/proc/net/route")
+                .map_err(|e| format!("the routing table could not be read ({e})"))?;
+            let t = tether_in(&route)?;
+            return open_phone(&t, port, PHONE_LIMIT).map(|s| (s, t.said(port)));
+        }
+        let full = if spec.starts_with('/') && !spec.contains('@') {
             format!("{spec}@9600")
         } else {
             spec.to_string()
         };
-        let t = Target::parse(&spec).map_err(|e| e.replace("adapter", "GPS source"))?;
-        let p = t.open().map_err(|e| format!("{spec}: {e}"))?;
-        Ok(Source::Port(p, Vec::new()))
+        let t = Target::parse(&full).map_err(|e| e.replace("adapter", "GPS source"))?;
+        let p = t.open().map_err(|e| format!("{full}: {e}"))?;
+        Ok((Source::Port(p, Vec::new()), spec.to_string()))
     }
 
     /// The next complete line, waiting up to `timeout`.
@@ -347,6 +370,134 @@ impl Source {
     }
 }
 
+/// The port a phone's GPS stream is read from when none is named (`phone`): 10110, the port IANA lists for NMEA 0183
+/// navigational data. A phone app that shares on another port is named with it (`phone:PORT`).
+pub const PHONE_PORT: u16 = 10110;
+
+/// How long the phone has to take the connection.
+pub const PHONE_LIMIT: Duration = Duration::from_secs(5);
+
+/// The port of a `phone` or `phone:PORT` source (None: not a phone source).
+pub fn phone_port(spec: &str) -> Option<Result<u16, String>> {
+    let spec = spec.trim();
+    if spec == "phone" {
+        return Some(Ok(PHONE_PORT));
+    }
+    let p = spec.strip_prefix("phone:")?;
+    Some(
+        p.parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| format!("phone:{p}: the port is a number from 1 to 65535")),
+    )
+}
+
+/// Where a tethered phone was found: this computer's interface toward it and its address there (the gateway).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tether {
+    pub iface: String,
+    pub gateway: Ipv4Addr,
+    /// The interface is named as a USB network interface is (`usb_net`); otherwise it is the default route's.
+    pub usb: bool,
+}
+
+impl Tether {
+    /// "phone on the tether (usb0, a USB tether interface; 192.0.2.1:10110)".
+    pub fn said(&self, port: u16) -> String {
+        format!(
+            "phone on the tether ({}, {}; {}:{port})",
+            self.iface,
+            if self.usb {
+                "a USB tether interface"
+            } else {
+                "the default route: no USB tether interface was found"
+            },
+            self.gateway
+        )
+    }
+}
+
+/// Whether a network interface is named as Linux names a USB network interface: `usb0` and `rndis0` (the drivers' own
+/// names), `enx` and the adapter's address (systemd's name by address), or a name by path with a USB port in it
+/// (`enp0s20f0u1`: the `u` and a number after the bus position).
+pub fn usb_net(name: &str) -> bool {
+    if ["usb", "rndis", "enx"].iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("en") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    (1..b.len()).any(|i| b[i] == b'u' && b.get(i + 1).is_some_and(u8::is_ascii_digit))
+}
+
+/// The tethered phone from the routing table's text (`/proc/net/route`): the gateway of a USB tether interface
+/// (`usb_net`), its default route first, then the lowest metric; else the default route's gateway, whatever its
+/// interface, said as such. Why not, in words, when there is no gateway at all.
+pub fn tether_in(route: &str) -> Result<Tether, String> {
+    // (usb first, default route first, metric, the tether)
+    let mut best: Option<((bool, bool, u32), Tether)> = None;
+    for line in route.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 7 {
+            continue;
+        }
+        let (Ok(dest), Ok(gw), Ok(flags), Ok(metric)) = (
+            u32::from_str_radix(f[1], 16),
+            u32::from_str_radix(f[2], 16),
+            u32::from_str_radix(f[3], 16),
+            f[6].parse::<u32>(),
+        ) else {
+            continue;
+        };
+        // RTF_UP and RTF_GATEWAY; the kernel writes an address as the number its four bytes make in this machine's order
+        if flags & 0x3 != 0x3 || gw == 0 {
+            continue;
+        }
+        let usb = usb_net(f[0]);
+        if !usb && dest != 0 {
+            continue;
+        }
+        let key = (!usb, dest != 0, metric);
+        let t = Tether {
+            iface: f[0].to_string(),
+            gateway: Ipv4Addr::from(gw.to_ne_bytes()),
+            usb,
+        };
+        if best.as_ref().is_none_or(|b| key < b.0) {
+            best = Some((key, t));
+        }
+    }
+    best.map(|b| b.1).ok_or_else(|| {
+        "no gateway in the routing table: the phone is not tethered (turn USB tethering on in the phone's settings, \
+         with its cable plugged in)"
+            .to_string()
+    })
+}
+
+/// The phone's GPS stream at `t`'s gateway on `port`, connected to within `limit`. When nothing answers, why in plain
+/// words: no GPS-sharing app running on the phone, the app on another port, or the phone not tethered.
+pub fn open_phone(t: &Tether, port: u16, limit: Duration) -> Result<Source, String> {
+    let at = std::net::SocketAddr::from((t.gateway, port));
+    match std::net::TcpStream::connect_timeout(&at, limit) {
+        Ok(s) => Ok(Source::Port(
+            Box::new(crate::port::TcpPort::new(s)),
+            Vec::new(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Err(format!(
+            "the phone at {at} (on {}) answered, but nothing takes connections on port {port}: no app sharing its \
+             GPS is running on the phone, or the app shares on another port (phone:PORT)",
+            t.iface
+        )),
+        Err(e) => Err(format!(
+            "nothing answered at {at} (on {}) within {} s ({e}): the phone may not be tethered over USB, or no app \
+             sharing its GPS is running on it",
+            t.iface,
+            limit.as_secs()
+        )),
+    }
+}
+
 /// Listens for `seconds` and returns what the receiver said.
 pub fn listen(src: &mut Source, seconds: f64) -> Result<Fix, String> {
     let mut fix = Fix::default();
@@ -362,8 +513,24 @@ pub fn listen(src: &mut Source, seconds: f64) -> Result<Fix, String> {
     Ok(fix)
 }
 
-/// The GPS columns a recording gets when it is made with a GPS (`Follower`): latitude and longitude in degrees, and speed.
-pub const COLUMNS: [&str; 3] = ["GPS latitude [°]", "GPS longitude [°]", "GPS speed [km/h]"];
+/// The GPS columns a recording gets when it is made with a GPS (`Follower`): latitude and longitude in degrees, speed,
+/// and elevation (the height above mean sea level a GGA sentence gives, in meters as every value in the file is metric).
+pub const COLUMNS: [&str; 4] = [
+    "GPS latitude [°]",
+    "GPS longitude [°]",
+    "GPS speed [km/h]",
+    "GPS elevation [m]",
+];
+
+/// A GPS cell as a file holds it: `COLUMNS[i]`'s value with its decimals (six for a coordinate, a tenth of a meter for
+/// elevation, two for speed).
+pub fn cell_text(i: usize, v: f64) -> String {
+    match i {
+        0 | 1 => format!("{v:.6}"),
+        3 => format!("{v:.1}"),
+        _ => format!("{v:.2}"),
+    }
+}
 
 /// A receiver followed in the background while a drive is recorded: the latest fix, kept by a thread that opens the
 /// source itself and reads it until the follower is dropped. A fix older than three seconds counts as none, so a lost
@@ -372,6 +539,8 @@ pub struct Follower {
     latest: std::sync::Arc<std::sync::Mutex<(Fix, Option<Instant>)>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The source in words (`Source::open_said`).
+    pub said: String,
 }
 
 impl Follower {
@@ -384,9 +553,9 @@ impl Follower {
         let (tx, rx) = std::sync::mpsc::channel();
         let (l, s, open) = (latest.clone(), stop.clone(), spec.to_string());
         let thread = std::thread::spawn(move || {
-            let mut src = match Source::open(&open) {
-                Ok(src) => {
-                    let _ = tx.send(Ok(()));
+            let mut src = match Source::open_said(&open) {
+                Ok((src, said)) => {
+                    let _ = tx.send(Ok(said));
                     src
                 }
                 Err(e) => {
@@ -410,27 +579,47 @@ impl Follower {
             }
         });
         match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(())) => Ok(Follower {
+            Ok(Ok(said)) => Ok(Follower {
                 latest,
                 stop,
                 thread: Some(thread),
+                said,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(format!("{spec}: the GPS source did not open in time")),
         }
     }
 
-    /// The cells for `COLUMNS` now: latitude, longitude and speed when there is a fresh, valid fix.
-    pub fn cells(&self) -> [Option<f64>; 3] {
+    /// The cells for `COLUMNS` now: latitude, longitude, speed and elevation when there is a fresh, valid fix.
+    pub fn cells(&self) -> [Option<f64>; 4] {
         let Ok(g) = self.latest.lock() else {
-            return [None; 3];
+            return [None; 4];
         };
         let (fix, at) = &*g;
         let fresh = at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         if !fresh || !(fix.valid || fix.quality.is_some_and(|q| q > 0)) {
-            return [None; 3];
+            return [None; 4];
         }
-        [fix.lat, fix.lon, fix.speed_kmh]
+        [fix.lat, fix.lon, fix.speed_kmh, fix.altitude_m]
+    }
+
+    /// Whether there is a fresh, valid fix now.
+    pub fn fixed(&self) -> bool {
+        self.cells()[0].is_some()
+    }
+
+    /// Waits up to `wait` for a fix (a receiver sends one a second): whether there is one.
+    pub fn fix_within(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if self.fixed() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -586,18 +775,134 @@ mod tests {
     #[test]
     fn following_a_receiver_while_recording() {
         let f = Follower::start("sim").unwrap();
-        let mut cells = [None; 3];
-        for _ in 0..30 {
-            cells = f.cells();
-            if cells[0].is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        assert!(f.fix_within(Duration::from_secs(30)));
+        // the elevation comes in the GGA sentence, after the RMC that gave the fix
+        let end = Instant::now() + Duration::from_secs(30);
+        while f.cells()[3].is_none() {
+            assert!(Instant::now() < end, "no elevation");
+            std::thread::sleep(Duration::from_millis(50));
         }
+        let cells = f.cells();
         assert_eq!(cells[..2], [Some(0.0), Some(0.0)]);
         assert!((cells[2].unwrap() - 75.6).abs() < 0.01);
+        // ICA-234: elevation with the position, from GGA
+        assert_eq!(cells[3], Some(10.0));
+        assert_eq!(f.said, "sim");
         drop(f);
         assert!(Follower::start("nonsense").is_err());
+        assert_eq!(
+            [cell_text(0, 1.5), cell_text(2, 75.6), cell_text(3, 1234.56)],
+            ["1.500000", "75.60", "1234.6"]
+        );
+    }
+
+    /// A routing table's text as /proc/net/route writes it, for the made-up routes given as (interface, destination,
+    /// gateway, metric): each address the number its bytes make in this machine's order, as the kernel writes it.
+    fn route(rows: &[(&str, [u8; 4], [u8; 4], u32)]) -> String {
+        let mut t = String::from(
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n",
+        );
+        for (iface, dest, gw, metric) in rows {
+            let hex = |a: &[u8; 4]| format!("{:08X}", u32::from_ne_bytes(*a));
+            t.push_str(&format!(
+                "{iface}\t{}\t{}\t0003\t0\t0\t{metric}\t00000000\t0\t0\t0\n",
+                hex(dest),
+                hex(gw)
+            ));
+        }
+        t
+    }
+
+    /// ICA-234: the phone on the tether is the gateway of the USB tether interface, before the default route of Wi-Fi;
+    /// without one, the default route's gateway, said as such; without any gateway, why in words. Made-up addresses from
+    /// the documentation ranges.
+    #[test]
+    fn the_tethered_phone_is_found_in_the_routing_table() {
+        let wifi = ("wlan0", [0, 0, 0, 0], [198, 51, 100, 1], 600);
+        let tether = ("usb0", [0, 0, 0, 0], [192, 0, 2, 1], 100);
+        let t = tether_in(&route(&[wifi, tether])).unwrap();
+        assert_eq!(
+            t,
+            Tether {
+                iface: "usb0".into(),
+                gateway: Ipv4Addr::new(192, 0, 2, 1),
+                usb: true
+            }
+        );
+        assert_eq!(
+            t.said(PHONE_PORT),
+            "phone on the tether (usb0, a USB tether interface; 192.0.2.1:10110)"
+        );
+        // named by its USB path, with a worse metric than Wi-Fi: still the tether
+        let by_path = ("enp0s20f0u1", [0, 0, 0, 0], [192, 0, 2, 129], 900);
+        assert_eq!(
+            tether_in(&route(&[wifi, by_path])).unwrap().iface,
+            "enp0s20f0u1"
+        );
+        let only_wifi = tether_in(&route(&[wifi])).unwrap();
+        assert!(!only_wifi.usb && only_wifi.gateway == Ipv4Addr::new(198, 51, 100, 1));
+        assert!(only_wifi
+            .said(10110)
+            .contains("no USB tether interface was found"));
+        // a route without a gateway (the tether's own network) is no gateway
+        let local = ("usb0", [192, 0, 2, 0], [0, 0, 0, 0], 100);
+        assert!(tether_in(&route(&[local]))
+            .unwrap_err()
+            .contains("the phone is not tethered"));
+        assert!(usb_net("usb0") && usb_net("enx001122334455") && usb_net("enp0s20u2"));
+        assert!(!usb_net("wlan0") && !usb_net("enp3s0") && !usb_net("wlp0s20f3"));
+        assert_eq!(phone_port("phone"), Some(Ok(PHONE_PORT)));
+        assert_eq!(phone_port("phone:50000"), Some(Ok(50000)));
+        assert!(phone_port("phone:x").unwrap().is_err());
+        assert_eq!(phone_port("/dev/ttyACM0"), None);
+    }
+
+    /// ICA-234: the phone's stream read over TCP (a stand-in on this computer's loopback, sending made-up sentences at
+    /// 0° 0°): a fix comes, nothing is sent to it; and nothing listening is said in plain words.
+    #[test]
+    fn a_phone_on_the_tether_is_read_over_tcp() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            for l in SimGps::new().cycle {
+                s.write_all(format!("{l}\r\n").as_bytes()).unwrap();
+            }
+            // nothing comes from Icarus: the read ends when Icarus closes the connection
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let mut b = [0u8; 64];
+            s.read(&mut b).unwrap_or(0)
+        });
+        let here = Tether {
+            iface: "lo".into(),
+            gateway: Ipv4Addr::LOCALHOST,
+            usb: false,
+        };
+        let mut src = open_phone(&here, port, PHONE_LIMIT).unwrap();
+        let mut fx = Fix::default();
+        while !(fx.valid && fx.altitude_m.is_some()) {
+            if let Some(l) = src.line(Duration::from_secs(30)).unwrap() {
+                let _ = fx.feed(&l);
+            }
+        }
+        assert_eq!(
+            (fx.lat, fx.lon, fx.altitude_m),
+            (Some(0.0), Some(0.0), Some(10.0))
+        );
+        drop(src);
+        assert_eq!(phone.join().unwrap(), 0, "Icarus sent the phone nothing");
+        // nothing listens there any more
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let e = open_phone(&here, closed, PHONE_LIMIT).err().unwrap();
+        assert!(
+            e.contains("nothing takes connections on port")
+                && e.contains("no app sharing its GPS is running on the phone"),
+            "{e}"
+        );
     }
 
     #[test]

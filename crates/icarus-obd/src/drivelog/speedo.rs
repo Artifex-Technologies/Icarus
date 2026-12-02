@@ -108,7 +108,7 @@ fn fixes(s: &Series, speed: usize) -> Vec<(f64, f64)> {
 pub fn fit(s: &Series) -> Result<Fit, String> {
     let gps = s
         .find(&["gps speed"])
-        .ok_or("this recording has no GPS speed (record with --gps SOURCE)")?;
+        .ok_or("this recording has no GPS speed (record with GPS: the window's GPS setting, or --gps SOURCE)")?;
     let own = s
         .find(&["vehicle speed"])
         .ok_or("this recording has no vehicle speed")?;

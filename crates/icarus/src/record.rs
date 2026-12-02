@@ -10,11 +10,12 @@ use icarus_obd::link::Link;
 use icarus_obd::moddata::{self, Pacer};
 use icarus_obd::notify::{self, Notifier};
 use icarus_obd::port::Target;
+use icarus_obd::recsettings::{self, RecSettings};
 use icarus_obd::{actuator, drivelog, j1979, vehicledata, vehicles};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE] [--no-modules] [--watch NAME]...\n       \
+pub const USAGE: &str = "usage: icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules] [--watch NAME]...\n       \
 icarus record redecode FILE.csv [--set SET] [--year YYYY] [--out NEW.csv]";
 
 pub fn cmd_record(a: &[String]) -> Result<(), String> {
@@ -53,6 +54,12 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         cfg.off_after = Duration::from_secs(secs);
     }
     let quiet = args.opt("quiet").is_some() || notify::quiet_from_env();
+    // ICA-234: the GPS the window's setting records with, unless --gps names one (or none) for this run
+    let saved = RecSettings::load().unwrap_or_else(|e| {
+        eprintln!("icarus record: Note: the recording settings were not read ({e}): no GPS unless --gps names one.");
+        RecSettings::default()
+    });
+    let gps = recsettings::gps_for_run(args.opt("gps"), &saved);
     let dir = drivelog::folders()
         .into_iter()
         .next()
@@ -61,8 +68,7 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     let mut cli = Cli {
         spec: spec.clone(),
         target,
-        gps: args.opt("gps").map(str::to_string),
-        auto,
+        gps,
         modules: args.opt("no-modules").is_none(),
         watch: watch_of(&args),
         profiles: vehicles::load(vehicles::user_dir().as_deref()).0,
@@ -99,7 +105,6 @@ struct Cli {
     spec: String,
     target: Target,
     gps: Option<String>,
-    auto: bool,
     modules: bool,
     /// The module values read every sweep (ICA-218).
     watch: Vec<String>,
@@ -211,8 +216,7 @@ impl Driver for Cli {
             stand_in: link.stand_in(),
             modules,
             gps: self.gps.clone(),
-            // by itself, a GPS left unplugged does not hold the drive up: recorded without positions, said
-            gps_optional: self.auto,
+            // a GPS left unplugged, or without a fix, does not hold the drive up: recorded without positions, said
             dir: self.dir.clone(),
             keep_awake: true,
             vehicle: vin.as_deref().and_then(icarus_obd::garage::folder_label),
@@ -305,7 +309,6 @@ mod tests {
             spec: "sim".into(),
             target: Target::parse("sim").unwrap(),
             gps: None,
-            auto: false,
             modules: false,
             watch: vec![],
             profiles: vehicles::builtin(),

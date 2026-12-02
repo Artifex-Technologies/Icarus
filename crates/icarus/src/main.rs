@@ -57,7 +57,7 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              AFR as lambda x 14.7 (44, 24/34, 28/38), each bank's total fuel trim
                                              (06+07, 08+09) and the gear by ratio (0C and 0D, with the vehicle's garage
                                              gears: named once the ratio has held for 3 readings)
-  icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE] [--no-modules] [--watch NAME]...
+  icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules] [--watch NAME]...
                                              record a drive (~/Documents/Icarus/logs, as the window's Record drive):
                                              every value the vehicle offers, the fast ones every sweep, and each
                                              module's own values (the set obd data would choose) in turn, their answers
@@ -71,7 +71,11 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              or the adapter gone for SECS (120). The adapter is held by this program
                                              alone; adapter glitches do not end it; an engine started again goes into a
                                              part file. A sound and a desktop notification when it starts, stalls (no
-                                             rows for 10 s), resumes and stops, unless --quiet or ICARUS_QUIET=1. Its
+                                             rows for 10 s), resumes and stops, unless --quiet or ICARUS_QUIET=1. GPS
+                                             positions, elevation and speed as the window's GPS setting says;
+                                             --gps SOURCE (as icarus gps takes it) for this run, --gps none for none.
+                                             Whether it has positions is said at the start and in the file's # gps:
+                                             line; a GPS missing or without a fix never holds the drive up. Its
                                              service: systemctl --user enable --now icarus-record
   icarus record redecode FILE.csv [--set SET] [--year YYYY] [--out NEW.csv]
                                              a recording's module values decoded again from its kept answers with the
@@ -253,7 +257,8 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              at 60-80 % load, 1,800-2,600 rpm, on 87 E10\"), or done.
                                              icarus logs experiment NAME runs it again; without NAME, the kept ones
   icarus logs speedo FILE                    how far the speed the vehicle reports (PID 0D; the dash needle may differ)
-                                             is off, over a whole drive recorded with GPS (icarus record --gps):
+                                             is off, over a whole drive recorded with GPS (the GPS setting, or
+                                             icarus record --gps):
                                              reported speed = k x GPS speed a moment earlier, fitted by least squares
                                              over every GPS fix above 19 mph with the lag tried from -0.5 to 1.5 s; the
                                              error in percent, the lag (good to half a row) and the spread in mph. Too
@@ -291,8 +296,10 @@ Tools:
   icarus gps [--gps SOURCE] [--seconds 15] [--position]
                                              what a GPS receiver hears: the fix, each satellite's signal, and what that
                                              says about the receiver and its antenna. SOURCE: /dev/ttyACM0[@baud] (USB,
-                                             9600 unless given), bt:MAC, tcp:HOST:PORT (a phone sharing its GPS) or sim;
-                                             ICARUS_GPS sets a default. Positions only on screen, and only with --position
+                                             9600 unless given), bt:MAC, tcp:HOST:PORT (a phone sharing its GPS),
+                                             phone[:PORT] (a phone on the USB tether: its address found in the routing
+                                             table, port 10110 unless given) or sim; ICARUS_GPS sets a default.
+                                             Positions only on screen, and only with --position
   icarus gps speed --adapter A [--gps SOURCE] [--seconds 10]
                                              GPS speed against the vehicle's own (PID 0D), once a second, then how far
                                              the vehicle's reads off (the speedometer check without typing)
@@ -3947,11 +3954,10 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             );
         }
         if let Some(g) = &gps {
-            row.extend(
-                g.cells()
-                    .iter()
-                    .map(|c| c.map(|v| format!("{v:.6}")).unwrap_or_default()),
-            );
+            row.extend(g.cells().iter().enumerate().map(|(i, c)| {
+                c.map(|v| icarus_obd::gps::cell_text(i, v))
+                    .unwrap_or_default()
+            }));
         }
         let secs = start.elapsed().as_secs_f64();
         if let Some(p) = pruner.as_mut() {
@@ -4479,7 +4485,7 @@ mod tests {
         assert_eq!(b.len(), 5);
     }
 
-    /// A recording made with --gps has the GPS's three columns, one made without has none (both on the simulators, into
+    /// A recording made with --gps has the GPS's four columns, one made without has none (both on the simulators, into
     /// a file of the test's own).
     #[test]
     fn a_recording_with_and_without_gps() {
@@ -4502,6 +4508,8 @@ mod tests {
             let header = text.lines().find(|l| l.starts_with("time_s")).unwrap();
             assert_eq!(header.contains("GPS latitude"), gps, "{header}");
             assert_eq!(header.contains("GPS speed [km/h]"), gps, "{header}");
+            // ICA-234: elevation with the position
+            assert_eq!(header.contains("GPS elevation [m]"), gps, "{header}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

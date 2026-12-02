@@ -874,6 +874,13 @@ pub fn open_rfcomm(addr: [u8; 6], channel: u8) -> io::Result<FdPort> {
 
 pub struct TcpPort(TcpStream);
 
+impl TcpPort {
+    /// A connection made elsewhere (a phone's GPS stream, `gps::open_phone`), read as any TCP adapter is.
+    pub fn new(s: TcpStream) -> TcpPort {
+        TcpPort(s)
+    }
+}
+
 impl Port for TcpPort {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         self.0.write_all(data)

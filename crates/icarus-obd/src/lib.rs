@@ -56,6 +56,7 @@ pub mod port;
 pub mod power_guard;
 pub mod prune;
 pub mod record;
+pub mod recsettings;
 pub mod replay;
 pub mod report;
 pub mod roles;

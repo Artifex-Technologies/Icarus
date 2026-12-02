@@ -7,7 +7,9 @@
 //! vehicle's garage folder when it has a name (never the VIN), a `# module data:` line when module values are in it, a
 //! `# calibration:` line when the vehicle gave its calibration IDs and verification numbers at connect (`calibration::line`,
 //! ICA-113), a `# began:` line (local time, in every part), a `# fuel:` line when the vehicle has a fuel log (the tank it
-//! runs on and its estimated blend, `fuel::line_for`, ICA-211), the header, then one row per sweep. A sweep reads the fast standard
+//! runs on and its estimated blend, `fuel::line_for`, ICA-211), a `# gps:` line (ICA-234: the GPS followed and whether it
+//! had a fix as the part began, that it did not open, or that none was chosen, so a recording without positions says
+//! so), the header, then one row per sweep. A sweep reads the fast standard
 //! values (`FAST`: what fuel
 //! trims, timing, air flow, the throttle and the mixture are read from) every time, two of the other values the vehicle
 //! offers in turn, and, no more often than `MODULE_STEP`, one request of the vehicle's module data (ICA-44: transmission
@@ -147,6 +149,10 @@ pub const BUSY_REST_MOST: Duration = Duration::from_secs(60);
 /// A request whose `every` is this many seconds or more (the source says its values change over minutes) is never
 /// watched; it stays in turn.
 pub const WATCH_SLOWEST_EVERY: f64 = 60.0;
+
+/// How long a recording's start waits for a GPS that opened to give a fix (ICA-234): a receiver with one gives it every
+/// second, and the start says whether there is one. Never longer: a missing fix never holds a drive up.
+pub const GPS_FIX_WAIT: Duration = Duration::from_secs(2);
 
 /// The rows-per-second line comes once the recording has run this long (seconds).
 pub const RATE_AFTER_S: f64 = 10.0;
@@ -651,11 +657,10 @@ pub struct Plan {
     pub stand_in: Option<crate::link::StandIn>,
     /// The vehicle's module data in the rotation, when a set was chosen for it.
     pub modules: Option<Modules>,
-    /// A GPS receiver followed, its columns after the values (only in the file).
+    /// A GPS receiver followed, its columns after the values (only in the file). One that does not open is gone without
+    /// (said in `gps_missing` and the file's `# gps:` line) rather than stopping the recording: a missing GPS never holds
+    /// a drive up (ICA-234).
     pub gps: Option<String>,
-    /// A GPS that does not open is gone without (said in `gps_missing`) rather than stopping the recording: a recording
-    /// by itself must not wait on a receiver left at home.
-    pub gps_optional: bool,
     /// Where the files go (~/Documents/Icarus/logs: `drivelog::folders`).
     pub dir: PathBuf,
     /// Keep the computer from sleeping (the lid closed included) while recording (false in tests).
@@ -730,7 +735,7 @@ pub struct Recorder {
     _awake: Option<crate::power_guard::Inhibit>,
     /// Why the computer could not be kept awake, when it could not (said once, when the recording starts).
     pub awake_missing: Option<String>,
-    /// Why the GPS asked for is not followed (`Plan::gps_optional`), when it is not.
+    /// Why the GPS asked for is not followed, when it is not (it did not open).
     pub gps_missing: Option<String>,
     /// The first row's time and the rows before it, and whether the rows-per-second line was said (ICA-218).
     rate_from: Option<(f64, usize)>,
@@ -742,8 +747,8 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Starts a recording: its first part is created at once (`dir` made if needed). A GPS source that does not open stops
-    /// it before a file is made, unless the plan lets it go on without (`gps_optional`).
+    /// Starts a recording: its first part is created at once (`dir` made if needed). A GPS source that does not open is
+    /// gone without, and said (`gps_start`, the `# gps:` line); one that opens is given up to `GPS_FIX_WAIT` for a fix.
     pub fn start(plan: Plan) -> Result<Recorder, String> {
         Recorder::start_pruning(plan, prune::WATCH_S)
     }
@@ -753,15 +758,21 @@ impl Recorder {
         let mut gps_missing = None;
         let gps = match plan.gps.as_deref().map(gps::Follower::start).transpose() {
             Ok(g) => g,
-            Err(e) if plan.gps_optional => {
-                gps_missing = Some(format!(
-                    "the GPS ({}) did not open ({e}): recording without positions",
-                    plan.gps.as_deref().unwrap_or("")
-                ));
+            Err(e) => {
+                gps_missing = Some(
+                    format!(
+                        "the GPS ({}) did not open ({e}): recording without positions",
+                        plan.gps.as_deref().unwrap_or("")
+                    )
+                    .replace(['\r', '\n'], " "),
+                );
                 None
             }
-            Err(e) => return Err(e),
         };
+        // a receiver with a fix gives one a second: a moment for the first, so the start says whether there is one
+        if let Some(g) = &gps {
+            g.fix_within(GPS_FIX_WAIT);
+        }
         let (fast, rest) = drive_set(&plan.offered);
         let pids: Vec<u8> = fast
             .iter()
@@ -855,6 +866,53 @@ impl Recorder {
         Ok(r)
     }
 
+    /// What the recording says about its GPS as it starts (ICA-234): the line, and a notice's title when it is worth one
+    /// (no GPS where one was chosen, or no fix yet).
+    pub fn gps_start(&self) -> (String, Option<&'static str>) {
+        match (&self.gps, &self.gps_missing) {
+            (_, Some(w)) => (format!("Note: {w}."), Some("Recording without GPS")),
+            (Some(g), None) if g.fixed() => (
+                format!(
+                    "GPS: {}, with a fix: positions, elevation and GPS speed are recorded.",
+                    g.said
+                ),
+                None,
+            ),
+            (Some(g), None) => (
+                format!(
+                    "Note: the GPS ({}) has no fix yet: its columns stay empty until it has one (it needs a view of \
+                     the sky).",
+                    g.said
+                ),
+                Some("GPS without a fix"),
+            ),
+            (None, None) => (
+                "GPS: none chosen, so this recording has no positions (the window's GPS setting, or --gps SOURCE, \
+                 chooses one)."
+                    .into(),
+                None,
+            ),
+        }
+    }
+
+    /// A part's `# gps:` line (ICA-234): the GPS followed and whether it has a fix as the part begins, that it did not
+    /// open, or that none was chosen.
+    fn gps_line(&self) -> String {
+        let line = match (&self.gps, &self.gps_missing) {
+            (_, Some(w)) => format!("# gps: {w}"),
+            (Some(g), None) if g.fixed() => format!(
+                "# gps: {}: positions, elevation and GPS speed in its columns",
+                g.said
+            ),
+            (Some(g), None) => format!(
+                "# gps: {}: no fix as this part began, its columns empty until one comes",
+                g.said
+            ),
+            (None, None) => "# gps: none chosen: no positions in this recording".into(),
+        };
+        line.replace(['\r', '\n'], " ")
+    }
+
     /// What to say about the watched module values when the recording starts (`Modules::watch_lines`); nothing without
     /// module data.
     pub fn watch_lines(&self) -> Vec<String> {
@@ -933,6 +991,7 @@ impl Recorder {
         if let Some(line) = self.fuel.as_ref().and_then(|f| f()) {
             head.push(line.replace(['\r', '\n'], " "));
         }
+        head.push(self.gps_line());
         if self.part_no > 1 {
             head.push(format!(
                 "# part {} of the drive that began in drive-{}.csv (the engine started again)",
@@ -1075,7 +1134,7 @@ impl Recorder {
             let at = self.pids.len() + self.value_cols.len();
             for (k, v) in g.cells().iter().enumerate() {
                 if let Some(v) = v {
-                    cells[at + k] = Cell::Text(format!("{v:.6}"));
+                    cells[at + k] = Cell::Text(gps::cell_text(k, *v));
                 }
             }
         }
@@ -1458,9 +1517,11 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     if let Some(w) = &r.awake_missing {
                         d.say(&format!("Note: {w}."));
                     }
-                    if let Some(w) = &r.gps_missing {
-                        d.say(&format!("Note: {w}."));
-                        n.notice("Recording without GPS", &format!("{w}."));
+                    // ICA-234: whether this drive has positions, said as it starts
+                    let (line, notice) = r.gps_start();
+                    d.say(&line);
+                    if let Some(title) = notice {
+                        n.notice(title, &line);
                     }
                     rec = Some(r);
                 }
@@ -1675,7 +1736,6 @@ mod tests {
             stand_in: None,
             modules: modules.then(sim_modules),
             gps: None,
-            gps_optional: false,
             dir: dir.to_path_buf(),
             keep_awake: false,
             vin: j1979::vin(link).ok().flatten(),
@@ -1752,9 +1812,13 @@ mod tests {
         );
         let path = paths[0].clone();
         let text = std::fs::read_to_string(&path).unwrap();
-        // in a stable place: after the adapter, vehicle and began lines
+        // in a stable place: after the adapter, vehicle and began lines, before the GPS line
         let hashes: Vec<&str> = text.lines().take_while(|l| l.starts_with('#')).collect();
-        assert_eq!(hashes.len(), 4, "{hashes:?}");
+        assert_eq!(hashes.len(), 5, "{hashes:?}");
+        assert_eq!(
+            hashes[4],
+            "# gps: none chosen: no positions in this recording"
+        );
         assert!(hashes[0].starts_with("# adapter: ") && hashes[1] == "# vehicle: Made-up Truck");
         assert!(hashes[2].starts_with("# began: "));
         let fuel = hashes[3];
@@ -1992,7 +2056,7 @@ mod tests {
         die_after: Option<u32>,
         /// The adapter comes back on a vehicle with this VIN (connections after the first).
         later_vin: Option<&'static str>,
-        /// A GPS asked for, allowed to be missing (as `--auto` allows it).
+        /// A GPS asked for (a missing one never holds the drive up).
         gps: Option<String>,
         stop_at: Instant,
         said: Arc<Mutex<Vec<String>>>,
@@ -2020,7 +2084,6 @@ mod tests {
         fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
             let mut p = plan(link, &self.dir, true);
             p.gps = self.gps.clone();
-            p.gps_optional = true;
             Ok(p)
         }
         fn stop(&self) -> Option<String> {
@@ -2260,8 +2323,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Review of ICA-208: by itself (`--auto`), a GPS that does not open is gone without: the drive is recorded with no
-    /// position columns, and that is said and shown once.
+    /// Review of ICA-208, and ICA-234 for every recording: a GPS that does not open is gone without: the drive is
+    /// recorded with no position columns, and that is said and shown once, and written in the file's `# gps:` line.
     #[test]
     fn a_missing_gps_does_not_hold_up_a_drive() {
         let dir = scratch("gps");
@@ -2298,11 +2361,103 @@ mod tests {
                 "Recording stopped"
             ]
         );
-        // asked for by hand (the window's tick), it stops the recording before a file is made
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(
+            text.contains(
+                "\n# gps: the GPS (/nonexistent-icarus-test/ttyGPS) did not open (/nonexistent-icarus-test/ttyGPS@9600: "
+            ) && text.contains("): recording without positions\n"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ICA-234: the `# gps:` line says what a recording holds, in every part: a GPS with a fix (its four columns,
+    /// elevation among them, filled), one with no fix yet (said at the start with a notice, its columns empty), and none
+    /// chosen. The one without a fix is a stand-in on this computer's loopback sending made-up "no fix" sentences.
+    #[test]
+    fn the_gps_line_says_what_a_recording_holds() {
+        use std::io::Write as _;
+        let dir = scratch("gpsline");
+        let header = |path: &Path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let hashes: Vec<String> = text
+                .lines()
+                .take_while(|l| l.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            (text, hashes)
+        };
+        // with a fix (the simulated receiver)
         let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
-        let mut p = plan(&mut elm, &dir, false);
-        p.gps = Some("/nonexistent-icarus-test/ttyGPS".into());
-        assert!(Recorder::start(p).is_err());
+        let mut p = plan(&mut elm, &dir.join("fix"), false);
+        p.gps = Some("sim".into());
+        let mut r = Recorder::start(p).unwrap();
+        assert_eq!(
+            r.gps_start(),
+            (
+                "GPS: sim, with a fix: positions, elevation and GPS speed are recorded."
+                    .to_string(),
+                None
+            )
+        );
+        // the elevation comes in the receiver's GGA sentence, after the RMC that gave the fix
+        let end = Instant::now() + Duration::from_secs(30);
+        while r.gps.as_ref().unwrap().cells()[3].is_none() {
+            assert!(
+                Instant::now() < end,
+                "no elevation from the simulated receiver"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        r.sweep(&mut elm, &[], 0.0).unwrap();
+        let path = r.close().unwrap().remove(0);
+        let (text, hashes) = header(&path);
+        assert_eq!(
+            hashes.last().map(String::as_str),
+            Some("# gps: sim: positions, elevation and GPS speed in its columns")
+        );
+        let s = drivelog::series(&text).unwrap();
+        let elevation = s.find(&["gps elevation"]).expect("the elevation column");
+        assert_eq!(s.cols[elevation][0], Some(10.0));
+        // no fix yet: a receiver that answers with "no fix" only
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let line = format!(
+                "{}\r\n",
+                gps::sentence("GPRMC,120000.00,V,,,,,,,010126,,,N")
+            );
+            // until Icarus closes the connection
+            while s.write_all(line.as_bytes()).is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let mut p = plan(&mut elm, &dir.join("nofix"), false);
+        p.gps = Some(format!("tcp:127.0.0.1:{port}"));
+        let r = Recorder::start(p).unwrap();
+        let (said, notice) = r.gps_start();
+        assert!(said.contains("has no fix yet"), "{said}");
+        assert_eq!(notice, Some("GPS without a fix"));
+        let path = r.close().unwrap().remove(0);
+        let (_, hashes) = header(&path);
+        assert_eq!(
+            hashes.last().cloned(),
+            Some(format!(
+                "# gps: tcp:127.0.0.1:{port}: no fix as this part began, its columns empty until one comes"
+            ))
+        );
+        receiver.join().unwrap();
+        // none chosen: said, as it was not before
+        let r = Recorder::start(plan(&mut elm, &dir.join("none"), false)).unwrap();
+        assert!(r.gps_start().0.starts_with("GPS: none chosen"));
+        let path = r.close().unwrap().remove(0);
+        let (text, hashes) = header(&path);
+        assert_eq!(
+            hashes.last().map(String::as_str),
+            Some("# gps: none chosen: no positions in this recording")
+        );
+        assert!(!text.contains("GPS latitude"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

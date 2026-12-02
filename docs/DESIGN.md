@@ -229,7 +229,7 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     what they keep: no cross-process marker yet); and it does not undo what was kept before it was on (the window
     connects by itself at start and keeps that vehicle: ticking Guest afterwards names its folder, and
     `icarus-app --guest` is how to be a guest from the first connection).
-    Icarus's own settings (the window's level, the devices that only listen, the watched values) are not the vehicle's
+    Icarus's own settings (the window's level, the devices that only listen, the watched values, the GPS setting) are not the vehicle's
     and are saved as always. `--guest` holds for the run; the window's switch changes only between connections (the worker holds it and refuses a change while one is open), so
     a connection made as a guest stays one to its end. Tests: every writer refused or skipped with the home and a
     library as they were (`guest.rs`), every link read-only, and a whole session through the window's worker on the
@@ -305,6 +305,28 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   most; not written in a guest session. Settings shows its last lines.
 - **Tests** look at a made-up computer only (`scout::made_up::Desk`, a sysfs tree written into the temporary folder),
   never at this one's USB, Bluetooth or `bluetoothctl`.
+
+## GPS in recordings (ICA-234)
+
+- **A setting, not a session's choice.** The GPS source and "record GPS" are kept in `~/.config/icarus/recording.toml`
+  (`recsettings::RecSettings`, written whole or not at all; a file that does not read is said and left as it is). The
+  window's Record drive and `icarus record` follow it; `--gps SOURCE` overrides it for one run, `--gps none` turns it
+  off for one run (`recsettings::gps_for_run`). The window never offers the GPS source's port as an OBD adapter.
+- **Said, never silent.** A recording says at its start whether it has positions (`Recorder::gps_start`: the window's
+  recording lines and a notice, `icarus record`'s start lines) and every part carries a `# gps:` line after `# fuel:`
+  (the last `#` line before the header; it is per part, like `# began:` and `# fuel:`, since the fix can come and go):
+  the GPS in words and whether it had a fix as the part began, that it did not open and why, or that none was chosen.
+  The start waits up to `drive::GPS_FIX_WAIT` (2 s) for a fix and no longer: a GPS missing or without a fix never holds
+  a drive up, and the drive is recorded without positions.
+- **Elevation** is recorded with latitude, longitude and GPS speed (`gps::COLUMNS`, GGA's height above mean sea level,
+  in meters as every value in the file is metric).
+- **A phone on the USB tether** (`phone[:PORT]`): the gateway of a USB tether interface found in the routing table
+  (`gps::tether_in`, tested on routing-table text written for the test; else the default route's, said as such), read
+  over TCP as `tcp:` reads one (`gps::open_phone`), on port 10110 (IANA's NMEA 0183 port) unless named. Nothing
+  answering is said in plain words (no app running, another port, not tethered). The stream is only read: Icarus sends
+  the phone nothing, and positions go only into the recording on this computer.
+- **Guest mode** keeps the setting as any of Icarus's own settings (rule 13); a guest's drive is not recorded, so no
+  position is written.
 
 ## Checking the setup (ICA-216)
 
@@ -805,6 +827,11 @@ map lists it and one that is locked.
    is dropped. Only an answer's first 128 bytes are compared, one field at a time, so memory stays bounded.
 
 ## Known limitations
+
+- The window's choice of adapter (ICA-233) is tested on a made-up computer only; a USB adapter is recognized by its
+  chip's USB IDs, so a cable on a chip `devices::KNOWN` does not list is neither offered nor noticed when unplugged.
+- A phone on the USB tether as the GPS (`phone`) is tested on a stand-in on this computer's loopback only: no phone
+  app has been tried with Icarus. The tether interface is told by its name, not by its driver.
 
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
   no module data).

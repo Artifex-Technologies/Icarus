@@ -447,7 +447,6 @@ mod tests {
             stand_in: None,
             modules: None,
             gps: None,
-            gps_optional: false,
             dir: lib.join("logs"),
             keep_awake: false,
             vin: Some(FRIEND.into()),

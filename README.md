@@ -271,7 +271,7 @@ Guest mode only adds a refusal: it lifts no check, no fence, no caution, and it 
 line with nothing of the vehicle in them: that there was a guest session and what was a guest's ("a connection in the
 window", "icarus obd codes", "the open window was handed --guest"), and "write refused: guest session" for each write
 it refused. No VIN, no module, no name, no adapter address; nothing else is logged while it is on. Icarus's own
-settings (Basic or Advanced, which devices only listen, the values a recording watches) are not the vehicle's and are
+settings (Basic or Advanced, which devices only listen, the values a recording watches, the GPS setting) are not the vehicle's and are
 saved as always.
 
 What it does not do:
@@ -538,7 +538,7 @@ rev limit under 5,000 rpm is not named. For recordings of closed-course or other
 ### The reported speed's error over a whole drive
 
 ```sh
-icarus logs speedo drive-A.csv          # a recording made with GPS: icarus record --gps SOURCE
+icarus logs speedo drive-A.csv          # a recording made with GPS (the GPS setting, or icarus record --gps SOURCE)
 ```
 
 `icarus gps speed` (below) compares while I hold a steady speed. This takes a whole drive recorded with GPS instead,
@@ -815,13 +815,25 @@ and left as it is.
 ## GPS
 
 Any GPS receiver that speaks NMEA 0183 (nearly all do): a USB one (`/dev/ttyACM0`, 9600 baud unless `@baud` is given), a
-Bluetooth one (`bt:MAC`), or a phone app that shares its GPS over the network (`tcp:HOST:PORT`); `sim` stands in.
-`ICARUS_GPS` sets the default.
+Bluetooth one (`bt:MAC`), a phone app that shares its GPS over the network (`tcp:HOST:PORT`), or my phone on the USB
+tether (`phone`, or `phone:PORT`); `sim` stands in. `ICARUS_GPS` sets the default.
 
 ```sh
 icarus gps --gps /dev/ttyACM0                    # the fix, each satellite's signal, and what they say about the receiver
+icarus gps --gps phone                           # the same from my phone on the USB tether
 icarus gps speed --gps /dev/ttyACM0 --adapter A  # GPS speed against the vehicle's own, once a second, then the error
 ```
+
+**My phone as the GPS, over the USB tether.** The phone needs USB tethering on (its cable plugged into the computer) and
+an app that shares its GPS as NMEA 0183 sentences over the network (a TCP server on the phone); I have not tried any such
+app with Icarus yet. With tethering on, the phone is this computer's gateway on a USB network interface, so `phone` finds
+it by itself: it reads the routing table (`/proc/net/route`), takes the gateway of a USB tether interface (`usb0`,
+`rndis0`, `enx...`, or a name by USB path such as `enp0s20f0u1`; else the default route's gateway, said as such), says
+which interface and address it chose, and reads the stream from there on port 10110 (the port registered for NMEA 0183
+data), or the port the app uses (`phone:PORT`). When nothing answers it says why in plain words: the phone answered but
+nothing takes connections on that port (no GPS-sharing app running, or the app on another port), nothing answered at all
+(the phone not tethered, or no app running), or no gateway in the routing table (not tethered). Icarus only reads the
+stream: it sends the phone nothing.
 
 `icarus gps` diagnoses the receiver and its antenna: no sentences (wrong device or baud rate), garbled ones (a loose cable),
 no satellites heard after a minute (the antenna disconnected, its cable damaged, or no view of the sky), only weak signals
@@ -829,8 +841,18 @@ no satellites heard after a minute (the antenna disconnected, its cable damaged,
 typing: a steady percentage off is a tire size or axle ratio change (`icarus tires` says which), and a vehicle that reports
 no speed while GPS has it moving has lost its speed signal. The window has both on the Tools page (GPS: Listen 10 s, then
 Use in the speedometer check). Positions are shown only with `--position`, and written only into a recording made with
-GPS on purpose: `icarus obd live ... --csv FILE --gps SOURCE`, or Record drive with "with GPS positions" ticked on the Live
-data page, add latitude, longitude and GPS speed columns (empty while there is no fresh fix). Nothing is sent anywhere.
+GPS on purpose: `icarus obd live ... --csv FILE --gps SOURCE`, or a recording with the GPS setting on, add latitude,
+longitude, GPS speed and elevation columns (empty while there is no fresh fix; elevation in meters, as every value in
+the file is metric). Nothing is sent anywhere.
+
+**Recording with GPS is a setting.** The Tools page's GPS source and Live data's "with GPS positions" are kept (in
+`~/.config/icarus/recording.toml`), and every recording follows them: the window's Record drive and `icarus record`, by
+hand or as the service. `icarus record --gps SOURCE` uses another source for one run, and `--gps none` records without
+GPS for one run. Each recording says at its start whether it has positions (the window's recording lines and a notice,
+`icarus record`'s start lines) and writes it in its `# gps:` line: the GPS and whether it had a fix as the part began,
+that the GPS chosen did not open, or that none was chosen. A GPS that is missing or has no fix never holds a drive up:
+the drive is recorded without positions, and says so. The setting is Icarus's own, not a vehicle's, so it is kept in a
+guest session too (where nothing is recorded anyway).
 
 ## The bus
 
@@ -1360,8 +1382,9 @@ temperature, knock correction...) from the vehicle's module-data set, as `icarus
 time through module data's gates and pacer. Each module request's raw answer is kept in the file beside its decoded
 values, so `icarus record redecode` decodes an old drive again once the set is improved. Each part file begins with
 `#` lines in one order: the adapter, the vehicle's garage folder name (never the VIN), the module-data set, the
-calibration the modules reported when it connected (`# calibration:`, "Comparing drives"), when the part began, and the
-tank it runs on. `--auto` (what the service runs)
+calibration the modules reported when it connected (`# calibration:`, "Comparing drives"), when the part began, the
+tank it runs on, and the GPS (`# gps:`: the GPS followed and whether it had a fix as the part began, that it did not
+open, or that none was chosen; "GPS"). `--auto` (what the service runs)
 waits for the adapter (`--adapter`, `ICARUS_ADAPTER`, else the one the window connected to last), starts once the engine
 runs, and ends the drive once the engine has been off, or the adapter gone, for `--off-after` seconds (120); an engine
 started again within that time goes into a part file of the same drive. The adapter is held by one program at a time:

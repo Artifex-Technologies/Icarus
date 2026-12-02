@@ -91,7 +91,8 @@ pub enum Cmd {
 /// How a recording is started from the window.
 #[derive(Clone, Debug, Default)]
 pub struct RecordStart {
-    /// A GPS receiver followed (the Tools page's source), its columns in the file only.
+    /// A GPS followed (the saved GPS setting, ICA-234: the Tools page's source, with "with GPS positions" on), its
+    /// columns in the file only.
     pub gps: Option<String>,
     /// No sound or notification (the window's settings).
     pub quiet: bool,
@@ -640,6 +641,13 @@ pub(crate) fn run_with(
                         for w in r.watch_lines() {
                             send(Event::Recording(Rec::Said(w)));
                         }
+                        // ICA-234: whether this drive has positions, said as it starts (a notice when the GPS chosen
+                        // is missing or has no fix)
+                        let (line, notice) = r.gps_start();
+                        if let Some(title) = notice {
+                            notifier.notice(title, &line);
+                        }
+                        send(Event::Recording(Rec::Said(line)));
                         glitches = 0;
                         recorder = Some(r);
                     }
@@ -1167,8 +1175,7 @@ fn start_recording(
         stand_in: icarus_obd::link::Link::stand_in(e),
         modules,
         gps: how.gps.clone(),
-        // asked for by hand: a GPS that does not open stops the recording before it starts, and says why
-        gps_optional: false,
+        // the GPS setting (ICA-234): one that does not open, or has no fix, is said and never holds the drive up
         dir,
         keep_awake: !cfg!(test),
         // the garage folder's name for the file's vehicle line (a test reads no garage of the home's)

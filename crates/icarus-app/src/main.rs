@@ -730,6 +730,14 @@ impl App {
             scout,
         } = wires;
         let levels = levels::Levels::load();
+        // ICA-234: the recording settings kept (the GPS); a file that does not read is said, and left as it is
+        let (saved, saved_note) = match icarus_obd::recsettings::RecSettings::load() {
+            Ok(s) => (s, None),
+            Err(e) => (
+                Default::default(),
+                Some(format!("The recording settings were not read: {e}")),
+            ),
+        };
         let (bg_tx, bg_rx) = channel::<Bg>();
         let c2 = ctx.clone();
         let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
@@ -810,14 +818,15 @@ impl App {
             gearing: None,
             s_gauge: String::new(),
             s_gps: String::new(),
+            // ICA-234: --gps for this run, else ICARUS_GPS, else the source kept
             gps_src: start
                 .gps
                 .clone()
                 .or_else(|| std::env::var("ICARUS_GPS").ok())
-                .unwrap_or_default(),
+                .unwrap_or_else(|| saved.gps.source.clone()),
             gps_fix: None,
             gps_busy: false,
-            record_gps: false,
+            record_gps: saved.gps.record,
             record_watch: watch_field(&icarus_obd::drive::load_watch(
                 icarus_obd::drive::watch_path().as_deref(),
             )),
@@ -887,6 +896,9 @@ impl App {
         };
         if let Some(v) = app.start.view {
             app.maps.look.view = v;
+        }
+        if let Some(n) = saved_note {
+            app.error = Some(n);
         }
         if let Some((d, b, c)) = app.start.maps.take() {
             (app.maps.def_path, app.maps.bin_path, app.maps.cmp_path) = (d, b, c);
@@ -1707,6 +1719,19 @@ impl App {
         self.connect_to("Connect pressed");
     }
 
+    /// Keeps the GPS source and "with GPS positions" (ICA-234: `recsettings`), so every recording follows them, the
+    /// window's and `icarus record`'s. A file that does not read is not replaced: said instead.
+    fn save_gps(&mut self) {
+        let kept = icarus_obd::recsettings::RecSettings::load().and_then(|mut s| {
+            s.gps.source = self.gps_src.trim().to_string();
+            s.gps.record = self.record_gps;
+            s.save()
+        });
+        if let Err(e) = kept {
+            self.error = Some(format!("The GPS setting was not kept: {e}"));
+        }
+    }
+
     /// Sends a connect attempt to the adapter in the field (`why`, in words, for the connection log; ICA-233).
     fn connect_to(&mut self, why: &str) {
         let spec = self.adapter.trim().to_string();
@@ -1724,10 +1749,13 @@ impl App {
         self.conn_lines.drain(..over);
     }
 
-    /// The adapters of `seen` Icarus may talk through: never one set to listen only (ICA-80).
+    /// The adapters of `seen` Icarus may talk through: never one set to listen only (ICA-80), nor the port the GPS
+    /// source names (ICA-234: a GPS receiver on a USB-serial chip an OBD cable also uses).
     fn talkable(&self, seen: &[autoconn::Candidate]) -> Vec<autoconn::Candidate> {
+        let gps = self.gps_src.trim();
         seen.iter()
             .filter(|c| self.roles.may_talk(&c.spec).is_ok())
+            .filter(|c| gps.is_empty() || !autoconn::same_device(&c.spec, gps))
             .cloned()
             .collect()
     }
@@ -2996,8 +3024,14 @@ impl App {
                 self.start_recording();
             }
             if self.recording.is_none() && !self.gps_src.trim().is_empty() {
-                ui.checkbox(&mut self.record_gps, "with GPS positions")
-                    .on_hover_text("Latitude, longitude and GPS speed from the Tools page's GPS source, in the recording's file only");
+                // ICA-234: kept, so every recording (icarus record too) follows it until it is unticked
+                if ui
+                    .checkbox(&mut self.record_gps, "with GPS positions")
+                    .on_hover_text("Latitude, longitude, elevation and GPS speed from the Tools page's GPS source, in the recording's file only; kept for every recording, icarus record's too")
+                    .changed()
+                {
+                    self.save_gps();
+                }
             }
             ui.label(
                 RichText::new(format!(
@@ -5060,14 +5094,25 @@ impl App {
     /// and its antenna, and hand its speed to the speedometer check. Positions are not shown.
     fn gps_card(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         let mut listen = std::mem::take(&mut self.gps_now);
+        let mut changed = false;
         card(ui, pal, "GPS", |ui| {
-            ui.label(RichText::new("A GPS receiver (USB /dev/ttyACM0, Bluetooth bt:MAC, a phone sharing its GPS at tcp:HOST:PORT, or sim): its fix, every satellite's signal, and what that says about the receiver and its antenna. Its speed goes into the speedometer check below. Positions stay on this computer and are not shown here.").weak());
+            ui.label(RichText::new(format!("A GPS receiver (USB /dev/ttyACM0, Bluetooth bt:MAC, a phone sharing its GPS at tcp:HOST:PORT, phone for a phone on the USB tether, on port {} unless phone:PORT, or sim): its fix, every satellite's signal, and what that says about the receiver and its antenna. Its speed goes into the speedometer check below. The source is kept; with \"with GPS positions\" ticked on Live data, every recording follows it (icarus record too). Positions stay on this computer and are not shown here.", icarus_obd::gps::PHONE_PORT)).weak());
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.gps_src)
-                        .hint_text("/dev/ttyACM0")
-                        .desired_width(220.0),
-                );
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.gps_src)
+                            .hint_text("/dev/ttyACM0")
+                            .desired_width(220.0),
+                    )
+                    .changed();
+                if ui
+                    .button("Phone on the tether")
+                    .on_hover_text("A phone tethered over USB, sharing its GPS as NMEA over the network: Icarus finds its address in the routing table")
+                    .clicked()
+                {
+                    self.gps_src = "phone".into();
+                    changed = true;
+                }
                 if ui
                     .add_enabled(
                         !self.gps_busy && !self.gps_src.trim().is_empty(),
@@ -5134,6 +5179,9 @@ impl App {
                 ui.label(d);
             }
         });
+        if changed {
+            self.save_gps();
+        }
         if listen {
             self.gps_busy = true;
             let src = self.gps_src.trim().to_string();
@@ -8180,6 +8228,41 @@ mod adapter_choice {
         assert!(app.link == Link::Off && app.trying.is_none());
         assert!(!log(&home).contains(&format!("try {EX}")));
         drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// ICA-234: the GPS source and "with GPS positions" are kept and a window opened later starts with them; the GPS
+    /// source's port is never offered or taken as an OBD adapter.
+    #[test]
+    fn the_gps_setting_is_kept_and_its_port_is_no_adapter() {
+        let home = TestHome::new("ica234-gps");
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .extend([usb(EX, "OBDLink EX"), usb(SECOND_USB, "CP2102")]);
+        let (mut app, worker) = window(HELD, &desk);
+        until(&mut app, "the first look", |a| a.usb_looked);
+        app.gps_src = "/dev/ttyUSB1".into();
+        app.record_gps = true;
+        app.save_gps();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let kept = icarus_obd::recsettings::RecSettings::load().unwrap();
+        assert_eq!(kept.recording_gps().as_deref(), Some("/dev/ttyUSB1"));
+        let specs: Vec<String> = app.adapter_entries().into_iter().map(|e| e.0).collect();
+        assert!(
+            specs.contains(&EX.to_string()) && !specs.contains(&SECOND_USB.to_string()),
+            "{specs:?}"
+        );
+        drop(app);
+        worker.join().unwrap();
+        let (again, worker) = window(HELD, &desk);
+        assert_eq!(
+            (again.gps_src.as_str(), again.record_gps),
+            ("/dev/ttyUSB1", true)
+        );
+        drop(again);
         worker.join().unwrap();
         drop(home);
     }
