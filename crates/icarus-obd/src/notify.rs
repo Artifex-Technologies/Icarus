@@ -3,7 +3,9 @@
 //! goes on again, and stops (with its row count). The tone goes through the desktop's sound, whichever player is there
 //! (`pw-play`, `paplay` with the freedesktop sound theme's files, else `canberra-gtk-play` by the sound's name), and the
 //! notification through `notify-send`; a missing program or a failing one is passed over quietly. Silenced, nothing is
-//! played or shown: the window's setting, `icarus record --quiet`, or `ICARUS_QUIET=1`.
+//! played or shown: the window's setting, `icarus record --quiet`, or `ICARUS_QUIET=1`. The window says two more things
+//! through it while a drive goes on (ICA-183): a trail gauge held in its red band (`warning`: the warning tone and a
+//! critical notice) and a new trouble code (`notice`: shown, no tone).
 //!
 //! The programs are reached through a `Desktop`, so the tests stand in for them and never play a sound or show anything.
 
@@ -205,36 +207,41 @@ impl Notifier {
         );
     }
 
-    /// A notice of something else about the recording (it goes on without the GPS): shown, no tone; nothing when quiet.
+    /// A notice of something else (the recording goes on without the GPS; a new trouble code found during a drive,
+    /// ICA-183): shown, no tone; nothing when quiet.
     pub fn notice(&mut self, title: &str, body: &str) {
-        if self.quiet || !self.desktop.has("notify-send") {
-            return;
+        if !self.quiet {
+            self.show("normal", title, body);
         }
-        self.desktop.run(
-            "notify-send",
-            &[
-                "--app-name=Icarus".into(),
-                "--icon=icarus".into(),
-                "--urgency=normal".into(),
-                title.into(),
-                body.into(),
-            ],
-        );
+    }
+
+    /// A warning that wants a look now (a trail gauge held in its red band, ICA-183): the stall's warning tone and a
+    /// critical notice; nothing when quiet.
+    pub fn warning(&mut self, title: &str, body: &str) {
+        if !self.quiet {
+            self.tone(Happened::Stalled.sound());
+            self.show("critical", title, body);
+        }
     }
 
     fn say(&mut self, what: Happened, title: &str, body: &str) {
         if self.quiet {
             return;
         }
-        self.tone(what);
-        if self.desktop.has("notify-send") {
-            let urgency = if what == Happened::Stalled {
-                "critical"
-            } else {
-                "normal"
-            };
+        self.tone(what.sound());
+        let urgency = if what == Happened::Stalled {
+            "critical"
+        } else {
+            "normal"
+        };
+        self.show(urgency, title, body);
+    }
+
+    /// The notification, when `notify-send` is there.
+    fn show(&mut self, urgency: &str, title: &str, body: &str) {
+        if self.desktop.has(NOTIFIER) {
             self.desktop.run(
-                "notify-send",
+                NOTIFIER,
                 &[
                     "--app-name=Icarus".into(),
                     "--icon=icarus".into(),
@@ -246,9 +253,10 @@ impl Notifier {
         }
     }
 
-    /// The tone through the first player there is: a file player with the theme's file, else canberra by the name.
-    fn tone(&mut self, what: Happened) {
-        let file = PathBuf::from(SOUNDS).join(format!("{}.oga", what.sound()));
+    /// The tone `sound` (the theme's name) through the first player there is: a file player with the theme's file, else
+    /// canberra by the name.
+    fn tone(&mut self, sound: &str) {
+        let file = PathBuf::from(SOUNDS).join(format!("{sound}.oga"));
         let have_file = self.desktop.exists(&file);
         for player in FILE_PLAYERS {
             if have_file && self.desktop.has(player) {
@@ -260,12 +268,7 @@ impl Notifier {
         if self.desktop.has(NAME_PLAYER) {
             self.desktop.run(
                 NAME_PLAYER,
-                &[
-                    "-i".into(),
-                    what.sound().into(),
-                    "-d".into(),
-                    "Icarus".into(),
-                ],
+                &["-i".into(), sound.into(), "-d".into(), "Icarus".into()],
             );
         }
     }
@@ -434,6 +437,41 @@ pub(crate) mod tests {
         n.started(0.0, "a.csv");
         n.stopped(1, "a.csv");
         assert!(d.ran.lock().unwrap().is_empty());
+    }
+
+    /// ICA-183: a warning (a trail gauge held in the red) has the warning tone and a critical notice; a notice (a new
+    /// trouble code) is shown with no tone; quiet, neither is anything.
+    #[test]
+    fn a_warning_has_its_tone_and_a_notice_none() {
+        let d = StandIn::every();
+        let mut n = Notifier::new(false, Box::new(d.clone()));
+        n.warning("Coolant temperature in the red", "245 °F");
+        n.notice("New trouble code", "P0301");
+        assert_eq!(
+            d.shown(),
+            [
+                (
+                    "Coolant temperature in the red".to_string(),
+                    "245 °F".to_string()
+                ),
+                ("New trouble code".to_string(), "P0301".to_string())
+            ]
+        );
+        let tones = d.tones();
+        assert_eq!(tones.len(), 1, "{tones:?}");
+        assert!(tones[0].ends_with("dialog-warning.oga"), "{tones:?}");
+        let ran = d.ran.lock().unwrap();
+        let urgency: Vec<&String> = ran
+            .iter()
+            .filter(|(p, _)| p == NOTIFIER)
+            .map(|(_, a)| &a[2])
+            .collect();
+        assert_eq!(urgency, ["--urgency=critical", "--urgency=normal"]);
+        let q = StandIn::every();
+        let mut n = Notifier::new(true, Box::new(q.clone()));
+        n.warning("a", "b");
+        n.notice("c", "d");
+        assert!(q.ran.lock().unwrap().is_empty());
     }
 
     #[test]

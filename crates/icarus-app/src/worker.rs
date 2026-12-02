@@ -360,18 +360,22 @@ pub fn run(
     fence: fn() -> icarus_obd::fence::Fence,
     repaint: impl Fn() + Send + 'static,
 ) {
-    run_with(
+    run_paced(
         rx,
         tx,
         fence,
         repaint,
-        &open,
-        &icarus_obd::lock::session_allows_changes,
+        Outside {
+            open: &open,
+            floor: &icarus_obd::lock::session_allows_changes,
+            pace: Pace::real(),
+            desktop: Box::new(icarus_obd::notify::System),
+        },
     )
 }
 
 /// The adapter `spec` names, opened and set up (`Target::parse`, `connect_target`).
-fn open(spec: &str) -> Result<Elm, String> {
+pub(crate) fn open(spec: &str) -> Result<Elm, String> {
     let target = Target::parse(spec)?;
     icarus_obd::elm::connect_target(&target)
         .map(|(e, _)| e)
@@ -408,8 +412,22 @@ impl Pace {
     }
 }
 
+/// What the worker reaches outside itself: this computer's (`run`), or a test's own (simulated vehicles, a floor of its
+/// own, a counted clock, a desktop that shows nothing).
+pub(crate) struct Outside<'a> {
+    /// Opens the adapter a spec names, the vehicle answering.
+    pub open: &'a dyn Fn(&str) -> Result<Elm, String>,
+    /// The session floor (ICA-192).
+    pub floor: Floor<'a>,
+    /// The clock and pause the worker times itself by.
+    pub pace: Pace,
+    /// Where its notices and tones go (ICA-209, ICA-183).
+    pub desktop: Box<dyn icarus_obd::notify::Desktop>,
+}
+
 /// `run`, with the adapters opened by `open` and the session floor asked through `floor` (a test gives simulated vehicles
-/// and a floor of its own).
+/// and a floor of its own); the computer's clock, and a desktop that shows nothing (`TestDesk`).
+#[cfg(test)]
 pub(crate) fn run_with(
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
@@ -418,19 +436,77 @@ pub(crate) fn run_with(
     open: &dyn Fn(&str) -> Result<Elm, String>,
     floor: Floor,
 ) {
-    run_paced(rx, tx, fence, repaint, open, floor, Pace::real())
+    run_paced(
+        rx,
+        tx,
+        fence,
+        repaint,
+        Outside {
+            open,
+            floor,
+            pace: Pace::real(),
+            desktop: Box::new(TestDesk::default()),
+        },
+    )
 }
 
-/// `run_with`, timed by `pace` (a test gives a counted clock).
+/// A test's desktop (ICA-183): it has `notify-send` and the tones, and keeps what it was asked to run in place of running
+/// it, so no test shows a notification or plays a sound on this computer.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct TestDesk {
+    /// What it was asked to run: (program, arguments).
+    pub ran: std::sync::Arc<std::sync::Mutex<Vec<Ran>>>,
+}
+
+/// A program a `TestDesk` was asked to run, with its arguments.
+#[cfg(test)]
+pub(crate) type Ran = (String, Vec<String>);
+
+#[cfg(test)]
+impl icarus_obd::notify::Desktop for TestDesk {
+    fn has(&self, _: &str) -> bool {
+        true
+    }
+    fn exists(&self, _: &std::path::Path) -> bool {
+        true
+    }
+    fn run(&mut self, program: &str, args: &[String]) {
+        self.ran
+            .lock()
+            .unwrap()
+            .push((program.to_string(), args.to_vec()));
+    }
+}
+
+#[cfg(test)]
+impl TestDesk {
+    /// The notifications it was asked to show: (title, text).
+    pub(crate) fn shown(&self) -> Vec<(String, String)> {
+        self.ran
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == icarus_obd::notify::NOTIFIER)
+            .map(|(_, a)| (a[a.len() - 2].clone(), a[a.len() - 1].clone()))
+            .collect()
+    }
+}
+
+/// The worker on `rx` and `tx`, reaching out through `outside`.
 pub(crate) fn run_paced(
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
     fence: fn() -> icarus_obd::fence::Fence,
     repaint: impl Fn() + Send + 'static,
-    open: &dyn Fn(&str) -> Result<Elm, String>,
-    floor: Floor,
-    pace: Pace,
+    outside: Outside,
 ) {
+    let Outside {
+        open,
+        floor,
+        pace,
+        desktop,
+    } = outside;
     let now = &pace.now;
     let pause = &pace.sleep;
     let send = |e: Event| {
@@ -453,7 +529,10 @@ pub(crate) fn run_paced(
     // the connected vehicle's `# calibration:` line (ICA-113), read once as it connects: a recording takes it from here
     let mut calibration: Option<String> = None;
     let mut recorder: Option<icarus_obd::drive::Recorder> = None;
-    let mut notifier = icarus_obd::notify::Notifier::system(false);
+    let mut notifier = icarus_obd::notify::Notifier::new(false, desktop);
+    // ICA-183: the trail gauges held red, and the codes seen on this connection, said once each
+    let mut reds = crate::gauges::RedWatch::default();
+    let mut codes = crate::codecheck::CodeWatch::new(&[], now());
     let mut glitches = 0u32;
     let mut reopened = now();
     // the adapter dropped while recording and has not come back: when the recording stops, the window is told the
@@ -677,6 +756,9 @@ pub(crate) fn run_paced(
                             send(Event::Parked(false));
                         }
                         answered = now();
+                        // ICA-183: the codes it reads now are not new during the drive; the gauges start afresh
+                        codes = crate::codecheck::CodeWatch::new(&info.codes, now());
+                        reds.clear();
                         // the one line a guest session leaves (ICA-172): that it ran, with no VIN
                         if icarus_obd::guest::on() {
                             icarus_obd::audit::guest_session("a connection in the window");
@@ -1207,6 +1289,8 @@ pub(crate) fn run_paced(
                 low_seen = false;
                 charger_said = false;
                 answers_seen = elm.as_ref().map_or(0, |e| e.answered);
+                // the gauges' next readings start afresh (ICA-183)
+                reds.clear();
                 send(Event::Parked(true));
                 let said = recorder
                     .as_ref()
@@ -1327,6 +1411,48 @@ pub(crate) fn run_paced(
                     }
                 }
             }
+            // ICA-183: a drive going on (live values read, or a recording) with the vehicle answering it, not parked: its
+            // codes read again every codecheck::EVERY, through the Vehicle page's code read, each one not seen on this
+            // connection said once
+            None if elm.is_some()
+                && (recorder.is_some() || !live.is_empty())
+                && now() - answered <= crate::codecheck::FRESH
+                && codes.due(now()) =>
+            {
+                let t = now();
+                let Some(e) = elm.as_mut() else { continue };
+                // a device set to listen only since it connected (the Settings page's device list) is asked nothing
+                if crate::devices::Roles::load().may_talk(&spec).is_err() {
+                    codes.skipped(t);
+                    continue;
+                }
+                let found = match read_codes(e) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        codes.skipped(t);
+                        continue;
+                    }
+                };
+                let profile = vin.as_deref().and_then(|v| vehicles::for_vin(&profiles, v));
+                let flat = found
+                    .into_iter()
+                    .flat_map(|(kind, module, list)| {
+                        list.into_iter().map(move |c| (kind, module.clone(), c))
+                    })
+                    .collect();
+                for (kind, module, code) in codes.read(flat, t) {
+                    let meaning = icarus_obd::dtc::explain_for(&code, profile, &Default::default())
+                        .ok()
+                        .and_then(|i| i.text)
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default();
+                    let text = format!("{code} ({kind}, {module}){meaning}");
+                    send(Event::Status(format!(
+                        "A new trouble code during the drive: {text}. Scan my vehicle reads it with the rest."
+                    )));
+                    notifier.notice("New trouble code", &text);
+                }
+            }
             None if recorder.is_some() => {
                 let t = now();
                 notifier.tick(t);
@@ -1369,6 +1495,8 @@ pub(crate) fn run_paced(
                             elm = Some(e);
                             lost = false;
                             answered = now();
+                            codes = crate::codecheck::CodeWatch::new(&info.codes, now());
+                            reds.clear();
                             send(Event::Connected(Box::new(info)));
                             if let Some(c) = read.said {
                                 send(Event::Status(c));
@@ -1394,6 +1522,7 @@ pub(crate) fn run_paced(
                                 value: *value,
                                 at: t,
                             });
+                            red_said(&mut reds, *pid, *value, t, &mut notifier, &send);
                         }
                         for n in std::mem::take(&mut s.notes) {
                             send(Event::Status(n));
@@ -1484,6 +1613,7 @@ pub(crate) fn run_paced(
                                     value: x.value,
                                     at: t,
                                 });
+                                red_said(&mut reds, pid, x.value, t, &mut notifier, &send);
                             }
                         }
                         live_answering = any;
@@ -1566,6 +1696,23 @@ fn parked_words(battery: icarus_obd::charging::Battery, said: Option<&str>) -> S
 }
 
 use icarus_obd::drive::capitalized;
+
+/// A reading of `pid` at `t` seen by the trail gauges' watch (ICA-183): one held in its red band for `gauges::RED_FOR`
+/// is said with a warning (the tone and a critical notice, as the settings allow) and in the status line.
+fn red_said(
+    reds: &mut crate::gauges::RedWatch,
+    pid: u8,
+    value: f64,
+    t: f64,
+    notifier: &mut icarus_obd::notify::Notifier,
+    send: &dyn Fn(Event),
+) {
+    if reds.see(pid, value, t) {
+        let (title, text) = crate::gauges::red_words(pid, value);
+        notifier.warning(&title, &text);
+        send(Event::Status(format!("{title}: {text}")));
+    }
+}
 
 /// What the recording says when its file was closed for a stop (ICA-180: `Recorder::start_closing`); a file that
 /// could not be closed ends the recording (`file_failed`).
@@ -1824,6 +1971,27 @@ fn write_profile<'a>(
         .find(|p| Some(p.id.as_str()) == m.make.as_deref())
 }
 
+/// The kinds of code read, in their order, as the Vehicle page names them.
+const CODE_KINDS: [(DtcKind, &str); 3] = [
+    (DtcKind::Stored, "stored"),
+    (DtcKind::Pending, "pending"),
+    (DtcKind::Permanent, "permanent"),
+];
+
+/// The codes the modules report, stored, pending and permanent (services 03, 07 and 0A, reads only): (kind, module,
+/// codes) for each module that gave any. The Vehicle page's read, and the drive's code check (ICA-183).
+fn read_codes(elm: &mut Elm) -> Result<crate::codecheck::Codes, ObdError> {
+    let mut codes = Vec::new();
+    for (kind, label) in CODE_KINDS {
+        for (from, module, list) in j1979::dtcs(elm, kind)? {
+            if !list.is_empty() {
+                codes.push((label, format!("{module} ({from})"), list));
+            }
+        }
+    }
+    Ok(codes)
+}
+
 /// Everything the Vehicle page shows, read again (its connection left for the caller to say).
 fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
     let e = |x: ObdError| x.to_string();
@@ -1862,24 +2030,18 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
         .collect();
     live.sort();
     live.dedup();
-    let mut codes = Vec::new();
-    let mut readings: Vec<icarus_obd::history::Reading> = Vec::new();
-    for (kind, label) in [
-        (DtcKind::Stored, "stored"),
-        (DtcKind::Pending, "pending"),
-        (DtcKind::Permanent, "permanent"),
-    ] {
-        let mut this = Vec::new();
-        for (from, module, list) in j1979::dtcs(elm, kind).map_err(e)? {
-            for c in &list {
-                this.push((format!("{module} ({from})"), c.clone()));
-            }
-            if !list.is_empty() {
-                codes.push((label, format!("{module} ({from})"), list));
-            }
-        }
-        readings.push((label.to_string(), this));
-    }
+    let codes = read_codes(elm).map_err(e)?;
+    let readings: Vec<icarus_obd::history::Reading> = CODE_KINDS
+        .iter()
+        .map(|(_, label)| {
+            let this = codes
+                .iter()
+                .filter(|(kind, _, _)| kind == label)
+                .flat_map(|(_, module, list)| list.iter().map(|c| (module.clone(), c.clone())))
+                .collect();
+            (label.to_string(), this)
+        })
+        .collect();
     // the vehicle's code history (its folder; nothing without a VIN)
     // (a guest's codes are shown, not kept: ICA-172)
     let history = icarus_obd::guest::writes("the code history")
@@ -2434,7 +2596,15 @@ pub(crate) mod tests {
         can_error: std::sync::Arc<std::sync::atomic::AtomicBool>,
         volts: std::sync::Arc<std::sync::Mutex<f64>>,
         clock: std::sync::Arc<std::sync::Mutex<f64>>,
+        /// How far each request to the vehicle moves the clock (seconds; 50 ms from `new`), and each of the worker's
+        /// pauses, times its length (1 from `new`).
+        step: std::sync::Arc<std::sync::Mutex<f64>>,
+        pauses: std::sync::Arc<std::sync::Mutex<f64>>,
+        /// Awake, the engine reports P0301 pending besides its own P0171 stored (ICA-183's new code).
+        new_code: std::sync::Arc<std::sync::atomic::AtomicBool>,
         sent: std::sync::Arc<std::sync::Mutex<Vec<(f64, String)>>>,
+        /// The desktop the worker's notices go to.
+        desk: TestDesk,
     }
 
     struct Napping {
@@ -2469,9 +2639,14 @@ pub(crate) mod tests {
             if line.starts_with("AT") || line.starts_with("ST") {
                 return self.car.send(d);
             }
-            *clock += 0.05;
+            *clock += *n.step.lock().unwrap();
             if !awake && n.can_error.load(Ordering::SeqCst) {
                 self.said.extend(b"CAN ERROR\r\r>".iter());
+                return Ok(());
+            }
+            // service 07 from the engine (headers and spaces on, as the worker sets the adapter): P0301 pending
+            if awake && line == "07" && n.new_code.load(Ordering::SeqCst) {
+                self.said.extend(b"7E8 04 47 01 03 01\r\r>".iter());
                 return Ok(());
             }
             if !awake || (line == "010C" && n.rpm_quiet.load(Ordering::SeqCst)) {
@@ -2501,6 +2676,8 @@ pub(crate) mod tests {
             let n = Nap::default();
             n.awake.store(true, std::sync::atomic::Ordering::SeqCst);
             *n.volts.lock().unwrap() = 12.6;
+            *n.step.lock().unwrap() = 0.05;
+            *n.pauses.lock().unwrap() = 1.0;
             n
         }
 
@@ -2516,6 +2693,7 @@ pub(crate) mod tests {
             let nap = self.clone();
             let worker = crate::TestWorker::start(ctx.clone(), move || {
                 let (c1, c2) = (nap.clock.clone(), nap.clock.clone());
+                let pauses = nap.pauses.clone();
                 let n = nap.clone();
                 let open = move |_: &str| -> Result<Elm, String> {
                     if n.dead.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2531,7 +2709,7 @@ pub(crate) mod tests {
                 let pace = Pace {
                     now: Box::new(move || *c1.lock().unwrap()),
                     sleep: Box::new(move |d| {
-                        *c2.lock().unwrap() += d.as_secs_f64();
+                        *c2.lock().unwrap() += d.as_secs_f64() * *pauses.lock().unwrap();
                         std::thread::sleep(Duration::from_millis(1));
                     }),
                 };
@@ -2540,9 +2718,12 @@ pub(crate) mod tests {
                     etx,
                     icarus_obd::fence::Fence::default,
                     || {},
-                    &open,
-                    &|| Ok(()),
-                    pace,
+                    Outside {
+                        open: &open,
+                        floor: &|| Ok(()),
+                        pace,
+                        desktop: Box::new(nap.desk.clone()),
+                    },
                 )
             });
             (ctx, erx, worker)
@@ -2912,6 +3093,102 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert_eq!(paths, &vec![first, second]);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// Waits (a real 30 s at most) for the counted clock to reach `t`.
+    fn clock_past(nap: &Nap, t: f64) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while *nap.clock.lock().unwrap() < t {
+            assert!(Instant::now() < end, "the clock stopped short of {t}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// ICA-183's done for the codes, on a counted clock (each request to the vehicle 5 s here): while live values are
+    /// read, the codes are read again every `codecheck::EVERY`; a code that appears during the drive (P0301 pending) is said
+    /// once, in the status line and as a notice with no tone, and the one the connection read (P0171 stored) never. While
+    /// the vehicle is parked nothing is checked, and nothing through a device set to listen only.
+    #[test]
+    fn a_new_code_during_a_drive_is_said_once_and_an_old_one_never() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-code-check");
+        let nap = Nap::new();
+        // the worker waits for commands between its turns while values are read (a real 20 ms): long steps keep the
+        // test short
+        *nap.step.lock().unwrap() = 5.0;
+        *nap.pauses.lock().unwrap() = 20.0;
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        let asked = |from: usize| -> Vec<f64> {
+            nap.sent.lock().unwrap()[from..]
+                .iter()
+                .filter(|(_, l)| l == "07")
+                .map(|(t, _)| *t)
+                .collect()
+        };
+        let connected = *nap.clock.lock().unwrap();
+        let from = nap.mark();
+        nap.new_code.store(true, SeqCst);
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        // two checks: the first finds P0301, the second finds it again
+        nap.looks(from, "07", 2);
+        let checks = asked(from);
+        assert!(
+            checks[0] - connected >= crate::codecheck::EVERY
+                && checks[1] - checks[0] >= crate::codecheck::EVERY,
+            "{connected} {checks:?}"
+        );
+        // what was said by then: P0301 once, P0171 never
+        clock_past(&nap, checks[1] + 20.0);
+        let mut said = Vec::new();
+        while let Ok(e) = erx.try_recv() {
+            if let Event::Status(s) = e {
+                said.push(s);
+            }
+        }
+        let new: Vec<&String> = said
+            .iter()
+            .filter(|s| s.starts_with("A new trouble code"))
+            .collect();
+        assert_eq!(new.len(), 1, "{said:?}");
+        assert!(new[0].contains("P0301 (pending, "), "{new:?}");
+        let shown = nap.desk.shown();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].0, "New trouble code");
+        assert!(
+            shown[0].1.starts_with("P0301 (pending, ") && !shown[0].1.contains("P0171"),
+            "{shown:?}"
+        );
+        assert!(
+            nap.desk
+                .ran
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(p, _)| p == icarus_obd::notify::NOTIFIER),
+            "no tone"
+        );
+        // parked: no check, though one has long been due
+        nap.set(false, 12.4);
+        let slept = nap.mark();
+        parks(&erx, false);
+        clock_past(&nap, checks[1] + 2.0 * crate::codecheck::EVERY);
+        assert!(asked(slept).is_empty(), "a check while parked");
+        // the adapter set to listen only (the Settings page) since it connected: read again, but no check
+        crate::devices::Roles {
+            listen: vec!["sim".into()],
+        }
+        .save()
+        .unwrap();
+        nap.set(true, 12.6);
+        until(&erx, "read again", &|e| matches!(e, Event::Parked(false)));
+        let woke = nap.mark();
+        let t = *nap.clock.lock().unwrap();
+        clock_past(&nap, t + crate::codecheck::EVERY);
+        assert!(asked(woke).is_empty(), "a check through a listening device");
         drop(ctx);
         worker.join().unwrap();
     }

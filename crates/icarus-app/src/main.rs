@@ -3,6 +3,7 @@
 //! bus, and maps from an image and a definition (with what a tune changed). Yggdrasil's look (yggdrasil-ui).
 
 mod autoconn;
+mod codecheck;
 mod confirm;
 mod connlog;
 mod crank;
@@ -672,6 +673,8 @@ impl App {
             gate,
         } = wires;
         let levels = levels::Levels::load();
+        // the notices and tones as the settings have them, for what the worker says without a recording too (ICA-183)
+        let _ = tx.send(Cmd::RecordQuiet(levels.record_quiet));
         // ICA-234: the recording settings kept (the GPS); a file that does not read is said, and left as it is
         let (saved, saved_note) = match icarus_obd::recsettings::RecSettings::load() {
             Ok(s) => (s, None),
@@ -4439,14 +4442,14 @@ impl App {
             self.save_levels();
         }
         ui.add_space(14.0);
-        // ICA-209: what a recording tells the driver without a look at the screen
+        // ICA-209: what a recording tells the driver without a look at the screen; ICA-183: a gauge held red, a new code
         ui.label(RichText::new("Recording a drive").strong());
         let mut sound = !self.levels.record_quiet;
         ui.checkbox(
             &mut sound,
-            "A tone and a notice when a recording starts, stalls, resumes and stops",
+            "A tone and a notice when a recording starts, stalls, resumes and stops, or a trail gauge stays red",
         );
-        ui.add(egui::Label::new(RichText::new("Through the desktop's sound and notifications. icarus record has its own: --quiet, or ICARUS_QUIET=1.").weak()).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("Through the desktop's sound and notifications. A gauge is said once it has been red for {:.0} s, and again only after it is back in its normal band; a trouble code that appears during a drive (codes read again every {:.0} minutes while live values are read or a drive is recorded) is a notice with no tone. Off, none of these. icarus record has its own: --quiet, or ICARUS_QUIET=1.", gauges::RED_FOR, codecheck::EVERY / 60.0)).weak()).wrap());
         if sound == self.levels.record_quiet {
             self.levels.record_quiet = !sound;
             self.save_levels();
@@ -7124,7 +7127,14 @@ mod bus_dbc {
         let (etx, erx) = std::sync::mpsc::channel();
         // an empty fence: the test reads no profile or module-data set from the home folder for its bus watch
         let worker = TestWorker::start(ctx.clone(), move || {
-            worker::run(crx, etx, icarus_obd::fence::Fence::default, || {})
+            worker::run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &worker::open,
+                &|| Ok(()),
+            )
         });
         ctx.send(Cmd::Connect("sim".into())).unwrap();
         let end = Instant::now() + Duration::from_secs(30);

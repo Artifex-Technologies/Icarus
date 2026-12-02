@@ -645,6 +645,29 @@ needs. The rules it keeps:
   says "capable" will point to the flash's own preflight, and none says "yes". Shown by `icarus cables [VEHICLE]` and
   beside each device's role in the window's Settings.
 
+## Alerts during a drive (ICA-183)
+
+- **A trail gauge held red** (`crates/icarus-app/src/gauges.rs`, `RedWatch`): the worker hands every value it reads (the
+  gauges page's, Live data's, a recording's sweeps) to the watch. A value in its red band for `RED_FOR` (5 s, every
+  reading since the first red one red as well) is said once: the stall's warning tone and a critical desktop notice
+  (`Notifier::warning`), and the status line, the value in the units chosen. Five seconds passes over what is red for a
+  moment with nothing to stop for (the voltage while the engine cranks, a hot restart's coolant reading, one reading out
+  of line) and still says an overheating within seconds. A reading in amber ends the red stretch without re-arming the
+  gauge; only a reading back in its normal band does, so a value going back and forth at the red line says nothing more.
+  Each gauge on its own; a new connection or parking forgets them all.
+- **New trouble codes** (`crates/icarus-app/src/codecheck.rs`): while live values are read or a drive is recorded, the
+  vehicle answering them (within `FRESH`, 5 s) and not parked, the worker reads the codes again every `EVERY` (5
+  minutes: a monitor sets a code within its run, once or twice a drive cycle, so a look every five minutes says it within
+  minutes, for three requests among a recording's thousands). The read is the Vehicle page's own (`read_codes`: services
+  03, 07 and 0A, reads only, through the link's gates); nothing goes out while parked, or when the device was set to
+  listen only since it connected (`Roles::may_talk`, asked at each check). A code not seen on this connection (the
+  connection's own read is the start) is said once, as a notice with no tone (`Notifier::notice`) and in the status line;
+  nothing read is kept (the code history is written by the connection's read, as before), so a guest session or a
+  stand-in keeps nothing more than it did.
+- **Silenced** by the same setting as a recording's tones and notices (the window sends it to the worker as it starts,
+  not only with a recording). Tests reach no desktop: the worker's notifier is given its desktop (`Outside::desktop`),
+  and a test's (`TestDesk`) keeps what it was asked to run in place of running it. `icarus record` says neither.
+
 ## GPS in recordings (ICA-234)
 
 - **A setting, not a session's choice.** The GPS source and "record GPS" are kept in `~/.config/icarus/recording.toml`

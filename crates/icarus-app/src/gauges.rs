@@ -78,6 +78,75 @@ pub fn level(pid: u8, v: f64) -> Level {
     }
 }
 
+/// How long a value stays in its red band before it is said with a desktop notification (ICA-183), in seconds. Long
+/// enough to pass over what is red for a moment and nothing to stop for (the voltage dipping while the engine cranks, a
+/// coolant reading spiking as a hot engine is started again, one reading out of line), short enough that an engine
+/// overheating is said within seconds.
+pub const RED_FOR: f64 = 5.0;
+
+/// Which gauges are red and since when, and which were said (ICA-183). A gauge is said once when its value has stayed
+/// red for `RED_FOR` (every reading since the first red one red as well), and said again only after a reading back in
+/// its normal band: amber is not enough, so a value going back and forth at the red line says nothing more.
+#[derive(Default)]
+pub struct RedWatch {
+    /// The gauges whose last reading was red: since when.
+    since: std::collections::BTreeMap<u8, f64>,
+    /// The gauges said and not back in their normal band since.
+    said: std::collections::BTreeSet<u8>,
+}
+
+impl RedWatch {
+    /// `pid` read `v` (the vehicle's units) at `t` (seconds on any clock the caller keeps): true when it is to be said
+    /// now.
+    pub fn see(&mut self, pid: u8, v: f64, t: f64) -> bool {
+        match level(pid, v) {
+            Level::Fine => {
+                self.since.remove(&pid);
+                self.said.remove(&pid);
+                false
+            }
+            Level::Watch => {
+                self.since.remove(&pid);
+                false
+            }
+            Level::Act => {
+                if self.said.contains(&pid) {
+                    return false;
+                }
+                let since = *self.since.entry(pid).or_insert(t);
+                if t - since >= RED_FOR {
+                    self.since.remove(&pid);
+                    self.said.insert(pid);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Everything forgotten: another connection, or the vehicle parked (its next readings start afresh).
+    pub fn clear(&mut self) {
+        *self = RedWatch::default();
+    }
+}
+
+/// What the notification says of `pid` held red at `v` (the vehicle's units): its title and text, the value in the
+/// units chosen in the window's settings.
+pub fn red_words(pid: u8, v: f64) -> (String, String) {
+    let name = icarus_obd::j1979::pid(pid).map_or("A trail value", |d| d.name);
+    let unit = icarus_obd::j1979::pid(pid).map_or("", |d| d.unit);
+    let dec = if matches!(pid, 0x42 | 0x33) { 1 } else { 0 };
+    let about = GAUGES.iter().find(|g| g.pid == pid).map_or("", |g| g.about);
+    (
+        format!("{name} in the red"),
+        format!(
+            "{} for {RED_FOR:.0} s: {about}.",
+            crate::logs::pid_value_text(pid, unit, v, dec)
+        ),
+    )
+}
+
 /// The lowest and highest of the readings kept (None when there are none).
 pub fn range(h: &std::collections::VecDeque<(f64, f64)>) -> Option<(f64, f64)> {
     h.iter().map(|x| x.1).fold(None, |acc, v| match acc {
@@ -131,6 +200,68 @@ mod tests {
         );
         assert_eq!(level(0x0C, 6500.0), Level::Fine);
         assert_eq!(level(0x99, 1.0), Level::Fine);
+    }
+
+    /// ICA-183's done, on a counted clock: coolant red for a moment says nothing; red for `RED_FOR` says it once, and
+    /// again not while it stays red or only falls to amber; back in its normal band and red again for as long, a second
+    /// time. Each gauge on its own.
+    #[test]
+    fn a_red_value_is_said_once_it_stays_and_again_after_it_recovers() {
+        let mut w = RedWatch::default();
+        let mut said = Vec::new();
+        let mut feed = |w: &mut RedWatch, pid: u8, series: &[(f64, f64)]| {
+            for &(t, v) in series {
+                if w.see(pid, v, t) {
+                    said.push((pid, t));
+                }
+            }
+        };
+        // touches red (120 °C) for 3 s, back to normal: nothing
+        feed(
+            &mut w,
+            0x05,
+            &[(0.0, 95.0), (1.0, 120.0), (2.5, 121.0), (4.0, 96.0)],
+        );
+        // red again, for long enough: once, at 5 s from its first red reading
+        feed(
+            &mut w,
+            0x05,
+            &[
+                (10.0, 119.0),
+                (12.0, 122.0),
+                (14.9, 123.0),
+                (15.0, 123.0),
+                (16.0, 124.0),
+                (40.0, 125.0),
+            ],
+        );
+        // amber, then red again for long: not said, as it never came back to its normal band
+        feed(&mut w, 0x05, &[(41.0, 112.0), (42.0, 119.0), (50.0, 119.0)]);
+        // back to normal: said again once red for long enough, its time starting again after the amber reading
+        feed(
+            &mut w,
+            0x05,
+            &[
+                (60.0, 90.0),
+                (61.0, 118.0),
+                (64.0, 111.0),
+                (65.0, 118.0),
+                (70.0, 119.0),
+            ],
+        );
+        // another gauge on its own: the battery under 11.5 V
+        feed(&mut w, 0x42, &[(70.0, 11.2), (76.0, 11.1)]);
+        assert_eq!(said, [(0x05, 15.0), (0x05, 70.0), (0x42, 76.0)]);
+        // forgotten (another connection): a value red already starts its time again
+        w.clear();
+        assert!(!w.see(0x05, 125.0, 100.0) && w.see(0x05, 125.0, 105.0));
+    }
+
+    #[test]
+    fn the_red_words_name_the_value_and_its_band() {
+        let (title, text) = red_words(0x05, 120.0);
+        assert_eq!(title, "Coolant temperature in the red");
+        assert!(text.contains("for 5 s: amber from 110 °C"), "{text}");
     }
 
     #[test]
