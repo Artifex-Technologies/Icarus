@@ -7,21 +7,24 @@
 //! - **A calibration ID** (what SAE J1979 service 09 PID 04 reports, kept zero padded): 8 to 16 characters, each an
 //!   uppercase letter, a digit or a dash, with at least one digit and at least three different characters (so filler
 //!   such as `00000000` or `--------` is not one), standing alone: the byte before it and the byte after it are not
-//!   printable ASCII (a zero, 0xFF, any byte under 0x20 or over 0x7E), or the file's edge. A run that is a part number
+//!   printable ASCII (a zero, 0xFF, any byte under 0x20 or over 0x7E), or the file's edge. Spaces padding a field at
+//!   either end are not part of it (a 16-byte field holding an ID of 12 and four spaces). A run that is a part number
 //!   (below) is listed as one, not as both.
 //! - **A Toyota ECU part number** (89661 for an engine computer, 8966x for the family): `8966`, one digit, an optional
 //!   dash and five uppercase letters or digits, with no letter or digit right before or after it.
 //!
-//! The vehicle's own calibration ID is looked for exactly (`find`), whatever its shape.
+//! A vehicle's own calibration ID is looked for exactly (`find`), and only when it has a calibration ID's shape
+//! (`calibration_shaped`): a short or filler one ("0", "00000000") would be found in any map's numbers.
 //!
 //! **The ECU family** is named only when every marker of exactly one family matches (`FAMILY_MARKERS`: bytes at fixed
 //! offsets and the image's size); otherwise it is unknown, never guessed from a part number or a run of text. No family's
 //! markers are listed yet: a family is listed only once its markers are checked on images of my own on the bench, so
 //! every image is "unknown" for now.
 //!
-//! **Bounded.** `read` takes only a regular file (never a device, a pipe or a folder: checked before it is opened and
-//! again on the file opened, which must be the same file) of at most `MAX_BYTES`, and refuses a larger one with the
-//! reason; each list is kept to its first `MAX_RUNS`.
+//! **Bounded.** `read` takes only a regular file (never a device, a pipe or a folder: checked before it is opened, opened
+//! without waiting (`O_NONBLOCK`, so a pipe put in its place meanwhile cannot hold it up) and without becoming a
+//! terminal's (`O_NOCTTY`), and checked again on the file opened, which must be the same file) of at most `MAX_BYTES`,
+//! and refuses a larger one with the reason; each list is kept to its first `MAX_RUNS`.
 
 use std::io::Read;
 use std::path::Path;
@@ -93,7 +96,14 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
     // before opening: a device or a pipe is never opened (opening one can block, or change what it drives)
     let before = std::fs::metadata(path).map_err(named)?;
     regular(&before)?;
-    let f = std::fs::File::open(path).map_err(named)?;
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .map_err(named)?
+    };
     let opened = f.metadata().map_err(named)?;
     regular(&opened)?;
     if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
@@ -133,8 +143,13 @@ fn alnum(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 
-/// Whether `run` (standing alone) is shaped like a calibration ID.
-fn calibration_shaped(run: &[u8]) -> bool {
+/// Whether `id` is shaped like a calibration ID: 8 to 16 uppercase letters, digits and dashes, a digit among them and at
+/// least three different characters. A kept ID that is not is too short or too plain to look for in an image.
+pub fn calibration_shaped(id: &str) -> bool {
+    shaped(id.as_bytes())
+}
+
+fn shaped(run: &[u8]) -> bool {
     let mut seen: Vec<u8> = run.to_vec();
     seen.sort_unstable();
     seen.dedup();
@@ -207,13 +222,16 @@ pub fn identify_with(bytes: &[u8], families: &[Family]) -> Identity {
         while i < bytes.len() && printable(bytes[i]) {
             i += 1;
         }
-        let run = &bytes[start..i];
+        // spaces padding a field are not part of what it holds
+        let lead = bytes[start..i].iter().take_while(|b| **b == b' ').count();
+        let at = start + lead;
+        let run = bytes[at..i].trim_ascii_end();
         let a_part_number = parts
             .iter()
-            .any(|p| p.offset == start && p.text.len() == run.len());
-        if calibration_shaped(run) && !a_part_number {
+            .any(|p| p.offset == at && p.text.len() == run.len());
+        if shaped(run) && !a_part_number {
             ids.push(Run {
-                offset: start,
+                offset: at,
                 text: text(run),
             });
         }
@@ -329,9 +347,9 @@ mod tests {
         assert!(id.lines()[0].starts_with("64 bytes (0x40), CRC-32 "));
     }
 
-    /// Calibration IDs by their shape, each with its offset; filler, runs inside longer text, too short or too long,
-    /// lowercase, and runs with no digit are not; a part number is listed as one, not as an ID too. Every ID and part
-    /// number here is made up.
+    /// Calibration IDs by their shape, each with its offset (spaces padding a field left out); filler, runs inside
+    /// longer text, too short or too long, lowercase, and runs with no digit are not; a part number is listed as one,
+    /// not as an ID too. Every ID and part number here is made up.
     #[test]
     fn runs_shaped_like_calibration_ids_and_part_numbers() {
         let b = image(
@@ -351,6 +369,8 @@ mod tests {
                 (0xE0, b"89661-TEST0"),
                 (0x100, b"Made up ECU 89663TEST1 for a test"),
                 (0x140, b"x189661-TEST2"),
+                (0x150, b"PAD-12345   "),
+                (0x170, b"  LEAD-6789"),
             ],
         );
         let id = identify(&b);
@@ -365,6 +385,8 @@ mod tests {
                 (0x10, "ICARUS-SIM-CAL01".to_string()),
                 (0x30, "MADEUP12".to_string()),
                 (0x41, "ZZ-TEST-9".to_string()),
+                (0x150, "PAD-12345".to_string()),
+                (0x172, "LEAD-6789".to_string()),
             ]
         );
         assert_eq!(
@@ -438,6 +460,11 @@ mod tests {
         let longer = image(0x41, &[(0x00, b"\x12\x34"), (0x20, b"MU")]);
         assert_eq!(identify_with(&longer, &[A]).family, None);
         assert!(FAMILY_MARKERS.is_empty());
+        // the shape a kept ID needs to be looked for
+        assert!(calibration_shaped("ICARUS-SIM-CAL01"));
+        for plain in ["0", "1", "00000000", "ABCDEFGH", "AB1", "lower-case-12"] {
+            assert!(!calibration_shaped(plain), "{plain}");
+        }
         assert_eq!(identify(&b).family, None);
     }
 

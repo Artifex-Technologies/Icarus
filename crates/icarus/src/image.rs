@@ -24,17 +24,25 @@ fn cmd_id(a: &[String]) -> Result<(), String> {
     let [path] = args.pos.as_slice() else {
         return Err(USAGE.into());
     };
-    // the VIN checked before the file is read
-    let vin = args.opt("vehicle").map(imageid::vehicle).transpose()?;
-    let bytes = identity::read(std::path::Path::new(path))?;
+    let path = std::path::Path::new(path);
+    // the VIN checked before the file is read; without one, the vehicle whose folder holds the image
+    let vehicle = match args.opt("vehicle") {
+        Some(v) => Some(imageid::by_vin(v)?),
+        None => imageid::owner_of(path),
+    };
+    let bytes = identity::read(path)?;
     for l in identity::identify(&bytes).lines() {
         println!("{l}");
     }
-    match vin {
-        Some(v) => println!("Vehicle {v}: {}", imageid::for_vehicle(&bytes, &v)?.words()),
+    match vehicle {
+        Some(v) => println!(
+            "Judged against {}: {}",
+            v.name(),
+            v.judge(&bytes)?.words()
+        ),
         None => println!(
             "Whose it is: --vehicle VIN looks for that vehicle's calibration IDs in it (icarus garage calibrations VIN \
-             lists them)"
+             lists them); an image in a vehicle's OEM tunes or Custom tunes is judged against that vehicle"
         ),
     }
     Ok(())
@@ -69,7 +77,7 @@ fn cmd_list(a: &[String]) -> Result<(), String> {
         }
         for l in &v.images {
             match &l.read {
-                Ok((id, verdict)) => {
+                Ok((id, judged)) => {
                     let ids = if id.calibration_ids.is_empty() {
                         "no run shaped like a calibration ID".to_string()
                     } else {
@@ -94,7 +102,7 @@ fn cmd_list(a: &[String]) -> Result<(), String> {
                         l.folder, l.name, id.size, id.crc32
                     );
                     if v.calibrations.is_ok() {
-                        println!("    {}", verdict.words());
+                        println!("    {}", judged.words());
                     }
                 }
                 Err(e) => println!("  {}/{}: not read: {e}", l.folder, l.name),

@@ -376,8 +376,8 @@ fn the_history_undoes_and_takes_one_edit_back() {
 }
 
 /// ICA-143 on the page: an image with the simulated vehicle's calibration ID planted in it, opened while that vehicle is
-/// connected, is said to be its calibration, with the offset, size and CRC-32 and the family unknown; another image is
-/// not this vehicle's. The calibrations kept for it are the scratch home's (the state folder's `sim`), made up.
+/// connected, is said to hold it, naming the vehicle, with the offset, size and CRC-32 and the family unknown; another
+/// image holds none of its IDs. The calibrations kept for it are the scratch home's (the state folder's `sim`), made up.
 #[test]
 fn the_image_line_says_whose_calibration_it_is() {
     let home = TestHome::new("maps-identity");
@@ -408,14 +408,17 @@ fn the_image_line_says_whose_calibration_it_is() {
     h.state_mut().bin_path = with.display().to_string();
     h.get_by_label("Open").click();
     h.run();
-    h.get_by_label_contains(
-        "To the vehicle connected: this vehicle's calibration: ICARUS-SIM-CAL01 (reported by 7E8) at 0x2E",
-    );
+    h.get_by_label_contains(&format!(
+        "To the vehicle connected, the simulated vehicle ({}): holds this vehicle's calibration ID ICARUS-SIM-CAL01 \
+         (reported by 7E8) at 0x2E",
+        icarus_obd::sim::VIN
+    ));
+    h.get_by_label_contains("only the ID is compared, not the rest of the file");
     h.state_mut().bin_path = other.display().to_string();
     h.get_by_label("Open").click();
     h.run();
     h.get_by_label_contains(
-        "To the vehicle connected: not this vehicle's: none of its calibration IDs",
+        "none of this vehicle's calibration IDs (ICARUS-SIM-CAL01) is in the file as text",
     );
 }
 

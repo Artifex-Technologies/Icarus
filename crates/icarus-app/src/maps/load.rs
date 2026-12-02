@@ -24,7 +24,11 @@ impl Maps {
                 // a version: the image it makes from this one
                 Some(icarus_core::version::load(cmp_path)?.apply(&bin)?)
             } else {
-                Some(std::fs::read(cmp_path).map_err(|e| format!("second image: {e}"))?)
+                // read with the same bounds as the image (ICA-143: a regular file of at most 32 MiB)
+                Some(
+                    icarus_core::identity::read(cmp_path)
+                        .map_err(|e| format!("second image: {e}"))?,
+                )
             };
             let changed = match &cmp {
                 Some(c) if c.len() != bin.len() => {
@@ -111,11 +115,20 @@ impl Maps {
             m.version_msg.clear();
             // the vehicle the image is judged against and whose last drive the list can go by: the one whose folder
             // holds the image, else the one connected
-            let vehicle = icarus_obd::imageid::vehicle_of(std::path::Path::new(m.bin_path.trim()))
-                .map(|v| (v, "the vehicle whose folder holds it"))
-                .or_else(|| m.vin.clone().map(|v| (v, "the vehicle connected")));
+            let vehicle =
+                match icarus_obd::imageid::owner_of(std::path::Path::new(m.bin_path.trim())) {
+                    Some(v) => Some(Ok((v, "the vehicle whose folder holds it"))),
+                    None => m.vin.as_deref().map(|vin| {
+                        icarus_obd::imageid::by_vin(vin).map(|v| (v, "the vehicle connected"))
+                    }),
+                };
             m.identity = Some(identity(&bin, vehicle.as_ref()));
-            m.last_log = find::last_log(vehicle.as_ref().map(|(v, _)| v.as_str()));
+            m.last_log = find::last_log(
+                vehicle
+                    .as_ref()
+                    .and_then(|v| v.as_ref().ok())
+                    .map(|(v, _)| v.vin.as_str()),
+            );
             m.only_last_log &= m.last_log.is_some();
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
@@ -152,19 +165,23 @@ impl Maps {
     }
 }
 
-/// What the image `bin` says it is, and whose calibration it is (ICA-143) to `vehicle` (its VIN, and which vehicle
-/// that is in words), by the calibration IDs kept for it. Only read: nothing is written.
-fn identity(bin: &[u8], vehicle: Option<&(String, &str)>) -> Identity {
+/// The vehicle an image is judged against and which it is in words, or why the connected one cannot be.
+type Judged<'a> = Result<(icarus_obd::imageid::Vehicle, &'a str), String>;
+
+/// What the image `bin` says it is, and whether it holds a calibration ID kept for `vehicle` (ICA-143). Only read:
+/// nothing is written.
+fn identity(bin: &[u8], vehicle: Option<&Judged>) -> Identity {
     let id = icarus_core::identity::identify(bin);
     let mut lines = id.lines().into_iter();
     let size = lines.next().unwrap_or_default();
     let runs: Vec<String> = lines.by_ref().take(2).collect();
     let family = lines.next().unwrap_or_default();
     let whose = match vehicle {
-        Some((vin, which)) => match icarus_obd::imageid::for_vehicle(bin, vin) {
-            Ok(v) => format!("To {which}: {}", v.words()),
-            Err(e) => format!("To {which}: {e}"),
+        Some(Ok((v, which))) => match v.judge(bin) {
+            Ok(j) => format!("To {which}, {}: {}", v.name(), j.words()),
+            Err(e) => format!("To {which}, {}: {e}", v.name()),
         },
+        Some(Err(e)) => format!("To the vehicle connected: {e}"),
         None => "Whose calibration it is: not known here (the image is not in a vehicle's folder and no vehicle \
                  is connected)"
             .into(),

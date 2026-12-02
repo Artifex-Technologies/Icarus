@@ -93,8 +93,9 @@ const SIM_CALIBRATIONS: &str = "[[calibration]]\nfirst_seen = \"2026-11-29 14:30
      [[calibration.module]]\nmodule = \"7E8\"\nids = [\"ICARUS-SIM-CAL01\"]\ncvns = [\"1CA50F3E\"]\n\n\
      [[calibration.module]]\nmodule = \"7E9\"\nids = [\"ICARUS-SIM-TCM01\"]\n";
 
-/// ICA-143's done: an image with the simulated vehicle's calibration ID planted at a known offset is reported as its
-/// calibration, with the offset; one without it is not this vehicle's; before any calibration is kept, that is said.
+/// ICA-143's done: an image with the simulated vehicle's calibration ID planted at a known offset is reported as holding
+/// it, with the offset (only the ID compared); one without it holds none of its IDs; before any calibration is kept,
+/// that is said.
 /// Size, CRC-32, the runs shaped like calibration IDs and part numbers with their offsets, and the family unknown are
 /// shown too; nothing is written.
 #[test]
@@ -135,16 +136,17 @@ fn an_image_is_the_simulated_vehicles_calibration_or_not() {
     assert!(out.contains("ECU family: unknown"), "{out}");
     assert!(
         out.contains(&format!(
-            "Vehicle {SIM_VIN}: this vehicle's calibration: ICARUS-SIM-CAL01 (reported by 7E8) at 0x123, the \
-             calibration last seen (2026-11-30 08:10:41)"
+            "Judged against the simulated vehicle ({SIM_VIN}): holds this vehicle's calibration ID ICARUS-SIM-CAL01 \
+             (reported by 7E8) at 0x123, of the calibration last seen (2026-11-30 08:10:41); only the ID is compared, \
+             not the rest of the file"
         )),
         "{out}"
     );
     let out = home.ok(&["image", "id", &without, "--vehicle", SIM_VIN]);
     assert!(
         out.contains(&format!(
-            "Vehicle {SIM_VIN}: not this vehicle's: none of its calibration IDs (ICARUS-SIM-CAL01, \
-             ICARUS-SIM-TCM01) is in the file"
+            "Judged against the simulated vehicle ({SIM_VIN}): none of this vehicle's calibration IDs \
+             (ICARUS-SIM-CAL01, ICARUS-SIM-TCM01) is in the file as text"
         )),
         "{out}"
     );
@@ -216,22 +218,34 @@ fn a_vehicle_folders_images_are_listed_with_their_calibration_ids() {
         );
         assert!(
             out.contains("  OEM tunes/stock.bin: 512 bytes, CRC-32 ")
-                && out.contains("; calibration IDs MADE-UP-CAL1 at 0x20\n    this vehicle's calibration: MADE-UP-CAL1"),
+                && out.contains(
+                    "; calibration IDs MADE-UP-CAL1 at 0x20\n    holds this vehicle's calibration ID MADE-UP-CAL1"
+                ),
             "{out}"
         );
         assert!(
             out.contains("  Custom tunes/borrowed.bin: 512 bytes, CRC-32 ")
                 && out.contains(
-                    "; calibration IDs ANOTHER-CAL9 at 0x64\n    not this vehicle's: none of its calibration IDs \
-                     (MADE-UP-CAL1) is in the file"
+                    "; calibration IDs ANOTHER-CAL9 at 0x64\n    none of this vehicle's calibration IDs \
+                     (MADE-UP-CAL1) is in the file as text"
                 ),
             "{out}"
         );
         assert!(!out.contains("version.toml"), "{out}");
     }
+    // image id on a file in the folder: judged against that vehicle, named, without --vehicle
+    let stock = dir.join("OEM tunes/stock.bin").display().to_string();
+    let out = home.ok(&["image", "id", &stock]);
+    assert!(
+        out.contains(&format!(
+            "Judged against 1989 Made-up Truck ({VIN}): holds this vehicle's calibration ID MADE-UP-CAL1"
+        )),
+        "{out}"
+    );
     assert_eq!(home.files(), before, "image list writes nothing");
     let (ok, _, err) = home.run(&["image", "list", SIM_VIN]);
     assert!(!ok && err.contains("no folder in the garage"), "{err}");
+    // made up from VIN, its last digit changed (its check digit is not even valid): no vehicle at all
     let (ok, _, err) = home.run(&["image", "list", "1M8GDM9AXKP042789"]);
     assert!(!ok && err.contains("has no folder in the garage"), "{err}");
 }

@@ -87,12 +87,14 @@ Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf or an ASAM .a2l defi
   icarus version delete VERSION.version.toml remove a version's file (stock, the original, is never one)
   icarus image id IMAGE.bin [--vehicle VIN]  what an image says it is: its size and CRC-32, the runs in it shaped like
                                              calibration IDs and Toyota part numbers (8966x) with their offsets, the ECU
-                                             family when markers make it certain (else unknown); with --vehicle, whether
-                                             one of the calibration IDs kept for that vehicle is in it (this vehicle's,
-                                             not this vehicle's, or none kept yet). Read only; a file over 32 MiB, or
-                                             one that is not a regular file, is refused
+                                             family when markers make it certain (else unknown); with --vehicle (or for
+                                             an image in a vehicle folder's OEM tunes or Custom tunes, that vehicle),
+                                             whether one of the calibration IDs kept for that vehicle is in it as text
+                                             (only the ID is compared, not the rest of the file; an ID too short or
+                                             plain to look for is said). Read only; a file over 32 MiB, or one that is
+                                             not a regular file, is refused
   icarus image list [VIN]                    each vehicle folder's images (OEM tunes, Custom tunes) with the calibration
-                                             IDs found in them, and whose calibration each is
+                                             IDs found in them, and whether each holds one of that vehicle's
 
 Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
   icarus obd info  --adapter A               adapter, protocol, VIN, modules, calibration IDs, check-engine light, monitors
