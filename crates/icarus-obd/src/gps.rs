@@ -12,9 +12,18 @@
 //! (`TETHER_DRIVERS`, read from sysfs by `net_driver_in`; never a router's default route), and the phone's NMEA stream is
 //! read from it over TCP on `PHONE_PORT` unless another port is named.
 //!
+//! `listen[:PORT]` turns that around (ICA-242, `listen.rs`): for a phone app that only connects out, Icarus waits on this
+//! laptop's own address on the tether, takes the phone only from the tether's network, and reads it the same way.
+//!
 //! Written for Icarus from the published sentence layouts; Knio/pynmea2 (MIT) was the reference for which fields each
 //! sentence has. Every sentence's checksum is checked; one that does not add up is dropped, never half-read. Talker IDs
 //! (GP GPS, GL GLONASS, GA Galileo, GB/BD BeiDou, GQ QZSS, GN combined) are all read.
+
+mod listen;
+pub use listen::{
+    here_in, iface_v4, listen_port, listen_said, nmea_line, tether_here, Here, Listener, Lookup,
+    State as ListenState, IDLE, LISTEN_PORT, MAX_LINE, REPLACE_AFTER, RETRY,
+};
 
 use crate::port::{Port, Target};
 use std::collections::BTreeMap;
@@ -303,11 +312,14 @@ impl Fix {
 pub enum Source {
     Port(Box<dyn Port>, Vec<u8>),
     Sim(SimGps),
+    /// Waiting for the phone to connect in (`listen[:PORT]`, ICA-242).
+    Listen(Box<Listener>),
 }
 
 impl Source {
-    /// `sim`, `/dev/ttyACM0[@baud]` (9600 unless given), `bt:AA:BB:CC:DD:EE:FF[#channel]`, `tcp:host:port` or
-    /// `phone[:port]` (a phone on the USB tether: `open_said`).
+    /// `sim`, `/dev/ttyACM0[@baud]` (9600 unless given), `bt:AA:BB:CC:DD:EE:FF[#channel]`, `tcp:host:port`,
+    /// `phone[:port]` (a phone on the USB tether: `open_said`) or `listen[:port]` (the phone connects to this laptop on
+    /// the USB tether).
     pub fn open(spec: &str) -> Result<Source, String> {
         Self::open_said(spec).map(|(s, _)| s)
     }
@@ -318,6 +330,13 @@ impl Source {
         let spec = spec.trim();
         if spec == "sim" {
             return Ok((Source::Sim(SimGps::new()), spec.to_string()));
+        }
+        if let Some(port) = listen_port(spec) {
+            // ICA-242: opens even with no tether yet: it says it waits, and looks again on its schedule
+            let mut l = Listener::new(port?, Box::new(tether_here));
+            l.tick();
+            let said = listen_said(&l.state());
+            return Ok((Source::Listen(Box::new(l)), said));
         }
         if let Some(port) = phone_port(spec) {
             let port = port?;
@@ -340,9 +359,26 @@ impl Source {
         Ok((Source::Port(p, Vec::new()), spec.to_string()))
     }
 
+    /// Where a listening source is (waiting, connected and from where), in words; None for any other source.
+    pub fn status(&self) -> Option<String> {
+        match self {
+            Source::Listen(l) => Some(listen_said(&l.state())),
+            _ => None,
+        }
+    }
+
+    /// A listening source's state, shared, so it can be followed from another thread; None for any other source.
+    pub fn listening(&self) -> Option<std::sync::Arc<std::sync::Mutex<ListenState>>> {
+        match self {
+            Source::Listen(l) => Some(l.state_handle()),
+            _ => None,
+        }
+    }
+
     /// The next complete line, waiting up to `timeout`.
     pub fn line(&mut self, timeout: Duration) -> Result<Option<String>, String> {
         match self {
+            Source::Listen(l) => Ok(l.line(timeout)),
             Source::Sim(s) => {
                 // one set of sentences a second, as a receiver sends them
                 let gap = Duration::from_millis(1000 / s.cycle.len() as u64);
@@ -566,8 +602,10 @@ pub struct Follower {
     latest: std::sync::Arc<std::sync::Mutex<(Fix, Option<Instant>)>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// The source in words (`Source::open_said`).
+    /// The source in words (`Source::open_said`), as it opened.
     pub said: String,
+    /// A listening source's state as it is now (ICA-242).
+    listening: Option<std::sync::Arc<std::sync::Mutex<ListenState>>>,
 }
 
 impl Follower {
@@ -582,7 +620,7 @@ impl Follower {
         let thread = std::thread::spawn(move || {
             let mut src = match Source::open_said(&open) {
                 Ok((src, said)) => {
-                    let _ = tx.send(Ok(said));
+                    let _ = tx.send(Ok((said, src.listening())));
                     src
                 }
                 Err(e) => {
@@ -606,15 +644,36 @@ impl Follower {
             }
         });
         match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(said)) => Ok(Follower {
+            Ok(Ok((said, listening))) => Ok(Follower {
                 latest,
                 stop,
                 thread: Some(thread),
                 said,
+                listening,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(format!("{spec}: the GPS source did not open in time")),
         }
+    }
+
+    /// The source in words now: `said`, or for a listening source where it is now (waiting, or connected and from
+    /// where).
+    pub fn said_now(&self) -> String {
+        match &self.listening {
+            Some(st) => match st.lock() {
+                Ok(g) => listen_said(&g),
+                Err(e) => listen_said(&e.into_inner()),
+            },
+            None => self.said.clone(),
+        }
+    }
+
+    /// For a listening source, whether the phone is connected now; None for any other source.
+    pub fn listen_connected(&self) -> Option<bool> {
+        self.listening.as_ref().map(|st| match st.lock() {
+            Ok(g) => g.connected(),
+            Err(e) => e.into_inner().connected(),
+        })
     }
 
     /// The cells for `COLUMNS` now: latitude, longitude, speed and elevation when there is a fresh, valid fix.

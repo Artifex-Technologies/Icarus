@@ -92,8 +92,13 @@ enum Bg {
     Recalls(Result<Vec<icarus_obd::nhtsa::Recall>, String>),
     /// Sarina's answer about a learning session.
     Sarina(Result<String, String>),
-    /// What a GPS receiver said over some seconds.
-    Gps(Result<icarus_obd::gps::Fix, String>, f64),
+    /// What a GPS receiver said over some seconds, and for a listening source where it was at the end (ICA-242).
+    /// Boxed: a fix is far larger than the other answers.
+    Gps(
+        Box<Result<icarus_obd::gps::Fix, String>>,
+        f64,
+        Option<String>,
+    ),
     /// Check my setup's report (ICA-216).
     Setup(Box<icarus_obd::doctor::Report>),
 }
@@ -481,6 +486,10 @@ struct App {
     gps_run: bool,
     gps_fix: Option<(icarus_obd::gps::Fix, f64)>,
     gps_busy: bool,
+    /// A listening source's state when Listen 10 s ended: waiting, or connected and from where (ICA-242).
+    gps_status: Option<String>,
+    /// This laptop on the USB tether, looked up now and then while the source is `listen` (ICA-242).
+    gps_here: Option<(std::time::Instant, Result<icarus_obd::gps::Here, String>)>,
     /// Record drives with the GPS's columns too (opted into on the Live data page).
     record_gps: bool,
     /// The watch lists (`recsettings::WatchSettings`, ICA-218's watched values by name): the list shown in Settings and
@@ -780,6 +789,8 @@ impl App {
             gps_run: run_gps.is_some(),
             gps_fix: None,
             gps_busy: false,
+            gps_status: None,
+            gps_here: None,
             record_gps: saved.gps.record,
             watch_edit: saved.watch.default_list().name,
             watch_text: icarus_obd::recsettings::text_of(&saved.watch.default_list()),
@@ -1102,9 +1113,10 @@ impl App {
                     self.recalls = Some(r);
                 }
                 Bg::Vin(Err(e)) | Bg::Recalls(Err(e)) => self.error = Some(e),
-                Bg::Gps(r, secs) => {
+                Bg::Gps(r, secs, status) => {
                     self.gps_busy = false;
-                    match r {
+                    self.gps_status = status;
+                    match *r {
                         Ok(fx) => {
                             self.status = format!("GPS: {}.", fx.summary());
                             self.gps_fix = Some((fx, secs));
@@ -5720,7 +5732,7 @@ impl App {
         let mut listen = std::mem::take(&mut self.gps_now);
         let mut changed = false;
         card(ui, pal, "GPS", |ui| {
-            ui.label(RichText::new(format!("A GPS receiver (USB /dev/ttyACM0, Bluetooth bt:MAC, a phone sharing its GPS at tcp:HOST:PORT, phone for a phone on the USB tether, on port {} unless phone:PORT, or sim): its fix, every satellite's signal, and what that says about the receiver and its antenna. Its speed goes into the speedometer check below. The source is kept; with \"with GPS positions\" ticked on Live data, every recording follows it (icarus record too). Positions stay on this computer and are not shown here.", icarus_obd::gps::PHONE_PORT)).weak());
+            ui.label(RichText::new(format!("A GPS receiver (USB /dev/ttyACM0, Bluetooth bt:MAC, a phone sharing its GPS at tcp:HOST:PORT, phone for a phone on the USB tether, on port {} unless phone:PORT, listen for a phone on the tether that connects to this laptop, or sim): its fix, every satellite's signal, and what that says about the receiver and its antenna. Its speed goes into the speedometer check below. The source is kept; with \"with GPS positions\" ticked on Live data, every recording follows it (icarus record too). Positions stay on this computer and are not shown here.", icarus_obd::gps::PHONE_PORT)).weak());
             ui.horizontal(|ui| {
                 changed |= ui
                     .add(
@@ -5738,6 +5750,14 @@ impl App {
                     changed = true;
                 }
                 if ui
+                    .button("Phone connects to this laptop (USB tether)")
+                    .on_hover_text("For a phone app that only connects out (client mode): Icarus waits for it on this laptop's tether address, port 10110, and takes it only from the tether's network")
+                    .clicked()
+                {
+                    self.gps_src = "listen".into();
+                    changed = true;
+                }
+                if ui
                     .add_enabled(
                         !self.gps_busy && !self.gps_src.trim().is_empty(),
                         egui::Button::new("Listen 10 s"),
@@ -5750,6 +5770,10 @@ impl App {
                     ui.spinner();
                 }
             });
+            self.gps_listen_help(ui, pal);
+            if let Some(st) = &self.gps_status {
+                ui.label(RichText::new(format!("Source: {st}")).small());
+            }
             let Some((fx, secs)) = &self.gps_fix else {
                 return;
             };
@@ -5805,6 +5829,7 @@ impl App {
         });
         if changed {
             self.gps_run = false;
+            self.gps_status = None;
             self.save_gps();
         }
         if listen {
@@ -5813,12 +5838,72 @@ impl App {
             let (tx, c) = (self.bg_tx.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
                 let secs = 10.0;
-                let r = icarus_obd::gps::Source::open(&src)
-                    .and_then(|mut s| icarus_obd::gps::listen(&mut s, secs));
-                let _ = tx.send(Bg::Gps(r, secs));
+                let (r, status) = match icarus_obd::gps::Source::open(&src) {
+                    Ok(mut s) => {
+                        let r = icarus_obd::gps::listen(&mut s, secs);
+                        let fixed = r
+                            .as_ref()
+                            .is_ok_and(|f| f.valid || f.quality.is_some_and(|q| q > 0));
+                        let status = s.status().map(|st| {
+                            format!("{st}, {}", if fixed { "with a fix" } else { "no fix" })
+                        });
+                        (r, status)
+                    }
+                    Err(e) => (Err(e), None),
+                };
+                let _ = tx.send(Bg::Gps(Box::new(r), secs, status));
                 c.request_repaint();
             });
         }
+    }
+
+    /// ICA-242: with the source `listen[:PORT]`, this laptop's address on the USB tether (looked up every 2 s), and how
+    /// to set the phone's app to reach it; nothing for any other source.
+    fn gps_listen_help(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let Some(Ok(port)) = icarus_obd::gps::listen_port(&self.gps_src) else {
+            self.gps_here = None;
+            return;
+        };
+        let stale = self
+            .gps_here
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(2));
+        if stale {
+            self.gps_here = Some((std::time::Instant::now(), icarus_obd::gps::tether_here()));
+        }
+        let Some((_, here)) = &self.gps_here else {
+            return;
+        };
+        match here {
+            Ok(h) => {
+                ui.label(
+                    RichText::new(format!(
+                        "This laptop on the USB tether: {} ({}, network {}).",
+                        h.addr,
+                        h.iface,
+                        h.subnet()
+                    ))
+                    .strong(),
+                );
+                ui.label(format!(
+                    "In the phone's GPS app: client mode, the laptop's tether address {}, port {port}.",
+                    h.addr
+                ));
+            }
+            Err(why) => {
+                ui.label(RichText::new(format!("No USB tether yet: {why}.")).color(pal.amber));
+                ui.label(format!(
+                    "In the phone's GPS app: client mode, the laptop's tether address (shown here once tethered), port {port}."
+                ));
+            }
+        }
+        ui.label(
+            RichText::new(
+                "The firewall must let the phone in on this port from the tether's network: that rule is my own step (Icarus never changes the firewall).",
+            )
+            .weak()
+            .small(),
+        );
     }
 }
 

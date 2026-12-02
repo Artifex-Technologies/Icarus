@@ -15,9 +15,22 @@ fn source(spec: Option<&str>) -> Result<(String, Source), String> {
         .map(str::to_string)
         .or_else(|| std::env::var("ICARUS_GPS").ok().filter(|s| !s.is_empty()))
         .ok_or("which GPS? --gps /dev/ttyACM0 (a USB receiver), bt:AA:BB:CC:DD:EE:FF, tcp:HOST:PORT (a phone sharing \
-                its GPS) or sim; or set ICARUS_GPS")?;
-    eprintln!("listening to {spec}...");
-    Ok((spec.clone(), Source::open(&spec)?))
+                its GPS), phone (a phone on the USB tether sharing it), listen (a phone on the USB tether that connects \
+                to this laptop) or sim; or set ICARUS_GPS")?;
+    let (src, said) = Source::open_said(&spec)?;
+    eprintln!("listening to {said}...");
+    Ok((spec.clone(), src))
+}
+
+/// ICA-242: where a listening source is now (waiting, or connected and from where), and whether it has a fix.
+fn print_listening(src: &Source, fx: &Fix) {
+    if let Some(st) = src.status() {
+        let fixed = fx.valid || fx.quality.is_some_and(|q| q > 0);
+        println!(
+            "Source      {st}{}",
+            if fixed { ", with a fix" } else { ", no fix" }
+        );
+    }
 }
 
 fn speed_text(kmh: f64) -> String {
@@ -113,6 +126,7 @@ pub fn cmd_gps(a: &[String]) -> Result<(), String> {
     match sub {
         None => {
             let fx = gps::listen(&mut src, seconds)?;
+            print_listening(&src, &fx);
             print_fix(&fx, seconds, args.opt("position").is_some());
             Ok(())
         }
@@ -154,7 +168,10 @@ fn speed(args: &super::Args, src: &mut Source, seconds: f64) -> Result<(), Strin
                 errors.extend(err);
             }
             (None, _) => println!("  the vehicle did not report its speed"),
-            (_, None) => println!("  no GPS fix ({})", fx.summary()),
+            (_, None) => match src.status() {
+                Some(st) => println!("  no GPS fix ({}; {st})", fx.summary()),
+                None => println!("  no GPS fix ({})", fx.summary()),
+            },
         }
     }
     if dead >= 3 && dead * 2 >= rounds {

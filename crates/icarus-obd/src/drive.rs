@@ -1135,6 +1135,8 @@ pub struct Recorder {
     /// Why the GPS asked for is not followed, when it is not (it did not open), or why none could be chosen (the
     /// recording settings did not read, `Plan::settings_error`).
     pub gps_missing: Option<String>,
+    /// A listening GPS source's last state (connected, with a fix), so a change is said once (ICA-242).
+    gps_heard: Option<(bool, bool)>,
     /// The first row's time and the rows before it, and whether the rows-per-second line was said (ICA-218).
     rate_from: Option<(f64, usize)>,
     rate_said: bool,
@@ -1301,6 +1303,7 @@ impl Recorder {
             _awake: awake,
             awake_missing,
             gps_missing,
+            gps_heard: None,
             rate_from: None,
             rate_said: false,
             rate_after: RATE_AFTER_S,
@@ -1322,7 +1325,7 @@ impl Recorder {
             (Some(g), None) if g.fixed() => (
                 format!(
                     "GPS: {}, with a fix: positions, elevation and GPS speed are recorded.",
-                    g.said
+                    g.said_now()
                 ),
                 None,
             ),
@@ -1330,7 +1333,7 @@ impl Recorder {
                 format!(
                     "Note: the GPS ({}) has no fix yet: its columns stay empty until it has one (it needs a view of \
                      the sky).",
-                    g.said
+                    g.said_now()
                 ),
                 Some("GPS without a fix"),
             ),
@@ -1343,6 +1346,21 @@ impl Recorder {
         }
     }
 
+    /// ICA-242: a listening GPS source (`listen`) that connects, drops, or gains or loses its fix while recording, said
+    /// once each time it changes; nothing for any other source.
+    fn gps_news(&mut self) -> Option<String> {
+        let g = self.gps.as_ref()?;
+        let now = (g.listen_connected()?, g.fixed());
+        let was = self.gps_heard.replace(now);
+        (was.is_some_and(|w| w != now)).then(|| {
+            format!(
+                "GPS: {}, {}.",
+                g.said_now(),
+                if now.1 { "with a fix" } else { "no fix" }
+            )
+        })
+    }
+
     /// A part's `# gps:` line (ICA-234): the GPS followed and whether it has a fix as the part begins, that it did not
     /// open, or that none was chosen.
     fn gps_line(&self) -> String {
@@ -1350,11 +1368,11 @@ impl Recorder {
             (_, Some(w)) => format!("# gps: {w}"),
             (Some(g), None) if g.fixed() => format!(
                 "# gps: {}: positions, elevation and GPS speed in its columns",
-                g.said
+                g.said_now()
             ),
             (Some(g), None) => format!(
                 "# gps: {}: no fix as this part began, its columns empty until one comes",
-                g.said
+                g.said_now()
             ),
             (None, None) => "# gps: none chosen: no positions in this recording".into(),
         };
@@ -1580,6 +1598,7 @@ impl Recorder {
             self.answering = false;
         }
         s.rpm = s.values.iter().find(|v| v.0 == 0x0C).map(|v| v.1);
+        s.notes.extend(self.gps_news());
         // a value read in turn that never answered in the first minute is no longer asked (ICA-87)
         if !turn.is_empty() {
             let answered: Vec<u8> = s.values.iter().map(|v| v.0).collect();

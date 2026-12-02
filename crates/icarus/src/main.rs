@@ -157,7 +157,8 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              notification when it starts, stalls (no rows for 10 s), resumes and
                                              stops, unless --quiet or ICARUS_QUIET=1. GPS
                                              positions, elevation and speed as the window's GPS setting says;
-                                             --gps SOURCE (as icarus gps takes it) for this run, --gps none for none.
+                                             --gps SOURCE (as icarus gps takes it; --gps listen waits for my phone to
+                                             connect over the USB tether) for this run, --gps none for none.
                                              Whether it has positions is said at the start and in the file's # gps:
                                              line; a GPS missing or without a fix never holds the drive up. Its
                                              service: systemctl --user enable --now icarus-record
@@ -408,7 +409,11 @@ Tools:
                                              says about the receiver and its antenna. SOURCE: /dev/ttyACM0[@baud] (USB,
                                              9600 unless given), bt:MAC, tcp:HOST:PORT (a phone sharing its GPS),
                                              phone[:PORT] (a phone on the USB tether: its address found in the routing
-                                             table, port 10110 unless given) or sim; ICARUS_GPS sets a default.
+                                             table, port 10110 unless given), listen[:PORT] (a phone on the USB
+                                             tether that connects to this laptop: Icarus waits on the laptop's tether
+                                             address, port 10110 unless given, and says whether it is waiting or
+                                             connected and from where; the firewall rule letting the phone in is
+                                             mine to add) or sim; ICARUS_GPS sets a default.
                                              Positions only on screen, and only with --position
   icarus gps speed --adapter A [--gps SOURCE] [--seconds 10]
                                              GPS speed against the vehicle's own (PID 0D), once a second, then how far
@@ -4944,7 +4949,9 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         .opt("gps")
         .map(icarus_obd::gps::Follower::start)
         .transpose()?;
-    if gps.is_some() {
+    if let Some(g) = &gps {
+        // ICA-242: a listening source says whether it waits or is connected, and from where
+        eprintln!("GPS: {}", g.said_now());
         names.extend(icarus_obd::gps::COLUMNS.iter().map(|c| c.to_string()));
     }
     if let Some(f) = csv.as_mut() {

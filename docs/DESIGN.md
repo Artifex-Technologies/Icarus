@@ -801,6 +801,17 @@ needs. The rules it keeps:
   NMEA 0183 port) unless named (`gps::open_phone`). Nothing answering is said in plain words (no app running, another
   port, not tethered). The stream is only read: Icarus sends the phone nothing, and positions go only into the recording
   on this computer.
+- **The phone connecting in** (`listen[:PORT]`, ICA-242, `gps/listen.rs`): for a phone app that only works as a
+  client. The tether is found as for `phone` (`tether_in`), then the laptop's own IPv4 address on that interface
+  (`iface_v4`, the one whose network holds the phone; a network wider than /16 is refused). It binds only there, never
+  0.0.0.0. No tether: it says so and looks again every `gps::RETRY` (5 s, the source's own limit); a new address means
+  a new bind. A peer outside the interface's own network is closed at once and logged once. One connection at a time:
+  a new one replaces the held one only once that has gone quiet (`gps::REPLACE_AFTER`, 2 s). Lines are NMEA only (`$`
+  or `!`, printable, at most `gps::MAX_LINE` = 256 bytes, checksums checked when present), read through a bounded
+  buffer; nothing valid for `gps::IDLE` (5 s) drops the connection. Nothing is ever sent to the peer. The state
+  (waiting, connected and from where, with a fix) is said on the Tools page, by `icarus gps`, at a recording's start
+  and when it changes during one. Icarus never touches the firewall: Heimdall's firewall drops incoming by default,
+  and the rule letting the phone in (TCP 10110 on the tether, from its network) is my own step.
 - **Guest mode**: the GPS choice made in a guest session holds for that session only and is not kept, so a later
   recording (the service's included) never opens a source a guest named; a guest's drive is not recorded, so no
   position is written.
@@ -1714,6 +1725,8 @@ Definitions list offers `.xml` files too. The rules:
 - A phone on the USB tether as the GPS (`phone`) is tested on a stand-in on this computer's loopback only: no phone
   app has been tried with Icarus. A USB Ethernet adapter or dock on the cdc_ether or cdc_ncm driver with a gateway
   would be taken for a tether; the source says which interface and driver it took.
+- The phone connecting in (`listen`) is tested on this computer's loopback only, with a made-up tether: no phone app
+  has connected to it yet.
 
 - The bench check (ICA-193) is tested on the simulated bench ECM only: no real ECM has been on my bench yet. Its
   supply limits are Icarus's defaults, from no source, and the addresses that tell a vehicle from a bench are the
