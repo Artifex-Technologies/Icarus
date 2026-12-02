@@ -15,7 +15,7 @@ mod window_tests;
 use edit::{box_value, edit_bar, map_keys, show_value, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
 use find::{Filter, LastLog, Level, Pick};
-use icarus_core::block::Block;
+use icarus_core::block::{Block, Op};
 use icarus_core::def::{fmt_num, Definition, Element, Kind};
 use icarus_core::history::{Entry, History};
 use icarus_core::mapunits::Shown;
@@ -869,9 +869,21 @@ impl Maps {
             MapEdit::Cells(op) => match (e, block, e.and_then(data_of)) {
                 (Some(e), Some(b), Some(d)) => {
                     let sh = Shown::new(&d.units, us);
+                    // a value typed past a limit but shown as it, taken at the limit: said in the history
+                    let mut what = sh.describe(&op, d);
+                    if let Op::Set(v) = op {
+                        if let Some(note) = sh
+                            .reading(value_text, false, true, d)
+                            .ok()
+                            .filter(|r| r.value == v)
+                            .and_then(|r| sh.at_limit_note(&r, d))
+                        {
+                            what = format!("{what}, {} {}: {note}", value_text.trim(), sh.unit);
+                        }
+                    }
                     sh.check(&op).and_then(|()| {
                         history
-                            .record(def, rom, Some(e), &sh.describe(&op, d), &time, |rom| {
+                            .record(def, rom, Some(e), &what, &time, |rom| {
                                 def.edit_cells(rom, e, b, &op).map(|_| ())
                             })
                             .map(|_| String::new())

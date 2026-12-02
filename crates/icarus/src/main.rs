@@ -78,13 +78,16 @@ definition, whose bases are read from the same folder; a regular file of at most
                                              change one value, table cell (from 0) or switch (on/off) and save a NEW file
                                              (never over one), its checksums corrected where they are known
                                              (<definition>.checksums.toml beside the definition, or --checksums); with
-                                             --version the change is kept as a named version of the image instead. A
-                                             bare VALUE (and --add N) is in the definition's own units, whatever
-                                             ICARUS_UNITS or the locale says; a unit after it converts (70mph, 158F,
-                                             14.7psia), stored as the nearest value the cell holds. Both units are said
+                                             --version the change is kept as a named version of the image instead. For a
+                                             map whose unit show converts (°C, km/h, kPa abs...), VALUE and --add N must
+                                             name their unit, either one (70mph, 113kph, 158F, 70C): a bare number is
+                                             refused whatever ICARUS_UNITS or the locale says, since show prints such a
+                                             map in either unit. Other maps take a bare number in their own unit. Stored
+                                             as the nearest value the cell holds; both units are said
   icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane
                                              the same for a block of a table (the whole table without --rows/--cols):
-                                             VALUE in every cell, N added, P % of each value, smoothed, or interpolated
+                                             VALUE in every cell, N added, P % of each value (as the definition keeps
+                                             it, whatever unit show prints), smoothed, or interpolated
                                              between the ends kept; refused as a whole when any cell is
   icarus set IMAGE.bin DEF NAME --from FILE.tsv
                                              the values in a tab-separated file with axes (as show --tsv writes it), put
@@ -1188,8 +1191,8 @@ fn block_arg(args: &Args, d: &icarus_core::def::Data) -> Result<Block, String> {
 
 /// The operation `icarus set` asks of a block: VALUE, or one of --add, --scale, --smooth, --interpolate. None for a
 /// single cell's VALUE (no block option given). VALUE and --add are read into the definition's units (`d`'s, ICA-142):
-/// a bare number is in them whatever the units setting, and a unit after it ("70mph", "9F") converts; --scale is a
-/// percentage, unitless.
+/// a unit after them ("70mph", "9F") converts, and a bare number is refused for a map whose unit `show` converts
+/// (`Shown::read`); --scale is a percentage of the values as the definition keeps them.
 fn block_op(
     args: &Args,
     value: Option<&String>,
@@ -1292,9 +1295,9 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let mut rom = Rom::new(load_image(image, Some(&def))?);
     let specs = load_checksums(defp, args.opt("checksums"), rom.len())?;
     let e = def.element(name).map_err(|e| e.to_string())?;
-    // values said in both units (ICA-142), the units setting's first as `icarus show` gives them; a value typed is in
-    // the definition's own units unless a unit follows it (`Shown::read`), so a number means the same whatever the
-    // locale
+    // values said in both units (ICA-142), the units setting's first as `icarus show` gives them; a value typed must
+    // name its unit for a map whose unit is converted (`Shown::read`), so a number never means one unit on one machine
+    // and another elsewhere
     let data = match &e.kind {
         Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => Some(d),
         Kind::Flag(_) => None,
@@ -1308,7 +1311,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
         return Err("--from puts the file's values where its axes say: no VALUE with it".into());
     }
     if args.opt("from").is_some() || op.is_some() {
-        if !set_block(&def, &mut rom, e, &args, op, &sh)? {
+        if !set_block(&def, &mut rom, e, &args, op, &sh, value)? {
             return Ok(());
         }
         return keep_edit(&rom, &def, &specs, image, &args);
@@ -1336,7 +1339,8 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
         }
         Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => {
             // in the definition's units (a unit typed converted once); `set` stores the nearest value the cell holds
-            let v = sh.read(value, false, false, d)?;
+            let r = sh.reading(value, false, false, d)?;
+            let v = r.value;
             let (row, col) = (num("row")?.unwrap_or(0), num("col")?.unwrap_or(0));
             if matches!(e.kind, Kind::Table(_))
                 && (args.opt("row").is_none() || args.opt("col").is_none())
@@ -1364,7 +1368,14 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
                     d.units
                 );
             }
-            if (stored - v).abs() > 1e-9 {
+            if let Some(note) = sh.at_limit_note(&r, d) {
+                // typed past a limit but shown as it: taken as the limit, and said
+                println!(
+                    "  (stored as {}: {} typed, {note})",
+                    sh.both(stored, d.decimals),
+                    value.trim()
+                );
+            } else if (stored - v).abs() > 1e-9 {
                 // with both units: what was typed, and what it is in the definition's
                 let (as_stored, asked) = if sh.converts() {
                     let asked = sh.describe(&Op::Set(v), d);
@@ -1393,6 +1404,7 @@ fn set_block(
     args: &Args,
     op: Option<Op>,
     sh: &Shown,
+    value: Option<&String>,
 ) -> Result<bool, String> {
     if args.opt("row").is_some() || args.opt("col").is_some() {
         return Err("--row and --col choose one cell; a block is --rows A-B and --cols C-D".into());
@@ -1423,11 +1435,22 @@ fn set_block(
             )
         }
     };
-    sh.check(&op)
-        .map_err(|x| format!("{x} (ICARUS_UNITS=metric for the command)"))?;
+    // a percentage scales the definition's values whatever is shown (a value typed here is in the definition's units
+    // unless a unit is named), so the window's refusal of Scale on °C shown as °F does not apply here
     let changes = def
         .edit_cells(rom, e, block, &op)
         .map_err(|x| sh.refused(&op, d, &x.to_string()))?;
+    // a VALUE typed past a limit but shown as it, taken at the limit: said
+    let at_limit = match (&op, value) {
+        (Op::Set(v), Some(text)) => sh
+            .reading(text, false, false, d)
+            .ok()
+            .filter(|r| r.value == *v)
+            .and_then(|r| sh.at_limit_note(&r, d))
+            .map(|note| format!(", {} typed: {note}", text.trim())),
+        _ => None,
+    }
+    .unwrap_or_default();
     let cells = block.rows() * block.cols();
     let others = if matches!(op, Op::Values(_)) {
         "already held the value pasted, as near as the cell stores it"
@@ -1435,7 +1458,7 @@ fn set_block(
         "unchanged"
     };
     println!(
-        "{}, rows {}-{}, columns {}-{}: {} ({} cell(s) changed, {} {others})",
+        "{}, rows {}-{}, columns {}-{}: {}{at_limit} ({} cell(s) changed, {} {others})",
         e.title,
         block.top,
         block.bottom,

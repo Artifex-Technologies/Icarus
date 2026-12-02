@@ -76,7 +76,9 @@ const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
 
 /// ICA-142: a speed limit in "kph" at 0x26, one a step, its columns at coolant temperatures stored at 0x2A in "degC"
 /// (the stored number less 40); added to `DEF` only for the test of units (`with_speed_limit`), so the other tests'
-/// counts of maps stay as they are; and a fan temperature at 0x2D in "degC" (less 40), 0 to 119 °C.
+/// counts of maps stay as they are; and two fan temperatures in "degC", 0 to 119 °C: at 0x2D the
+/// stored number less 40, and at 0x2E fiftieths above 114 (251 stored: 119.02 °C, past the maximum, as a stock image
+/// can hold).
 const SPEED_LIMIT: &str = r#"  <XDFTABLE uniqueid="0x6">
     <title>Speed limit</title>
     <XDFAXIS id="x">
@@ -102,6 +104,15 @@ const SPEED_LIMIT: &str = r#"  <XDFTABLE uniqueid="0x6">
     <max>119</max>
     <MATH equation="X-40"><VAR id="X" /></MATH>
   </XDFCONSTANT>
+  <XDFCONSTANT uniqueid="0x8">
+    <title>Fan off</title>
+    <EMBEDDEDDATA mmedaddress="0x2E" mmedelementsizebits="8" />
+    <units>degC</units>
+    <decimalpl>1</decimalpl>
+    <min>0</min>
+    <max>119</max>
+    <MATH equation="X*0.02+114"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
 "#;
 
 /// The fuel map as stored: 10 13 30 / 25 44 60 / 70 80 98.
@@ -119,7 +130,12 @@ fn with_speed_limit(home: &TestHome) -> Harness<'static, Maps> {
     opened_with(
         home,
         &def,
-        &[(0x26, &[100, 112]), (0x2A, &[100, 130]), (0x2D, &[110])],
+        &[
+            (0x26, &[100, 112]),
+            (0x2A, &[100, 130]),
+            (0x2D, &[110]),
+            (0x2E, &[251]),
+        ],
     )
 }
 
@@ -763,6 +779,12 @@ fn limits_scale_and_unnamed_paste_on_the_page() {
     type_in(&mut h, "158.0", "246.2");
     assert_eq!(stored(&h, 0x2D), 159, "the maximum, 119 °C");
     assert_eq!(h.state().value_text, "246.2");
+    // typed past the maximum but shown as it (246.24 shows as 246.2): taken as the limit, and the history says so
+    type_in(&mut h, "246.2", "100 degC");
+    assert_eq!(stored(&h, 0x2D), 140);
+    type_in(&mut h, "212.0", "246.24");
+    assert_eq!(stored(&h, 0x2D), 159);
+    h.get_by_label_contains("246.24 °F: taken as the limit, 119 °C");
     type_in(&mut h, "246.2", "100 degC");
     assert_eq!(stored(&h, 0x2D), 140);
     type_in(&mut h, "212.0", "119 degC");
@@ -789,6 +811,28 @@ fn limits_scale_and_unnamed_paste_on_the_page() {
     h.run();
     h.get_by_label_contains("scale works on the definition's °C values: switch to Metric to scale");
     assert_eq!(h.state().history.entries().len(), before);
+
+    // Set on an untouched box whose cell is stored past the maximum (119.02 °C, shown as 246.2 °F): refused, as with
+    // metric shown, never moved quietly to the limit
+    h.get_by_label("Fan off").click();
+    h.run();
+    for customary in [true, false] {
+        h.state_mut().customary = Some(customary);
+        h.run();
+        let shown = if customary { "246.2" } else { "119.0" };
+        assert_eq!(h.state().value_text, shown);
+        let value =
+            h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some(shown));
+        value.focus();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(stored(&h, 0x2E), 251, "customary {customary}");
+        h.get_by_label_contains("119.02 is outside the definition's limits (0 to 119)");
+        h.key_press(Key::Escape);
+        h.run();
+    }
+    h.state_mut().customary = Some(true);
+    h.run();
 
     // a grid pasted with no unit named, for the map in kph shown as mph
     h.get_by_label("Speed limit").click();

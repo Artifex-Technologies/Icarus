@@ -13,7 +13,7 @@
 //! and names its unit (`Definition::from_tsv` refuses text that does not, for a map in a unit converted here).
 
 use crate::block::Op;
-use crate::def::{fmt_num, Axis, Data, DefError, Definition, Table};
+use crate::def::{fmt_num, said_num, Axis, Data, DefError, Definition, Table};
 use crate::moddata::units;
 use crate::rom::Rom;
 
@@ -118,6 +118,14 @@ impl Conv {
     }
 }
 
+/// A value read from what was typed (`Shown::reading`), in the definition's units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    pub value: f64,
+    /// The limit it was taken at: it was typed past it, but shows as the limit shown (`Shown::at_limit_note`).
+    pub at_limit: Option<f64>,
+}
+
 /// Whether values in `unit` (a definition's unit text) are ones this layer converts, whatever the setting: copied text
 /// must then name its unit (`Definition::from_tsv`).
 pub fn converted(unit: &str) -> bool {
@@ -187,25 +195,46 @@ impl Shown {
         }
     }
 
-    /// A value as shown (`shown`), in the definition's unit, at `d`'s limit when it is past it by less than half the
-    /// last digit shown (the maximum shown as 246.2 °F, typed back, is the maximum 119 °C, not 119.00000000000001 and
-    /// refused). A value further past is left past, for `set` to refuse.
+    /// A cell's value as shown, kept in full (`shown`, the window's value box untouched), in the definition's unit: at
+    /// `d`'s limit only when the trip through the shown unit put it past by a float's hair (the maximum, 119 °C, comes
+    /// back as 119.00000000000001). A stored value past a limit by more (119.02 against 119) stays past it, for `set` to
+    /// refuse as it does with metric shown: pressing Set on an untouched box never moves a cell quietly.
     pub fn own_value(&self, shown: f64, d: &Data) -> f64 {
-        self.snap(self.to_own(shown), d)
-    }
-
-    /// `v` (in the definition's unit, from a value converted) at `d`'s limit when past it by less than half the last
-    /// digit shown, converted.
-    fn snap(&self, v: f64, d: &Data) -> f64 {
-        let Some(c) = self.conv.filter(|_| self.on) else {
-            return v;
-        };
-        let half = 0.5 * 10f64.powi(-(self.decimals(d.decimals) as i32)) / c.scale.abs();
+        let v = self.to_own(shown);
+        let hair = |m: f64| (v - m).abs() <= 1e-9 * m.abs().max(1.0);
         match (d.min, d.max) {
-            (_, Some(m)) if v > m && v - m <= half => m,
-            (Some(m), _) if v < m && m - v <= half => m,
+            (_, Some(m)) if v > m && hair(m) => m,
+            (Some(m), _) if v < m && hair(m) => m,
             _ => v,
         }
+    }
+
+    /// A value typed in the unit shown (`shown`; converted, `own`), at `d`'s limit when it is past it but shows as the
+    /// limit shows (246.24 °F typed shows as 246.2 °F, the maximum 119 °C as shown): what the screen offers as the
+    /// limit is the limit. Said back (`Reading::at_limit`). A value that shows past the limit shown is left past, for
+    /// `set` to refuse.
+    fn snap(&self, shown: f64, own: f64, d: &Data) -> Reading {
+        let dec = self.decimals(d.decimals);
+        let shows_as = |m: f64| fmt_num(shown, dec) == fmt_num(self.to_shown(m), dec);
+        let at = match (d.min, d.max) {
+            (_, Some(m)) if own > m && shows_as(m) => Some(m),
+            (Some(m), _) if own < m && shows_as(m) => Some(m),
+            _ => None,
+        };
+        Reading {
+            value: at.unwrap_or(own),
+            at_limit: at,
+        }
+    }
+
+    /// What a reading taken at a limit says: "taken as the limit, 119 °C"; None for any other.
+    pub fn at_limit_note(&self, r: &Reading, d: &Data) -> Option<String> {
+        r.at_limit.map(|m| {
+            format!(
+                "taken as the limit, {}",
+                with_unit(said_num(m, d.decimals), self.own_label())
+            )
+        })
     }
 
     /// The decimals a value is shown with, the definition giving `own`: as many as make the shown value at least as
@@ -243,7 +272,8 @@ impl Shown {
 
     /// Whether `op` (in the definition's units) can be done as the values are shown: a percentage of a unit with an
     /// offset (°C shown as °F) is refused, since 110 % of 70 °C is not 110 % of 158 °F. A unit with none (km/h shown as
-    /// mph) scales the same either way.
+    /// mph) scales the same either way. The window asks this; the command line does not, since its values are read in
+    /// the definition's units and its percentage says it scales them (`describe`).
     pub fn check(&self, op: &Op) -> Result<(), String> {
         match (op, self.conv) {
             (Op::Scale(_), Some(c)) if self.on && c.offset != 0.0 => Err(format!(
@@ -272,6 +302,8 @@ impl Shown {
         match op {
             Op::Set(v) => format!("set to {}", pair(self.to_shown(*v), *v)),
             Op::Add(v) => format!("add {}", pair(v * c.scale, *v)),
+            // a percentage works on the values as kept (ICA-142 review), which the command line scales whatever is shown
+            Op::Scale(_) => format!("{} of the definition's {} values", op.describe(d), c.metric),
             other => other.describe(d),
         }
     }
@@ -304,47 +336,79 @@ impl Shown {
 
     /// A value typed, in the definition's units (ICA-142). A unit may follow the number ("70 mph", "70mph", "119 kph"):
     /// the definition's own (the value taken as it is, with no trip through the other unit) or the customary one of the
-    /// pair, converted. A bare number is in the unit shown when `bare_shown` (the window, whose cells show that unit),
-    /// else in the definition's own (the command line, where a number means the same whatever the locale). A difference
-    /// (`delta`, an amount added) is converted without the offset; a value converted to just past one of `d`'s limits is
-    /// taken at it (`own_value`). Refused, with the reason, for a text that is not a number, a number no cell holds, or
-    /// another unit.
+    /// pair, converted. A bare number is in the unit shown when `bare_shown` (the window, whose cells show that unit).
+    /// Otherwise (the command line) a bare number is taken as it is for a unit not converted here, and refused for one
+    /// that is, whatever the setting: `show` prints such a map in one unit or the other, so the number alone could
+    /// mean either ("name the unit: 200 °F or 93.3 °C"). A difference (`delta`, an amount added) is converted without
+    /// the offset; a value typed past one of `d`'s limits that shows as the limit shown is taken at it (`snap`).
+    /// Refused, with the reason, for a text that is not a number, a number no cell holds, or another unit.
     pub fn read(&self, text: &str, delta: bool, bare_shown: bool, d: &Data) -> Result<f64, String> {
+        self.reading(text, delta, bare_shown, d).map(|r| r.value)
+    }
+
+    /// `read`, saying whether the value was taken at a limit (`Reading`).
+    pub fn reading(
+        &self,
+        text: &str,
+        delta: bool,
+        bare_shown: bool,
+        d: &Data,
+    ) -> Result<Reading, String> {
         let (v, rest) = number(text)?;
+        let plain = |value: f64| Reading {
+            value,
+            at_limit: None,
+        };
+        // a number typed in the customary unit, converted (even with metric shown: its own conversion)
         let from_customary = |c: Conv| {
             if delta {
-                v / c.scale
+                plain(v / c.scale)
             } else {
-                self.snap(c.to_metric(v), d)
+                let on = Shown {
+                    on: true,
+                    ..self.clone()
+                };
+                on.snap(v, c.to_metric(v), d)
             }
         };
         if rest.is_empty() {
-            return Ok(match self.conv {
-                Some(c) if bare_shown && self.on => from_customary(c),
-                _ => v,
-            });
+            return match self.conv {
+                Some(c) if bare_shown && self.on => Ok(from_customary(c)),
+                Some(c) if !bare_shown => Err(self.name_the_unit(v, c, delta, d)),
+                _ => Ok(plain(v)),
+            };
         }
         if same_unit(rest, &self.own)
             || self.conv.is_some_and(|c| recognize(rest) == Some(c.metric))
         {
-            return Ok(v);
+            return Ok(plain(v));
         }
         if let Some(c) = self
             .conv
             .filter(|c| recognize_customary(rest) == Some(c.customary))
         {
-            // the customary unit typed is converted even with metric shown (its own conversion, not the setting's)
-            let on = Shown {
-                on: true,
-                ..self.clone()
-            };
-            return Ok(if delta {
-                v / c.scale
-            } else {
-                on.snap(c.to_metric(v), d)
-            });
+            return Ok(from_customary(c));
         }
         Err(self.not_this_unit(rest))
+    }
+
+    /// Why a bare number is refused on the command line for a map in a unit converted here (ICA-142 review): `show`
+    /// prints it in one unit or the other as the setting says, so the number alone could mean either. The two ways to
+    /// write the same value, as the customary unit reads it: "name the unit: 200 °F or 93.3 °C".
+    fn name_the_unit(&self, v: f64, c: Conv, delta: bool, d: &Data) -> String {
+        let metric = if delta { v / c.scale } else { c.to_metric(v) };
+        let dec = Shown::new(&self.own, true).decimals(d.decimals);
+        format!(
+            "{} has no unit, and this map's values are shown in {} or {} as the units setting says: name the unit: \
+             {} {} or {} {}",
+            fmt_num(v, dec),
+            c.customary,
+            c.metric,
+            fmt_num(v, dec),
+            c.customary,
+            fmt_num(metric, d.decimals.max(dec)),
+            c.metric
+        )
     }
 
     fn not_this_unit(&self, rest: &str) -> String {
@@ -652,22 +716,38 @@ mod tests {
         assert_eq!(metric.read("113", false, true, &d).unwrap(), 113.0);
     }
 
-    /// ICA-142 review: on the command line a bare number is in the definition's own units whatever the setting
-    /// (`bare_shown` false): 113 is 113 km/h with mph shown, and a unit typed is what converts ("70mph").
+    /// ICA-142 review: on the command line (`bare_shown` false) a bare number is refused for a map in a unit converted
+    /// here, whatever the setting, naming the two ways to write it; a unit typed is what converts ("70mph"), and a
+    /// bare number for a unit not converted is taken as it is.
     #[test]
-    fn a_bare_number_on_the_command_line_is_in_the_definitions_units() {
+    fn a_bare_number_on_the_command_line_needs_its_unit() {
         let (def, _) = fixture();
         let (_, d) = z(&def, "Speed");
         for customary in [true, false] {
             let sh = Shown::new(&d.units, customary);
-            assert_eq!(sh.read("113", false, false, &d).unwrap(), 113.0);
+            let err = sh.read("113", false, false, &d).unwrap_err();
+            assert!(
+                err.ends_with("name the unit: 113.0 mph or 181.9 km/h"),
+                "{err}"
+            );
+            let err = sh.read("5", true, false, &d).unwrap_err();
+            assert!(err.ends_with("name the unit: 5.0 mph or 8.0 km/h"), "{err}");
             assert!((sh.read("70mph", false, false, &d).unwrap() - 112.654).abs() < 0.001);
+            assert_eq!(sh.read("113 km/h", false, false, &d).unwrap(), 113.0);
             assert!((sh.read("5 mph", true, false, &d).unwrap() - 8.047).abs() < 0.001);
         }
         let (_, c) = z(&def, "Coolant target");
         let sh = Shown::new(&c.units, true);
-        assert_eq!(sh.read("70", false, false, &c).unwrap(), 70.0);
+        let err = sh.read("200", false, false, &c).unwrap_err();
+        assert!(err.ends_with("name the unit: 200.0 °F or 93.3 °C"), "{err}");
         assert!((sh.read("158F", false, false, &c).unwrap() - 70.0).abs() < 1e-9);
+        let (_, spark) = z(&def, "Spark");
+        assert_eq!(
+            Shown::new(&spark.units, true)
+                .read("12.5", false, false, &spark)
+                .unwrap(),
+            12.5
+        );
     }
 
     /// ICA-142: a °F value typed into a map kept in half degrees C stores the nearest half degree: 158.5 °F is
@@ -734,10 +814,24 @@ mod tests {
                     "{title}: {text}"
                 );
             }
-            // the value box's own path, the cell's shown value kept in full
+            // the value box's own path, the cell's shown value kept in full: the limit back within a float's hair,
+            // and a stored value past it by more stays past (119.02 against 119), to be refused as with metric
             assert_eq!(sh.own_value(sh.to_shown(119.0) + 1e-9, &d), 119.0);
             assert!(sh.own_value(sh.to_shown(119.0) + 0.2, &d) > 119.0);
+            assert!(sh.own_value(sh.to_shown(119.02), &d) > 119.0);
         }
+        // a value typed past the limit that shows as the limit shown is taken as the limit, and says so; one that shows
+        // past it is not
+        let (_, d) = z(&def, "Fan on");
+        let sh = Shown::new(&d.units, true);
+        let r = sh.reading("246.24", false, true, &d).unwrap();
+        assert_eq!((r.value, r.at_limit), (119.0, Some(119.0)));
+        assert_eq!(
+            sh.at_limit_note(&r, &d).as_deref(),
+            Some("taken as the limit, 119 °C")
+        );
+        let r = sh.reading("246.26", false, true, &d).unwrap();
+        assert!(r.value > 119.0 && r.at_limit.is_none(), "{r:?}");
         // past the limit by more than the last digit shown: refused, in both units
         let (_, d) = z(&def, "Fan on");
         let sh = Shown::new(&d.units, true);

@@ -215,17 +215,23 @@ absolute shown as "14.6 psi" reads as boost. The conversion is `moddata::units::
 uses; its inverse is worked out from it, so no factor is written twice. `Shown::decimals` shows enough decimals that
 the value shown, typed back, is the same stored number (km/h at 0 decimals is mph at 1).
 
-A value typed is read into the definition's units once (`Shown::read`). A bare number is in the unit shown in the
-window (its cells show it) and in the definition's own on the command line, whatever `ICARUS_UNITS` or the locale
-says: a script's number must not change meaning with the machine it runs on. A unit after the number converts, either
-one of the pair; one in the definition's own unit is taken as it is, with no trip through the other unit (which could
-land a hair past a limit). A value converted to just past a limit, by less than half the last digit shown, is taken at
-the limit (`Shown::own_value`): I chose snapping over comparing the limits with a tolerance, so `set` and its limits
-stay exactly as they were, and the maximum shown, typed back, is the maximum. Every edit is then made in the
-definition's units through `edit_cells`, `set` and `step` unchanged: the limits, ICA-199's refusals and `CHECKS_DONE`
-hold, and `set` finds the nearest value the cell holds. An amount added is a difference (9 °F is 5 °C). A percentage
-has no unit, and while a unit with an offset is shown converted (°C as °F) it is refused (`Shown::check`), since 110 %
-of 70 °C is not 110 % of 158 °F; km/h shown as mph scales the same either way. A refusal says what was asked in both
+A value typed is read into the definition's units once (`Shown::reading`). A bare number is in the unit shown in the
+window (its cells show it). On the command line it is refused for a map in a unit converted here, whatever
+`ICARUS_UNITS` or the locale says: `show` prints such a map in one unit or the other, so a bare number could mean
+either, and a script's number must not change meaning with the machine it runs on. The refusal names both ways to
+write it; a map in a unit not converted takes a bare number as before. A unit after the number converts, either one
+of the pair; one in the definition's own unit is taken as it is, with no trip through the other unit (which could land
+a hair past a limit). I chose snapping over comparing the limits with a tolerance, so `set` and its limits stay as they
+are: a value typed past a limit is taken at it only when it shows as the limit shown (`fmt_num` of both at the shown
+decimals), and `Reading::at_limit` makes the history line and the command say "taken as the limit, 119 °C". A cell's
+value kept in full behind the window's untouched box is only brought back from a float's hair (`Shown::own_value`), so
+Set on it never moves a stock value that is past a limit (119.02 against 119): it is refused, as with Metric. Every
+edit is then made in the definition's units through `edit_cells`, `set` and `step` unchanged: the limits, ICA-199's
+refusals and `CHECKS_DONE` hold, and `set` finds the nearest value the cell holds. An amount added is a difference (9
+°F is 5 °C). A percentage has no unit. In the window, while a unit with an offset is shown converted (°C as °F), it is
+refused (`Shown::check`), since 110 % of 70 °C is not 110 % of 158 °F; km/h shown as mph scales the same either way.
+The command line reads no value in the unit shown, so it scales the values as the definition keeps them, whatever the
+setting, and its line says so ("scale by 50 % of the definition's °C values"). A refusal says what was asked in both
 units, gives its numbers in the definition's units (`def::said_num`, not a float's every digit), and the limits in the
 unit shown. The history's cells, versions and the image stay in the definition's units and are converted only to be
 shown; the history's line and the command give both ("158 °F (70 °C)"). Stored and linked axes in a known unit are

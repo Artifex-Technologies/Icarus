@@ -1366,15 +1366,19 @@ gauge: "kPa abs", "kPa(a)" or "kPaA" shows psia, "kPa gauge", "kPa(g)" or "kPaG"
 plain "kPa" or "bar" stays as it is, since 101 kPa absolute shown as 14.6 psi reads as boost. The unit comes from the
 definition's own text ("C", "°C", "degC", "deg C", "km/h", "kph"...); any other unit is shown as it is.
 
-In the window, a number typed is in the unit the cells show. On the command line, a bare number is always in the
-definition's own units, whatever `ICARUS_UNITS` or the locale says, so a script means the same number everywhere. Either
-way a unit may follow the number, either one of the pair (`70mph`, `158F`, `14.7psia`, `119kph`); one typed in the
-definition's own unit is taken as it is. The value is turned into the definition's units once and stored as the nearest
-value the cell holds, through the same edit as always (the limits and refusals hold). A value converted to just past a
-limit, by less than half the last digit shown, is taken at the limit: the maximum shown, typed back, is the maximum. A
-refusal gives its numbers in the definition's units and the limits in the unit shown too. The edit history and the
-command say both units, as in "158 °F (70 °C)". Add takes a difference (9 °F adds 5 °C). Scale is a percentage and has
-no unit; while °C are shown as °F it is refused (110 % of 70 °C is not 110 % of 158 °F): switch to Metric to scale.
+In the window, a number typed is in the unit the cells show. On the command line, `show` prints such a map in one unit
+or the other as the setting says, so a value for it (VALUE, `--add`) must name its unit: a bare number is refused,
+whatever `ICARUS_UNITS` or the locale says, with both ways to write it ("name the unit: 200.0 °F or 93.3 °C"). A map
+in a unit not converted takes a bare number as before. Either way a unit may follow the number, either one of the pair
+(`70mph`, `158F`, `14.7psia`, `119kph`); one typed in the definition's own unit is taken as it is. The value is turned
+into the definition's units once and stored as the nearest value the cell holds, through the same edit as always (the
+limits and refusals hold). A value typed past a limit that shows as the limit shown (246.24 °F against a maximum shown
+as 246.2 °F) is taken as the limit, and the history line and the command say "taken as the limit, 119 °C". A cell's
+own value is never moved that way: Set on an untouched box whose cell is stored past a limit is refused, as with
+Metric. A refusal gives its numbers in the definition's units and the limits in the unit shown too. The edit history
+and the command say both units, as in "158 °F (70 °C)". Add takes a difference (9 °F adds 5 °C). Scale is a percentage
+and has no unit. In the window it is refused while °C are shown as °F (110 % of 70 °C is not 110 % of 158 °F): switch
+to Metric to scale. On the command line it scales the values as the definition keeps them, and says so.
 
 The image, the history's cells and versions keep the definition's units, so nothing is converted twice. Copied text
 (Ctrl+C, `show --tsv`) is always in the definition's own units, and its first field names that unit: a copy pasted back
@@ -1382,8 +1386,8 @@ changes nothing whatever the setting. Text whose first field is empty is refused
 another unit, whatever the setting ("name the unit: kph"): a grid typed as the cells showed it would be stored wrong.
 
 ```sh
-ICARUS_UNITS=us icarus set IMAGE.bin FILE.xdf "Speed limit" 70mph --row 0 --col 3   # stored as the nearest km/h
-icarus set IMAGE.bin FILE.xdf "Speed limit" 113 --row 0 --col 3                     # 113 km/h, whatever the locale
+icarus set IMAGE.bin FILE.xdf "Speed limit" 70mph --row 0 --col 3     # stored as the nearest km/h
+icarus set IMAGE.bin FILE.xdf "Speed limit" 113kph --row 0 --col 3    # 113 km/h; a bare 113 is refused
 ```
 
 Every edit is saved as a new file (`IMAGE-edited.bin` beside it, or in the vehicle's Custom tunes folder when the image is in

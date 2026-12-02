@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// A speed limit in "kph" at 0x00 (one a step), its columns at coolant temperatures stored at 0x04 in "degC" (the
-/// stored number less 40); and a coolant target at 0x08 in "C", half a degree a step (X/2 - 40).
+/// stored number less 40); a coolant target at 0x08 in "C", half a degree a step (X/2 - 40); a fan temperature at 0x0C
+/// in "degC" (less 40), 0 to 119 °C; and a spark offset at 0x0D in "deg" (an angle: not converted).
 const DEF: &str = r#"<XDFFORMAT version="1.70">
   <XDFHEADER><deftitle>Test</deftitle></XDFHEADER>
   <XDFTABLE uniqueid="0x1">
@@ -36,6 +37,22 @@ const DEF: &str = r#"<XDFFORMAT version="1.70">
       <MATH equation="X/2-40"><VAR id="X" /></MATH>
     </XDFAXIS>
   </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x3">
+    <title>Fan on</title>
+    <EMBEDDEDDATA mmedaddress="0x0C" mmedelementsizebits="8" />
+    <units>degC</units>
+    <decimalpl>1</decimalpl>
+    <min>0</min>
+    <max>119</max>
+    <MATH equation="X-40"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
+  <XDFCONSTANT uniqueid="0x4">
+    <title>Spark offset</title>
+    <EMBEDDEDDATA mmedaddress="0x0D" mmedelementsizebits="8" />
+    <units>deg</units>
+    <decimalpl>1</decimalpl>
+    <MATH equation="X/2"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
 </XDFFORMAT>"#;
 
 struct Home(PathBuf);
@@ -50,6 +67,8 @@ impl Home {
         img[0x00..0x02].copy_from_slice(&[100, 112]); // 100 and 112 km/h
         img[0x04..0x06].copy_from_slice(&[100, 130]); // at 60 and 90 °C
         img[0x08..0x0A].copy_from_slice(&[220, 222]); // 70.0 and 71.0 °C
+        img[0x0C] = 110; // 70 °C
+        img[0x0D] = 20; // 10 deg
         std::fs::write(dir.join("stock.bin"), img).unwrap();
         std::fs::write(dir.join("test.xdf"), DEF).unwrap();
         Home(dir)
@@ -144,12 +163,13 @@ fn a_map_is_shown_in_the_units_chosen() {
     assert!(metric.contains("100") && metric.contains("112"), "{metric}");
 }
 
-/// ICA-142 review: a bare number is in the definition's own units whatever the setting or the locale: 113 stores 113
-/// km/h with US units chosen by ICARUS_UNITS or by the locale (en_US), as with metric, and 70 is 70 km/h. 70 mph is
-/// typed with its unit and stores the nearest km/h the cell holds (113: 70 mph is 112.65 km/h); what the command says
-/// gives both units. The definition's own unit may be typed too; another unit is refused, nothing written.
+/// ICA-142 review: `show` prints a map in kph as mph or km/h as the setting says, so a bare number for it is refused
+/// whatever the setting or the locale (ICARUS_UNITS=us, LANG=en_US, metric), VALUE and --add alike, naming both ways to
+/// write it, nothing written; a bare number for a map in a unit not converted ("deg") is taken as it is. 70 mph typed
+/// with its unit stores the nearest km/h the cell holds (113: 70 mph is 112.65 km/h), and what the command says gives
+/// both units. The definition's own unit may be typed too; another unit is refused.
 #[test]
-fn a_bare_number_is_the_definitions_and_70mph_the_nearest_kmh() {
+fn a_bare_number_needs_its_unit_and_70mph_is_the_nearest_kmh() {
     let h = Home::new("set");
     let cell = ["--row", "0", "--col", "1"];
     let with = |v: &'static str| {
@@ -157,17 +177,25 @@ fn a_bare_number_is_the_definitions_and_70mph_the_nearest_kmh() {
         a.extend(cell);
         a
     };
-    for (k, units) in ["us", "LANG=en_US.UTF-8", "metric"].iter().enumerate() {
-        let (said, img) = h.set(units, "Speed limit", &format!("bare{k}.bin"), &with("113"));
-        assert_eq!(img[0x01], 113, "{units}: {said}");
+    for units in ["us", "LANG=en_US.UTF-8", "metric"] {
+        let err = h.refused(units, "Speed limit", &with("113"));
+        assert!(
+            err.contains("name the unit: 113.0 mph or 181.9 km/h"),
+            "{units}: {err}"
+        );
+        let err = h.refused(units, "Coolant target", &["200", "--rows", "0"]);
+        assert!(
+            err.contains("name the unit: 200.0 °F or 93.3 °C"),
+            "{units}: {err}"
+        );
+        let err = h.refused(units, "Coolant target", &["--add", "9"]);
+        assert!(
+            err.contains("--add: ") && err.contains("name the unit"),
+            "{units}: {err}"
+        );
     }
-    let (said, img) = h.set(
-        "LANG=en_US.UTF-8",
-        "Speed limit",
-        "seventy.bin",
-        &["70", "--row", "0", "--col", "0"],
-    );
-    assert_eq!(img[0x00], 70, "70 is 70 km/h, not mph: {said}");
+    let (said, img) = h.set("LANG=en_US.UTF-8", "Spark offset", "spark.bin", &["12.5"]);
+    assert_eq!(img[0x0D], 25, "a bare number for an angle: {said}");
     let (_, img) = h.set(
         "LANG=en_US.UTF-8",
         "Speed limit",
@@ -206,9 +234,9 @@ fn a_bare_number_is_the_definitions_and_70mph_the_nearest_kmh() {
     assert!(err.contains("not this map's unit"), "{err}");
 }
 
-/// A block of °C cells: --add 9F adds 5 °C to each cell (a difference), said in both units, and a bare --add 5 is 5
-/// °C. A percentage of °C shown as °F is refused (110 % of 70 °C is not 110 % of 158 °F); with metric chosen it is
-/// done, and km/h shown as mph scales as it is.
+/// A block of °C cells: --add 9F adds 5 °C to each cell (a difference), said in both units, as --add 5C does. A
+/// percentage on the command line scales the values as the definition keeps them, whatever the setting or the locale,
+/// and says so (the window refuses it while °C are shown as °F; here no value is read in the unit shown).
 #[test]
 fn an_amount_added_in_fahrenheit_is_a_difference() {
     let h = Home::new("add");
@@ -219,19 +247,48 @@ fn an_amount_added_in_fahrenheit_is_a_difference() {
         said.contains("158.0 °F (70.0 °C) -> 167.0 °F (75.0 °C)"),
         "{said}"
     );
-    let (_, img) = h.set("us", "Coolant target", "b.bin", &["--add", "5"]);
-    assert_eq!(img[0x08..0x0A], [230, 232], "5 is 5 °C");
-    let err = h.refused("us", "Coolant target", &["--scale", "50%"]);
-    assert!(
-        err.contains("scale works on the definition's °C values: switch to Metric to scale"),
-        "{err}"
-    );
-    // 70.0 and 71.0 °C halved: 35.0 and 35.5 °C
-    let (_, img) = h.set("metric", "Coolant target", "c.bin", &["--scale", "50%"]);
-    assert_eq!(img[0x08..0x0A], [150, 151]);
+    let (_, img) = h.set("us", "Coolant target", "b.bin", &["--add", "5C"]);
+    assert_eq!(img[0x08..0x0A], [230, 232], "5C is 5 °C");
+    // 70.0 and 71.0 °C halved: 35.0 and 35.5 °C, with US units chosen either way and with metric
+    for (k, units) in ["us", "LANG=en_US.UTF-8", "metric"].iter().enumerate() {
+        let (said, img) = h.set(
+            units,
+            "Coolant target",
+            &format!("c{k}.bin"),
+            &["--scale", "50%"],
+        );
+        assert_eq!(img[0x08..0x0A], [150, 151], "{units}: {said}");
+        if *units != "metric" {
+            assert!(
+                said.contains("scale by 50 % of the definition's °C values"),
+                "{units}: {said}"
+            );
+        }
+    }
     // 100 and 112 km/h halved
     let (_, img) = h.set("us", "Speed limit", "d.bin", &["--scale", "50%"]);
     assert_eq!(img[0x00..0x02], [50, 56]);
+}
+
+/// ICA-142 review: a value typed past a limit that shows as the limit shown (246.24 °F shows as 246.2 °F, the maximum
+/// 119 °C) is taken as the limit, and the command says so; one that shows past it is refused, with the limits in both
+/// units.
+#[test]
+fn a_value_shown_as_the_limit_is_taken_as_it_and_said() {
+    let h = Home::new("limit");
+    let (said, img) = h.set("us", "Fan on", "a.bin", &["246.24F"]);
+    assert_eq!(img[0x0C], 159, "119 °C: {said}");
+    assert!(
+        said.contains("(stored as 246.2 °F (119.0 °C): 246.24F typed, taken as the limit, 119 °C)"),
+        "{said}"
+    );
+    let err = h.refused("us", "Fan on", &["246.3F"]);
+    assert!(
+        err.contains(
+            "outside the definition's limits (0 to 119) (the limits in °F: 32.0 to 246.2)"
+        ),
+        "{err}"
+    );
 }
 
 /// The text `show --tsv` writes is in the definition's units whatever the setting, and pasted back with `set --from`
