@@ -6820,9 +6820,77 @@ fn gate_on(desk: &scout::made_up::Desk) -> Gate {
     })
 }
 
+/// The window tests' workers still running (`TestWorker`): none may outlive the home it writes into (`TestHome`).
+#[cfg(test)]
+static LIVE_TEST_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A window test's worker thread, stopped and joined when it goes (dropped at the end of the test, or when the test
+/// fails): it is sent `Cmd::Quit` and waited for, so it can make no connection, and write no code history or record,
+/// after its test's `TestHome` has put HOME back (into the real home, or another test's). `TestHome`'s drop checks that
+/// none is left running.
+#[cfg(test)]
+pub(crate) struct TestWorker {
+    quit: Sender<Cmd>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl TestWorker {
+    /// Runs `worker` (the worker's loop on `quit`'s receiver) on a thread of its own, counted while it runs.
+    pub(crate) fn start(quit: Sender<Cmd>, worker: impl FnOnce() + Send + 'static) -> TestWorker {
+        /// Counts the thread out however it ends.
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                LIVE_TEST_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        LIVE_TEST_WORKERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handle = std::thread::spawn(move || {
+            let _running = Running;
+            worker()
+        });
+        TestWorker {
+            quit,
+            handle: Some(handle),
+        }
+    }
+
+    /// Whether the worker has ended by itself.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Stops the worker and waits for it.
+    pub(crate) fn join(mut self) -> std::thread::Result<()> {
+        let _ = self.quit.send(Cmd::Quit);
+        self.handle.take().map_or(Ok(()), |h| h.join())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWorker {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = self.quit.send(Cmd::Quit);
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 impl Drop for TestHome {
     fn drop(&mut self) {
+        // no window test's worker outlives its home: it would write into whatever HOME is put back next
+        if !std::thread::panicking() {
+            assert_eq!(
+                LIVE_TEST_WORKERS.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a window test's worker is still running as its home goes"
+            );
+        }
         // put back while still holding the lock (the guard is dropped after this)
         for (v, was) in &self.before {
             match was {
@@ -6983,7 +7051,7 @@ mod bus_dbc {
         let (ctx, crx) = std::sync::mpsc::channel();
         let (etx, erx) = std::sync::mpsc::channel();
         // an empty fence: the test reads no profile or module-data set from the home folder for its bus watch
-        let worker = std::thread::spawn(move || {
+        let worker = TestWorker::start(ctx.clone(), move || {
             worker::run(crx, etx, icarus_obd::fence::Fence::default, || {})
         });
         ctx.send(Cmd::Connect("sim".into())).unwrap();
@@ -7172,10 +7240,10 @@ mod window_writes {
     /// The window on a worker of the test's own: the simulated vehicles (`worker::tests::two_vehicles`), `floor` as the
     /// session floor, and the adapter `other` (the simulated vehicle giving another VIN) chosen as a real adapter is, so
     /// the window connects by itself and `auto` is on.
-    fn window(floor: fn() -> Result<(), String>) -> (App, std::thread::JoinHandle<()>) {
+    fn window(floor: fn() -> Result<(), String>) -> (App, TestWorker) {
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
-        let worker = std::thread::spawn(move || {
+        let worker = TestWorker::start(tx.clone(), move || {
             worker::run_with(
                 wrx,
                 wtx,
@@ -7265,6 +7333,49 @@ mod window_writes {
         assert!(none_open(&app), "gone after Failed");
         drop(app);
         worker.join().unwrap();
+        drop(home);
+    }
+
+    /// Every file under `dir` with its length, for a before and after.
+    fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => todo.push(p),
+                    Ok(m) => out.push((p, m.len())),
+                    Err(_) => {}
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Bug (test isolation): a window's worker never outlives its test. The window connects by itself as it starts (the
+    /// simulated vehicle, which writes its code history at every connection); dropped at once, in the middle of that
+    /// connection, its worker is stopped and waited for, so none is left running and nothing more is written into the
+    /// home (it would otherwise write into whatever HOME was put back next: another test's, or the real one).
+    #[test]
+    fn a_windows_worker_ends_with_it() {
+        let home = TestHome::new("worker-ends");
+        let (app, worker) = window(icarus_obd::lock::session_allows_changes);
+        drop(app);
+        drop(worker);
+        assert_eq!(
+            LIVE_TEST_WORKERS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no window worker left running"
+        );
+        let after = files(&home.dir);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            files(&home.dir),
+            after,
+            "nothing written after the window went"
+        );
         drop(home);
     }
 
@@ -7449,11 +7560,11 @@ mod guest_window {
     /// The window on a worker of the test's own that is part of the window's guest session (as `App::new` wires it),
     /// with the adapter `parked` (a friend's vehicle, engine off) chosen as a real adapter is: the window connects to
     /// it by itself at start, before the Guest switch can be reached.
-    fn window() -> (App, std::thread::JoinHandle<()>) {
+    fn window() -> (App, TestWorker) {
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let session = icarus_obd::guest::session();
-        let worker = std::thread::spawn(move || {
+        let worker = TestWorker::start(tx.clone(), move || {
             session.enter();
             worker::run_with(
                 wrx,
@@ -7749,7 +7860,7 @@ mod adapter_choice {
     }
 
     /// The window starting with `remembered` as the adapter remembered, on the made-up computer `desk`.
-    fn window(remembered: &str, desk: &scout::made_up::Desk) -> (App, std::thread::JoinHandle<()>) {
+    fn window(remembered: &str, desk: &scout::made_up::Desk) -> (App, TestWorker) {
         window_answering(remembered, desk, &[])
     }
 
@@ -7758,7 +7869,7 @@ mod adapter_choice {
         remembered: &str,
         desk: &scout::made_up::Desk,
         answering: &[String],
-    ) -> (App, std::thread::JoinHandle<()>) {
+    ) -> (App, TestWorker) {
         window_chosen(remembered, remembered_adapter(remembered), desk, answering)
     }
 
@@ -7768,7 +7879,7 @@ mod adapter_choice {
         chosen: autoconn::Chosen,
         desk: &scout::made_up::Desk,
         answering: &[String],
-    ) -> (App, std::thread::JoinHandle<()>) {
+    ) -> (App, TestWorker) {
         OFF_BT_ON.store(false, Ordering::SeqCst);
         REM_ON.store(false, Ordering::SeqCst);
         CHIP_OPENED.store(false, Ordering::SeqCst);
@@ -7777,7 +7888,7 @@ mod adapter_choice {
         autoconn::remember(remembered);
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
-        let worker = std::thread::spawn(move || {
+        let worker = TestWorker::start(tx.clone(), move || {
             worker::run_with(
                 wrx,
                 wtx,
@@ -7832,7 +7943,7 @@ mod adapter_choice {
         std::fs::read_to_string(home.dir.join("state/icarus/connections.log")).unwrap_or_default()
     }
 
-    fn end(app: App, worker: std::thread::JoinHandle<()>, home: TestHome) {
+    fn end(app: App, worker: TestWorker, home: TestHome) {
         drop(app);
         worker.join().unwrap();
         drop(home);

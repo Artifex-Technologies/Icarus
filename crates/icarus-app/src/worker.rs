@@ -2247,7 +2247,7 @@ pub(crate) mod tests {
         let (etx, erx) = mpsc::channel();
         let opens = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let o = opens.clone();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             let open = move |spec: &str| -> Result<Elm, String> {
                 assert_eq!(spec, "sim");
                 let n = o.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2421,17 +2421,11 @@ pub(crate) mod tests {
         }
 
         /// The worker on this vehicle, on the counted clock (each pause moves it by its length).
-        fn worker(
-            &self,
-        ) -> (
-            mpsc::Sender<Cmd>,
-            mpsc::Receiver<Event>,
-            std::thread::JoinHandle<()>,
-        ) {
+        fn worker(&self) -> (mpsc::Sender<Cmd>, mpsc::Receiver<Event>, crate::TestWorker) {
             let (ctx, crx) = mpsc::channel();
             let (etx, erx) = mpsc::channel();
             let nap = self.clone();
-            let worker = std::thread::spawn(move || {
+            let worker = crate::TestWorker::start(ctx.clone(), move || {
                 let (c1, c2) = (nap.clock.clone(), nap.clock.clone());
                 let n = nap.clone();
                 let open = move |_: &str| -> Result<Elm, String> {
@@ -2764,7 +2758,7 @@ pub(crate) mod tests {
         let home = crate::TestHome::new("worker-calibration");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             let open = |_: &str| -> Result<Elm, String> {
                 Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).map_err(|e| e.to_string())
             };
@@ -2824,7 +2818,7 @@ pub(crate) mod tests {
         let (etx, erx) = mpsc::channel();
         let opens = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let o = opens.clone();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             let open = move |_: &str| -> Result<Elm, String> {
                 if o.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
                     return Err("no adapter".into());
@@ -2918,7 +2912,7 @@ pub(crate) mod tests {
         let home = crate::TestHome::new("worker-ica105");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3071,7 +3065,7 @@ pub(crate) mod tests {
         let _home = crate::TestHome::new("worker-ica222");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3173,7 +3167,7 @@ pub(crate) mod tests {
         let _home = crate::TestHome::new("worker-ica222-live");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3257,7 +3251,7 @@ pub(crate) mod tests {
         .unwrap();
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3367,7 +3361,7 @@ pub(crate) mod tests {
         let home = crate::TestHome::new("worker-ica192");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3516,7 +3510,7 @@ pub(crate) mod tests {
         assert!(log.starts_with(&home.dir), "{log:?}");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3606,7 +3600,7 @@ pub(crate) mod tests {
         let before = tree(&home.dir);
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
@@ -3875,7 +3869,7 @@ pub(crate) mod tests {
         let _home = crate::TestHome::new("worker-crank-recording");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             let open = |_: &str| -> Result<Elm, String> {
                 Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).map_err(|e| e.to_string())
             };
@@ -3926,7 +3920,7 @@ pub(crate) mod tests {
         let _home = crate::TestHome::new("worker-battery");
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
             run_with(
                 crx,
                 etx,
