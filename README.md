@@ -1303,7 +1303,9 @@ can set, none failed)". A module whose status bits include none of the failure b
 - its identification block, `22 F180` to `22 F1FF` one identifier at a time: what answers is shown with its value,
   what is there but locked is shown as "exists, locked", and the rest is counted as not there. Four identifiers are
   never asked: the VIN's (`F190`), the module's serial number's (`F18C`), and the two that hold a repair shop's code or
-  a tester's serial number (`F198`, `F19A`). What the other identifiers hold is each maker's to say, so a value can
+  a tester's serial number (`F198`, `F19A`). Those the identity read above has just asked (`F187` and its like) are not asked
+  again: the block shows what that read got, and a refusal that says "not there" gets the one more request that
+  confirms it, as every such refusal in the block does. What the other identifiers hold is each maker's to say, so a value can
   still tell my vehicle from another: a VIN in a value is shown masked (and is masked in a `--record` session), and
   everything else is on my screen, and on that session's file, as it was read, to look through before sharing;
 - on a make whose profile says its modules keep them (`local_id_maps = true`: Toyota's), its local identifiers by

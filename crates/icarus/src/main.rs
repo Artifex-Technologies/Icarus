@@ -1875,8 +1875,8 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
 /// to identity only, or that called itself an airbag or key module in the identity just read is sent nothing more, and
 /// the reason is shown. Ctrl+C ends it between two reads with what was read shown.
 ///
-/// The identification block asks again the identifiers the identity read has just asked (F187 and its like): the two
-/// reads are kept apart, and those few requests are the price.
+/// The identification block takes what the identity read has just brought for F187 and its like (`Scanned::answers`)
+/// and does not ask those again (ICA-230).
 fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Result<(), String> {
     use icarus_obd::discover;
     let g = gated(elm, args)?;
@@ -1888,13 +1888,6 @@ fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Resu
         fence: &g.fence,
         vin: g.vin.as_deref(),
     };
-    // what the module said of itself, but for the VIN: the name checks read it
-    let says: Vec<&str> = read
-        .identity
-        .iter()
-        .filter(|(what, _)| *what != "VIN")
-        .map(|(_, value)| value.as_str())
-        .collect();
     let m = &read.addr;
     let show = |what: &str, lines: Vec<String>| {
         for (i, line) in lines.iter().enumerate() {
@@ -1903,7 +1896,9 @@ fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Resu
     };
     icarus_obd::actuator::catch_interrupt_once();
     let mut pacer = icarus_obd::moddata::Pacer::real();
-    let found = match discover::module(elm, &mut pacer, &vehicle, m, &says) {
+    // what the identity read brought: the name checks read what the module said of itself there (but the VIN), and the
+    // identification block asks none of those identifiers again
+    let found = match discover::module(elm, &mut pacer, &vehicle, m, &read.answers) {
         Ok(found) => found,
         Err(why) => {
             show("discovery", vec![why]);

@@ -1453,6 +1453,7 @@ fn scan(
                     identity,
                     notes,
                     dtcs,
+                    ..
                 } = *s;
                 let kept = match &dtcs {
                     Ok(read) => snapshots.read_or_note(elm, &addr, read),

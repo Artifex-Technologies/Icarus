@@ -321,6 +321,16 @@ pub enum Got {
     Failed(String),
 }
 
+impl From<DataAnswer> for Got {
+    fn from(a: DataAnswer) -> Got {
+        match a {
+            DataAnswer::Data(d) => Got::Data(d),
+            DataAnswer::Refused(c) => Got::Refused(c),
+            DataAnswer::Silent => Got::Silent,
+        }
+    }
+}
+
 impl Got {
     /// Whether what was asked for is there: yes when it answered, and when the module keeps it behind security access
     /// (33: there, locked); no when the module says it has no such service, sub-function or identifier (11, 12, 31);
@@ -682,16 +692,64 @@ impl<'a> Call<'a> {
     /// once more, after the gap, and believed only when the module refuses again: it names no identifier, so it could
     /// be a late answer to the read before (module data's rule, `moddata::fetch_request`).
     fn read(&mut self, ask: Ask) -> Option<Got> {
-        if self.ended.is_some() {
+        self.read_confirming(ask, false)
+    }
+
+    /// `read`; with `confirming`, the request confirms a refusal that would be kept which an earlier read got (`known`),
+    /// so it is sent once and what it brings is believed.
+    fn read_confirming(&mut self, ask: Ask, confirming: bool) -> Option<Got> {
+        if !self.going() {
             return None;
         }
+        let k = self.key(ask);
+        if let Err(o) = self.pacer.before(k, None) {
+            return Some(Got::NotAsked(match o {
+                Outcome::Skipped(why) => why,
+                other => other.describe(),
+            }));
+        }
+        let mut got = self.send(ask);
+        if !confirming && matches!(got, Got::Refused(c) if moddata::lasting_refusal(c)) {
+            self.pacer.again(k);
+            got = self.send(ask);
+        }
+        self.pacer.after(k, &got.outcome());
+        Some(self.judge(k.1, got))
+    }
+
+    /// What a read of this module just before the call (its identity read) brought for `ask`, taken as this call's
+    /// answer with nothing sent: counted by the pacer as a read's answer (three silences in a row end the module's
+    /// reads) and judged as one (`judge`). A refusal that would be kept is believed only when the module refuses
+    /// again, as in `read`: one request confirms it. None when the call has ended.
+    fn known(&mut self, ask: Ask, got: Got) -> Option<Got> {
+        if matches!(got, Got::Refused(c) if moddata::lasting_refusal(c)) {
+            return self.read_confirming(ask, true);
+        }
+        if !self.going() {
+            return None;
+        }
+        let k = self.key(ask);
+        self.pacer.after(k, &got.outcome());
+        Some(self.judge(k.1, got))
+    }
+
+    /// The pacer's key for `ask` of this call's module.
+    fn key(&self, ask: Ask) -> Key {
         let place = (self.tx, self.ext);
-        let k: Key = match ask {
+        match ask {
             Ask::Codes => (place, 0x19, 0x0A),
             Ask::Ident(service, ident) => (place, service, ident),
-        };
+        }
+    }
+
+    /// Whether the call goes on: not ended, reading not to stop, and the module not gone silent (which ends the call
+    /// and the module's reads after it).
+    fn going(&mut self) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
         let stop = self.pacer.stopped().or_else(|| {
-            self.pacer.gone(place).map(|_| {
+            self.pacer.gone((self.tx, self.ext)).map(|_| {
                 format!(
                     "{} left three reads in a row unanswered (ignition off?)",
                     self.label
@@ -700,20 +758,14 @@ impl<'a> Call<'a> {
         });
         if let Some(why) = stop {
             self.halt(why);
-            return None;
+            return false;
         }
-        if let Err(o) = self.pacer.before(k, None) {
-            return Some(Got::NotAsked(match o {
-                Outcome::Skipped(why) => why,
-                other => other.describe(),
-            }));
-        }
-        let mut got = self.send(ask);
-        if matches!(got, Got::Refused(c) if moddata::lasting_refusal(c)) {
-            self.pacer.again(k);
-            got = self.send(ask);
-        }
-        self.pacer.after(k, &got.outcome());
+        true
+    }
+
+    /// What `got`, the answer to a read of `service`, does to the call: a busy module, a failed link, a refusal of the
+    /// service itself or the same refusal for now `SAME_REFUSALS` times in a row ends it.
+    fn judge(&mut self, service: u8, got: Got) -> Got {
         let for_now = match got {
             Got::Refused(c) if !moddata::lasting_refusal(c) && !matches!(c, 0x21 | 0x78) => Some(c),
             _ => None,
@@ -732,9 +784,8 @@ impl<'a> Call<'a> {
             Got::Refused(0x21 | 0x78) => self.halt(format!("{} was {}", self.label, got.words())),
             Got::Refused(c @ (0x11 | 0x7F)) => {
                 self.ended = Some(format!(
-                    "{} refuses service {:02X} altogether ({})",
+                    "{} refuses service {service:02X} altogether ({})",
                     self.label,
-                    k.1,
                     uds::nrc(*c)
                 ))
             }
@@ -747,7 +798,7 @@ impl<'a> Call<'a> {
             }
             _ => {}
         }
-        Some(got)
+        got
     }
 
     /// The request itself, through the allow-list and with the module's address byte when it is behind a gateway.
@@ -760,9 +811,7 @@ impl<'a> Call<'a> {
             }
         });
         match asked {
-            Ok(DataAnswer::Data(d)) => Got::Data(d),
-            Ok(DataAnswer::Refused(c)) => Got::Refused(c),
-            Ok(DataAnswer::Silent) => Got::Silent,
+            Ok(a) => Got::from(a),
             Err(e) => {
                 let own = self.link.refusal.clone();
                 Got::Failed(own.unwrap_or_else(|| e.to_string()))
@@ -945,11 +994,16 @@ fn mask_vin(data: &mut [u8], vin: Option<&str>) -> bool {
 /// identifier asked in order, paced; `BLOCK_MAX` requests at most. A chassis or driver-assist module is asked only the
 /// identifiers its own file lists. Err when the gates refuse, or the reads of this module have ended (`halt`), with
 /// nothing sent.
+///
+/// An identifier the identity read just asked (`known`: F187 and its like) is not asked again (ICA-230): what that read
+/// brought stands for it. A refusal that would be kept takes one more request to confirm it, as the block's own reads
+/// ask a second time (`Call::known`).
 fn identification(
     link: &mut dyn Link,
     pacer: &mut Pacer,
     v: &Vehicle,
     (m, says): (&ModuleAddr, &[&str]),
+    known: &[(u16, DataAnswer)],
     halt: &mut Option<String>,
 ) -> Result<Block, String> {
     let what = "its identification block (22 F180-F1FF) is not read";
@@ -970,7 +1024,11 @@ fn identification(
     let ids: Vec<u16> = ids.into_iter().filter(|d| in_block(*d)).collect();
     let mut call = Call::new(link, pacer, m, BLOCK_MAX, halt);
     for did in &ids {
-        let Some(mut got) = call.read(Ask::Ident(0x22, *did)) else {
+        let got = match known.iter().find(|(d, _)| d == did) {
+            Some((_, a)) => call.known(Ask::Ident(0x22, *did), Got::from(a.clone())),
+            None => call.read(Ask::Ident(0x22, *did)),
+        };
+        let Some(mut got) = got else {
             break;
         };
         if let Got::Data(d) = &mut got {
@@ -1237,8 +1295,10 @@ pub struct Module {
 }
 
 /// The three reads of one module, in turn: the codes it can set, its identification block, its local identifiers;
-/// `MODULE_MAX` requests at most. `says` is what the module said of itself in the identity values just read from it
-/// (a part number, a system name; none when they were not read).
+/// `MODULE_MAX` requests at most. `identity` is what the identity read just made of the module brought for each
+/// identifier it asked (`uds::Scanned::answers`; none when it was not read): what the module said of itself there (a
+/// part number, a system name; never the VIN) goes to the gates, and none of those identifiers is asked again by the
+/// identification block (ICA-230).
 ///
 /// Err when the module gets none of them (`Vehicle::kept_to_identity`), with nothing sent. A read that ends on a module
 /// still busy, silent, or on a failed link is the last one started: the reads after it say why they were not made.
@@ -1247,8 +1307,18 @@ pub fn module(
     pacer: &mut Pacer,
     v: &Vehicle,
     m: &ModuleAddr,
-    says: &[&str],
+    identity: &[(u16, DataAnswer)],
 ) -> Result<Module, String> {
+    let said: Vec<String> = identity
+        .iter()
+        .filter(|(did, _)| *did != 0xF190)
+        .filter_map(|(_, a)| match a {
+            DataAnswer::Data(d) => Some(uds::shown(d)),
+            _ => None,
+        })
+        .collect();
+    let says: Vec<&str> = said.iter().map(String::as_str).collect();
+    let says = says.as_slice();
     if let Some(why) = v.kept_to_identity(m, says) {
         return Err(kept_off(m, "none of the discovery reads is made", &why));
     }
@@ -1256,7 +1326,7 @@ pub fn module(
     let mut halt = None;
     Ok(Module {
         codes: codes_it_can_set(link, pacer, v, (m, says), &mut halt),
-        identification: identification(link, pacer, v, (m, says), &mut halt),
+        identification: identification(link, pacer, v, (m, says), identity, &mut halt),
         local: local_ids(link, pacer, v, (m, says), &mut halt),
     })
 }
@@ -1375,7 +1445,7 @@ mod tests {
         v: &Vehicle,
         m: &ModuleAddr,
     ) -> Result<Block, String> {
-        identification(link, p, v, (m, &[]), &mut None)
+        identification(link, p, v, (m, &[]), &[], &mut None)
     }
     fn local(
         link: &mut dyn Link,
@@ -1718,6 +1788,74 @@ mod tests {
         assert!(requests(&sent).is_empty());
     }
 
+    /// ICA-230: `icarus obd module 7C0 --discover` as the command makes it, the module's identity and codes read
+    /// (`uds::read_module`), then discovery handed what that read brought: an identification identifier the identity
+    /// read got an answer for is asked once in the session, one it refused as not there twice (the identity read, and
+    /// the one request that confirms the refusal, as the block's own reads ask twice), and the block shows each.
+    #[test]
+    fn the_identity_read_is_not_asked_again_by_the_block() {
+        let (mut elm, sent) = recorded(SimCar::new());
+        let (profiles, fence) = (crate::vehicles::builtin(), Fence::default());
+        let v = on(&profiles, Some("toyota"), &fence);
+        let cluster = addr(0x7C0, "instrument cluster");
+        let read = uds::read_module(&mut elm, &cluster).unwrap();
+        let got = module(&mut elm, &mut pacer(), &v, &cluster, &read.answers).unwrap();
+        let asked = requests(&sent);
+        for (did, answer) in &read.answers {
+            let n = asked
+                .iter()
+                .filter(|r| **r == format!("22{did:04X}"))
+                .count();
+            let want = match answer {
+                DataAnswer::Refused(c) if *did != 0xF190 && moddata::lasting_refusal(*c) => 2,
+                _ => 1,
+            };
+            assert_eq!(n, want, "22 {did:04X} asked {n} times: {asked:?}");
+        }
+        assert_eq!(read.answers.len(), uds::IDENTITY.len());
+        let block = got.identification.unwrap();
+        assert_eq!(block.asked.len(), BLOCK_READS, "the whole block is shown");
+        let of = |did: u16| &block.asked.iter().find(|a| a.0 == did).unwrap().1;
+        assert_eq!(of(0xF187), &Got::Data(b"83800-ICARUS".to_vec()));
+        assert_eq!(of(0xF189), &Got::Refused(0x31), "confirmed");
+        // an identifier the identity read does not ask is still asked by the block, a refusal twice
+        assert_eq!(asked.iter().filter(|r| *r == "22F180").count(), 2);
+    }
+
+    /// ICA-230 review: what the identity read brought counts with the pacer as a read's answer would: three
+    /// identifiers it heard nothing for, in a row, end the module's reads as three silent reads do, and nothing more is
+    /// sent to it. (Made up: the cluster answers the block, but the identity read is handed silence for F187-F189.)
+    #[test]
+    fn silence_in_the_identity_read_counts_as_a_reads() {
+        let (mut elm, sent) = recorded(SimCar::new());
+        let (profiles, fence) = (crate::vehicles::builtin(), Fence::default());
+        let v = on(&profiles, Some("toyota"), &fence);
+        let cluster = addr(0x7C0, "instrument cluster");
+        let silent = [
+            (0xF187, DataAnswer::Silent),
+            (0xF188, DataAnswer::Silent),
+            (0xF189, DataAnswer::Silent),
+        ];
+        let got = module(&mut elm, &mut pacer(), &v, &cluster, &silent).unwrap();
+        let block = got.identification.unwrap();
+        let asked = requests(&sent);
+        assert!(
+            block
+                .ended
+                .as_deref()
+                .is_some_and(|w| w.contains("three reads in a row unanswered")),
+            "{block:?}"
+        );
+        assert_eq!(block.asked.last().map(|a| a.0), Some(0xF189));
+        assert!(
+            !asked
+                .iter()
+                .any(|r| r.as_str() > "22F189" && r.starts_with("22F1")),
+            "nothing after: {asked:?}"
+        );
+        assert!(got.local.is_err(), "nor the module's reads after it");
+    }
+
     /// The identification block of the simulated cluster: each identifier from F180 to F1FF in order, without the VIN
     /// (F190), the serial number (F18C) and the shop's two (F198, F19A); a refusal asked once more before it is kept;
     /// what answers, what is locked (kept as "exists, locked", with no security access after it) and what is not
@@ -2053,14 +2191,19 @@ mod tests {
     fn sent_nothing(car: SimCar, v: &Vehicle, m: &ModuleAddr, says: &[&str], word: &str) {
         let (mut elm, sent) = recorded(car);
         let mut p = pacer();
-        let why = module(&mut elm, &mut p, v, m, says).unwrap_err();
+        // what the module said of itself in its identity read, as that read brings it to `module`
+        let identity: Vec<(u16, DataAnswer)> = (0xF187..)
+            .zip(says)
+            .map(|(did, s)| (did, DataAnswer::Data(s.as_bytes().to_vec())))
+            .collect();
+        let why = module(&mut elm, &mut p, v, m, &identity).unwrap_err();
         assert!(
             why.contains(word) && why.ends_with("nothing was sent to it"),
             "{m:?}: {why}"
         );
         for refused in [
             codes_it_can_set(&mut elm, &mut p, v, (m, says), &mut None).map(|_| ()),
-            identification(&mut elm, &mut p, v, (m, says), &mut None).map(|_| ()),
+            identification(&mut elm, &mut p, v, (m, says), &[], &mut None).map(|_| ()),
             local_ids(&mut elm, &mut p, v, (m, says), &mut None).map(|_| ()),
         ] {
             let why = refused.unwrap_err();

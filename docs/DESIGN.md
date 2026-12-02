@@ -588,7 +588,11 @@ The rules it keeps:
    answer to the read before, so it is believed only when it comes again. The few more that `uds` sends by itself (a
    module still working on its answer, a late answer) come out of a spare of 16 a call, counted where the requests
    leave. One module is sent at most 8 requests for its codes, 264 for its identification block (124 identifiers),
-   64 for its local identifiers (8 maps and 16 neighbors): 336 by `discover::module`.
+   64 for its local identifiers (8 maps and 16 neighbors): 336 by `discover::module`. The identifiers the identity
+   read has just asked (F187 and its like, `uds::Scanned::answers`) are not asked again: the block shows what that
+   read brought (ICA-230). It counts with the pacer as a read's answer would, so three of them unanswered in a row end
+   the module's reads; and a refusal that would be kept is confirmed by one request, as the block's own refusals are
+   by their second.
 6. **A refusal is a result.** Not there (11, 12, 31), there but locked (33, with no security access after it, which
    the list could not send), refused for now (the rest). A read ends early with what it has when the module is
    still busy after four tries (the reads of that module that would follow are then not started), when it refuses
@@ -636,7 +640,7 @@ map lists it and one that is locked.
 ## Known limitations
 
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
-  no module data). The identification block asks again the few identifiers the identity read has just asked.
+  no module data).
 - A changed module is asked again what the vehicle's record spared it (ICA-229), not what its `module-data.toml`
   keeps as refused: `icarus obd data --all` asks those again. A calibration names a module by its OBD-II answer ID
   only, so a module's other request ID (Toyota's engine at 700 beside 7E0) learns of the change by its own identity

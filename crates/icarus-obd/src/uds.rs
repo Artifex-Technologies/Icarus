@@ -637,17 +637,34 @@ pub fn module_identity_notes(
     tx: u32,
     rx: u32,
 ) -> Result<IdentityRead, ObdError> {
+    Ok(module_identity_answers(elm, tx, rx)?.0)
+}
+
+/// What each identification identifier asked (`IDENTITY`, in order) brought: its data after the echo, a refusal, or no
+/// answer. One whose answer could not be read is not in it, nor those left unasked after the module refused the service.
+pub type IdentityAnswers = Vec<(u16, DataAnswer)>;
+
+/// `module_identity_notes`, and what each identifier asked brought (`IdentityAnswers`), so a read that follows
+/// (`discover::module`'s identification block) asks none of them again (ICA-230).
+pub fn module_identity_answers(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+) -> Result<(IdentityRead, IdentityAnswers), ObdError> {
     let mut out = Vec::new();
     let mut notes = Vec::new();
+    let mut answers = Vec::new();
     let mut silent = 0;
     for (did, name) in IDENTITY {
         let (hi, lo) = ((did >> 8) as u8, *did as u8);
         match ask(elm, tx, rx, &[0x22, hi, lo])? {
             Some(a) if a.data.len() > 3 && a.data[0] == 0x62 && a.data[1..3] == [hi, lo] => {
                 out.push((*name, shown(&a.data[3..])));
+                answers.push((*did, DataAnswer::Data(a.data[3..].to_vec())));
             }
             Some(a) => match a.refusal() {
                 Some((_, code)) => {
+                    answers.push((*did, DataAnswer::Refused(code)));
                     notes.push(format!("{name} (22 {did:04X}): refused, {}", nrc(code)));
                     if code == 0x11 {
                         notes.push("the module refuses UDS reads (22) altogether: the others were not asked".into());
@@ -660,6 +677,7 @@ pub fn module_identity_notes(
             },
             None => {
                 silent += 1;
+                answers.push((*did, DataAnswer::Silent));
                 notes.push(format!("{name} (22 {did:04X}): no answer"));
             }
         }
@@ -671,7 +689,7 @@ pub fn module_identity_notes(
             IDENTITY[IDENTITY.len() - 1].0
         )];
     }
-    Ok((out, notes))
+    Ok(((out, notes), answers))
 }
 
 /// Runs `f` with the requests to one module: behind a gateway (`ext`, e.g. Toyota's body modules at 750), each carries the
@@ -977,6 +995,9 @@ pub struct Scanned {
     pub identity: Vec<(&'static str, String)>,
     /// The identification values it did not give, and why (`module_identity_notes`).
     pub notes: Vec<String>,
+    /// What each identification identifier asked brought (`module_identity_answers`), for a read that follows
+    /// (`discover::module`), so none is asked twice.
+    pub answers: IdentityAnswers,
     pub dtcs: CodesRead,
 }
 
@@ -985,9 +1006,9 @@ pub fn read_module(
     link: &mut dyn Link,
     m: &crate::vehicles::ModuleAddr,
 ) -> Result<Scanned, ObdError> {
-    let ((identity, notes), dtcs) = at_module(link, m, |l| {
+    let (((identity, notes), answers), dtcs) = at_module(link, m, |l| {
         Ok((
-            module_identity_notes(l, m.tx, m.rx())?,
+            module_identity_answers(l, m.tx, m.rx())?,
             module_dtcs(l, m.tx, m.rx())?,
         ))
     })?;
@@ -995,6 +1016,7 @@ pub fn read_module(
         addr: m.clone(),
         identity,
         notes,
+        answers,
         dtcs,
     })
 }
