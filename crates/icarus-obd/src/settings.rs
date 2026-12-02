@@ -571,23 +571,48 @@ pub fn check(data: &[u8]) -> Result<(), String> {
 }
 
 fn send(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer, String> {
-    check(data)?;
+    send_told(link, s, data).map_err(|(_, why)| why)
+}
+
+/// `send`, saying whether a failure was the module's own refusal (`7F`: true), or no answer, an adapter error or a module
+/// that stayed busy (false), after which the module may have done what was asked all the same.
+fn send_told(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer, (bool, String)> {
+    check(data).map_err(|e| (false, e))?;
     for _ in 0..4 {
         let a = link
             .request_to(s.module.into(), s.rx().into(), data)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (false, e.to_string()))?;
         let Some(a) = a.into_iter().last() else {
-            return Err("no answer".into());
+            return Err((false, "no answer".into()));
         };
         match a.refusal() {
             Some((_, 0x78)) | Some((_, 0x21)) => std::thread::sleep(Duration::from_millis(300)),
             Some((_, code)) => {
-                return Err(format!("the module refused: {}", crate::uds::nrc(code)))
+                return Err((
+                    true,
+                    format!("the module refused: {}", crate::uds::nrc(code)),
+                ))
             }
             None => return Ok(a),
         }
     }
-    Err("the module stayed busy".into())
+    Err((false, "the module stayed busy".into()))
+}
+
+/// What is said when a module did not go back to its default session after a change: loudly, with how it gets there by
+/// itself (as `sessionread` says it).
+fn not_back(s: &SettingDef, why: &str) -> String {
+    let w = format!(
+        "WARNING: module {:03X} did not go back to its default session (10 01: {why}). It leaves the extended session \
+         by itself a few seconds after the last request (its S3 timer, about 5 s); if in doubt, switch the ignition off \
+         and on",
+        s.module
+    );
+    crate::audit::log(&format!(
+        "setting {:?} on {:03X}: 10 01 failed ({why})",
+        s.name, s.module
+    ));
+    w
 }
 
 /// The setting's value now (and its name, when it is one of the setting's values). Reads only.
@@ -806,7 +831,22 @@ fn change_to(
     crate::vehicles::caution_holds(link, s.module, s.rx(), "changing a setting")?;
     let session = s.extended && s.protocol == Protocol::Uds;
     if session {
-        send(link, s, &[0x10, 0x03])?;
+        match send_told(link, s, &[0x10, 0x03]) {
+            Ok(_) => {}
+            // refused: the module stayed in its default session, and nothing more is sent
+            Err((true, why)) => return Err(why),
+            // no answer, or the adapter's error: the module may have entered the session all the same, so it is asked
+            // back to its default one before the error is given
+            Err((false, why)) => {
+                let back = match send(link, s, &[0x10, 0x01]) {
+                    Ok(_) => String::new(),
+                    Err(e) => format!("; {}", not_back(s, &e)),
+                };
+                return Err(format!(
+                    "not changed: the extended session could not be opened ({why}){back}"
+                ));
+            }
+        }
     }
     let result = (|| {
         let (before, _) = read_value(link, s)?;
@@ -864,8 +904,21 @@ fn change_to(
         ));
         Ok(Some(c))
     })();
+    // back to the default session, whatever happened; a failure is said, never dropped (a change made and read back is
+    // still said as made)
     if session {
-        let _ = send(link, s, &[0x10, 0x01]);
+        if let Err(e) = send(link, s, &[0x10, 0x01]) {
+            let warn = not_back(s, &e);
+            return Err(match result {
+                Ok(Some(c)) => format!(
+                    "changed: {} -> {} (read back from the module), but {warn}",
+                    s.show(&c.before),
+                    s.show(&c.after)
+                ),
+                Ok(None) => format!("nothing to change (already so), but {warn}"),
+                Err(why) => format!("{why}; {warn}"),
+            });
+        }
     }
     result
 }
@@ -1747,6 +1800,70 @@ mod tests {
         assert!(!log.exists());
         let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
         assert_eq!(read(&mut elm, &s).unwrap().0, vec![0x00, 0x64], "unchanged");
+    }
+
+    /// ICA-186 review, an existing bug: a setting's change in the extended session always asks for 10 01 afterward, and a
+    /// 10 01 that fails is said loudly (before, it was dropped); a 10 03 that got no answer, after which the module may be
+    /// in the session all the same, is followed by 10 01 before the error is given; a 10 03 the module refused is not.
+    #[test]
+    fn a_setting_change_always_ends_its_session_and_says_when_it_could_not() {
+        crate::lock::switch_for_test(&[]);
+        let s = chime();
+        assert!(s.extended);
+        let dir = scratch("session-back");
+        let log = log_path(&dir);
+        let sessions = |sent: Vec<Vec<u8>>| -> Vec<Vec<u8>> {
+            sent.into_iter()
+                .filter(|d| d.first() == Some(&0x10))
+                .collect()
+        };
+        // 10 01 refused after a change that took: said as made, with the warning
+        let mut elm =
+            Elm::connect(Box::new(SimCar::engine_off().refusing_session(0x7C0, 0x01))).unwrap();
+        elm.take_sent();
+        let e = change(&mut elm, &s, &s.values["off"], &log).unwrap_err();
+        assert!(
+            e.starts_with("changed: on -> off (read back from the module), but WARNING: module 7C0 did not go back")
+                && e.contains("by itself"),
+            "{e}"
+        );
+        assert_eq!(
+            sessions(sent(&mut elm)),
+            [vec![0x10, 0x03], vec![0x10, 0x01]]
+        );
+        assert_eq!(read(&mut elm, &s).unwrap().1.as_deref(), Some("off"));
+        // 10 03 answered by nothing (the module went into the session all the same): 10 01 asked, then the error
+        let mut elm = Elm::connect(Box::new(
+            SimCar::engine_off().opening_the_session_silently(0x7C0),
+        ))
+        .unwrap();
+        elm.take_sent();
+        let e = change(&mut elm, &s, &s.values["off"], &log).unwrap_err();
+        assert!(
+            e.starts_with("not changed: the extended session could not be opened")
+                && !e.contains("WARNING"),
+            "{e}"
+        );
+        let sent_now = sent(&mut elm);
+        assert_eq!(
+            sessions(sent_now.clone()),
+            [vec![0x10, 0x03], vec![0x10, 0x01]]
+        );
+        assert!(!sent_now.iter().any(|d| d[0] == 0x2E), "nothing written");
+        // back in its default session: a write without the session is refused by the module (7F 7F)
+        let mut plain = s.clone();
+        plain.extended = false;
+        assert!(change(&mut elm, &plain, &s.values["off"], &log)
+            .unwrap_err()
+            .contains("refused"));
+        // 10 03 refused: the module stayed in its default session, and no 10 01 is sent
+        let mut elm =
+            Elm::connect(Box::new(SimCar::engine_off().refusing_session(0x7C0, 0x03))).unwrap();
+        elm.take_sent();
+        let e = change(&mut elm, &s, &s.values["off"], &log).unwrap_err();
+        assert!(e.contains("refused"), "{e}");
+        assert_eq!(sessions(sent(&mut elm)), [vec![0x10, 0x03]]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-186 review: a number that could be an odometer under another name is refused too: one named for a distance, a

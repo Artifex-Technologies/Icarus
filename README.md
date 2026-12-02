@@ -1144,7 +1144,9 @@ a read) in an immobilizer, smart-key or certification module, by its address. A 
 (not Bluetooth or Wi-Fi), the battery at 12 V or more (under 12.4 V it goes ahead with a note that a charger is safer), and its conditions (by default engine off and parked). The value
 there before is read and written to the vehicle's `Logs/settings-changes.tsv` before anything is written; the new value is
 read back, and if the module did not take it, the old one is written back. Only named values from the profile can be
-written: a value never seen on the vehicle goes into its profile first, by hand. A numeric setting takes a number within
+written: a value never seen on the vehicle goes into its profile first, by hand. A change in the extended session ends
+with `10 01` whatever happened (unless the module refused `10 03`), and if the module does not go back, Icarus says so
+loudly: it leaves the session by itself a few seconds later. A numeric setting takes a number within
 the range its profile entry gives, and nothing outside it. Every change is in
 `~/.local/state/icarus/actions.log`.
 

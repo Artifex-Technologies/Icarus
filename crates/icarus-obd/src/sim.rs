@@ -302,6 +302,8 @@ pub struct SimCar {
     extended: std::collections::HashSet<u32>,
     /// (module, session) a module refuses with 7F 10 22 (`refusing_session`, ICA-189).
     session_refused: Vec<(u32, u8)>,
+    /// Modules that enter the extended session on 10 03 but whose answer is lost (`opening_the_session_silently`).
+    session_silent: Vec<u32>,
     /// (module, identifier) a module refuses with 7F 22 31 inside the extended session (`refusing_in_session`).
     refused_in_session: Vec<(u32, u16)>,
     /// Modules whose data reads fail at the adapter (BUFFER FULL) once in the extended session (`failing_in_session`).
@@ -756,6 +758,7 @@ impl SimCar {
             brake_reads: 0,
             extended: Default::default(),
             session_refused: Vec::new(),
+            session_silent: Vec::new(),
             refused_in_session: Vec::new(),
             failing_in_session: Vec::new(),
             driven: Default::default(),
@@ -1447,6 +1450,13 @@ impl SimCar {
         self
     }
 
+    /// The same vehicle with module `tx` entering the extended session on 10 03 but its answer lost (no answer): a
+    /// timeout after which the module is in the session all the same.
+    pub fn opening_the_session_silently(mut self, tx: u32) -> SimCar {
+        self.session_silent.push(tx);
+        self
+    }
+
     /// The same vehicle with module `tx` refusing `22 ident` with 7F 22 31 inside the extended session.
     pub fn refusing_in_session(mut self, tx: u32, ident: u16) -> SimCar {
         self.refused_in_session.push((tx, ident));
@@ -2049,6 +2059,10 @@ impl SimCar {
             ([0x10, s @ (0x01 | 0x03)], true) => {
                 if self.session_refused.contains(&(tx, *s)) {
                     return refuse(0x22);
+                }
+                if *s == 0x03 && self.session_silent.contains(&tx) {
+                    self.extended.insert(tx);
+                    return None;
                 }
                 if *s == 0x03 {
                     self.extended.insert(tx);
