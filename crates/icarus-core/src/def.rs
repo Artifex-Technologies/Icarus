@@ -612,8 +612,68 @@ impl Definition {
             }
             raw
         };
+        let raw = self.inside_limits(&math, d, raw, value)?;
         rom.write(at, d.cell, raw)?;
         Ok(math.eval(rom.read(at, d.cell)?))
+    }
+
+    /// The stored number `raw` (picked for `value`) kept inside `d`'s limits: the value asked is checked against them
+    /// before it is rounded to a number the cell holds, and the rounding can land past one (X/2 - 0.25 in a byte with a
+    /// maximum of 59: 59 asked is 118.5 stored, which rounds to 119, 59.25; a 32-bit float rounds 0.1 up). Such a
+    /// number is moved one toward the inside (the next integer, the next float of the cell's size) when that one is
+    /// inside the limits and the cell's range, as near `value` as the cell holds inside them; otherwise refused.
+    fn inside_limits(&self, math: &Expr, d: &Data, raw: f64, value: f64) -> Result<f64, DefError> {
+        // what the cell will hold: a 32-bit float keeps the nearest 32-bit float
+        let held = |r: f64| {
+            if d.cell.float && d.cell.bits == 32 {
+                r as f32 as f64
+            } else {
+                r
+            }
+        };
+        let inside = |v: f64| {
+            v.is_finite() && !d.min.is_some_and(|m| v < m) && !d.max.is_some_and(|m| v > m)
+        };
+        let got = math.eval(held(raw));
+        if inside(got) {
+            return Ok(raw);
+        }
+        let next = |r: f64, up: bool| -> Option<f64> {
+            if d.cell.float {
+                let n = if d.cell.bits == 32 {
+                    let f = held(r) as f32;
+                    (if up { f.next_up() } else { f.next_down() }) as f64
+                } else if up {
+                    r.next_up()
+                } else {
+                    r.next_down()
+                };
+                n.is_finite().then_some(n)
+            } else {
+                let (lo, hi) = d.cell.range();
+                let n = if up { r + 1.0 } else { r - 1.0 };
+                (n >= lo as f64 && n <= hi as f64).then_some(n)
+            }
+        };
+        let best = [next(raw, true), next(raw, false)]
+            .into_iter()
+            .flatten()
+            .filter(|r| inside(math.eval(held(*r))))
+            .min_by(|a, b| {
+                let da = (math.eval(held(*a)) - value).abs();
+                let db = (math.eval(held(*b)) - value).abs();
+                da.total_cmp(&db)
+            });
+        best.ok_or_else(|| {
+            DefError::Bad(format!(
+                "{} is stored as {}, the nearest value the cell holds, which is outside the definition's limits ({} \
+                 to {}), and the cell holds none nearer inside them",
+                said_num(value, d.decimals),
+                said_num(got, d.decimals),
+                d.min.map_or("-".into(), |m| said_num(m, d.decimals)),
+                d.max.map_or("-".into(), |m| said_num(m, d.decimals))
+            ))
+        })
     }
 
     /// Moves the stored number of cell (row, col) of `d` by `n` steps, in the direction its real value goes up (a formula
@@ -1355,6 +1415,75 @@ mod tests {
             "above the definition's maximum"
         );
         assert_eq!(rom.changes(), vec![1..2]);
+    }
+
+    /// An existing bug found in the review of ICA-142: the value asked was checked against the limits before it was
+    /// rounded to a number the cell holds, so the rounding could store past a limit. With X/2 - 0.25 in a byte and a
+    /// maximum of 59, 59 asked was 118.5 stored, rounded to 119: 59.25. Now the number is moved one toward the inside
+    /// (118: 58.75), on the minimum's side too (a falling formula), and refused when the cell holds nothing nearer
+    /// inside the limits. A 32-bit float that rounds past its limit (0.1 is just above 0.1 as a 32-bit float) is moved
+    /// to the next float inside. A step past a limit was refused already (`step` checks what it stores).
+    #[test]
+    fn a_value_rounded_to_the_cell_stays_inside_the_limits() {
+        let def = Definition::default();
+        let mut d = data(0, 1, 2, "X/2-0.25");
+        d.max = Some(59.0);
+        let mut rom = Rom::new(vec![0; 2]);
+        assert_eq!(def.set(&mut rom, &d, 0, 0, 59.0).unwrap(), 58.75);
+        assert_eq!(rom.bytes()[0], 118);
+        // every cell of a block goes the same way (`edit_cells` sets each through `set`)
+        let e = el(
+            1,
+            "Limit",
+            Kind::Table(Table {
+                x: Axis::Index(2),
+                y: Axis::Index(1),
+                z: d.clone(),
+            }),
+        );
+        let mut block_rom = Rom::new(vec![0; 2]);
+        let changes = def
+            .edit_cells(
+                &mut block_rom,
+                &e,
+                crate::block::Block::whole(&d),
+                &crate::block::Op::Set(59.0),
+            )
+            .unwrap();
+        assert!(changes.iter().all(|c| c.new == 58.75), "{changes:?}");
+        assert_eq!(block_rom.bytes(), &[118, 118]);
+        let err = def.step(&mut rom, &d, 0, 0, 1).unwrap_err().to_string();
+        assert!(err.contains("outside the definition's limits"), "{err}");
+        assert_eq!(rom.bytes()[0], 118);
+        // a falling formula: the minimum's side
+        let mut down = data(0, 1, 2, "-X/2+0.25");
+        down.min = Some(-59.0);
+        assert_eq!(def.set(&mut rom, &down, 0, 1, -59.0).unwrap(), -58.75);
+        assert_eq!(rom.bytes()[1], 118);
+        // nothing the cell holds inside the limits near the value: refused, nothing written
+        let mut narrow = data(0, 1, 2, "X/2-0.25");
+        (narrow.min, narrow.max) = (Some(0.1), Some(0.2));
+        let before = rom.bytes().to_vec();
+        let err = def
+            .set(&mut rom, &narrow, 0, 0, 0.15)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "0.15 is stored as 0.25, the nearest value the cell holds, which is outside the definition's limits (0.1 \
+             to 0.2), and the cell holds none nearer inside them"
+        );
+        assert_eq!(rom.bytes(), &before[..]);
+        // a 32-bit float: 0.1 rounds up as one; the next float down is stored
+        let mut f = data(0, 1, 1, "X");
+        (f.cell.float, f.cell.bits, f.max) = (true, 32, Some(0.1));
+        let mut rom = Rom::new(vec![0; 4]);
+        assert!((0.1f32 as f64) > 0.1);
+        let stored = def.set(&mut rom, &f, 0, 0, 0.1).unwrap();
+        assert!(
+            stored <= 0.1 && stored == (0.1f32.next_down() as f64),
+            "{stored}"
+        );
     }
 
     /// `set` itself (the command's single cell, and every cell of a block) stores only a number its cell can hold, as

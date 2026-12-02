@@ -161,7 +161,10 @@ rectangle of a table's cells (`Block`, both corners included; a single value is 
 multiply by a percentage (`Scale(110)` is a tenth more), interpolate, smooth, or values pasted. The new value of every
 cell is worked out first from the values before the operation, then each cell is written through `Definition::set` (or
 `step` for a step), so the definition's limits and ICA-199's refusals hold for every cell and each is stored as the
-nearest value it can hold. When any cell is refused, every cell written before it is put back from the bytes kept
+nearest value it can hold. `set` checks the limits twice: the value asked, and then the value the cell will hold once
+rounded to its number (`Definition::inside_limits`, a bug found in ICA-142's review: rounding could store past a
+limit). A number past one is moved one toward the inside (the next integer, or the next float of the cell's size) when
+that is inside the limits, else refused. When any cell is refused, every cell written before it is put back from the bytes kept
 first, and the reason names the cell by its axes: the whole operation is refused and nothing changes. What it returns,
 the cells that changed with their values before and after, is one entry in the edit history.
 

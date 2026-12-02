@@ -1343,7 +1343,10 @@ icarus set IMAGE.bin FILE.xdf "Spark" --from spark.tsv                     # ...
 Each cell goes through the same edit as a single one (the definition's limits, the refusals below, the nearest value
 the cell can store). Every edit, a single cell's too, stores only what its cell can hold: a value past what the cell's
 type can store is refused rather than held at its end (300 in a byte of half degrees), and NaN, infinity or a number too
-large for a 32-bit float never goes into a floating-point value. If any one cell is refused, the whole edit is, and
+large for a 32-bit float never goes into a floating-point value. The value stored is checked against the definition's
+limits too, not only the value asked: when rounding it to the cell would land past a limit (59 asked of X/2 - 0.25 with
+a maximum of 59 would be 59.25), the cell's next number inside is stored (58.75), or the edit is refused when there is
+none. If any one cell is refused, the whole edit is, and
 nothing is written. `--interpolate` keeps the ends (`h`: each row's first and last cells, `v`: each column's, `plane`:
 the four corners) and spaces the rest by the axis's breakpoints (by position when the axis has none); `--smooth` makes
 each cell the 1-2-1 weighted mean of itself and the cells around it, as they were before. The text file is what `show
