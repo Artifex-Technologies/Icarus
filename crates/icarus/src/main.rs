@@ -417,9 +417,10 @@ Tools:
                                              what new tires do to the speedometer and gearing, and which regear restores it
 
 For an assistant:
-  icarus mcp                                 a read-only MCP server on stdin/stdout (codes explained, a vehicle check,
+  icarus mcp [--adapter A]                   a read-only MCP server on stdin/stdout (codes explained, a vehicle check,
                                              every module's codes, tires and gears) for Sarina or another assistant; the
-                                             adapter comes from ICARUS_ADAPTER. Nothing that clears or tests is offered
+                                             adapter is --adapter, else ICARUS_ADAPTER (an OBD adapter or a CAN interface,
+                                             can:can0). Nothing that clears or tests is offered
 
 Vehicles:
   icarus vin VIN [--nhtsa]                   what a VIN says: where it was built, maker, model year, check digit;
@@ -782,7 +783,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("import") => data::cmd_import(&args[1..]),
         Some("data") => data::cmd_data(&args[1..]),
         Some("record") => record::cmd_record(&args[1..]),
-        Some("mcp") => mcp::serve(),
+        Some("mcp") => mcp::serve(&args[1..]),
         Some("devices") => cmd_devices(),
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("cables") => {
@@ -1869,38 +1870,14 @@ pub(crate) fn open_link(
     Ok((recorded(link)?, note))
 }
 
+/// The link opened through `icarus_obd::connect::link`, the one way the window and `icarus mcp` open theirs too (ICA-67).
 fn open_unrecorded(
     spec: &str,
     target: &Target,
     search: Search,
 ) -> Result<(Box<dyn Link>, Option<String>), String> {
-    // a vehicle over Ethernet (ICA-191): routing activated with the tester's address, read-only
-    if let Target::Doip(d) = target {
-        let tester = doip::tester()?;
-        return icarus_obd::doip::DoipLink::connect(d, tester)
-            .map(|l| (Box::new(l) as Box<dyn Link>, None))
-            .map_err(|e| format!("{spec}: {e}"));
-    }
-    if let Target::J2534(dev) = target {
-        return icarus_obd::passthru::open_link(dev)
-            .map(|l| (l, None))
-            .map_err(|e| format!("{spec}: {e}"));
-    }
-    if let Target::Can(ifn) = target {
-        let sock = socketcan::open(ifn).map_err(|x| x.to_string())?;
-        // the interface's bit rate from the kernel (ICA-68): shown, and 250 kbit/s named as such
-        return icarus_obd::canlink::CanLink::connect(sock, ifn)
-            .map(|l| {
-                (
-                    Box::new(l.with_bitrate(socketcan::bitrate(ifn))) as Box<dyn Link>,
-                    None,
-                )
-            })
-            .map_err(|x| x.to_string());
-    }
-    let (elm, note) =
-        icarus_obd::elm::connect_target_as(target, search).map_err(|e| format!("{spec}: {e}"))?;
-    Ok((Box::new(elm) as Box<dyn Link>, note))
+    icarus_obd::connect::link(spec, target, search, &icarus_obd::connect::Devices::this())
+        .map(|(opened, note)| (opened.into_link(), note))
 }
 
 /// The Linux CAN interface to watch: `--can can0`, or `--adapter can0` / `can:can0`.

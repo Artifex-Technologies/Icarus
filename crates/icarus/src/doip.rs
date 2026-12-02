@@ -10,19 +10,6 @@ use std::time::Duration;
 
 pub const USAGE: &str = "usage: icarus doip find HOST[:PORT] [--seconds N]\n       icarus doip find --broadcast [--seconds N]";
 
-/// The environment variable that sets the tester's logical address (hex; 0E80, `doip::TESTER`, unless set).
-pub const TESTER_ENV: &str = "ICARUS_DOIP_TESTER";
-
-/// The tester's logical address for routing activation: `ICARUS_DOIP_TESTER`, or 0E80 (enhanced diagnostics).
-pub(crate) fn tester() -> Result<u16, String> {
-    match std::env::var(TESTER_ENV) {
-        Ok(v) if !v.trim().is_empty() => {
-            doip::parse_tester(&v).map_err(|e| format!("{TESTER_ENV}: {e}"))
-        }
-        _ => Ok(doip::TESTER),
-    }
-}
-
 pub fn cmd_doip(a: &[String]) -> Result<(), String> {
     match a.first().map(String::as_str) {
         Some("find") => find(&a[1..]),

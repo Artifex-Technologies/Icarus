@@ -5,6 +5,7 @@
 mod autoconn;
 mod codecheck;
 mod confirm;
+mod conn;
 mod connlog;
 mod crank;
 mod devices;
@@ -529,6 +530,8 @@ struct App {
     scout: scout::Scout,
     seen_usb: Vec<autoconn::Candidate>,
     seen_paired: Vec<autoconn::Candidate>,
+    /// The Linux CAN interfaces seen (ICA-67): listed, and opened only when picked.
+    seen_can: Vec<autoconn::Candidate>,
     usb_looked: bool,
     /// The adapter a connect attempt was sent to and not yet answered (for the connection log and what follows).
     trying: Option<String>,
@@ -815,6 +818,7 @@ impl App {
             scout,
             seen_usb: Vec::new(),
             seen_paired: Vec::new(),
+            seen_can: Vec::new(),
             usb_looked: false,
             trying: None,
             ended_why: None,
@@ -2073,6 +2077,13 @@ impl App {
         if icarus_obd::port::stands_in(spec) {
             return None;
         }
+        // a CAN interface is this session's only (ICA-67): it is opened only when picked or named, never at start
+        if matches!(
+            icarus_obd::port::Target::parse(spec),
+            Ok(icarus_obd::port::Target::Can(_))
+        ) {
+            return None;
+        }
         if !spec.starts_with('/') {
             return Some(spec.to_string());
         }
@@ -2319,6 +2330,8 @@ impl App {
                         }
                     }
                 }
+                // ICA-67: only listed; nothing connects to a CAN interface by itself
+                scout::Sight::Can(c) => self.seen_can = c,
                 scout::Sight::Reached(r) => {
                     for (c, answer) in &r {
                         self.note_conn(match answer {
@@ -2361,8 +2374,9 @@ impl App {
     }
 
     /// The adapter list's entries (ICA-233): the USB-serial devices plugged in that an OBD adapter can be on (a bare chip
-    /// marked so), the paired Bluetooth ones, the remembered one marked (listed even when it is not seen), the one in the
-    /// field, and the simulated vehicle at Advanced. Never a device set to listen only. (spec, words).
+    /// marked so), the paired Bluetooth ones, the Linux CAN interfaces (ICA-67: opened only when picked), the remembered
+    /// one marked (listed even when it is not seen), the one in the field, and the simulated vehicle at Advanced. Never a
+    /// device set to listen only. (spec, words).
     fn adapter_entries(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let remembered = self.remembered.clone().unwrap_or_default();
@@ -2384,6 +2398,10 @@ impl App {
                 format!("{} (a USB-serial cable: opened only when picked)", c.label)
             };
             out.push((c.spec.clone(), mark(&c.spec, label)));
+        }
+        // the CAN interfaces, each labeled as opened only when picked (`autoconn::can_candidates`)
+        for c in self.talkable(&self.seen_can) {
+            out.push((c.spec.clone(), mark(&c.spec, c.label)));
         }
         for spec in [remembered.clone(), self.adapter.trim().to_string()] {
             if spec.is_empty()
@@ -2429,7 +2447,7 @@ impl App {
                 });
         })
         .response
-        .on_hover_text("The adapter: the OBD adapters plugged in on USB and the paired Bluetooth ones. Picking one disconnects, connects to it, and keeps it for next time.")
+        .on_hover_text("The adapter: the OBD adapters plugged in on USB, the paired Bluetooth ones, and the Linux CAN interfaces. Picking one disconnects, connects to it, and keeps it for next time (a CAN interface for this session only).")
         .on_disabled_hover_text(if self.recording.is_some() {
             "Stop the recording first: it holds this adapter"
         } else {
@@ -4116,16 +4134,25 @@ impl App {
         self.bus_names = (key, names);
     }
 
+    /// What the Bus and Learning pages watch through: the connected adapter, or a CAN interface or SLCAN adapter as
+    /// written (ICA-67: `can0`, `can:can0`, `slcan:/dev/ttyACM0[@baud][#bitrate]`), opened for watching only.
+    fn bus_source(&mut self, ui: &mut egui::Ui) {
+        ui.radio_value(&mut self.bus_can, false, "the connected adapter");
+        ui.radio_value(&mut self.bus_can, true, "a CAN interface or SLCAN adapter");
+        if self.bus_can {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bus_ifname)
+                    .hint_text("can0 or slcan:/dev/ttyACM0")
+                    .desired_width(180.0),
+            )
+            .on_hover_text("A Linux CAN interface (can0, can:can0), or an SLCAN adapter on a serial port (slcan:/dev/ttyACM0, with @baud and #bit rate when not 115200 and 500k). Opened listen-only: nothing is sent onto the bus.");
+        }
+    }
+
     fn page_bus(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         let running = self.bus.as_ref().is_some_and(|b| b.running);
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                ui.radio_value(&mut self.bus_can, false, "the connected adapter");
-                ui.radio_value(&mut self.bus_can, true, "a Linux CAN interface");
-                if self.bus_can {
-                    ui.add(egui::TextEdit::singleline(&mut self.bus_ifname).desired_width(80.0));
-                }
-            });
+            ui.add_enabled_ui(!running, |ui| self.bus_source(ui));
             if running {
                 if ui.button("Stop").clicked() {
                     let _ = self.tx.send(Cmd::BusStop);
@@ -4912,13 +4939,7 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!running && !other_watch, |ui| {
-                ui.radio_value(&mut self.bus_can, false, "the connected adapter");
-                ui.radio_value(&mut self.bus_can, true, "a Linux CAN interface");
-                if self.bus_can {
-                    ui.add(egui::TextEdit::singleline(&mut self.bus_ifname).desired_width(80.0));
-                }
-            });
+            ui.add_enabled_ui(!running && !other_watch, |ui| self.bus_source(ui));
             if running {
                 if ui.button("Stop and save").clicked() {
                     let _ = self.tx.send(Cmd::BusStop);
@@ -6904,6 +6925,17 @@ fn no_gate(_: &str) -> Result<(), String> {
 fn gate_on(desk: &scout::made_up::Desk) -> Gate {
     let usb = desk.usb.clone();
     Box::new(move |spec: &str| {
+        // a CAN interface (ICA-67): as the real gate judges it, which needs nothing of the computer to refuse one
+        if matches!(
+            icarus_obd::port::Target::parse(spec.trim()),
+            Ok(icarus_obd::port::Target::Can(_))
+        ) {
+            return icarus_obd::devices::may_open_by_itself_in(
+                &icarus_obd::systree::MadeUp::new(),
+                std::path::Path::new("/sys/bus/usb/devices"),
+                spec,
+            );
+        }
         match usb
             .lock()
             .unwrap()
@@ -7151,13 +7183,14 @@ mod bus_dbc {
         let (etx, erx) = std::sync::mpsc::channel();
         // an empty fence: the test reads no profile or module-data set from the home folder for its bus watch
         let worker = TestWorker::start(ctx.clone(), move || {
-            worker::run_with(
+            worker::run_with_links(
                 crx,
                 etx,
                 icarus_obd::fence::Fence::default,
                 || {},
                 &worker::open,
                 &|| Ok(()),
+                worker::no_devices(),
             )
         });
         ctx.send(Cmd::Connect("sim".into())).unwrap();
@@ -7903,6 +7936,8 @@ mod adapter_choice {
     const REM: &str = "/dev/ttyUSB5@115200";
     /// A bare USB-serial chip (a made-up microcontroller board): it must never be opened by itself.
     const CHIP: &str = "/dev/ttyUSB6@38400";
+    /// A Linux CAN interface (ICA-67): opened only when picked.
+    const CAN: &str = "can:vcan0";
 
     /// Whether the remembered Bluetooth adapter answers now (the window tests run one at a time, `TestHome`).
     static OFF_BT_ON: AtomicBool = AtomicBool::new(false);
@@ -7929,7 +7964,7 @@ mod adapter_choice {
                 .map_err(|e| e.to_string());
         }
         let car = match spec {
-            EX | ON_BT | "sim" => icarus_obd::sim::SimCar::engine_off(),
+            EX | ON_BT | CAN | "sim" => icarus_obd::sim::SimCar::engine_off(),
             OFF_BT if OFF_BT_ON.load(Ordering::SeqCst) => icarus_obd::sim::SimCar::engine_off(),
             REM if REM_ON.load(Ordering::SeqCst) => icarus_obd::sim::SimCar::engine_off(),
             SECOND_USB => icarus_obd::sim::SimCar::engine_off().with_vin(worker::tests::OTHER),
@@ -8489,6 +8524,53 @@ mod adapter_choice {
         app.tick();
         assert!(connected_to(&app, SECOND_USB), "the working adapter kept");
         assert!(!log(&home).contains("going back"));
+        end(app, worker, home);
+    }
+
+    /// ICA-67: a Linux CAN interface the scout sees (under /sys/class/net, made up here) is offered in the adapter list,
+    /// marked as opened only when picked, and never opened by itself: not at start though it is the remembered adapter
+    /// (written by hand, say), and not on the tries again. Picking it connects, and it is not kept for next time.
+    #[test]
+    fn a_can_interface_is_opened_only_when_picked() {
+        let home = TestHome::new("ica67-can-pick");
+        let desk = scout::made_up::Desk::default();
+        desk.can.lock().unwrap().extend(autoconn::can_candidates(&[
+            icarus_obd::devices::CanInterface {
+                name: "vcan0".into(),
+                up: true,
+                device: false,
+            },
+        ]));
+        let (mut app, worker) = window(CAN, &desk);
+        assert!(
+            app.status
+                .starts_with("Not opened by itself: can:vcan0 is a CAN interface"),
+            "{}",
+            app.status
+        );
+        until(&mut app, "the CAN interface seen", |a| {
+            a.usb_looked && !a.seen_can.is_empty()
+        });
+        app.last_try = Instant::now() - autoconn::RETRY;
+        until(&mut app, "the try again refused", |a| {
+            a.last_try.elapsed() < autoconn::RETRY
+        });
+        assert_eq!(tried(CAN), 0, "never opened by itself");
+        let entry = app
+            .adapter_entries()
+            .into_iter()
+            .find(|e| e.0 == CAN)
+            .expect("offered");
+        assert!(
+            entry.1.contains("CAN interface vcan0") && entry.1.contains("opened only when picked"),
+            "{entry:?}"
+        );
+        app.pick_adapter(CAN.into());
+        until(&mut app, "the CAN interface connected", |a| {
+            connected_to(a, CAN)
+        });
+        assert_eq!(tried(CAN), 1);
+        assert_eq!(app.to_remember(CAN), None, "this session's only");
         end(app, worker, home);
     }
 

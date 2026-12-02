@@ -6,13 +6,18 @@
 //! vehicle are never offered to a model (a test checks the tool list), as Sarina's own rules keep launching agents
 //! CLI-only. Nothing from an immobilizer, smart-key or certification module is given out (`icarus_obd::fence`): the
 //! module list does not ask them, module data sends them no data request, and a learning session never holds their
-//! messages. The adapter is the one named by ICARUS_ADAPTER in the server's environment, else the one the window last used.
+//! messages. The adapter is the one named with `--adapter` or by ICARUS_ADAPTER in the server's environment, else the one
+//! the window last used: an ELM327/STN adapter, or a Linux CAN interface (`can:can0`, ICA-67), opened the one way the
+//! command line opens it (`icarus_obd::connect`). On a CAN interface every vehicle tool reads as on an adapter, but
+//! no battery voltage is given (a CAN interface has no ATRV), and `vehicle_modules` reaches only the modules on the
+//! interface's own bus (none on Ford's medium-speed CAN, the K-line or J1850). An SLCAN adapter is listen-only and is
+//! refused; a J2534 cable and a DoIP vehicle are the command line's only for now.
 //! What a tool says may go on to a model in the cloud, so no tool hands on the VIN whole or a module's serial number:
 //! `vehicle_check` hides the VIN's own serial number (its last 6 characters) unless asked for it (`show_vin`); a learning
 //! session is saved with both masked (`bus::Analyzer`'s log); and module data never reads either (`moddata`'s gates).
 
-use icarus_obd::elm::Elm;
-use icarus_obd::port::Target;
+use icarus_obd::connect::Devices;
+use icarus_obd::link::Link;
 use icarus_obd::{dtc, garage, j1979, learning, report, uds, vehicles};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -167,18 +172,28 @@ fn learning_sessions(file: Option<&str>) -> Result<String, String> {
     Ok(t)
 }
 
-fn connect() -> Result<Elm, String> {
+/// The adapter named with `icarus mcp --adapter` (ICA-67), kept for the server's run.
+static NAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn connect() -> Result<Box<dyn Link>, String> {
     let spec = adapter_for(
-        std::env::var("ICARUS_ADAPTER")
-            .ok()
-            .filter(|a| !a.trim().is_empty()),
+        NAMED.get().cloned().or_else(|| {
+            std::env::var("ICARUS_ADAPTER")
+                .ok()
+                .filter(|a| !a.trim().is_empty())
+        }),
         icarus_obd::drive::remembered_adapter,
         icarus_obd::devices::may_open_by_itself,
         &icarus_obd::roles::Roles::load(),
     )?;
-    icarus_obd::elm::connect_target(&Target::parse(&spec)?)
-        .map(|(elm, _)| elm)
-        .map_err(|e| format!("{spec}: {e}"))
+    open(&spec, &Devices::this())
+}
+
+/// The adapter `spec` opened as the command line and the window open it (ICA-67: `connect::adapter_or_can`): an
+/// ELM327/STN adapter or a Linux CAN interface, the interface opened through `devices` (a test gives its simulated bus).
+fn open(spec: &str, devices: &Devices) -> Result<Box<dyn Link>, String> {
+    icarus_obd::connect::adapter_or_can(spec, icarus_obd::elm::Search::ObdIi, devices)
+        .map(|(opened, _)| opened.into_link())
 }
 
 /// The adapter an assistant's question is asked through: never while a drive is being recorded (the recording lock is
@@ -269,10 +284,14 @@ fn values(list: &[(u8, f64)]) -> String {
 
 /// `vehicle_check`: the connected vehicle read and told (`check_text`), its VIN whole only with `show_vin`.
 fn vehicle_check(show_vin: bool) -> Result<String, String> {
-    let mut elm = connect()?;
+    vehicle_check_on(&mut *connect()?, show_vin)
+}
+
+/// `vehicle_check` on a connected vehicle.
+fn vehicle_check_on(elm: &mut dyn Link, show_vin: bool) -> Result<String, String> {
     let all = vehicles::load(vehicles::user_dir().as_deref()).0;
-    let d = report::collect(&mut elm, &all, false).map_err(|e| e.to_string())?;
-    let notes = dropped_notes(&mut elm);
+    let d = report::collect(elm, &all, false).map_err(|e| e.to_string())?;
+    let notes = dropped_notes(elm);
     Ok(check_text(&d, &notes, show_vin))
 }
 
@@ -386,7 +405,7 @@ fn check_text(d: &report::Diagnosis, notes: &str, show_vin: bool) -> String {
 }
 
 /// `module_data` on a connected vehicle: the values as text, with the set's attribution.
-fn module_data_on(elm: &mut Elm, module: Option<&str>) -> Result<String, String> {
+fn module_data_on(elm: &mut dyn Link, module: Option<&str>) -> Result<String, String> {
     let all = vehicles::load(vehicles::user_dir().as_deref()).0;
     let us = icarus_core::moddata::units::us_customary();
     Ok(icarus_obd::vehicledata::read(elm, &all, module, us)?.text())
@@ -395,13 +414,13 @@ fn module_data_on(elm: &mut Elm, module: Option<&str>) -> Result<String, String>
 fn vehicle_modules() -> Result<String, String> {
     let mut elm = connect()?;
     let all = vehicles::load(vehicles::user_dir().as_deref()).0;
-    vehicle_modules_on(&mut elm, &all, &icarus_obd::fence::current())
+    vehicle_modules_on(&mut *elm, &all, &icarus_obd::fence::current())
 }
 
 /// Every module's codes on a connected vehicle. The immobilizer, smart-key and certification modules (`fence`) are not
 /// asked, so nothing from them reaches an assistant.
 fn vehicle_modules_on(
-    elm: &mut Elm,
+    elm: &mut dyn Link,
     all: &[vehicles::Profile],
     fence: &icarus_obd::fence::Fence,
 ) -> Result<String, String> {
@@ -414,7 +433,7 @@ fn vehicle_modules_on(
         .cloned()
         .or_else(|| vehicles::find(all, "generic").ok().cloned());
     let mut o = String::new();
-    let protocol = elm.protocol;
+    let protocol = elm.protocol();
     for m in profile
         .as_ref()
         .map(|p| vehicles::candidates_on(p, protocol))
@@ -479,8 +498,8 @@ fn vehicle_modules_on(
     Ok(o)
 }
 
-/// The notes on modules left out of a broadcast's answers (`Elm::take_dropped`), one line each, so none is lost silently.
-fn dropped_notes(elm: &mut Elm) -> String {
+/// The notes on modules left out of a broadcast's answers (`Link::take_dropped`), one line each, so none is lost silently.
+fn dropped_notes(elm: &mut dyn Link) -> String {
     elm.take_dropped()
         .iter()
         .map(|n| format!("Note: {n}.\n"))
@@ -515,7 +534,7 @@ fn call(name: &str, args: &Value) -> Result<String, String> {
         "vehicle_check" => vehicle_check(show_vin(args)),
         "drive_logs" => drive_logs(args["file"].as_str()),
         "vehicle_modules" => vehicle_modules(),
-        "module_data" => module_data_on(&mut connect()?, s("module").as_deref()),
+        "module_data" => module_data_on(&mut *connect()?, s("module").as_deref()),
         "learning_sessions" => learning_sessions(s("file").as_deref()),
         "tires_gears" => {
             let stock =
@@ -576,8 +595,23 @@ pub fn handle(msg: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-/// Serves on stdin/stdout until stdin closes.
-pub fn serve() -> Result<(), String> {
+/// `icarus mcp [--adapter A]`: the adapter named for this server's run, ahead of ICARUS_ADAPTER (ICA-67). Nothing else
+/// is taken.
+fn take_adapter(args: &[String]) -> Result<Option<String>, String> {
+    match args {
+        [] => Ok(None),
+        [flag, a] if flag == "--adapter" && !a.trim().is_empty() && !a.starts_with("--") => {
+            Ok(Some(a.trim().to_string()))
+        }
+        _ => Err("usage: icarus mcp [--adapter A] (A: an OBD adapter, or a CAN interface such as can:can0)".into()),
+    }
+}
+
+/// Serves on stdin/stdout until stdin closes; `args` are what follows `icarus mcp`.
+pub fn serve(args: &[String]) -> Result<(), String> {
+    if let Some(a) = take_adapter(args)? {
+        let _ = NAMED.set(a);
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -602,6 +636,61 @@ pub fn serve() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use icarus_obd::elm::Elm;
+
+    /// ICA-67: `icarus mcp --adapter can:vcan0` opens the CAN interface the one way the command line and the window do
+    /// (`connect::adapter_or_can`, on the simulated bus here), and the vehicle tools read through it: the vehicle check
+    /// (with no battery line: a CAN interface reads none), every module's codes, and module data. An SLCAN adapter is
+    /// refused, being listen-only; `--adapter` is the only option the server takes.
+    #[test]
+    fn mcp_reads_a_vehicle_through_a_can_interface() {
+        use icarus_obd::canlink::{Frames, SimBus};
+        let can = |ifn: &str| -> std::io::Result<(Box<dyn Frames>, Option<u32>)> {
+            assert_eq!(ifn, "vcan0");
+            Ok((Box::new(SimBus::new(icarus_obd::sim::SimCar::new())), None))
+        };
+        let serial = |_: &str, _: u32| -> std::io::Result<Box<dyn icarus_obd::port::Port>> {
+            panic!("no serial port is opened here")
+        };
+        let devices = Devices {
+            can: &can,
+            serial: &serial,
+        };
+        let line = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            take_adapter(&line(&["--adapter", "can:vcan0"])),
+            Ok(Some("can:vcan0".to_string()))
+        );
+        assert_eq!(take_adapter(&[]), Ok(None));
+        assert!(take_adapter(&line(&["--read-write"])).is_err());
+        let mut link = open("can:vcan0", &devices).unwrap();
+        assert!(
+            link.adapter().starts_with("SocketCAN vcan0"),
+            "{}",
+            link.adapter()
+        );
+        let check = vehicle_check_on(&mut *link, false).unwrap();
+        assert!(
+            check.contains("Vehicle: VIN ")
+                && check.contains("Protocol: ISO 15765-4 CAN, 11-bit IDs"),
+            "{check}"
+        );
+        assert!(check.contains("Trouble codes:"), "{check}");
+        assert!(!check.contains("Battery"), "no battery reading: {check}");
+        let modules = vehicle_modules_on(
+            &mut *link,
+            &vehicles::builtin(),
+            &icarus_obd::fence::Fence::default(),
+        )
+        .unwrap();
+        assert!(modules.contains("700 engine (UDS)"), "{modules}");
+        let data = module_data_on(&mut *link, Some("701")).unwrap();
+        assert!(data.contains("701"), "{data}");
+        let Err(e) = open("slcan:/dev/ttyACM0", &devices) else {
+            panic!("an SLCAN adapter opened to talk through")
+        };
+        assert!(e.contains("listen-only"), "{e}");
+    }
 
     /// Every tool offered; a new one is added here only after checking it cannot change a vehicle.
     const TOOLS: &[&str] = &[

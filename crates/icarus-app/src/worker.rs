@@ -1,10 +1,15 @@
 //! The vehicle side of the window: one thread owns the adapter (its reads block for up to seconds), takes commands from the
 //! window and sends back what it found. The window never waits on the vehicle.
 
+use crate::conn::Conn;
+use icarus_obd::connect::Devices;
 use icarus_obd::drive::{Stop, SweepError};
-use icarus_obd::elm::{Elm, ObdError};
+#[cfg(test)]
+use icarus_obd::elm::Elm;
+use icarus_obd::elm::ObdError;
 use icarus_obd::garage::{self, Described};
 use icarus_obd::j1979::{self, DtcKind, FreezeFrame, Monitors};
+use icarus_obd::link::Link;
 use icarus_obd::port::Target;
 use icarus_obd::settings::{self, SettingDef};
 use icarus_obd::uds::{self, Dialect};
@@ -374,22 +379,30 @@ pub fn run(
             floor: &icarus_obd::lock::session_allows_changes,
             pace: Pace::real(),
             desktop: Box::new(icarus_obd::notify::System),
+            devices: Devices::this(),
         },
     )
 }
 
-/// The adapter `spec` names, opened and set up (`Target::parse`, `connect_target`).
-pub(crate) fn open(spec: &str) -> Result<Elm, String> {
-    let target = Target::parse(spec)?;
-    icarus_obd::elm::connect_target(&target)
-        .map(|(e, _)| e)
-        .map_err(|e| format!("{spec}: {e}"))
+/// The adapter `spec` names, opened and set up as the command line opens it (ICA-67: `connect::adapter_or_can`): an
+/// ELM327/STN adapter, or a Linux CAN interface over SocketCAN.
+pub(crate) fn open(spec: &str) -> Result<Conn, String> {
+    open_on(spec, &Devices::this())
 }
 
-/// The adapter `spec` names, opened set up on `protocol` with nothing sent onto the bus (ICA-237: `elm::open_quiet`).
-fn open_quiet(spec: &str, protocol: u8) -> Result<Elm, String> {
+/// `open`, the CAN interface under it opened through `devices` (a test gives its simulated bus).
+pub(crate) fn open_on(spec: &str, devices: &Devices) -> Result<Conn, String> {
+    icarus_obd::connect::adapter_or_can(spec, icarus_obd::elm::Search::ObdIi, devices)
+        .map(|(opened, _)| Conn::from(opened))
+}
+
+/// The adapter `spec` names, opened set up on `protocol` with nothing sent onto the bus (ICA-237: `elm::open_quiet`). An
+/// ELM327 adapter only: a CAN interface is never held so.
+fn open_quiet(spec: &str, protocol: u8) -> Result<Conn, String> {
     let target = Target::parse(spec)?;
-    icarus_obd::elm::open_quiet(&target, protocol).map_err(|e| format!("{spec}: {e}"))
+    icarus_obd::elm::open_quiet(&target, protocol)
+        .map(Conn::from)
+        .map_err(|e| format!("{spec}: {e}"))
 }
 
 /// After this long with no module answering the window's reads (live values, a recording's sweeps), the worker stops
@@ -435,15 +448,18 @@ impl Pace {
 /// own, a counted clock, a desktop that shows nothing).
 pub(crate) struct Outside<'a> {
     /// Opens the adapter a spec names, the vehicle answering.
-    pub open: &'a dyn Fn(&str) -> Result<Elm, String>,
-    /// Opens it set up on a protocol (its number) with nothing sent, the vehicle not answering (ICA-237).
-    pub open_quiet: &'a dyn Fn(&str, u8) -> Result<Elm, String>,
+    pub open: &'a dyn Fn(&str) -> Result<Conn, String>,
+    /// Opens it set up on a protocol (its number) with nothing sent, the vehicle not answering (ICA-237). An ELM327
+    /// adapter only.
+    pub open_quiet: &'a dyn Fn(&str, u8) -> Result<Conn, String>,
     /// The session floor (ICA-192).
     pub floor: Floor<'a>,
     /// The clock and pause the worker times itself by.
     pub pace: Pace,
     /// Where its notices and tones go (ICA-209, ICA-183).
     pub desktop: Box<dyn icarus_obd::notify::Desktop>,
+    /// What opens a CAN interface or an SLCAN adapter's serial port for watching the bus (ICA-67).
+    pub devices: Devices<'a>,
 }
 
 /// `run`, with the adapters opened by `open` and the session floor asked through `floor` (a test gives simulated vehicles
@@ -456,6 +472,29 @@ pub(crate) fn run_with(
     repaint: impl Fn() + Send + 'static,
     open: &dyn Fn(&str) -> Result<Elm, String>,
     floor: Floor,
+) {
+    run_with_links(
+        rx,
+        tx,
+        fence,
+        repaint,
+        &|spec: &str| open(spec).map(Conn::from),
+        floor,
+        no_devices(),
+    )
+}
+
+/// `run_with`, the adapters opened by `open` as any connection (an ELM327 adapter or a link of Icarus's own), and what
+/// is watched opened through `devices` (ICA-67: a test's simulated bus and recorded SLCAN session).
+#[cfg(test)]
+pub(crate) fn run_with_links(
+    rx: Receiver<Cmd>,
+    tx: Sender<Event>,
+    fence: fn() -> icarus_obd::fence::Fence,
+    repaint: impl Fn() + Send + 'static,
+    open: &dyn Fn(&str) -> Result<Conn, String>,
+    floor: Floor,
+    devices: Devices,
 ) {
     run_paced(
         rx,
@@ -470,8 +509,24 @@ pub(crate) fn run_with(
             floor,
             pace: Pace::real(),
             desktop: Box::new(TestDesk::default()),
+            devices,
         },
     )
+}
+
+/// A test's devices: none (no test opens this computer's CAN interfaces or serial ports).
+#[cfg(test)]
+pub(crate) fn no_devices() -> Devices<'static> {
+    fn can(_: &str) -> std::io::Result<(Box<dyn icarus_obd::canlink::Frames>, Option<u32>)> {
+        Err(std::io::Error::other("no CAN interface in a test"))
+    }
+    fn serial(_: &str, _: u32) -> std::io::Result<Box<dyn icarus_obd::port::Port>> {
+        Err(std::io::Error::other("no serial port in a test"))
+    }
+    Devices {
+        can: &can,
+        serial: &serial,
+    }
 }
 
 /// A test's desktop (ICA-183): it has `notify-send` and the tones, and keeps what it was asked to run in place of running
@@ -531,6 +586,7 @@ pub(crate) fn run_paced(
         floor,
         pace,
         desktop,
+        devices,
     } = outside;
     let now = &pace.now;
     let pause = &pace.sleep;
@@ -538,10 +594,13 @@ pub(crate) fn run_paced(
         let _ = tx.send(e);
         repaint();
     };
-    let mut elm: Option<Elm> = None;
+    let mut elm: Option<Conn> = None;
     // the connection's adapter (named in messages) and its vehicle's VIN (where its logs go); whether it is wired is asked
-    // of the open port itself (`Elm::wired`), never of what the adapter's path leads to now
+    // of the open port itself (`Link::wired`), never of what the adapter's path leads to now
     let mut spec = String::new();
+    // ICA-67: whether the last connection read the battery at all (an ELM327 adapter's ATRV). A SocketCAN interface does
+    // not: no reading is never taken for the engine off or for a charger, and the window parks on silence alone
+    let mut reads_battery = true;
     let mut vin: Option<String> = None;
     // the connection open now, and how many there have been: a write runs only on the one it was confirmed on (ICA-105)
     let mut connection: Option<Connection> = None;
@@ -644,11 +703,11 @@ pub(crate) fn run_paced(
             }
         }
         // a module left out of a broadcast's answers is shown, never lost silently (each once a connection)
-        for n in elm.as_mut().map(Elm::take_dropped).unwrap_or_default() {
+        for n in elm.as_mut().map(Link::take_dropped).unwrap_or_default() {
             send(Event::Dropped(n));
         }
         // what went onto the bus, for the comparison with a listening device (ICA-80)
-        let sent = elm.as_mut().map(Elm::take_sent).unwrap_or_default();
+        let sent = elm.as_mut().map(Conn::take_sent).unwrap_or_default();
         if !sent.is_empty() {
             send(Event::Sent(
                 sent.into_iter()
@@ -662,7 +721,7 @@ pub(crate) fn run_paced(
         // last answer, so it does not park them at once
         if let Some(n) = elm
             .as_ref()
-            .map(|e| e.answered)
+            .map(Conn::answered)
             .filter(|n| *n > answers_seen)
         {
             answers_seen = n;
@@ -696,9 +755,9 @@ pub(crate) fn run_paced(
             && (!busy || last_kept.elapsed() >= Duration::from_secs(5) || outcomes.len() >= 500)
         {
             if let (Some(v), Some(e)) = (vin.as_deref(), elm.as_ref()) {
-                let adapter = icarus_obd::link::Link::adapter(e);
+                let adapter = e.adapter();
                 if let Err(x) =
-                    icarus_obd::record::merge(v, &outcomes, &adapter, e.protocol.describe())
+                    icarus_obd::record::merge(v, &outcomes, &adapter, e.protocol().describe())
                 {
                     send(Event::Status(format!(
                         "The vehicle's record was not kept: {x}"
@@ -742,9 +801,7 @@ pub(crate) fn run_paced(
                 continue;
             }
             Some(Cmd::Battery) => {
-                send(Event::Battery(
-                    elm.as_mut().and_then(icarus_obd::elm::Elm::measure_voltage),
-                ));
+                send(Event::Battery(elm.as_mut().and_then(Conn::measure_voltage)));
                 continue;
             }
             Some(Cmd::BatteryKind(b)) => {
@@ -842,7 +899,8 @@ pub(crate) fn run_paced(
                         let read = icarus_obd::calibration::read_and_keep(&mut e, vin.as_deref());
                         calibration = read.line;
                         // a new adapter counts its answers from nothing: one more than it has now is an answer
-                        answers_seen = e.answered;
+                        answers_seen = e.answered();
+                        reads_battery = e.reads_battery();
                         elm = Some(e);
                         lost = false;
                         // a new connection: the vehicle answered it, so it is not parked (ICA-180)
@@ -1255,22 +1313,42 @@ pub(crate) fn run_paced(
                         }
                         true
                     };
-                let ended = match &source {
-                    Some(ifname) => match icarus_obd::socketcan::open(ifname) {
-                        Err(x) => Err(x.to_string()),
-                        Ok(sock) => loop {
-                            match sock.read(Duration::from_millis(50), t0.elapsed().as_secs_f64()) {
-                                Ok(Some(f)) => a.add(&f),
-                                Ok(None) => {}
-                                Err(x) => break Err(x.to_string()),
-                            }
-                            if !go_on(&mut a, &mut pending) {
-                                break Ok("stopped".to_string());
-                            }
-                        },
+                // ICA-67: a CAN interface or an SLCAN adapter as written (`can0`, `can:can0`, `slcan:/dev/ttyACM0`),
+                // opened for watching only (`connect::watch`: frames read, none sent; SLCAN listen-only); with none
+                // chosen, the connection's own: an ELM327 adapter's monitor mode, or the CAN interface it is on, opened
+                // again for reading beside it
+                let own_can = source.is_none() && matches!(elm, Some(Conn::Own { .. }));
+                let watched = source.clone().or_else(|| own_can.then(|| spec.clone()));
+                let mut what = match &watched {
+                    Some(w) => w.clone(),
+                    None => format!("the adapter {spec}"),
+                };
+                let ended = match &watched {
+                    Some(w) => match icarus_obd::connect::watch(w, &devices) {
+                        Err(x) => Err(x),
+                        Ok(mut watch) => {
+                            what = watch.words();
+                            let watched = loop {
+                                match watch
+                                    .read(Duration::from_millis(50), t0.elapsed().as_secs_f64())
+                                {
+                                    Ok(Some(f)) => a.add(&f),
+                                    Ok(None) => {}
+                                    Err(x) => break Err(x.to_string()),
+                                }
+                                if !go_on(&mut a, &mut pending) {
+                                    break Ok("stopped".to_string());
+                                }
+                            };
+                            // an SLCAN adapter's channel closed again, whatever ended the watch
+                            let closed = watch.close();
+                            watched.and_then(|w| closed.map(|()| w))
+                        }
                     },
-                    None => match elm.as_mut() {
-                        None => Err("connect first, or choose a Linux CAN interface".into()),
+                    None => match elm.as_mut().and_then(Conn::elm_mut) {
+                        None => Err(
+                            "connect first, or choose a CAN interface or an SLCAN adapter".into(),
+                        ),
                         Some(e) => {
                             let proto = e.protocol;
                             e.monitor(|line| {
@@ -1313,10 +1391,6 @@ pub(crate) fn run_paced(
                             .or_else(|| vehicles::for_vin(&profiles, v).map(|p| p.name.clone()))
                             .unwrap_or_else(|| "a vehicle".into()),
                         None => "a vehicle that gave no VIN".into(),
-                    };
-                    let what = match &source {
-                        Some(ifn) => format!("the CAN interface {ifn}"),
-                        None => format!("the adapter {spec}"),
                     };
                     let modules = vin
                         .as_deref()
@@ -1387,7 +1461,7 @@ pub(crate) fn run_paced(
                 look_failures = 0;
                 low_seen = false;
                 charger_said = false;
-                answers_seen = elm.as_ref().map_or(0, |e| e.answered);
+                answers_seen = elm.as_ref().map_or(0, Conn::answered);
                 // the gauges' next readings start afresh, what was said kept (ICA-183)
                 reds.restart();
                 send(Event::Parked(true));
@@ -1395,7 +1469,11 @@ pub(crate) fn run_paced(
                     .as_ref()
                     .and_then(|r| r.silence().map(str::to_string))
                     .or(live_silence.clone());
-                send(Event::Status(parked_words(battery, said.as_deref())));
+                send(Event::Status(parked_words(
+                    battery,
+                    said.as_deref(),
+                    reads_battery,
+                )));
             }
             // (parked with the adapter held for a charger being opened again: the arm above)
             None if parked && !(elm.is_none() && lost) => {
@@ -1674,7 +1752,8 @@ pub(crate) fn run_paced(
                         // a connection made: the vehicle answered it, nothing counted toward a charger (ICA-237)
                         reopens.answered();
                         reopen_failures = 0;
-                        answers_seen = e.answered;
+                        answers_seen = e.answered();
+                        reads_battery = e.reads_battery();
                         elm = Some(e);
                         quiet = false;
                         lost = false;
@@ -1693,7 +1772,8 @@ pub(crate) fn run_paced(
                     // charger's, so the adapter is opened without the vehicle and held, and the window parks, rather
                     // than open it again every few seconds all night
                     Err(why) => {
-                        let quietly = if reopens.charger() && refused.is_none() {
+                        // (ICA-67: never on a link that reads no battery: no reading is no charger)
+                        let quietly = if reopens.charger() && reads_battery && refused.is_none() {
                             protocol
                                 .ok_or_else(|| "no protocol known".to_string())
                                 .and_then(|p| open_quietly(&spec, p))
@@ -1719,7 +1799,7 @@ pub(crate) fn run_paced(
                                 )));
                             }
                             reopen_failures = 0;
-                            answers_seen = e.answered;
+                            answers_seen = e.answered();
                             elm = Some(e);
                             quiet = true;
                             lost = false;
@@ -1756,9 +1836,9 @@ pub(crate) fn run_paced(
                 let t = now();
                 notifier.tick(t);
                 let Some(e) = elm.as_mut() else { continue };
-                let on = e.protocol.number();
+                let on = e.protocol().number();
                 let r = recorder.as_mut().expect("recording");
-                r.set_charger(reopens.charger());
+                r.set_charger(reopens.charger() && reads_battery);
                 let swept = r.sweep(e, &live, t);
                 match swept {
                     Ok(mut s) => {
@@ -1908,7 +1988,7 @@ pub(crate) fn run_paced(
                             // opened again by the worker, as a recording's adapter is, and counted (ICA-237): opened
                             // again and again with nothing answering, a charger is taken and the window parks
                             reopens.let_go();
-                            protocol = Some(e.protocol.number());
+                            protocol = Some(e.protocol().number());
                             elm = None;
                             quiet = false;
                             connection = None;
@@ -1945,8 +2025,24 @@ enum Look {
 }
 
 /// What the window says when it parks (ICA-180): why (with what the adapter said in place of an answer, `said`), what
-/// it still sends, and how to read the vehicle again.
-fn parked_words(battery: icarus_obd::charging::Battery, said: Option<&str>) -> String {
+/// it still sends, and how to read the vehicle again. A link that reads no battery (`reads_battery` false: a SocketCAN
+/// interface, ICA-67) parks on silence alone, and says so.
+fn parked_words(
+    battery: icarus_obd::charging::Battery,
+    said: Option<&str>,
+    reads_battery: bool,
+) -> String {
+    if !reads_battery {
+        return format!(
+            "Parked: no module has answered for {PARKED_AFTER:.0} s{}, so the window stops asking for values. This \
+             connection reads no battery voltage (a CAN interface has no ATRV), so the window parks on the silence \
+             alone: every {PARKED_LOOK:.0} s it asks the engine computer for engine speed once, and reads again when \
+             anything answers. To read now: stop and start Live data, start a recording, or run any read (Scan, a \
+             report).",
+            said.map(|s| format!(" (the link says {s})"))
+                .unwrap_or_default(),
+        );
+    }
     format!(
         "Parked: no module has answered for {PARKED_AFTER:.0} s{}, so the window stops asking for values. Every \
          {PARKED_LOOK:.0} s it reads the battery (ATRV; every {RECORDING_LOOK:.0} s while a recording waits) and asks the \
@@ -2061,7 +2157,7 @@ pub type CrankResult = Result<(icarus_obd::crank::Crank, Result<String, String>)
 /// The cranking test on the open connection (ICA-182), its steps said as status lines, and the result kept in the
 /// vehicle's folder by `crank::keep`'s rules (none for a stand-in, a VIN that names no vehicle or a guest session).
 fn crank(
-    e: &mut Elm,
+    e: &mut dyn Link,
     setup: &icarus_obd::crank::Setup,
     vin: Option<&str>,
     send: &dyn Fn(Event),
@@ -2082,7 +2178,7 @@ fn crank(
     let kept = if c.verdict == crank::Verdict::NoStart {
         Err("no start came, so nothing was kept".to_string())
     } else {
-        crank::keep(vin, icarus_obd::link::Link::stand_in(e), &c).map(|p| p.display().to_string())
+        crank::keep(vin, e.stand_in(), &c).map(|p| p.display().to_string())
     };
     Ok((c, kept))
 }
@@ -2090,7 +2186,7 @@ fn crank(
 /// Starts a recording on the open connection: the values the vehicle offers, its module data (the set chosen as `icarus obd
 /// data` chooses it; none when no set fits, said), the GPS when asked; and what to say about it.
 fn start_recording(
-    e: &mut Elm,
+    e: &mut dyn Link,
     offered: &[u8],
     profiles: &[Profile],
     how: &RecordStart,
@@ -2183,7 +2279,7 @@ fn stop_recording(
 
 /// Ends a running test: control handed back, the session left; says so either way.
 fn end_test(
-    elm: &mut Option<Elm>,
+    elm: &mut Option<Conn>,
     test: &mut Option<actuator::Running>,
     why: &str,
     send: &impl Fn(Event),
@@ -2204,11 +2300,11 @@ fn end_test(
 /// The adapter `spec` opened (`open`), with the bench make `bench` named for it (ICA-222: kept only when its VIN reads
 /// blank; otherwise the Info's make says why not), and the Vehicle page's information.
 fn connect(
-    open: &dyn Fn(&str) -> Result<Elm, String>,
+    open: &dyn Fn(&str) -> Result<Conn, String>,
     spec: &str,
     profiles: &[Profile],
     bench: Option<&str>,
-) -> Result<(Elm, Info), String> {
+) -> Result<(Conn, Info), String> {
     let mut elm = open(spec)?;
     let refused = bench.and_then(|m| icarus_obd::benchmake::bind(&mut elm, profiles, m).err());
     let mut info = gather(&mut elm, profiles)?;
@@ -2227,7 +2323,7 @@ fn connect(
 /// again must be the one the clear was confirmed for, and the make is the one that VIN picks, or the bench make kept on
 /// this connection where it reads blank (`benchmake::for_vin`, as every other write asks it). Only the VIN is read.
 fn clear_make(
-    e: &mut Elm,
+    e: &mut dyn Link,
     profiles: &[Profile],
     on: &Connection,
 ) -> Result<icarus_obd::benchmake::WriteMake, String> {
@@ -2269,7 +2365,7 @@ const CODE_KINDS: [(DtcKind, &str); 3] = [
 /// The codes the modules report, stored, pending and permanent (services 03, 07 and 0A, reads only): (kind, module,
 /// codes) for each module that answered, those with none included. The Vehicle page's read, and the drive's code check
 /// (ICA-183).
-fn read_codes(elm: &mut Elm) -> Result<crate::codecheck::Codes, ObdError> {
+fn read_codes(elm: &mut dyn Link) -> Result<crate::codecheck::Codes, ObdError> {
     let mut codes = Vec::new();
     for (kind, label) in CODE_KINDS {
         for (from, module, list) in j1979::dtcs(elm, kind)? {
@@ -2280,7 +2376,7 @@ fn read_codes(elm: &mut Elm) -> Result<crate::codecheck::Codes, ObdError> {
 }
 
 /// Everything the Vehicle page shows, read again (its connection left for the caller to say).
-fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
+fn gather(elm: &mut Conn, profiles: &[Profile]) -> Result<Info, String> {
     let e = |x: ObdError| x.to_string();
     // each module's 09 02 answer: the first names the vehicle, all count toward the modules' VIN check (ICA-178)
     let vins = j1979::vins(elm).map_err(e)?;
@@ -2350,17 +2446,13 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
     let settings = vehicles::settings_for(profile.as_ref(), vin.as_deref());
     let info = Info {
         connection: Connection::default(),
-        adapter: format!(
-            "{}{}",
-            elm.id,
-            elm.stn
-                .as_ref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default()
-        ),
+        // an ELM327 adapter's ID and STN line ("ELM327 v1.5 (OBDLink MX+ r2.3)"), or the link's own ("SocketCAN can0
+        // (500 kbit/s)")
+        adapter: elm.adapter(),
         wired: elm.wired(),
-        voltage: elm.voltage,
-        protocol: elm.protocol.describe().to_string(),
+        // the battery when it connected: None on a link that reads none (a CAN interface)
+        voltage: elm.voltage_at_connect(),
+        protocol: elm.protocol().describe().to_string(),
         vin,
         vins,
         vin_info,
@@ -2383,7 +2475,7 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
 }
 
 /// Every setting's value now, and what undo would put back. Reads only.
-fn read_settings(elm: &mut Elm, defs: &[SettingDef], vin: Option<&str>) -> Vec<SettingView> {
+fn read_settings(elm: &mut dyn Link, defs: &[SettingDef], vin: Option<&str>) -> Vec<SettingView> {
     let log = settings::log_for(vin).ok();
     defs.iter()
         .map(|d| SettingView {
@@ -2414,7 +2506,7 @@ fn run_choices(
 /// snapshot records it keeps with them (ICA-176: read only where module data's gates allow, `fence` the key modules'
 /// fence as it stands); then the misfire summary (ICA-175). Reads only.
 fn scan(
-    elm: &mut Elm,
+    elm: &mut dyn Link,
     profiles: &[Profile],
     wanted: Option<&str>,
     sweep: bool,
@@ -2433,9 +2525,9 @@ fn scan(
         }
     };
     let list = if sweep {
-        uds::sweep_on(profiles, elm.protocol)
+        uds::sweep_on(profiles, elm.protocol())
     } else {
-        vehicles::candidates_on(&profile, elm.protocol)
+        vehicles::candidates_on(&profile, elm.protocol())
     };
     send(Event::ScanStarted(profile.name.clone(), list.len()));
     let (mut found, mut unreachable) = (0, Vec::new());
@@ -2649,7 +2741,7 @@ pub(crate) mod tests {
         use icarus_obd::cleared::Verdict;
         use icarus_obd::sim::SimCar;
         let info = |car: SimCar| {
-            let mut elm = Elm::connect(Box::new(car)).unwrap();
+            let mut elm = Conn::from(Elm::connect(Box::new(car)).unwrap());
             gather(&mut elm, &vehicles::builtin()).unwrap()
         };
         let low = info(SimCar::new().since_clear(20, 2, 25));
@@ -2918,6 +3010,52 @@ pub(crate) mod tests {
         sleep_after_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
         in_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
         slept: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
+        /// ICA-67: the adapter is a CAN interface (`can:vcan0`) on the simulated bus (`Dozing`), opened through
+        /// `open_on` as the window opens one: no ATRV, no battery reading at all.
+        can: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// The simulated vehicle on a CAN bus that can fall asleep (ICA-67), for the Nap tests on a CAN interface: each
+    /// request's payload kept as the ELM327 adapter's line would be ("010C"), the clock moved by each frame sent; asleep,
+    /// nothing answers (the request goes out and no module hears it).
+    struct Dozing {
+        bus: icarus_obd::canlink::SimBus,
+        nap: Nap,
+    }
+
+    impl Dozing {
+        fn new(nap: &Nap) -> Dozing {
+            Dozing {
+                bus: icarus_obd::canlink::SimBus::new(icarus_obd::sim::SimCar::new()),
+                nap: nap.clone(),
+            }
+        }
+    }
+
+    impl icarus_obd::canlink::Frames for Dozing {
+        fn send(&mut self, f: &icarus_obd::bus::Frame) -> std::io::Result<()> {
+            use std::sync::atomic::Ordering;
+            let n = &self.nap;
+            let mut clock = n.clock.lock().unwrap();
+            // a single frame's payload, as the adapter's line is written ("010C"); flow control and the rest as "CAN"
+            let line = match f.data.first() {
+                Some(&pci) if pci >> 4 == 0 && (pci as usize) < f.data.len() => f.data
+                    [1..=pci as usize]
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect(),
+                _ => "CAN".to_string(),
+            };
+            n.sent.lock().unwrap().push((*clock, line));
+            *clock += *n.step.lock().unwrap();
+            if !n.awake.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            icarus_obd::canlink::Frames::send(&mut self.bus, f)
+        }
+        fn recv(&mut self, timeout: Duration) -> std::io::Result<Option<icarus_obd::bus::Frame>> {
+            icarus_obd::canlink::Frames::recv(&mut self.bus, timeout)
+        }
     }
 
     struct Napping {
@@ -3051,23 +3189,41 @@ pub(crate) mod tests {
                 let (c1, c2) = (nap.clock.clone(), nap.clock.clone());
                 let pauses = nap.pauses.clone();
                 let n = nap.clone();
-                let open = move |spec: &str| -> Result<Elm, String> {
+                let open = move |spec: &str| -> Result<Conn, String> {
                     n.specs.lock().unwrap().push(spec.to_string());
                     if n.dead.load(std::sync::atomic::Ordering::SeqCst) || spec == NOWHERE {
                         return Err("the adapter is gone".into());
                     }
                     let at = *n.clock.lock().unwrap();
                     n.opens.lock().unwrap().push(at);
-                    Elm::connect(Napping::new(&n, false)).map_err(|e| e.to_string())
+                    // ICA-67: a CAN interface, opened the one way the command line opens it, on the dozing bus
+                    if n.can.load(std::sync::atomic::Ordering::SeqCst) {
+                        let bus = |_: &str| -> std::io::Result<(
+                            Box<dyn icarus_obd::canlink::Frames>,
+                            Option<u32>,
+                        )> {
+                            Ok((Box::new(Dozing::new(&n)), None))
+                        };
+                        let devices = Devices {
+                            can: &bus,
+                            serial: no_devices().serial,
+                        };
+                        return open_on(spec, &devices);
+                    }
+                    Elm::connect(Napping::new(&n, false))
+                        .map(Conn::from)
+                        .map_err(|e| e.to_string())
                 };
                 let q = nap.clone();
-                let open_quiet = move |_: &str, protocol: u8| -> Result<Elm, String> {
+                let open_quiet = move |_: &str, protocol: u8| -> Result<Conn, String> {
                     if q.dead.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err("the adapter is gone".into());
                     }
                     q.quiet_opens
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Elm::listen(Napping::new(&q, true), protocol).map_err(|e| e.to_string())
+                    Elm::listen(Napping::new(&q, true), protocol)
+                        .map(Conn::from)
+                        .map_err(|e| e.to_string())
                 };
                 let pace = Pace {
                     now: Box::new(move || *c1.lock().unwrap()),
@@ -3087,6 +3243,7 @@ pub(crate) mod tests {
                         floor: &|| Ok(()),
                         pace,
                         desktop: Box::new(nap.desk.clone()),
+                        devices: no_devices(),
                     },
                 )
             });
@@ -5378,5 +5535,329 @@ pub(crate) mod tests {
         assert_eq!((chosen.spec, chosen.auto), (spec, false));
         assert!(!home.dir.join("Documents/Icarus/Vehicles").exists());
         assert!(!home.dir.join("state/icarus/sim").exists());
+    }
+
+    /// A CAN test's frames (ICA-67): the simulated vehicle on a simulated bus of its own, for each CAN interface opened.
+    type CanOpen = std::io::Result<(Box<dyn icarus_obd::canlink::Frames>, Option<u32>)>;
+
+    /// ICA-67's done: the window's worker connects through `can:vcan0`, opened the one way the command line opens it
+    /// (`connect::adapter_or_can`, `canlink::CanLink` on the simulated bus): it reads the VIN, the adapter is named by the
+    /// interface and its bit rate, no battery voltage is shown (a CAN interface has no ATRV), live values come, and a short
+    /// drive is recorded through it. The battery asked for a confirmation is not measured.
+    #[test]
+    fn the_window_connects_through_a_can_interface_and_records_a_drive() {
+        let home = crate::TestHome::new("worker-can");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let o = opened.clone();
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
+            let bus = move |ifn: &str| -> CanOpen {
+                o.lock().unwrap().push(ifn.to_string());
+                Ok((
+                    Box::new(icarus_obd::canlink::SimBus::new(
+                        icarus_obd::sim::SimCar::new(),
+                    )),
+                    Some(500_000),
+                ))
+            };
+            let devices = Devices {
+                can: &bus,
+                serial: no_devices().serial,
+            };
+            let open = |spec: &str| open_on(spec, &devices);
+            run_with_links(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &open,
+                &|| Ok(()),
+                Devices {
+                    can: &bus,
+                    serial: no_devices().serial,
+                },
+            )
+        });
+        ctx.send(Cmd::Connect("can:vcan0".into())).unwrap();
+        let seen = until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_) | Event::Failed(_))
+        });
+        let Some(Event::Connected(info)) = seen.last() else {
+            panic!(
+                "not connected: {:?}",
+                seen.last().map(std::mem::discriminant)
+            )
+        };
+        assert_eq!(info.vin.as_deref(), Some(icarus_obd::sim::VIN));
+        assert_eq!(info.adapter, "SocketCAN vcan0 (500 kbit/s)");
+        assert_eq!(info.voltage, None, "a CAN interface reads no battery");
+        assert_eq!(
+            info.protocol,
+            icarus_obd::elm::Protocol::Can11At500.describe()
+        );
+        assert!(info.live.contains(&0x0C), "{:?}", info.live);
+        ctx.send(Cmd::Live(vec![0x0C, 0x0D])).unwrap();
+        until(
+            &erx,
+            "a live value",
+            &|e| matches!(e, Event::Reading { pid: 0x0C, value, .. } if *value > 0.0),
+        );
+        ctx.send(Cmd::Battery).unwrap();
+        let seen = until(&erx, "the battery", &|e| matches!(e, Event::Battery(_)));
+        assert!(matches!(seen.last(), Some(Event::Battery(None))));
+        ctx.send(record_start()).unwrap();
+        let path = next_file(&erx);
+        assert!(path.starts_with(&home.dir), "{path:?}");
+        until(
+            &erx,
+            "rows",
+            &|e| matches!(e, Event::Recording(Rec::Rows(n)) if *n >= 5),
+        );
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { rows, paths })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(paths, &vec![path.clone()]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# adapter: SocketCAN vcan0 (500 kbit/s)"),
+            "{text}"
+        );
+        let s = icarus_obd::drivelog::series(&text).unwrap();
+        assert_eq!(s.t.len(), *rows);
+        assert!(s.find(&["engine speed [rpm]"]).is_some(), "{:?}", s.names);
+        assert_eq!(*opened.lock().unwrap(), ["vcan0"], "opened once, by name");
+        drop(ctx);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// ICA-67: the Bus page watches through an SLCAN adapter (`slcan:/dev/ttyACM0`, a recorded session here): opened
+    /// listen-only, never `O`, its frames shown, and its channel closed when the watch stops. Connected through a CAN
+    /// interface, "the connected adapter" is that interface, opened again for reading beside the connection.
+    #[test]
+    fn the_bus_page_watches_through_slcan() {
+        let _home = crate::TestHome::new("worker-slcan");
+        use icarus_obd::slcan::recorded::Session;
+        let (session, sent) = Session::new(&[
+            "t2C48031AF8001C000000",
+            "t3B750100500000",
+            "T18DAF1103410D00",
+            "t2C48031AF9001C000000",
+        ]);
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let o = opened.clone();
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
+            let session = std::cell::RefCell::new(Some(session));
+            let serial =
+                |path: &str, baud: u32| -> std::io::Result<Box<dyn icarus_obd::port::Port>> {
+                    assert_eq!((path, baud), ("/dev/ttyACM0", 115_200));
+                    session
+                        .borrow_mut()
+                        .take()
+                        .map(|s| Box::new(s) as Box<dyn icarus_obd::port::Port>)
+                        .ok_or_else(|| std::io::Error::other("the session was used"))
+                };
+            let bus = move |ifn: &str| -> CanOpen {
+                o.lock().unwrap().push(ifn.to_string());
+                Ok((
+                    Box::new(icarus_obd::canlink::SimBus::new(
+                        icarus_obd::sim::SimCar::new(),
+                    )),
+                    None,
+                ))
+            };
+            let devices = Devices {
+                can: &bus,
+                serial: &serial,
+            };
+            let open = |spec: &str| open_on(spec, &devices);
+            run_with_links(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &open,
+                &|| Ok(()),
+                Devices {
+                    can: &bus,
+                    serial: &serial,
+                },
+            )
+        });
+        // the Bus page's choice as written: an SLCAN adapter, nothing connected
+        ctx.send(Cmd::BusStart(Some("slcan:/dev/ttyACM0".into()), false))
+            .unwrap();
+        until(
+            &erx,
+            "the frames",
+            &|e| matches!(e, Event::Bus(v) if v.running && v.frames >= 4),
+        );
+        ctx.send(Cmd::BusStop).unwrap();
+        let seen = until(
+            &erx,
+            "the end",
+            &|e| matches!(e, Event::Bus(v) if !v.running),
+        );
+        let Some(Event::Bus(v)) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(v.ended.as_deref(), Some("stopped"));
+        for id in [0x2C4, 0x3B7, 0x18DA_F110] {
+            assert!(v.rows.iter().any(|r| r.0 == id), "{id:X}");
+        }
+        let sent = sent.lock().unwrap().clone();
+        assert!(sent.iter().any(|c| c == "L\r"), "listen-only: {sent:?}");
+        assert!(!sent.iter().any(|c| c == "O\r"), "never O: {sent:?}");
+        assert_eq!(sent.last().map(String::as_str), Some("C\r"), "closed");
+        // connected through a CAN interface: the connected adapter is watched through that interface, read only
+        ctx.send(Cmd::Connect("can:vcan0".into())).unwrap();
+        until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        ctx.send(Cmd::BusStart(None, false)).unwrap();
+        until(
+            &erx,
+            "the watch",
+            &|e| matches!(e, Event::Bus(v) if v.running),
+        );
+        ctx.send(Cmd::BusStop).unwrap();
+        let seen = until(
+            &erx,
+            "the end",
+            &|e| matches!(e, Event::Bus(v) if !v.running),
+        );
+        let Some(Event::Bus(v)) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(v.ended.as_deref(), Some("stopped"));
+        assert_eq!(*opened.lock().unwrap(), ["vcan0", "vcan0"]);
+        // anything else is no bus to watch, said
+        ctx.send(Cmd::BusStart(Some("bt:AA:BB:CC:DD:EE:01".into()), false))
+            .unwrap();
+        let seen = until(
+            &erx,
+            "the refusal",
+            &|e| matches!(e, Event::Bus(v) if !v.running),
+        );
+        let Some(Event::Bus(v)) = seen.last() else {
+            unreachable!()
+        };
+        assert!(
+            v.ended
+                .as_deref()
+                .is_some_and(|e| e.contains("not a CAN interface or an SLCAN adapter")),
+            "{:?}",
+            v.ended
+        );
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-67: a CAN interface reads no battery voltage, so no reading is never taken for the engine off or a charger.
+    /// The vehicle on `can:vcan0` falls asleep during a recording (the battery that an ATRV would read at a charger's
+    /// 13.6 V): the window parks on the silence alone and says so, asks nothing but the engine speed look, never sends
+    /// ATRV, never holds the adapter for a charger or lets it go; once the engine answers, the recording goes on in a
+    /// second file.
+    #[test]
+    fn a_can_interface_parks_on_silence_and_never_for_a_charger() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-can-parked");
+        let nap = Nap::new();
+        nap.can.store(true, SeqCst);
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("can:vcan0".into())).unwrap();
+        let seen = until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        let Some(Event::Connected(info)) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(info.voltage, None);
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        ctx.send(record_start()).unwrap();
+        let first = next_file(&erx);
+        until(
+            &erx,
+            "rows",
+            &|e| matches!(e, Event::Recording(Rec::Rows(n)) if *n >= 5),
+        );
+        nap.set(false, 13.6);
+        let slept = nap.mark();
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        let (parked, closed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        until(&erx, "parked", &|e| {
+            match e {
+                Event::Parked(true) => parked.set(true),
+                Event::Recording(Rec::Said(l)) if l.contains("is closed") => closed.set(true),
+                Event::Connected(_) => panic!("connected again with nothing answering"),
+                Event::Status(s) => said.borrow_mut().push(s.clone()),
+                _ => {}
+            }
+            parked.get() && closed.get()
+        });
+        let said = said.into_inner();
+        assert!(
+            said.iter()
+                .any(|s| s.starts_with("Parked:") && s.contains("parks on the silence alone")),
+            "{said:?}"
+        );
+        nap.looks(slept, "010C", 2);
+        let after: Vec<String> = erx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Status(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        for s in said.iter().chain(&after) {
+            assert!(!s.contains("charger"), "taken for a charger: {s}");
+            assert!(!s.contains("opening the adapter again"), "let go: {s}");
+            assert!(!s.contains("engine runs"), "{s}");
+        }
+        assert_eq!(nap.quiet_opens.load(SeqCst), 0, "never held for a charger");
+        assert!(
+            !nap.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, l)| l.starts_with("AT")),
+            "no adapter command on a CAN interface"
+        );
+        assert_eq!(nap.opens.lock().unwrap().len(), 1, "never opened again");
+        nap.set(true, 14.1);
+        until(&erx, "read again", &|e| matches!(e, Event::Parked(false)));
+        let second = next_file(&erx);
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { paths, .. })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(paths, &vec![first, second]);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-67: what the window says when it parks: an ELM327 adapter's looks read the battery (ATRV); a link that reads
+    /// none parks on the silence alone and names no charging level.
+    #[test]
+    fn parking_without_a_battery_reading_says_so() {
+        let agm = icarus_obd::charging::Battery::Agm;
+        let elm = parked_words(agm, Some("NO DATA"), true);
+        assert!(elm.contains("reads the battery (ATRV"), "{elm}");
+        let can = parked_words(agm, None, false);
+        assert!(can.contains("parks on the silence alone"), "{can}");
+        assert!(
+            !can.contains("charging level") && !can.contains("ATRV;"),
+            "{can}"
+        );
     }
 }

@@ -609,6 +609,17 @@ impl Spec {
     }
 }
 
+/// The environment variable that sets the tester's logical address (hex; 0E80, `TESTER`, unless set).
+pub const TESTER_ENV: &str = "ICARUS_DOIP_TESTER";
+
+/// The tester's logical address for routing activation: `ICARUS_DOIP_TESTER`, or 0E80 (enhanced diagnostics).
+pub fn tester_from_env() -> Result<u16, String> {
+    match std::env::var(TESTER_ENV) {
+        Ok(v) if !v.trim().is_empty() => parse_tester(&v).map_err(|e| format!("{TESTER_ENV}: {e}")),
+        _ => Ok(TESTER),
+    }
+}
+
 /// A tester logical address as written (hex, `0E80` or `0x0E80`): any but 0000 and FFFF.
 pub fn parse_tester(s: &str) -> Result<u16, String> {
     let t = s.trim().trim_start_matches("0x");

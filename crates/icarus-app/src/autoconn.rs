@@ -90,6 +90,21 @@ pub fn paired_candidates(listing: &str) -> Vec<Candidate> {
         .collect()
 }
 
+/// The Linux CAN interfaces seen (ICA-67: `devices::can_interfaces`), as `can:` adapters named by the interface. Never
+/// `sure`: a CAN interface is opened only when I pick or name it (`devices::may_open_by_itself` refuses one), since its
+/// name says nothing of what is on it.
+pub fn can_candidates(found: &[icarus_obd::devices::CanInterface]) -> Vec<Candidate> {
+    found
+        .iter()
+        .map(|c| Candidate {
+            spec: c.spec(),
+            label: format!("{}: opened only when picked", c.label()),
+            sure: false,
+            port: None,
+        })
+        .collect()
+}
+
 fn remembered_path() -> Option<PathBuf> {
     // through icarus-obd's `env`, so tests never write the real home's (ICA-225)
     let base = icarus_obd::env("XDG_CONFIG_HOME")

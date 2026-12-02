@@ -20,7 +20,8 @@ Nothing of a bench ECM is offered either (ICA-194): no tool runs the bench check
 if a tool's name or description mentions the bench.
 Nothing from an immobilizer, smart-key or certification module reaches a model: `vehicle_modules` does not ask them,
 `module_data` sends them no data request, and a learning session never holds their messages. The
-adapter comes from `ICARUS_ADAPTER` in the server's environment (`sim` for the simulated vehicle); `ICARUS_READ_ONLY=1` there
+adapter comes from `--adapter` (`icarus mcp --adapter can:can0`, ICA-67), else `ICARUS_ADAPTER` in the server's
+environment (`sim` for the simulated vehicle): an OBD adapter or a Linux CAN interface; `ICARUS_READ_ONLY=1` there
 holds the session's Read-Only floor as for any command. The definition file for an
 assistant and the tools in full: [README.md](../README.md), "Sarina (or another assistant)".
 Used by: Sarina (through a definition file named by `SARINA_MCP_FILE`, opt-in).

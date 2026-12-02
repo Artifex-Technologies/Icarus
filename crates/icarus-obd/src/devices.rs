@@ -975,14 +975,24 @@ pub fn may_open_by_itself(spec: &str) -> Result<(), String> {
 /// itself an OBD adapter in its USB product string (`Found::names_obd_adapter`). A remembered port path can be any device
 /// after a replug (a J2534 flasher or a microcontroller board on the same USB-serial chip takes `/dev/ttyUSB0` while the
 /// adapter is unplugged), so what is there now decides, never the path. A port with nothing at it is let through (the
-/// open fails, opening nothing); one with a device Icarus does not recognize as an OBD adapter's is not. Anything that is
-/// not a serial port (Bluetooth, Wi-Fi, a stand-in) is let through.
+/// open fails, opening nothing); one with a device Icarus does not recognize as an OBD adapter's is not. A Linux CAN
+/// interface never is (ICA-67). Anything else that is not a serial port (Bluetooth, Wi-Fi, a stand-in) is let through.
 pub fn may_open_by_itself_in(
     tree: &dyn SystemTree,
     usb_root: &Path,
     spec: &str,
 ) -> Result<(), String> {
     let spec = spec.trim();
+    // a Linux CAN interface (ICA-67): never by itself. Its name says nothing of what is on it (a vcan bridged to another
+    // bus, an slcan interface over Bluetooth), and nothing on it names itself an OBD adapter
+    if matches!(
+        crate::port::Target::parse(spec),
+        Ok(crate::port::Target::Can(_))
+    ) {
+        return Err(format!(
+            "{spec} is a CAN interface: Icarus opens one only when picked or named"
+        ));
+    }
     // a J2534 cable or an SLCAN adapter on a port (`openport:`, `mongoose:`, `slcan:`): the device there must be that
     // driver's own, by its USB IDs (`openport` alone finds its cable by them itself)
     for (prefix, ids, what) in [
@@ -1180,6 +1190,65 @@ pub fn scan_in(tree: &dyn SystemTree, root: &Path) -> Vec<Found> {
             product_name,
             node: PathBuf::from(format!("/dev/bus/usb/{bus:03}/{num:03}")),
             ports,
+        });
+    }
+    out
+}
+
+/// The link type of a CAN interface in sysfs (`class/net/NAME/type`: the kernel's ARPHRD_CAN).
+const CAN_TYPE: &str = "280";
+
+/// A Linux CAN interface seen in sysfs (ICA-67): a CANable on gs_usb, a vcan, an slcan interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanInterface {
+    pub name: String,
+    /// It is up (`flags` has IFF_UP): a down one must be brought up at the vehicle's bit rate first.
+    pub up: bool,
+    /// It has a device behind it (`device` in its folder): a vcan or an slcan interface has none.
+    pub device: bool,
+}
+
+impl CanInterface {
+    /// The adapter as written: `can:can0`.
+    pub fn spec(&self) -> String {
+        format!("can:{}", self.name)
+    }
+
+    /// In words, for the window's adapter list.
+    pub fn label(&self) -> String {
+        let mut notes = vec!["SocketCAN"];
+        if !self.device {
+            notes.push("no device behind it: vcan or slcan");
+        }
+        if !self.up {
+            notes.push("down");
+        }
+        format!("CAN interface {} ({})", self.name, notes.join(", "))
+    }
+}
+
+/// The CAN interfaces under `/sys/class/net` now.
+pub fn can_interfaces() -> Vec<CanInterface> {
+    can_interfaces_in(&crate::systree::ThisSystem, Path::new("/sys/class/net"))
+}
+
+/// `can_interfaces`, reading through `tree` the interfaces at `net` (`/sys/class/net`): those whose `type` is 280 (CAN),
+/// by name. Reads only; nothing is opened.
+pub fn can_interfaces_in(tree: &dyn SystemTree, net: &Path) -> Vec<CanInterface> {
+    let mut out = Vec::new();
+    for name in tree.list(net).unwrap_or_default() {
+        let dir = net.join(&name);
+        if tree.read(&dir.join("type")).as_deref().map(str::trim) != Some(CAN_TYPE) {
+            continue;
+        }
+        let flags = tree
+            .read(&dir.join("flags"))
+            .and_then(|f| u32::from_str_radix(f.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
+        out.push(CanInterface {
+            up: flags & 1 != 0,
+            device: tree.exists(&dir.join("device")),
+            name,
         });
     }
     out
@@ -1668,6 +1737,56 @@ mod tests {
         assert!(gate(format!("mongoose:{acm0}")).is_err());
         assert!(gate(format!("slcan:{acm0}@115200#500k")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ICA-67: a Linux CAN interface is never opened by itself, however it is written: only when picked or named.
+    #[test]
+    fn a_can_interface_is_never_opened_by_itself() {
+        let tree = crate::systree::MadeUp::new();
+        for spec in ["can:can0", "can0", "vcan0", "can:vcan1", " can:can0 "] {
+            let why =
+                may_open_by_itself_in(&tree, Path::new("/sys/bus/usb/devices"), spec).unwrap_err();
+            assert!(why.contains("opens one only when picked or named"), "{why}");
+        }
+    }
+
+    /// ICA-67: the CAN interfaces are those whose link type is 280 in /sys/class/net (a made-up one here), with
+    /// whether each is up and has a device behind it; an Ethernet or loopback interface is not one.
+    #[test]
+    fn can_interfaces_are_found_by_their_link_type() {
+        let mut tree = crate::systree::MadeUp::new();
+        let net = "/sys/class/net";
+        tree.file(&format!("{net}/can0/type"), "280\n")
+            .file(&format!("{net}/can0/flags"), "0x40081\n")
+            .dir(&format!("{net}/can0/device"))
+            .file(&format!("{net}/vcan0/type"), "280\n")
+            .file(&format!("{net}/vcan0/flags"), "0x80\n")
+            .file(&format!("{net}/eth0/type"), "1\n")
+            .file(&format!("{net}/eth0/flags"), "0x1003\n")
+            .file(&format!("{net}/lo/type"), "772\n");
+        let found = can_interfaces_in(&tree, Path::new(net));
+        assert_eq!(
+            found,
+            vec![
+                CanInterface {
+                    name: "can0".into(),
+                    up: true,
+                    device: true
+                },
+                CanInterface {
+                    name: "vcan0".into(),
+                    up: false,
+                    device: false
+                },
+            ]
+        );
+        assert_eq!(found[0].spec(), "can:can0");
+        assert_eq!(found[0].label(), "CAN interface can0 (SocketCAN)");
+        assert_eq!(
+            found[1].label(),
+            "CAN interface vcan0 (SocketCAN, no device behind it: vcan or slcan, down)"
+        );
+        assert!(can_interfaces_in(&tree, Path::new("/sys/class/none")).is_empty());
     }
 
     /// ICA-203: a serial cable that cannot be opened gets the udev rule's advice only when the rule covers it (an OBDLink

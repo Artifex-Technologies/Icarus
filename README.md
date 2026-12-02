@@ -985,7 +985,9 @@ SLCAN adapters (Lawicel CANUSB, a CANable with the slcan firmware, many cheap US
 for a medium-speed bus). Icarus speaks SLCAN on the serial port itself and opens the channel listen-only (`L`), so the
 adapter acknowledges nothing; it never opens it in normal mode (`O`) and never sends a frame (the only commands sent are
 `C`, `S0`-`S8` and `L`), and an adapter that refuses `L` is not watched through. `icarus learn` takes the same adapters.
-They watch only: the `obd` commands refuse them.
+They watch only: the `obd` commands refuse them. The Bus and Learning pages take them too: choose "a CAN interface or
+SLCAN adapter" and write `slcan:/dev/ttyACM0` (or `can0`). With "the connected adapter" on a CAN interface, the page
+watches that interface beside the connection, reading only.
 
 ## Learning from another tool
 
@@ -1564,8 +1566,13 @@ masked), `drive_logs` (recorded drives summarized) and `tires_gears`. What a too
 so no tool gives the whole VIN unless asked for it, nor any module's serial number. Nothing that clears
 codes, runs a test or writes is offered to a model; a test fails if a tool with such a name appears. Nothing from an
 immobilizer, smart-key or certification module reaches a model either: `vehicle_modules` does not ask them, `module_data`
-sends them no data request, and a learning session never holds their messages. The adapter comes from
-`ICARUS_ADAPTER` in the server's environment (`sim` for the simulated vehicle). For Sarina, a definition file of its own:
+sends them no data request, and a learning session never holds their messages. The adapter comes from `--adapter`
+(`icarus mcp --adapter can:can0`), else `ICARUS_ADAPTER` in the server's environment (`sim` for the simulated vehicle),
+else the one the window remembers. A Linux CAN interface works for `vehicle_check`, `vehicle_modules` and
+`module_data`, with two limits: no battery voltage is given (a CAN interface has none to read), and `vehicle_modules`
+reaches only the modules on that interface's bus (not Ford's medium-speed CAN, the K-line or J1850). The other four tools
+read no vehicle. An SLCAN adapter is refused (it only listens); a J2534 cable and a DoIP vehicle are the command line's
+for now. For Sarina, a definition file of its own:
 
 ```json
 {"mcpServers": {"icarus": {"command": "/home/me/.local/bin/icarus", "args": ["mcp"],
@@ -2283,6 +2290,12 @@ message that stops halfway reported, never kept short. The `obd` commands work t
 the interface cannot measure the battery, and its bit rate is whatever `ip link` set: Icarus asks the kernel for it (over
 rtnetlink) and names it beside the interface, and at 250 kbit/s the protocol is ISO 15765-4's 250 kbit/s one. As on every link, a request that
 would change a vehicle switched to Read-Only is refused before any frame is sent.
+
+The window connects through a CAN interface too (ICA-67), opened the same way as on the command line. The adapter list
+shows each CAN interface Linux has (`/sys/class/net`, link type 280), marked "opened only when picked": the window never
+opens one by itself, not at start and not as the remembered adapter, and does not keep one for next time. The Vehicle
+page shows no battery voltage for it. With no battery reading, a parked vehicle is parked on the silence alone: the
+window never takes a missing reading for the engine off or for a charger.
 
 An interface set to another bit rate than the vehicle's must not go on sending: each frame it sends is an error on the
 bus, and the modules that see it can set lost-communication codes (U0100 and the like). So Icarus gets off such a bus

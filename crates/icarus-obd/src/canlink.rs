@@ -90,6 +90,31 @@ impl<F: Frames + ?Sized> Frames for &mut F {
     }
 }
 
+/// A boxed frame source (`connect::Devices` hands over a SocketCAN socket, or a test's simulated bus, so).
+impl<F: Frames + ?Sized> Frames for Box<F> {
+    fn send(&mut self, f: &Frame) -> io::Result<()> {
+        (**self).send(f)
+    }
+    fn recv(&mut self, timeout: Duration) -> io::Result<Option<Frame>> {
+        (**self).recv(timeout)
+    }
+    fn voltage(&mut self) -> Option<f64> {
+        (**self).voltage()
+    }
+    fn wired(&self) -> bool {
+        (**self).wired()
+    }
+    fn watch_errors(&mut self) -> io::Result<()> {
+        (**self).watch_errors()
+    }
+    fn take_trouble(&mut self) -> Option<BusTrouble> {
+        (**self).take_trouble()
+    }
+    fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
+        (**self).link_state()
+    }
+}
+
 /// What the interface reports of the bus (ICA-107: SocketCAN's error frames, `socketcan::trouble_in`). Each is a
 /// reason to stop sending, but for the controller's state where it is no worse than it was (`level`: a controller
 /// coming back down) and `Recovered`.

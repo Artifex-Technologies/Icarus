@@ -23,6 +23,11 @@ pub trait Look: Send + 'static {
     fn paired(&mut self) -> Vec<Candidate>;
     /// Whether a paired Bluetooth adapter answers now (why not, when it does not).
     fn reach(&mut self, c: &Candidate) -> Result<(), String>;
+    /// The Linux CAN interfaces (ICA-67: `autoconn::can_candidates`), offered in the adapter list and opened only when
+    /// picked. None unless the computer has a way to list them.
+    fn can(&mut self) -> Vec<Candidate> {
+        Vec::new()
+    }
 }
 
 /// This computer: `/sys/bus/usb/devices`, `bluetoothctl`, and an RFCOMM connection opened and closed.
@@ -65,6 +70,11 @@ impl Look for ThisComputer {
             _ => Err("not a Bluetooth adapter".into()),
         }
     }
+
+    /// The CAN interfaces under /sys/class/net (link type 280): a read of sysfs, nothing opened.
+    fn can(&mut self) -> Vec<Candidate> {
+        autoconn::can_candidates(&icarus_obd::devices::can_interfaces())
+    }
 }
 
 /// What the scout saw.
@@ -76,6 +86,8 @@ pub enum Sight {
     Paired(Vec<Candidate>),
     /// The answer to `Scout::probe`: each adapter asked, and whether it answered.
     Reached(Vec<(Candidate, Result<(), String>)>),
+    /// The Linux CAN interfaces now (ICA-67; sent first, then whenever it changes): offered, never opened by themselves.
+    Can(Vec<Candidate>),
 }
 
 /// The scout's two ends: what it saw, and the window's requests to probe.
@@ -109,6 +121,10 @@ impl Scout {
             if !send(Sight::Paired(paired.clone())) {
                 return;
             }
+            let mut can = look.can();
+            if !send(Sight::Can(can.clone())) {
+                return;
+            }
             let mut looks = 0u32;
             loop {
                 match asked.recv_timeout(every) {
@@ -129,6 +145,13 @@ impl Scout {
                         if now != usb {
                             usb = now;
                             if !send(Sight::Usb(usb.clone())) {
+                                return;
+                            }
+                        }
+                        let now = look.can();
+                        if now != can {
+                            can = now;
+                            if !send(Sight::Can(can.clone())) {
                                 return;
                             }
                         }
@@ -173,6 +196,8 @@ pub mod made_up {
         pub slow_paired: Arc<Mutex<()>>,
         /// Asking whether an adapter answers waits while the test holds this.
         pub slow_reach: Arc<Mutex<()>>,
+        /// The CAN interfaces (ICA-67).
+        pub can: Arc<Mutex<Vec<Candidate>>>,
     }
 
     impl Look for Desk {
@@ -190,6 +215,9 @@ pub mod made_up {
             } else {
                 Err("host is down".into())
             }
+        }
+        fn can(&mut self) -> Vec<Candidate> {
+            self.can.lock().unwrap().clone()
         }
     }
 }

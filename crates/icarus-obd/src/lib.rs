@@ -22,6 +22,7 @@ pub mod canlink;
 pub mod charging;
 pub mod clear;
 pub mod cleared;
+pub mod connect;
 pub mod crank;
 pub mod derived;
 pub mod devices;
