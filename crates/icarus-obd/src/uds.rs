@@ -682,11 +682,37 @@ pub fn module_identity_answers(
     tx: u32,
     rx: u32,
 ) -> Result<(IdentityRead, IdentityAnswers), ObdError> {
+    identity_of(elm, tx, rx, IDENTITY)
+}
+
+/// What each identification identifier but the VIN's (F190) brought: the identity read (`module_identity_answers`)
+/// less one request, for telling a module's variants apart in its module-data set (`moddata::variant_identity`), where
+/// the VIN is never wanted.
+pub fn identity_without_vin(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+) -> Result<IdentityAnswers, ObdError> {
+    let asked: Vec<(u16, &'static str)> = IDENTITY
+        .iter()
+        .copied()
+        .filter(|(d, _)| *d != 0xF190)
+        .collect();
+    Ok(identity_of(elm, tx, rx, &asked)?.1)
+}
+
+/// The identity read of the identifiers `asked` (`IDENTITY`, or some of it, in its order).
+fn identity_of(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+    asked: &[(u16, &'static str)],
+) -> Result<(IdentityRead, IdentityAnswers), ObdError> {
     let mut out = Vec::new();
     let mut notes = Vec::new();
     let mut answers = Vec::new();
     let mut silent = 0;
-    for (did, name) in IDENTITY {
+    for (did, name) in asked {
         let (hi, lo) = ((did >> 8) as u8, *did as u8);
         match ask(elm, tx, rx, &[0x22, hi, lo])? {
             Some(a) if a.data.len() > 3 && a.data[0] == 0x62 && a.data[1..3] == [hi, lo] => {
@@ -713,12 +739,12 @@ pub fn module_identity_answers(
             }
         }
     }
-    if silent == IDENTITY.len() {
-        notes = vec![format!(
-            "no answer to any identification request (22 {:04X} to {:04X})",
-            IDENTITY[0].0,
-            IDENTITY[IDENTITY.len() - 1].0
-        )];
+    if let ([(first, _), ..], [.., (last, _)]) = (asked, asked) {
+        if silent == asked.len() {
+            notes = vec![format!(
+                "no answer to any identification request (22 {first:04X} to {last:04X})"
+            )];
+        }
     }
     Ok(((out, notes), answers))
 }

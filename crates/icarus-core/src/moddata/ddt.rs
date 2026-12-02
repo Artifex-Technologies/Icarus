@@ -193,6 +193,7 @@ pub fn parse(text: &str, opts: &Options) -> Result<Imported, String> {
     }
     let mut module = ModuleDef {
         format: FORMAT,
+        file: String::new(),
         module: ModuleHead {
             name: if tname.is_empty() {
                 format!("module ({tx:X})")

@@ -44,6 +44,13 @@ pub enum Cmd {
     Report(bool),
     /// Read each module's own values once (icarus_obd::vehicledata): every module of the set that fits, read only.
     ModuleData,
+    /// The file to read a module by, of its several in the set (ICA-184: `vehicledata::choose_variant`), chosen on the
+    /// Modules page: kept in the vehicle's state, or for this connection only where that keeps nothing; then the
+    /// module data read again.
+    ChooseVariant {
+        at: icarus_obd::moddata::Place,
+        file: String,
+    },
     /// Run a service routine (icarus_obd::service: its checks first), confirmed on the connection `on`.
     Service {
         def: icarus_obd::service::ServiceDef,
@@ -379,6 +386,8 @@ pub(crate) fn run_with(
     // the connection open now, and how many there have been: a write runs only on the one it was confirmed on (ICA-105)
     let mut connection: Option<Connection> = None;
     let mut connections: u64 = 0;
+    // variant files chosen where the vehicle's state keeps nothing (a guest's, a stand-in's): for their connection only
+    let mut run_variants: Vec<(u64, icarus_obd::moddata::VariantChoice)> = Vec::new();
     let mut live: Vec<u8> = Vec::new();
     // the values the vehicle offers (as connected), a drive being recorded, and what it tells the driver (ICA-209)
     let mut offered: Vec<u8> = Vec::new();
@@ -675,13 +684,34 @@ pub(crate) fn run_with(
                     Err(m) => send(Event::Failed(m)),
                 }
             }
-            Some(Cmd::ModuleData) => {
+            Some(cmd @ (Cmd::ModuleData | Cmd::ChooseVariant { .. })) => {
                 let Some(e) = elm.as_mut() else { continue };
+                let number = connection.as_ref().map(|c| c.number);
+                if let Cmd::ChooseVariant { at, file } = cmd {
+                    match icarus_obd::vehicledata::choose_variant(e, &profiles, at, &file) {
+                        Ok(true) => {}
+                        Ok(false) => run_variants.push((
+                            number.unwrap_or_default(),
+                            icarus_obd::moddata::VariantChoice {
+                                module: at.0,
+                                ext: at.1,
+                                file,
+                                chosen: String::new(),
+                            },
+                        )),
+                        Err(why) => {
+                            send(Event::Failed(why));
+                            continue;
+                        }
+                    }
+                }
                 live.clear();
                 send(Event::Status("Reading each module's own values...".into()));
                 let us = icarus_core::moddata::units::us_customary();
+                run_variants.retain(|(n, _)| Some(*n) == number);
+                let run: Vec<_> = run_variants.iter().map(|(_, c)| c.clone()).collect();
                 send(Event::ModuleData(
-                    icarus_obd::vehicledata::read(e, &profiles, None, us).map(Box::new),
+                    icarus_obd::vehicledata::read_choosing(e, &profiles, &run, us).map(Box::new),
                 ));
             }
             Some(Cmd::Clear { target, on }) => {

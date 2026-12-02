@@ -1099,6 +1099,7 @@ mod tests {
             set: "t".into(),
             attribution: String::new(),
             notes: vec![],
+            asks: vec![],
             modules: vec![crate::vehicledata::ModuleValues {
                 label: "7E0".into(),
                 name: "engine".into(),

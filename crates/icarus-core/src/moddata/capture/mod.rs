@@ -1109,6 +1109,7 @@ pub fn build(ex: &[Exchange], o: &Options) -> Result<Imported, String> {
                 }
                 modules.push(ModuleDef {
                     format: FORMAT,
+                    file: String::new(),
                     module: ModuleHead {
                         name: match a.ids {
                             Ids::Kline => format!("module (K-line {:02X})", a.tx),

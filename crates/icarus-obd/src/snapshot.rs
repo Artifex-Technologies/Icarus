@@ -319,6 +319,7 @@ pub fn refused(
 ) -> Option<String> {
     let bare = ModuleDef {
         format: 1,
+        file: String::new(),
         module: head(m),
         requests: Vec::new(),
     };

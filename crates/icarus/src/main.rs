@@ -124,7 +124,7 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              read only by what its file in the set lists. --make names the make where
                                              the VIN does not; beside a VIN that says another, both makes' gates hold
   icarus obd data [MODULE...] --adapter A [--set SET] [--year YYYY] [--find TEXT] [--every MS --count N] [--csv FILE]
-                  [--all-years] [--all] [--refused]
+                  [--all-years] [--all] [--refused] [--variant MODULE=FILE]
                                              each module's own values (a dealer tool's data list: transmission fluid
                                              temperature, knock correction...) from a module-data set (icarus data), in
                                              US units where those are the custom (ICARUS_UNITS=us|metric). Read-only:
@@ -133,7 +133,9 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              asks again what the vehicle refused before. The set is chosen by the
                                              VIN's make, the model year and the model (icarus garage); with one of them
                                              unknown, none is guessed: --set. Ctrl+C ends --every, keeping what was
-                                             learned
+                                             learned. A module with several files in the set (variants) is read by
+                                             the one its identity matches; with none, by the one chosen with
+                                             --variant MODULE=FILE (kept for the vehicle)
   icarus obd data --check MODULE VALUE_ID [--note TEXT] --adapter A
                                              mark a value as checked on this vehicle (it read right against a gauge)
   icarus obd suggest [MODULE...] --adapter A [--set SET] [--seconds N (60)]
@@ -1465,7 +1467,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         a.get(1..).unwrap_or(&[]),
         &[
             "adapter", "every", "count", "csv", "make", "out", "value", "seconds", "module",
-            "battery", "set", "year", "find", "note", "gps", "secs",
+            "battery", "set", "year", "find", "note", "gps", "secs", "variant",
         ],
     )?;
     // a read-only session refuses a write before the adapter is even opened (ICA-192): nothing is sent, not a read

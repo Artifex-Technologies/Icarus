@@ -4,7 +4,9 @@
 //! only), and what each request did kept in the vehicle's state, as the command line keeps it. Read-only.
 
 use crate::link::Link;
-use crate::moddata::{self, Loaded, Outcome, Pacer, Scope, State};
+use crate::moddata::{
+    self, Loaded, Outcome, Pacer, Place, Scope, State, VariantAsk, VariantChoice,
+};
 use crate::vehicles::{self, Profile};
 use crate::{garage, j1979, report, vin};
 
@@ -110,6 +112,9 @@ pub struct VehicleValues {
     pub attribution: String,
     pub notes: Vec<String>,
     pub modules: Vec<ModuleValues>,
+    /// Modules with several files in the set none of which their identity or an earlier choice picked (ICA-184): none
+    /// of them was read, and I choose one (`choose_variant`).
+    pub asks: Vec<VariantAsk>,
 }
 
 impl VehicleValues {
@@ -118,6 +123,9 @@ impl VehicleValues {
         let mut o = format!("Module data from the set {}.\n", self.set);
         for n in &self.notes {
             o += &format!("Note: {n}\n");
+        }
+        for a in &self.asks {
+            o += &format!("Not read: {}\n", a.words());
         }
         for m in &self.modules {
             o += &format!("\n{}  {}\n", m.label, m.name);
@@ -153,10 +161,35 @@ pub struct Chosen {
     /// The state names another set than the one chosen now (it is to be kept).
     pub new_set: bool,
     pub notes: Vec<String>,
+    /// The modules with several files in the set (variants) none of which was picked (`Loaded::pick_variants`).
+    pub asks: Vec<VariantAsk>,
 }
 
-/// Chooses the vehicle's module-data set (`Chosen`): one VIN read, the user's sets and the vehicle's state read.
+/// Chooses the vehicle's module-data set (`Chosen`): one VIN read, the user's sets and the vehicle's state read, and of
+/// each module with several files in the set the one its identity, or my choice, picks (ICA-184).
 pub fn choose_for(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, String> {
+    choose_for_with(link, profiles, &[])
+}
+
+/// `choose_for`, with choices of variant files made for this run (`run`: where the vehicle's state keeps nothing, a
+/// guest's or a stand-in's), which come before those the state keeps.
+pub fn choose_for_with(
+    link: &mut dyn Link,
+    profiles: &[Profile],
+    run: &[VariantChoice],
+) -> Result<Chosen, String> {
+    let mut c = chosen_set(link, profiles)?;
+    let picked = c
+        .set
+        .pick_variants(link, &c.state, run)
+        .map_err(|e| e.to_string())?;
+    c.notes.extend(picked.notes);
+    c.asks = picked.asks;
+    Ok(c)
+}
+
+/// The set and the vehicle's state, before any variant is picked.
+fn chosen_set(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, String> {
     let vin_s = j1979::vin(link).map_err(|e| e.to_string())?;
     let vin = vin_s.as_deref();
     let year = vin.and_then(|v| vin::decode(v).ok()).and_then(|d| d.year);
@@ -216,7 +249,51 @@ pub fn choose_for(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, S
         state_path,
         new_set,
         notes,
+        asks: Vec::new(),
     })
+}
+
+/// Keeps `file` as the module-data file of the module at `at` on the vehicle on `link` (ICA-184), in its state
+/// (`State::choose_variant`): true when kept, false where the vehicle's state keeps nothing (a guest session, a
+/// stand-in, a VIN that could not be read), when the choice holds for the run only (`choose_for_with`). The file must
+/// be one of that module's files in the vehicle's set. Nothing is sent to the module.
+pub fn choose_variant(
+    link: &mut dyn Link,
+    profiles: &[Profile],
+    at: Place,
+    file: &str,
+) -> Result<bool, String> {
+    let Chosen {
+        set,
+        mut state,
+        state_path,
+        ..
+    } = chosen_set(link, profiles)?;
+    let files: Vec<&str> = set
+        .variants
+        .iter()
+        .filter(|m| moddata::place(m) == at)
+        .map(|m| m.file.as_str())
+        .collect();
+    if !files.contains(&file) {
+        return Err(if files.is_empty() {
+            format!(
+                "the set {} has one file for that module, not several",
+                set.set.name
+            )
+        } else {
+            format!(
+                "{file} is not one of that module's files ({})",
+                files.join(", ")
+            )
+        });
+    }
+    let Some(path) = state_path else {
+        return Ok(false);
+    };
+    state.choose_variant(at, file, &report::now()[..10]);
+    state.save(&path)?;
+    Ok(true)
 }
 
 /// Reads the vehicle's module data once: every module of the chosen set with data requests, or only the one whose label
@@ -227,7 +304,17 @@ pub fn read(
     module: Option<&str>,
     us: bool,
 ) -> Result<VehicleValues, String> {
-    read_with(link, profiles, module, None, us)
+    read_with(link, profiles, module, None, &[], us)
+}
+
+/// `read`, with choices of variant files made for this run (`choose_for_with`).
+pub fn read_choosing(
+    link: &mut dyn Link,
+    profiles: &[Profile],
+    run: &[VariantChoice],
+    us: bool,
+) -> Result<VehicleValues, String> {
+    read_with(link, profiles, None, None, run, us)
 }
 
 /// `read`, of only the values `only` takes (the health check's misfire counts, ICA-214): a request none of whose values
@@ -238,7 +325,7 @@ pub fn read_values(
     only: &dyn Fn(&icarus_core::moddata::ValueDef) -> bool,
     us: bool,
 ) -> Result<VehicleValues, String> {
-    read_with(link, profiles, None, Some(only), us)
+    read_with(link, profiles, None, Some(only), &[], us)
 }
 
 fn read_with(
@@ -246,6 +333,7 @@ fn read_with(
     profiles: &[Profile],
     module: Option<&str>,
     only: Option<&dyn Fn(&icarus_core::moddata::ValueDef) -> bool>,
+    run: &[VariantChoice],
     us: bool,
 ) -> Result<VehicleValues, String> {
     let Chosen {
@@ -255,7 +343,8 @@ fn read_with(
         state_path,
         new_set,
         notes,
-    } = choose_for(link, profiles)?;
+        asks,
+    } = choose_for_with(link, profiles, run)?;
     let today = report::now()[..10].to_string();
     let wanted = |m: &icarus_core::moddata::ModuleDef| match module {
         None => {
@@ -327,6 +416,7 @@ fn read_with(
         attribution: set.set.source.attribution.clone(),
         notes,
         modules,
+        asks,
     })
 }
 

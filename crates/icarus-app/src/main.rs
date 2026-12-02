@@ -3323,6 +3323,7 @@ impl App {
                     let _ = self.tx.send(Cmd::ModuleData);
                 }
             });
+            let mut chose = None;
             match &self.module_data {
                 None => {}
                 Some(Err(why)) => {
@@ -3332,6 +3333,7 @@ impl App {
                     for n in &v.notes {
                         ui.label(RichText::new(n).small().weak());
                     }
+                    chose = variant_choices(ui, pal, &v.asks);
                     for m in &v.modules {
                         egui::CollapsingHeader::new(format!("{}  {}", m.label, m.name))
                             .id_salt(("module-data", &m.label))
@@ -3360,6 +3362,11 @@ impl App {
                         ui.label(RichText::new(&v.attribution).small().color(pal.dim));
                     }
                 }
+            }
+            if let Some(cmd) = chose {
+                self.reading_data = true;
+                self.live_on = false;
+                let _ = self.tx.send(cmd);
             }
         });
         let mut links: Vec<String> = Vec::new();
@@ -6743,6 +6750,40 @@ fn dot(ui: &mut egui::Ui, col: Color32, filled: bool) {
         ui.painter()
             .circle_stroke(rect.center(), 4.0, Stroke::new(1.5, col));
     }
+}
+
+/// The Module data card's modules with several files in the set none of which was picked (ICA-184): why, and a button
+/// for each file. The command for the file clicked, if one was.
+fn variant_choices(
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    asks: &[icarus_obd::moddata::VariantAsk],
+) -> Option<Cmd> {
+    let mut chose = None;
+    for a in asks {
+        ui.colored_label(
+            pal.amber,
+            format!(
+                "{} {}: several files for this module and {}. None is read until you choose one (kept for this \
+                 vehicle):",
+                a.label, a.name, a.why
+            ),
+        );
+        for (file, prints) in &a.files {
+            ui.horizontal(|ui| {
+                if ui.button(format!("Use {file}")).clicked() {
+                    chose = Some(Cmd::ChooseVariant {
+                        at: a.place,
+                        file: file.clone(),
+                    });
+                }
+                if !prints.is_empty() {
+                    ui.label(RichText::new(prints).small().weak());
+                }
+            });
+        }
+    }
+    chose
 }
 
 fn row(ui: &mut egui::Ui, k: &str, v: &str) {

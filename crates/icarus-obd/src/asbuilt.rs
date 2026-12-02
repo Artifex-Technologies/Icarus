@@ -55,6 +55,7 @@ pub fn plan(
     }
     let bare = ModuleDef {
         format: 1,
+        file: String::new(),
         module: ModuleHead {
             name: String::new(),
             tx,

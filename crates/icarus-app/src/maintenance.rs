@@ -522,6 +522,7 @@ mod tests {
             set: "made-up".into(),
             attribution: String::new(),
             notes: vec![],
+            asks: vec![],
             modules: vec![icarus_obd::vehicledata::ModuleValues {
                 label: "7E0".into(),
                 name: "Engine".into(),

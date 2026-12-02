@@ -697,6 +697,7 @@ fn parse_with(text: &str, opts: &Options, table: &[Correction]) -> Result<Import
                 };
                 modules.push(ModuleDef {
                     format: FORMAT,
+                    file: String::new(),
                     module: ModuleHead {
                         name: format!(
                             "{label} ({hdr_s}{})",

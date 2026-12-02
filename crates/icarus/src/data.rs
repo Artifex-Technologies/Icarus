@@ -1367,8 +1367,37 @@ fn open_set(args: &Args) -> Result<Opened, String> {
         vin,
     )?;
     // the airbag caution follows the vehicle's make, not only the set's
-    let set = on_vehicle(set, &all, make.as_deref());
-    let new_set = state.set.as_deref() != Some(set.set.name.as_str());
+    let mut set = on_vehicle(set, &all, make.as_deref());
+    // of a module with several files in the set (ICA-184), the one named with --variant is kept for this vehicle (for
+    // this run only where its state is kept nowhere)
+    let mut chose = false;
+    if let Some(v) = args.opt("variant") {
+        let (module, file) = v.split_once('=').ok_or(
+            "--variant MODULE=FILE, a module's label and one of its files (700=700_708.toml)",
+        )?;
+        let m = set
+            .variants
+            .iter()
+            .find(|m| m.module.label().eq_ignore_ascii_case(module) && m.file == file)
+            .ok_or(format!(
+                "{file} is not one of the files of module {module} in the set {} (icarus obd data names them)",
+                set.set.name
+            ))?;
+        state.choose_variant(moddata::place(m), file, &today());
+        chose = true;
+    }
+    let picked = set.pick_variants(&mut *elm, &state, &[]).map_err(e)?;
+    for n in picked.notes {
+        eprintln!("note: {n}");
+    }
+    for a in &picked.asks {
+        eprintln!(
+            "note: {}: choose one with --variant {}=FILE (or on the window's Modules page)",
+            a.words(),
+            a.label
+        );
+    }
+    let new_set = chose || state.set.as_deref() != Some(set.set.name.as_str());
     state.set = Some(set.set.name.clone());
     Ok(Opened {
         vin: vin_s.clone(),
@@ -1395,10 +1424,14 @@ fn chosen_modules<'s>(set: &'s Loaded, pos: &[String]) -> Result<Vec<&'s ModuleD
 
 /// The module named `p` in `set`: by its label ("701", "750.2A" behind an extended address), else by its request ID.
 fn named_module<'s>(set: &'s Loaded, p: &str) -> Result<&'s ModuleDef, String> {
+    // of a module with several files in the set, the one picked for the vehicle (the one with requests)
+    let labeled = |m: &&ModuleDef| m.module.label().eq_ignore_ascii_case(p);
     if let Some(m) = set
         .modules
         .iter()
-        .find(|m| m.module.label().eq_ignore_ascii_case(p))
+        .filter(labeled)
+        .find(|m| !m.requests.is_empty())
+        .or_else(|| set.modules.iter().find(labeled))
     {
         return Ok(m);
     }
@@ -1977,6 +2010,7 @@ mod tests {
             refused,
             source: "test".into(),
             gates,
+            variants: Vec::new(),
         }
     }
 

@@ -1091,6 +1091,24 @@ byte, so the modules behind one gateway (Toyota's 750) each keep their own; a mo
 beside the main file, which keeps the form an older Icarus reads: a fallback build still reads the vehicle's module
 data, without the modules behind a gateway. A main file from before reads as it did, every entry a module without one.
 
+A set can hold several files for one module (the same request ID, address byte and answer ID: `700.toml`,
+`700_708.toml`), its variants, each for another version of the module. Only one of them is read: the one whose identity
+fingerprint matches what the module itself says. A file's `[module]` lists its fingerprints, any of which may match:
+
+```toml
+identity = [{ part = "89663-ICARUS" }, { soft = "ICARUS-SW-0001", version = "2.0" }]
+```
+
+with `part` (22 F187), `soft` (F188), `version` (F189), `supplier` (F18A), `hardware` (F191) and `system` (F197), each
+compared without regard to letter case or spaces around it; `diag` (a KWP2000 diagnostic version) is kept but never
+matched, since Icarus reads no KWP2000 identification. To know which, Icarus asks the module the identity reads a scan
+makes (without the VIN), once, and only of a module the gates let data requests reach (never an airbag or key module).
+When no file matches, or more than one does, none is read: the Modules page shows the files with a button for each, and
+`icarus obd data --variant 700=700_708.toml` chooses on the command line. The choice is kept in the vehicle's folder,
+in `Definitions/module-data-variants.toml` (a file of its own, so the other two stay as an older Icarus reads them), and
+a file whose fingerprint matches later is still read first. A guest session, a replayed capture or a vehicle whose VIN
+could not be read keeps the choice for that connection only.
+
 OBDb's signal sets are CC BY-SA 4.0: Icarus reads your copy and shows "signal data: OBDb (github.com/OBDb), CC BY-SA 4.0"
 wherever those values appear; none of OBDb's data is in this repository.
 

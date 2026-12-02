@@ -101,6 +101,10 @@ pub struct ModuleDef {
     pub module: ModuleHead,
     #[serde(default, rename = "request")]
     pub requests: Vec<RequestDef>,
+    /// The file it was read from in its set's folder ("700.toml", "700_708.toml"): how a module's variants are told
+    /// apart where a choice is kept. Not in the file; empty for a definition made in code or not yet written.
+    #[serde(skip)]
+    pub file: String,
 }
 
 /// How a module is reached.
@@ -196,7 +200,9 @@ pub struct ModuleHead {
     /// "immobilizer", "smart-key" and "certification", mean identity only.
     #[serde(default)]
     pub kind: String,
-    /// Identity fingerprints (what the module's identification values read), to tell variants apart.
+    /// Identity fingerprints (what the module's identification values read), to tell variants apart: several files on
+    /// one module (the same request ID, address byte and answer ID) are its variants, and the one a fingerprint of which
+    /// the module's identity read matches is the one read.
     #[serde(default)]
     pub identity: Vec<Identity>,
     /// K-line and J1850 only (ICA-62): the protocol the module was spoken to in, when known ...
@@ -226,17 +232,72 @@ impl ModuleHead {
     }
 }
 
+/// One identity fingerprint: what some of a module's identification values read. A fingerprint matches a module whose
+/// identity read gives every value it names, equal (letter case and spaces around aside); one that names none matches
+/// nothing. The UDS identifiers each field is read from are in `Identity::fields`; `diag` (a diagnostic version, as
+/// KWP2000's identification gives it) has none, so a fingerprint that names it is matched only by a person's choice.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     #[serde(default)]
     pub diag: Option<String>,
+    /// The supplier (22 F18A).
     #[serde(default)]
     pub supplier: Option<String>,
+    /// The software number (22 F188).
     #[serde(default)]
     pub soft: Option<String>,
+    /// The software version (22 F189).
     #[serde(default)]
     pub version: Option<String>,
+    /// The part number (22 F187).
+    #[serde(default)]
+    pub part: Option<String>,
+    /// The hardware number (22 F191).
+    #[serde(default)]
+    pub hardware: Option<String>,
+    /// The system name (22 F197).
+    #[serde(default)]
+    pub system: Option<String>,
+}
+
+impl Identity {
+    /// Each field by its name in a file, with the UDS identifier it is read from (ISO 14229-1's identification
+    /// identifiers, as `uds::IDENTITY` reads them), or None.
+    pub fn fields(&self) -> [(&'static str, Option<u16>, &Option<String>); 7] {
+        [
+            ("diag", None, &self.diag),
+            ("supplier", Some(0xF18A), &self.supplier),
+            ("soft", Some(0xF188), &self.soft),
+            ("version", Some(0xF189), &self.version),
+            ("part", Some(0xF187), &self.part),
+            ("hardware", Some(0xF191), &self.hardware),
+            ("system", Some(0xF197), &self.system),
+        ]
+    }
+
+    /// Whether a module whose identity read gave `read` (identifier, value as shown) is this fingerprint's.
+    pub fn matches(&self, read: &BTreeMap<u16, String>) -> bool {
+        let named: Vec<_> = self
+            .fields()
+            .into_iter()
+            .filter_map(|(_, did, v)| v.as_ref().map(|v| (did, v)))
+            .collect();
+        !named.is_empty()
+            && named.iter().all(|(did, want)| {
+                did.and_then(|d| read.get(&d))
+                    .is_some_and(|got| got.trim().eq_ignore_ascii_case(want.trim()))
+            })
+    }
+
+    /// "part 89663-X, soft SW-1": the fields it names, as a file names them.
+    pub fn words(&self) -> String {
+        self.fields()
+            .into_iter()
+            .filter_map(|(k, _, v)| v.as_ref().map(|v| format!("{k} {v}")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -844,15 +905,11 @@ pub fn module_to_toml(m: &ModuleDef) -> String {
     if !h.identity.is_empty() {
         o += "identity = [\n";
         for i in &h.identity {
-            let parts: Vec<String> = [
-                ("diag", &i.diag),
-                ("supplier", &i.supplier),
-                ("soft", &i.soft),
-                ("version", &i.version),
-            ]
-            .iter()
-            .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k} = {}", q(v))))
-            .collect();
+            let parts: Vec<String> = i
+                .fields()
+                .into_iter()
+                .filter_map(|(k, _, v)| v.as_ref().map(|v| format!("{k} = {}", q(v))))
+                .collect();
             o += &format!("  {{ {} }},\n", parts.join(", "));
         }
         o += "]\n";
@@ -1134,6 +1191,39 @@ ident = 0x04
             "{text}"
         );
         assert_eq!(parse_module(&text, "again").unwrap(), m);
+    }
+
+    /// ICA-184: a fingerprint's UDS fields (part, hardware and system besides supplier, soft and version) read and write
+    /// back; it matches a module whose identity read gives every value it names (case and spaces aside), and nothing when
+    /// one is missing or it names only `diag`, which no 22 read gives. A field it does not know is refused.
+    #[test]
+    fn an_identity_fingerprint_matches_the_values_it_names() {
+        let t = MODULE.replace(
+            "identity = [{ diag = \"0C\", supplier = \"ICR\" }]",
+            "identity = [{ diag = \"0C\" }, { part = \"35010-X\", hardware = \"HW 2\", system = \"ECT\" }]",
+        );
+        let m = parse_module(&t, "701_709.toml").unwrap();
+        assert_eq!(parse_module(&module_to_toml(&m), "again").unwrap(), m);
+        let [diag, uds] = m.module.identity.as_slice() else {
+            panic!("{:?}", m.module.identity)
+        };
+        let read: BTreeMap<u16, String> = [
+            (0xF187, " 35010-x".to_string()),
+            (0xF191, "HW 2".to_string()),
+            (0xF197, "ECT".to_string()),
+            (0xF18A, "ICR".to_string()),
+        ]
+        .into();
+        assert!(uds.matches(&read) && !diag.matches(&read));
+        let mut less = read.clone();
+        less.remove(&0xF191);
+        assert!(!uds.matches(&less));
+        assert!(
+            !Identity::default().matches(&read),
+            "a fingerprint naming nothing"
+        );
+        assert_eq!(uds.words(), "part 35010-X, hardware HW 2, system ECT");
+        assert!(parse_module(&t.replace("system =", "sistem ="), "x").is_err());
     }
 
     #[test]

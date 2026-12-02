@@ -643,6 +643,7 @@ pub fn parse(text: &str, opts: &Options) -> Result<Imported, String> {
             None => {
                 modules.push(ModuleDef {
                     format: FORMAT,
+                    file: String::new(),
                     module: ModuleHead {
                         name: format!("module ({tx:03X})"),
                         tx,

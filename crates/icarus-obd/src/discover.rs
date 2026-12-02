@@ -537,6 +537,7 @@ impl<'a> Vehicle<'a> {
         }
         let bare = ModuleDef {
             format: 1,
+            file: String::new(),
             module: snapshot::head(m),
             requests: Vec::new(),
         };
@@ -562,6 +563,7 @@ impl<'a> Vehicle<'a> {
         for described in std::iter::once(m).chain(entries) {
             moddata::reachable(&ModuleDef {
                 format: 1,
+                file: String::new(),
                 module: snapshot::head(described),
                 requests: Vec::new(),
             })?;
