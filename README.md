@@ -1654,6 +1654,11 @@ RAM (`icarus def` prints the offset). Everything else (conversion tables, formul
 input, bit masks, 64-bit integers, point counts stored in the image, rescale and curve axes, three-dimensional blocks,
 `/include`d files, keywords it does not know) leaves that element out, listed with the reason, rather than guessed.
 
+`icarus def export DEF --xdf OUT.xdf` writes any definition Icarus reads as a TunerPro XDF, so an A2L's maps open in
+TunerPro and a definition I fixed can be saved. It never writes over DEF and writes the file whole or not at all. An
+element the XDF cannot hold is named and nothing is written. If Icarus left elements of DEF out when it read it, the
+export stops and lists them; `--partial` writes the XDF without them.
+
 **Vehicle**, through an OBD-II adapter:
 
 ```sh
@@ -2181,7 +2186,7 @@ Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`. The window's t
 
 | Crate | What |
 | --- | --- |
-| `crates/icarus-core` | ROM images (original + edited, diff), definitions (tables, values, switches), formulas, table lookups (linear between breakpoints, the cell in use), the TunerPro `.xdf` and ASAM `.a2l` readers; module-data definitions, their decoder, the OBDb importer and the capture importers (Bluetooth logs, bus logs); ISO-TP |
+| `crates/icarus-core` | ROM images (original + edited, diff), definitions (tables, values, switches), formulas, table lookups (linear between breakpoints, the cell in use), the TunerPro `.xdf` and ASAM `.a2l` readers and the `.xdf` writer; module-data definitions, their decoder, the OBDb importer and the capture importers (Bluetooth logs, bus logs); ISO-TP |
 | `crates/icarus-obd` | adapters (USB, Bluetooth, Wi-Fi, simulated), the ELM327/STN language, Linux CAN interfaces with Icarus's own ISO-TP, the standard OBD-II services |
 | `crates/icarus` | the `icarus` command |
 | `crates/icarus-app` | the window (egui, Yggdrasil's look from yggdrasil-ui); a worker thread owns the adapter |

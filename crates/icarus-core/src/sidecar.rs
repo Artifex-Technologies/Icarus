@@ -414,7 +414,7 @@ pub fn save(definition: &Path, config: &Path, f: &File) -> Result<PathBuf, Strin
 /// Writes `text` to `path` whole or not at all: into a new file of this process in the same folder, flushed to the
 /// disk, the folder flushed too, then renamed over `path` and the folder flushed again, so a crash or a full disk
 /// midway leaves the file there before as it was. The new file is taken away on any error, a write cut short included.
-fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let name = path
         .file_name()

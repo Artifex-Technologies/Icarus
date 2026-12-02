@@ -189,6 +189,91 @@ impl Expr {
         Ok(if dist(a) <= dist(b) { a } else { b })
     }
 
+    /// The formula as text in the grammar `parse_with` reads, with as few parentheses as keep its meaning: parsing the
+    /// text gives back the same formula, except that a negative number reads back as a minus before the number, and
+    /// `a + (-n)` as `a - n` (each the same value). A number that is not finite has no text, so it is an error.
+    pub fn to_text(&self) -> Result<String, ExprError> {
+        let mut out = String::new();
+        self.write(&mut out)?;
+        Ok(out)
+    }
+
+    /// How tightly a formula binds: a sum 1, a product 2, a minus before a value 3, a power 4, a number or variable 5.
+    fn binding(&self) -> u8 {
+        match self {
+            Expr::Num(n) if n.is_sign_negative() => 3,
+            Expr::Num(_) | Expr::X | Expr::Var(_) => 5,
+            Expr::Neg(_) => 3,
+            Expr::Bin(Op::Add | Op::Sub, ..) => 1,
+            Expr::Bin(Op::Mul | Op::Div, ..) => 2,
+            Expr::Bin(Op::Pow, ..) => 4,
+        }
+    }
+
+    fn write(&self, out: &mut String) -> Result<(), ExprError> {
+        // `wrap`: in parentheses. A minus before a value is wrapped wherever it is a side of an operation ("X*(-3)"), so
+        // no two signs ever stand together
+        let side = |e: &Expr, wrap: bool, out: &mut String| -> Result<(), ExprError> {
+            if wrap || e.binding() == 3 {
+                out.push('(');
+                e.write(out)?;
+                out.push(')');
+                Ok(())
+            } else {
+                e.write(out)
+            }
+        };
+        match self {
+            Expr::Num(n) if !n.is_finite() => {
+                return Err(ExprError(format!("{n} cannot be written in a formula")))
+            }
+            Expr::Num(n) if n.is_sign_negative() => {
+                out.push('-');
+                out.push_str(&(-n).to_string());
+            }
+            Expr::Num(n) => out.push_str(&n.to_string()),
+            Expr::X => out.push('X'),
+            Expr::Var(v) => out.push_str(v),
+            Expr::Neg(a) => {
+                out.push('-');
+                // the operand of a minus is read as a power or tighter
+                side(a, a.binding() < 4, out)?;
+            }
+            Expr::Bin(op, a, b) => {
+                let p = self.binding();
+                let sign = match op {
+                    Op::Add => '+',
+                    Op::Sub => '-',
+                    Op::Mul => '*',
+                    Op::Div => '/',
+                    Op::Pow => '^',
+                };
+                if let (Op::Add | Op::Sub, Expr::Num(n)) = (op, &**b) {
+                    // a + (-10) is written a - 10 (and a - (-10) as a + 10): the same value, a - b being a + (-b)
+                    if n.is_finite() && n.is_sign_negative() {
+                        side(a, false, out)?;
+                        out.push(if *op == Op::Add { '-' } else { '+' });
+                        out.push_str(&(-n).to_string());
+                        return Ok(());
+                    }
+                }
+                if *op == Op::Pow {
+                    // the base is a number, a variable or a formula in parentheses; the power, read as a minus or
+                    // tighter, needs them only for a sum or a product
+                    side(a, a.binding() <= p, out)?;
+                    out.push(sign);
+                    side(b, b.binding() < 3, out)?;
+                } else {
+                    // left to right: the right side of a - b or a / b needs parentheses at the same binding
+                    side(a, a.binding() < p, out)?;
+                    out.push(sign);
+                    side(b, b.binding() <= p, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The raw value of a floating-point cell for `value` (a*X+b only).
     pub fn invert_float(&self, value: f64) -> Result<f64, ExprError> {
         match self.affine() {
@@ -401,6 +486,55 @@ mod tests {
             .unwrap_err()
             .0
             .contains("same value"));
+    }
+
+    /// ICA-148: a formula written as text reads back as the same formula, with no parentheses it does not need.
+    #[test]
+    fn a_formula_written_as_text_reads_back_the_same() {
+        for (text, written) in [
+            ("X", "X"),
+            ("0.375*X+12", "0.375*X+12"),
+            ("(X-400)/10", "(X-400)/10"),
+            ("X-(1-X)", "X-(1-X)"),
+            ("X/(2*X)", "X/(2*X)"),
+            ("(X+1)*(X-1)", "(X+1)*(X-1)"),
+            ("2^3^2", "2^3^2"),
+            ("(2^3)^2", "(2^3)^2"),
+            ("2^(X+1)", "2^(X+1)"),
+            ("-X^2", "-X^2"),
+            ("(-X)^2", "(-X)^2"),
+            ("X*-3", "X*(-3)"),
+            ("--X", "-(-X)"),
+            ("X*Y/Scale", "X*Y/Scale"),
+            ("1e-3*X", "0.001*X"),
+        ] {
+            let e = Expr::parse_with(text, &["Y", "Scale"]).unwrap();
+            let t = e.to_text().unwrap();
+            assert_eq!(t, written, "{text}");
+            assert_eq!(Expr::parse_with(&t, &["Y", "Scale"]).unwrap(), e, "{text}");
+        }
+        // built in code (an A2L's conversion): a negative number reads back as the same value
+        let made = Expr::Bin(
+            Op::Add,
+            Box::new(Expr::Bin(
+                Op::Mul,
+                Box::new(Expr::Num(0.5)),
+                Box::new(Expr::X),
+            )),
+            Box::new(Expr::Num(-10.0)),
+        );
+        assert_eq!(made.to_text().unwrap(), "0.5*X-10");
+        assert_eq!(Expr::Num(-2.5).to_text().unwrap(), "-2.5");
+        let back = Expr::parse(&made.to_text().unwrap()).unwrap();
+        for x in [0.0, 1.0, 7.0, 255.0, 65535.0] {
+            assert_eq!(back.eval(x), made.eval(x));
+        }
+        assert!(Expr::Num(f64::INFINITY).to_text().is_err());
+        assert!(
+            Expr::Bin(Op::Mul, Box::new(Expr::X), Box::new(Expr::Num(f64::NAN)))
+                .to_text()
+                .is_err()
+        );
     }
 
     #[test]

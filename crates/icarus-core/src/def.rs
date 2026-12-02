@@ -41,7 +41,7 @@ pub fn parse_any(bytes: &[u8]) -> Result<Parsed, DefError> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Definition {
     pub title: String,
     pub description: String,
@@ -57,7 +57,7 @@ pub struct Definition {
     pub ends: Ends,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Element {
     /// The definition's own id (links between elements use it).
     pub id: Option<u32>,
@@ -90,6 +90,31 @@ pub enum Unchecked {
 }
 
 impl Unchecked {
+    /// Every kind, for reading a name back (`from_name`).
+    pub const ALL: [Unchecked; 5] = [
+        Unchecked::LinkedFormula,
+        Unchecked::ValueOrder,
+        Unchecked::FixedAxis,
+        Unchecked::ImageBase,
+        Unchecked::ImageStart,
+    ];
+
+    /// Its name in a file Icarus writes (an exported XDF keeps what an element rests on, ICA-148).
+    pub fn name(self) -> &'static str {
+        match self {
+            Unchecked::LinkedFormula => "LinkedFormula",
+            Unchecked::ValueOrder => "ValueOrder",
+            Unchecked::FixedAxis => "FixedAxis",
+            Unchecked::ImageBase => "ImageBase",
+            Unchecked::ImageStart => "ImageStart",
+        }
+    }
+
+    /// The kind `name` names, if this Icarus knows it.
+    pub fn from_name(name: &str) -> Option<Unchecked> {
+        Unchecked::ALL.into_iter().find(|u| u.name() == name)
+    }
+
     /// The check (backlog row) that lifts it.
     pub fn check(self) -> &'static str {
         match self {
@@ -133,7 +158,7 @@ pub const CHECKS_DONE: &[&str] = &[];
 
 // Elements are built once per definition and matched by reference (`Constant(d) | Table(Table { z: d, .. })`); boxing Table saves little.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     /// One value.
     Constant(Data),
@@ -144,7 +169,7 @@ pub enum Kind {
 }
 
 /// Numbers stored in the image: `rows` x `cols` cells from `address`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Data {
     pub address: u64,
     pub cell: Cell,
@@ -181,7 +206,7 @@ pub enum Source {
     Address { address: u64, cell: Cell },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     /// Across the top (columns).
     pub x: Axis,
@@ -190,7 +215,7 @@ pub struct Table {
     pub z: Data,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Axis {
     /// Only positions 0, 1, 2...
     Index(usize),
@@ -207,7 +232,7 @@ pub enum Axis {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Flag {
     pub address: u64,
     pub cell: Cell,

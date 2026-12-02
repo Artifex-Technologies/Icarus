@@ -12,9 +12,15 @@
 //! number at `address` (`sizeinbits`, `flags` as in `EMBEDDEDDATA`). They are worked out first, in the order they use each
 //! other; formulas that use each other in a loop, or a link to an element that is missing or not a single value, leave
 //! the element out with the reason.
+//!
+//! `write` (ICA-148) writes a definition back as this format, refusing by name whatever it cannot hold; `save` writes it
+//! to a file whole or not at all, never over the definition read. An element Icarus wrote keeps the readings it rests on
+//! that are not checked (ICA-199) as `icarus_unchecked` children, which `parse` reads back.
 
 pub use crate::def::Parsed;
-use crate::def::{Axis, Data, DefError, Definition, Element, Flag, Kind, Source, Table, Var};
+use crate::def::{
+    Axis, Data, DefError, Definition, Element, Flag, Kind, Source, Table, Unchecked, Var,
+};
 use crate::expr::Expr;
 use crate::rom::Cell;
 use roxmltree::{Document, Node};
@@ -84,8 +90,8 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
             _ => continue,
         };
         let title = text_of(n, "title");
-        match kind {
-            Ok(kind) => def.elements.push(Element {
+        match kind.and_then(|k| Ok((k, rests_on(n)?))) {
+            Ok((kind, rests_on)) => def.elements.push(Element {
                 id: attr_num(n, "uniqueid").map(|v| v as u32),
                 title,
                 description: text_of(n, "description"),
@@ -96,7 +102,7 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
                     .filter_map(|k| categories.get(&((k as u32).wrapping_sub(1))).cloned())
                     .collect(),
                 kind,
-                rests_on: Vec::new(),
+                rests_on,
             }),
             Err(e) => skipped.push(format!("{}: {e}", shown_title(title))),
         }
@@ -120,6 +126,23 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
         definition: def,
         skipped,
     })
+}
+
+/// What an element Icarus wrote rests on that has not been checked (`UNCHECKED` children, ICA-148): an A2L's reading
+/// keeps its open checks through an export, so it is still not edited while they are open. A name this Icarus does not
+/// know leaves the element out: it rests on something that cannot be weighed.
+fn rests_on(n: Node) -> Result<Vec<Unchecked>, DefError> {
+    n.children()
+        .filter(|c| c.has_tag_name(UNCHECKED))
+        .map(|c| {
+            let name = c.attribute("reading").unwrap_or("").trim();
+            Unchecked::from_name(name).ok_or_else(|| {
+                DefError::Bad(format!(
+                    "it rests on a reading this Icarus does not know (\"{name}\"), so it may be shown wrong"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn shown_title(title: String) -> String {
@@ -340,6 +363,509 @@ fn flag(n: Node, d: Defaults) -> Result<Kind, DefError> {
         cell: data.cell,
         mask,
     }))
+}
+
+// ---- writing (ICA-148)
+
+/// The child an element Icarus writes names each open check with (`<icarus_unchecked reading="ImageBase" />`). TunerPro
+/// passes over elements it does not know; Icarus reads them back (`rests_on`).
+const UNCHECKED: &str = "icarus_unchecked";
+
+/// The largest number an attribute is read back exactly (`num` reads through an f64).
+const EXACT: u64 = 1 << 53;
+
+/// A definition as a TunerPro XML definition (XDFFORMAT 1.70): the header (title, description, base offset, image size,
+/// categories), constants, tables with their axes (positions, labels, stored breakpoints, links to another element),
+/// switches, formulas with their variables, units, decimals and limits, and what each element rests on that has not been
+/// checked. Reading the text back (`parse`) gives the same definition, except that an element with no id is given the
+/// next one free (TunerPro links elements by id) and a stored axis written as a column is read as a row of the same
+/// breakpoints.
+///
+/// Whatever the file cannot hold is refused, never left out: the error names each element and why, so a definition is
+/// written whole or not at all. The text is ASCII (other characters as character references), so its encoding is never
+/// in doubt.
+pub fn write(def: &Definition) -> Result<String, DefError> {
+    let mut problems: Vec<String> = Vec::new();
+    if def.ends != crate::table::Ends::default() {
+        problems.push(
+            "the definition's lookups past a table's ends (not the default, holding the end value): an XDF has no \
+             place for them"
+                .into(),
+        );
+    }
+    let mut w = Writer::default();
+    w.line(0, "<!-- Written by Icarus -->");
+    w.line(0, "<XDFFORMAT version=\"1.70\">");
+    w.line(1, "<XDFHEADER>");
+    w.line(2, "<flags>0x1</flags>");
+    w.text_el(2, "deftitle", &def.title, "the title", &mut problems);
+    w.text_el(
+        2,
+        "description",
+        &def.description,
+        "the description",
+        &mut problems,
+    );
+    if def.base_offset > EXACT {
+        problems.push(format!(
+            "the base offset 0x{:X} is past what an XDF reads back exactly",
+            def.base_offset
+        ));
+    }
+    w.line(
+        2,
+        &format!(
+            "<BASEOFFSET offset=\"0x{:X}\" subtract=\"{}\" />",
+            def.base_offset,
+            u8::from(def.base_subtract)
+        ),
+    );
+    w.line(
+        2,
+        "<DEFAULTS datasizeinbits=\"8\" sigdigits=\"2\" outputtype=\"1\" signed=\"0\" lsbfirst=\"0\" float=\"0\" />",
+    );
+    if let Some(size) = def.image_size {
+        w.line(
+            2,
+            &format!(
+                "<REGION type=\"0xFFFFFFFF\" startaddress=\"0x0\" size=\"0x{size:X}\" name=\"Binary File\" />"
+            ),
+        );
+    }
+    // categories in the order elements first name them
+    let mut cats: Vec<&str> = Vec::new();
+    for c in def.elements.iter().flat_map(|e| &e.categories) {
+        if !cats.contains(&c.as_str()) {
+            cats.push(c);
+        }
+    }
+    for (i, c) in cats.iter().enumerate() {
+        match attr(c) {
+            Ok(a) => w.line(2, &format!("<CATEGORY index=\"0x{i:X}\" name=\"{a}\" />")),
+            Err(why) => problems.push(format!("the category \"{c}\": {why}")),
+        }
+    }
+    w.line(1, "</XDFHEADER>");
+
+    // ids: each element's own, and the next free for one with none
+    let mut next = def
+        .elements
+        .iter()
+        .filter_map(|e| e.id)
+        .max()
+        .map_or(1, |m| m.saturating_add(1));
+    for e in &def.elements {
+        let id = e.id.unwrap_or_else(|| {
+            let id = next;
+            next = next.saturating_add(1);
+            id
+        });
+        let mut why = Vec::new();
+        let mut el = Writer::default();
+        el.element(e, id, &cats, &mut why);
+        if why.is_empty() {
+            w.out.push_str(&el.out);
+        } else {
+            let name = if e.title.is_empty() {
+                "(untitled)"
+            } else {
+                &e.title
+            };
+            problems.push(format!("\"{name}\": {}", why.join("; ")));
+        }
+    }
+    w.line(0, "</XDFFORMAT>");
+    if !problems.is_empty() {
+        return Err(DefError::Bad(format!(
+            "not written: a TunerPro definition cannot hold {} of this definition, and nothing is left out: {}",
+            if problems.len() == 1 {
+                "one part".to_string()
+            } else {
+                format!("{} parts", problems.len())
+            },
+            problems.join(" | ")
+        )));
+    }
+    Ok(w.out)
+}
+
+/// Writes `def` as an XDF to `out` (`write`), whole or not at all (a new file in the same folder, then renamed over
+/// `out`). Refused: `out` the same file as `input` (the definition read: a fix is saved as a new file, the one it came
+/// from kept), and anything `write` refuses, before any file is made.
+pub fn save(
+    def: &Definition,
+    input: Option<&std::path::Path>,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    if let Some(input) = input {
+        if same_file(input, out) {
+            return Err(format!(
+                "{} is the definition being read: give the new XDF another name",
+                out.display()
+            ));
+        }
+    }
+    let text = write(def).map_err(|e| e.to_string())?;
+    crate::sidecar::write_whole(out, &text).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// Whether `a` and `b` name one file (the same path written two ways, or two links to one file).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => {
+            // `b` not there yet: the same name in the same folder as `a`
+            let dir = match b.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            match (std::fs::canonicalize(a), std::fs::canonicalize(dir)) {
+                (Ok(a), Ok(dir)) => b.file_name().is_some_and(|n| dir.join(n) == a),
+                _ => false,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Writer {
+    out: String,
+}
+
+/// `s` for an attribute's value: `&`, `<`, `>` and quotes escaped, line ends and tabs and every character past ASCII as
+/// character references. A character XML cannot hold at all is refused.
+fn attr(s: &str) -> Result<String, String> {
+    escape(s, true)
+}
+
+fn escape(s: &str, in_attr: bool) -> Result<String, String> {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' if in_attr => o.push_str("&quot;"),
+            '\n' | '\t' if !in_attr => o.push(ch),
+            '\u{20}'..='\u{7E}' => o.push(ch),
+            '\t'
+            | '\n'
+            | '\r'
+            | '\u{80}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}' => o.push_str(&format!("&#x{:X};", ch as u32)),
+            c => {
+                return Err(format!(
+                    "it holds a character XML cannot (U+{:04X})",
+                    c as u32
+                ))
+            }
+        }
+    }
+    Ok(o)
+}
+
+impl Writer {
+    fn line(&mut self, depth: usize, s: &str) {
+        for _ in 0..depth {
+            self.out.push_str("  ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    /// `<tag>text</tag>` (nothing for empty text). The reader trims text, so text with spaces at either end is refused.
+    fn text_el(&mut self, depth: usize, tag: &str, s: &str, what: &str, why: &mut Vec<String>) {
+        if s.is_empty() {
+            return;
+        }
+        if s.trim() != s {
+            why.push(format!(
+                "{what} begins or ends with spaces, which an XDF does not keep"
+            ));
+            return;
+        }
+        match escape(s, false) {
+            Ok(t) => self.line(depth, &format!("<{tag}>{t}</{tag}>")),
+            Err(e) => why.push(format!("{what}: {e}")),
+        }
+    }
+
+    fn element(&mut self, e: &Element, id: u32, cats: &[&str], why: &mut Vec<String>) {
+        let tag = match &e.kind {
+            Kind::Constant(_) => "XDFCONSTANT",
+            Kind::Table(_) => "XDFTABLE",
+            Kind::Flag(_) => "XDFFLAG",
+        };
+        self.line(1, &format!("<{tag} uniqueid=\"0x{id:X}\">"));
+        self.text_el(2, "title", &e.title, "the title", why);
+        self.text_el(2, "description", &e.description, "the description", why);
+        for (i, c) in e.categories.iter().enumerate() {
+            let k = cats.iter().position(|x| x == c).unwrap_or(0) + 1;
+            self.line(
+                2,
+                &format!("<CATEGORYMEM index=\"{i}\" category=\"{k}\" />"),
+            );
+        }
+        for u in &e.rests_on {
+            self.line(2, &format!("<{UNCHECKED} reading=\"{}\" />", u.name()));
+        }
+        match &e.kind {
+            Kind::Constant(d) => {
+                if d.rows == 0 || d.cols == 0 {
+                    why.push("it holds no values (0 rows or columns)".into());
+                }
+                self.data(2, d, "its value", why);
+            }
+            Kind::Flag(f) => {
+                if f.mask > EXACT {
+                    why.push(format!(
+                        "its mask 0x{:X} is past what an XDF reads back exactly",
+                        f.mask
+                    ));
+                }
+                self.embedded(2, f.address, f.cell, false, 1, 1, 0, 0, "the switch", why);
+                self.line(2, &format!("<mask>0x{:X}</mask>", f.mask));
+            }
+            Kind::Table(t) => {
+                if t.z.rows == 0 || t.z.cols == 0 {
+                    why.push("it holds no values (0 rows or columns)".into());
+                }
+                self.axis(&t.x, "x", t.z.cols, why);
+                self.axis(&t.y, "y", t.z.rows, why);
+                self.line(2, "<XDFAXIS id=\"z\">");
+                self.data(3, &t.z, "its values", why);
+                self.line(2, "</XDFAXIS>");
+            }
+        }
+        self.line(1, &format!("</{tag}>"));
+    }
+
+    fn axis(&mut self, a: &Axis, id: &str, count: usize, why: &mut Vec<String>) {
+        let name = if id == "x" { "column axis" } else { "row axis" };
+        self.line(2, &format!("<XDFAXIS id=\"{id}\" uniqueid=\"0x0\">"));
+        match a {
+            Axis::Index(n) => {
+                if *n == 0 {
+                    why.push(format!("its {name} has no positions"));
+                }
+                self.line(3, &format!("<indexcount>{n}</indexcount>"));
+            }
+            Axis::Labels(l) => {
+                if l.is_empty() {
+                    why.push(format!("its {name} has no labels"));
+                }
+                self.line(3, &format!("<indexcount>{}</indexcount>", l.len()));
+                for (i, v) in l.iter().enumerate() {
+                    match attr(v) {
+                        Ok(v) => self.line(3, &format!("<LABEL index=\"{i}\" value=\"{v}\" />")),
+                        Err(e) => why.push(format!("a label of its {name}: {e}")),
+                    }
+                }
+            }
+            Axis::Stored(d) => {
+                // one line of breakpoints, read back as a row (the reader takes `indexcount` of them)
+                let line = if d.cols != 1 || d.rows < 2 {
+                    std::borrow::Cow::Borrowed(d)
+                } else {
+                    // a column: the same cells as a row, each the column's step after the last
+                    let probe = Definition::default();
+                    match (probe.cell_offset(d, 0, 0), probe.cell_offset(d, 1, 0)) {
+                        (Ok(a), Ok(b)) => {
+                            let step = 8 * (b - a) as i64;
+                            let size = 8 * d.cell.bytes() as i64;
+                            std::borrow::Cow::Owned(Data {
+                                rows: 1,
+                                cols: d.rows,
+                                column_major: false,
+                                minor_stride_bits: if step == size { 0 } else { step },
+                                major_stride_bits: 0,
+                                ..d.clone()
+                            })
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            why.push(format!("its {name}: {e}"));
+                            std::borrow::Cow::Borrowed(d)
+                        }
+                    }
+                };
+                if line.rows != 1 {
+                    why.push(format!(
+                        "its {name} is stored as a block of {} x {}, not one line of breakpoints",
+                        d.rows, d.cols
+                    ));
+                }
+                self.line(3, &format!("<indexcount>{}</indexcount>", line.cols));
+                self.data(3, &line, &format!("its {name}"), why);
+            }
+            Axis::Link {
+                id: to,
+                math,
+                vars,
+                units,
+            } => {
+                self.line(3, &format!("<indexcount>{count}</indexcount>"));
+                self.line(
+                    3,
+                    &format!("<embedinfo type=\"3\" linkobjid=\"0x{to:X}\" />"),
+                );
+                self.text_el(3, "units", units, &format!("the units of its {name}"), why);
+                self.math(3, math, vars, &format!("its {name}"), why);
+            }
+        }
+        self.line(2, "</XDFAXIS>");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn embedded(
+        &mut self,
+        depth: usize,
+        address: u64,
+        cell: Cell,
+        column_major: bool,
+        rows: usize,
+        cols: usize,
+        minor: i64,
+        major: i64,
+        what: &str,
+        why: &mut Vec<String>,
+    ) {
+        if address > EXACT {
+            why.push(format!(
+                "{what}'s address 0x{address:X} is past what an XDF reads back exactly"
+            ));
+        }
+        if let Err(e) = cell.check() {
+            why.push(format!("{what}: {e}"));
+        }
+        if minor < 0 || major < 0 {
+            why.push(format!("{what} is laid out backward (a negative stride)"));
+        }
+        let mut flags = 0;
+        for (on, f) in [
+            (cell.signed, FLAG_SIGNED),
+            (cell.little_endian, FLAG_LSB_FIRST),
+            (column_major, FLAG_COLUMN_MAJOR),
+            (cell.float, FLAG_FLOAT),
+        ] {
+            if on {
+                flags |= f;
+            }
+        }
+        let mut s = format!(
+            "<EMBEDDEDDATA mmedtypeflags=\"0x{flags:02X}\" mmedaddress=\"0x{address:X}\" mmedelementsizebits=\"{}\" \
+             mmedrowcount=\"{rows}\" mmedcolcount=\"{cols}\"",
+            cell.bits
+        );
+        if minor != 0 {
+            s.push_str(&format!(" mmedminorstridebits=\"{minor}\""));
+        }
+        if major != 0 {
+            s.push_str(&format!(" mmedmajorstridebits=\"{major}\""));
+        }
+        s.push_str(" />");
+        self.line(depth, &s);
+    }
+
+    fn data(&mut self, depth: usize, d: &Data, what: &str, why: &mut Vec<String>) {
+        self.embedded(
+            depth,
+            d.address,
+            d.cell,
+            d.column_major,
+            d.rows,
+            d.cols,
+            d.minor_stride_bits,
+            d.major_stride_bits,
+            what,
+            why,
+        );
+        self.text_el(
+            depth,
+            "units",
+            &d.units,
+            &format!("the units of {what}"),
+            why,
+        );
+        if d.decimals > 9 {
+            why.push(format!(
+                "{what} shows {} decimals; an XDF read by Icarus keeps at most 9",
+                d.decimals
+            ));
+        }
+        self.line(depth, &format!("<decimalpl>{}</decimalpl>", d.decimals));
+        for (tag, v) in [("min", d.min), ("max", d.max)] {
+            match v {
+                Some(v) if v.is_finite() => self.line(depth, &format!("<{tag}>{v}</{tag}>")),
+                Some(v) => why.push(format!(
+                    "{what} has a limit of {v}, which an XDF cannot hold"
+                )),
+                None => {}
+            }
+        }
+        self.math(depth, &d.math, &d.vars, what, why);
+    }
+
+    fn math(&mut self, depth: usize, math: &Expr, vars: &[Var], what: &str, why: &mut Vec<String>) {
+        let eq = match math
+            .to_text()
+            .map_err(|e| e.to_string())
+            .and_then(|t| attr(&t))
+        {
+            Ok(t) => t,
+            Err(e) => {
+                why.push(format!("the formula of {what}: {e}"));
+                return;
+            }
+        };
+        let mut s = format!("<MATH equation=\"{eq}\"><VAR id=\"X\" />");
+        for v in vars {
+            if v.name.is_empty()
+                || v.name.eq_ignore_ascii_case("X")
+                || !v.name.starts_with(|c: char| c.is_ascii_alphabetic())
+                || !v
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                why.push(format!(
+                    "the formula of {what} has a variable named \"{}\", which a formula cannot name",
+                    v.name
+                ));
+                continue;
+            }
+            match &v.source {
+                Source::Element(id) => s.push_str(&format!(
+                    "<VAR id=\"{}\" type=\"link\" linkid=\"0x{id:X}\" />",
+                    v.name
+                )),
+                Source::Address { address, cell } => {
+                    if *address > EXACT {
+                        why.push(format!(
+                            "the formula of {what} reads address 0x{address:X}, past what an XDF reads back exactly"
+                        ));
+                    }
+                    let mut flags = 0;
+                    for (on, f) in [
+                        (cell.signed, FLAG_SIGNED),
+                        (cell.little_endian, FLAG_LSB_FIRST),
+                        (cell.float, FLAG_FLOAT),
+                    ] {
+                        if on {
+                            flags |= f;
+                        }
+                    }
+                    s.push_str(&format!(
+                        "<VAR id=\"{}\" type=\"address\" address=\"0x{address:X}\" sizeinbits=\"{}\" flags=\"0x{flags:X}\" />",
+                        v.name, cell.bits
+                    ));
+                }
+            }
+        }
+        s.push_str("</MATH>");
+        self.line(depth, &s);
+    }
 }
 
 #[cfg(test)]
@@ -861,5 +1387,270 @@ mod tests {
             .to_string()
             .contains("not a TunerPro definition"));
         assert!(parse("not xml at all").is_err());
+    }
+
+    /// ICA-148: a definition written for this test with what the writer must keep: a header with characters to escape,
+    /// a stored axis with a stride, a stored axis written as a column, labels, a linked axis, formulas that use other
+    /// values, a float, a signed little-endian value, a column-major map, a switch, the readings an element rests on,
+    /// and an element named and filed as emissions equipment (ICA-135 classifies by those words, so they must survive).
+    const ROUND: &str = r#"<!-- Written by hand for Icarus's tests -->
+<XDFFORMAT version="1.70">
+  <XDFHEADER>
+    <deftitle>Round &amp; trip</deftitle>
+    <description>Made up: 20 &#xB0;C &lt;cold&gt;
+second line</description>
+    <BASEOFFSET offset="0x10" subtract="0" />
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" />
+    <REGION type="0xFFFFFFFF" startaddress="0x0" size="0x80" name="Binary File" />
+    <CATEGORY index="0x0" name="Fuel &quot;base&quot;" />
+    <CATEGORY index="0x1" name="EGR" />
+    <CATEGORY index="0x2" name="Emissions" />
+  </XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>Fuel map</title>
+    <CATEGORYMEM index="0" category="1" />
+    <XDFAXIS id="x">
+      <EMBEDDEDDATA mmedtypeflags="0x02" mmedaddress="0x00" mmedelementsizebits="16" mmedcolcount="3" mmedminorstridebits="32" />
+      <indexcount>3</indexcount>
+      <units>rpm</units>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X*4"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y">
+      <EMBEDDEDDATA mmedaddress="0x0C" mmedelementsizebits="8" mmedrowcount="2" />
+      <indexcount>2</indexcount>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedtypeflags="0x05" mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="3" />
+      <units>mg</units>
+      <decimalpl>1</decimalpl>
+      <min>-50</min>
+      <max>60.5</max>
+      <MATH equation="(X-4)/2"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x2">
+    <title>EGR duty</title>
+    <description>exhaust gas recirculation duty by gear</description>
+    <CATEGORYMEM index="0" category="2" />
+    <CATEGORYMEM index="1" category="3" />
+    <icarus_unchecked reading="ValueOrder" />
+    <icarus_unchecked reading="ImageStart" />
+    <XDFAXIS id="x"><indexcount>2</indexcount><LABEL index="0" value="first &amp; second" /><LABEL index="1" value="third" /></XDFAXIS>
+    <XDFAXIS id="y"><indexcount>2</indexcount><embedinfo type="3" linkobjid="0x1" /><units>rpm</units><MATH equation="X/2"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedtypeflags="0x00" mmedaddress="0x20" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="2" mmedmajorstridebits="32" />
+      <units>%</units>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X*Y/Scale">
+        <VAR id="X" />
+        <VAR id="Y" type="link" linkid="0x3" />
+        <VAR id="Scale" type="address" address="0x30" sizeinbits="16" flags="0x2" />
+      </MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x3">
+    <title>Gain</title>
+    <EMBEDDEDDATA mmedtypeflags="0x10000" mmedaddress="0x34" mmedelementsizebits="32" />
+    <decimalpl>3</decimalpl>
+    <MATH equation="-X^2+0.001"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
+  <XDFCONSTANT uniqueid="0x4">
+    <title>Trim</title>
+    <EMBEDDEDDATA mmedtypeflags="0x03" mmedaddress="0x38" mmedelementsizebits="16" />
+    <decimalpl>2</decimalpl>
+    <MATH equation="X/(2*X+1)-(-3)"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
+  <XDFFLAG uniqueid="0x5">
+    <title>Fan switch</title>
+    <EMBEDDEDDATA mmedaddress="0x3A" mmedelementsizebits="8" />
+    <mask>0x80</mask>
+  </XDFFLAG>
+</XDFFORMAT>"#;
+
+    /// ICA-148's done: reading a written XDF, writing it and reading it again gives an equal definition (and the same
+    /// text), for each test definition in this file; a definition whose elements all have ids reads back equal to
+    /// itself after one write.
+    #[test]
+    fn a_written_xdf_reads_back_equal() {
+        for (name, text) in [
+            ("SAMPLE", SAMPLE),
+            ("LINKED", LINKED),
+            ("LINK_AXIS", LINK_AXIS),
+            ("ROUND", ROUND),
+        ] {
+            let d0 = parse(text).unwrap().definition;
+            let x1 = write(&d0).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(x1.is_ascii(), "{name}");
+            let p1 = parse(&x1).unwrap();
+            assert!(p1.skipped.is_empty(), "{name}: {:?}", p1.skipped);
+            assert_eq!(p1.definition, d0, "{name}: read back as it was");
+            let x2 = write(&p1.definition).unwrap();
+            assert_eq!(x1, x2, "{name}");
+            assert_eq!(parse(&x2).unwrap().definition, p1.definition, "{name}");
+        }
+
+        let def = parse(ROUND).unwrap().definition;
+        assert_eq!(def.description, "Made up: 20 °C <cold>\nsecond line");
+        let back = parse(&write(&def).unwrap()).unwrap().definition;
+        // what ICA-135 classifies by (the title, the description, the categories) is kept, and so is what an element
+        // rests on (ICA-199)
+        let egr = back.element("EGR duty").unwrap();
+        assert_eq!(egr.categories, ["EGR", "Emissions"]);
+        assert_eq!(egr.description, "exhaust gas recirculation duty by gear");
+        assert_eq!(egr.rests_on, [Unchecked::ValueOrder, Unchecked::ImageStart]);
+        assert_eq!(
+            back.element("Fuel map").unwrap().categories,
+            ["Fuel \"base\""]
+        );
+        // the same values from the same image
+        let mut img = vec![0u8; 0x80];
+        for (i, b) in (0..0x60u8).enumerate() {
+            img[0x10 + i] = b.wrapping_mul(7);
+        }
+        img[0x40..0x42].copy_from_slice(&3u16.to_le_bytes());
+        img[0x44..0x48].copy_from_slice(&1.5f32.to_be_bytes());
+        let rom = Rom::new(img);
+        for e in &def.elements {
+            let b = back.element(&e.title).unwrap();
+            match (&e.kind, &b.kind) {
+                (Kind::Table(t), Kind::Table(u)) => {
+                    assert_eq!(def.table(&rom, t).unwrap(), back.table(&rom, u).unwrap())
+                }
+                (Kind::Constant(d), Kind::Constant(c)) => {
+                    assert_eq!(def.values(&rom, d).unwrap(), back.values(&rom, c).unwrap())
+                }
+                (Kind::Flag(f), Kind::Flag(g)) => {
+                    assert_eq!(def.flag(&rom, f).unwrap(), back.flag(&rom, g).unwrap())
+                }
+                _ => panic!("{}: another kind", e.title),
+            }
+        }
+    }
+
+    /// An element whose id is missing gets the next one free; a stored axis kept as a column is written as a row of the
+    /// same breakpoints.
+    #[test]
+    fn ids_are_given_and_a_column_axis_is_written_as_a_row() {
+        let mut def = parse(ROUND).unwrap().definition;
+        def.elements[4].id = None;
+        let Kind::Table(t) = &mut def.elements[0].kind else {
+            panic!()
+        };
+        let Axis::Stored(x) = &mut t.x else { panic!() };
+        // the same three breakpoints, every 4 bytes, as one column
+        (x.rows, x.cols, x.minor_stride_bits, x.major_stride_bits) = (3, 1, 0, 32);
+        let back = parse(&write(&def).unwrap()).unwrap().definition;
+        assert_eq!(back.elements[4].id, Some(5));
+        let mut img = vec![0u8; 0x80];
+        img[0x10..0x1C].copy_from_slice(&[1, 0, 9, 9, 2, 0, 9, 9, 3, 0, 9, 9]);
+        let rom = Rom::new(img);
+        let (Kind::Table(a), Kind::Table(b)) = (&def.elements[0].kind, &back.elements[0].kind)
+        else {
+            panic!()
+        };
+        assert_eq!(def.table(&rom, a).unwrap().x, ["4", "8", "12"]);
+        assert_eq!(back.table(&rom, b).unwrap().x, ["4", "8", "12"]);
+    }
+
+    /// What an XDF cannot hold is refused by the element's name, all of them at once, and no file is made.
+    #[test]
+    fn what_an_xdf_cannot_hold_is_refused_by_name() {
+        let mut def = parse(ROUND).unwrap().definition;
+        let Kind::Table(t) = &mut def.elements[0].kind else {
+            panic!()
+        };
+        let Axis::Stored(x) = &mut t.x else { panic!() };
+        (x.rows, x.cols) = (2, 2);
+        let Kind::Constant(gain) = &mut def.elements[2].kind else {
+            panic!()
+        };
+        gain.math = Expr::Bin(
+            crate::expr::Op::Mul,
+            Box::new(Expr::X),
+            Box::new(Expr::Num(f64::INFINITY)),
+        );
+        def.elements[3].title = "Bell\u{7}".into();
+        let err = write(&def).unwrap_err().to_string();
+        assert!(
+            err.starts_with("not written: a TunerPro definition cannot hold 3 parts"),
+            "{err}"
+        );
+        assert!(
+            err.contains("\"Fuel map\": its column axis is stored as a block of 2 x 2"),
+            "{err}"
+        );
+        assert!(
+            err.contains("\"Gain\": the formula of its value: inf"),
+            "{err}"
+        );
+        assert!(
+            err.contains("the title: it holds a character XML cannot (U+0007)"),
+            "{err}"
+        );
+        assert!(!err.contains("EGR duty"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("icarus-xdf-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.xdf");
+        assert!(save(&def, None, &out).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no file made");
+
+        // a reading a newer Icarus wrote leaves that element out, with the reason
+        let newer = ROUND.replace("reading=\"ImageStart\"", "reading=\"SomethingNew\"");
+        let p = parse(&newer).unwrap();
+        assert!(p.definition.element("EGR duty").is_err());
+        assert!(
+            p.skipped[0].starts_with("EGR duty: it rests on a reading this Icarus does not know"),
+            "{:?}",
+            p.skipped
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `save` never writes over the definition read (however its path is written) and leaves only the new file.
+    #[test]
+    fn save_keeps_the_definition_read_and_writes_whole() {
+        let dir = std::env::temp_dir().join(format!("icarus-xdf-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let input = dir.join("in.xdf");
+        std::fs::write(&input, ROUND).unwrap();
+        let def = parse(ROUND).unwrap().definition;
+        for same in [
+            input.clone(),
+            dir.join("sub/../in.xdf"),
+            dir.join("./in.xdf"),
+        ] {
+            let err = save(&def, Some(&input), &same).unwrap_err();
+            assert!(err.contains("is the definition being read"), "{err}");
+        }
+        std::fs::hard_link(&input, dir.join("link.xdf")).unwrap();
+        assert!(save(&def, Some(&input), &dir.join("link.xdf")).is_err());
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), ROUND, "untouched");
+
+        let out = dir.join("out.xdf");
+        std::fs::write(&out, "an older export").unwrap();
+        save(&def, Some(&input), &out).unwrap();
+        assert_eq!(
+            parse(&std::fs::read_to_string(&out).unwrap())
+                .unwrap()
+                .definition,
+            def
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["in.xdf", "link.xdf", "out.xdf", "sub"],
+            "no temporary file left"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1426,6 +1426,41 @@ of OBD-II's own services. The rules it keeps:
 `icarus obd live`, `codes` and `info` read such a vehicle; `--adapter sim:j1979-2` (`SimCar::on_uds_obd`) is the
 simulated vehicle on it, a stand-in like every `sim:` form, and the tests run the command on it and on `sim`.
 
+## A definition written as an XDF (ICA-148)
+
+`xdf::write` in icarus-core writes a `Definition` as a TunerPro XML definition (XDFFORMAT 1.70), and `icarus def export
+DEF --xdf OUT.xdf` uses it. So a definition read from an A2L can be opened in TunerPro, and a definition I fixed can be
+saved. The rules:
+
+1. **Whole or refused.** It writes the header (title, description, base offset, image size, categories), values,
+   tables with every kind of axis (positions, labels, stored breakpoints, a link to another element), switches,
+   formulas with their other values (`VAR` of type `link` or `address`), units, decimals and limits. Anything an XDF
+   cannot hold is refused by the element's name, all of them in one message, and no file is made: a stored axis that
+   is a block rather than one line, a number that is not finite, a character XML cannot hold, more than 9 decimals, an
+   address past 2^53 (the reader reads numbers through a 64-bit float), lookups past a table's ends that are not the
+   default. Nothing is left out quietly.
+2. **Reads back equal.** Reading a written XDF, writing it and reading it again gives an equal `Definition` and the same
+   text. An element with no id (an A2L's) is given the next id free, since TunerPro links elements by id. A stored
+   axis kept as a column is written as a row of the same cells. A formula is written with only the parentheses it
+   needs; `a + (-10)` is written `a-10`, the same value.
+3. **Open checks travel with the element.** What an element rests on that is not checked (ICA-199: an A2L's
+   `ImageBase`, `ValueOrder` and so on) is written as `<icarus_unchecked reading="..." />` children, and the reader
+   reads them back. So an A2L's element is still not edited from its XDF while ICA-55 is open. A name the reader does
+   not know leaves that element out, with the reason. TunerPro is expected to pass over these children (not yet
+   checked in TunerPro), and a file TunerPro saves again may lose them.
+4. **Emissions words kept.** ICA-135 is not built yet, so a `Definition` carries no emissions class. What it will
+   classify by (each element's title, description and categories, which hold an A2L's `FUNCTION`s) is written
+   unchanged and read back the same, so a re-export cannot drop a class.
+5. **Never over the definition read.** `xdf::save` refuses an output that is the input file, however the path is
+   written (the same file by device and inode, or the same name in the same folder). It writes through the sidecar's
+   whole-or-nothing write (a new file in the same folder, flushed, renamed over the output).
+6. **What the reader left out stops the export.** When Icarus did not read some elements of DEF, `def export` lists
+   them and writes nothing, unless `--partial` says to write the XDF without them.
+
+The text is ASCII: every other character is written as a character reference, so the file's encoding is never in
+doubt. The sidecar is keyed to a definition's bytes, so an exported XDF starts with no sidecar of its own (favorites
+included).
+
 ## Known limitations
 
 - OBD on UDS (ICA-188) is tested on the simulated vehicle only, and written from memory of J1979-2 rather than its text.

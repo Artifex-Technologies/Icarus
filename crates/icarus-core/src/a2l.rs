@@ -1693,6 +1693,111 @@ ASAP2_VERSION 1 61
         );
     }
 
+    /// ICA-148's done: the test A2L written as an XDF and read back has the same elements at the same addresses and
+    /// sizes, the same formulas (the same value for every stored number tried), the same values on the test image, and
+    /// the same readings it rests on, so it is still not edited while ICA-55 is open.
+    #[test]
+    fn an_a2l_written_as_an_xdf_reads_back_the_same() {
+        let a = parse(TWIN_A2L).unwrap().definition;
+        let text = crate::xdf::write(&a).unwrap();
+        let p = crate::xdf::parse(&text).unwrap();
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        let x = p.definition;
+        assert_eq!(
+            (
+                &x.title,
+                &x.description,
+                x.base_offset,
+                x.base_subtract,
+                x.image_size
+            ),
+            (
+                &a.title,
+                &a.description,
+                a.base_offset,
+                a.base_subtract,
+                a.image_size
+            )
+        );
+        assert_eq!(x.elements.len(), a.elements.len());
+        let rom = image();
+        let same_data = |name: &str, d: &Data, e: &Data| {
+            assert_eq!(a.span(d), x.span(e), "{name}: the same bytes");
+            assert_eq!(
+                (d.rows * d.cols, d.cell),
+                (e.rows * e.cols, e.cell),
+                "{name}"
+            );
+            for r in 0..d.rows {
+                for c in 0..d.cols {
+                    let (r2, c2) = if e.rows == d.rows { (r, c) } else { (c, r) };
+                    assert_eq!(
+                        a.cell_offset(d, r, c).unwrap(),
+                        x.cell_offset(e, r2, c2).unwrap(),
+                        "{name}"
+                    );
+                }
+            }
+            assert_eq!(
+                (&d.units, d.decimals, d.min, d.max, &d.vars),
+                (&e.units, e.decimals, e.min, e.max, &e.vars),
+                "{name}"
+            );
+            let (lo, hi) = d.cell.range();
+            for raw in (lo..=hi.min(70000)).step_by(7).chain([lo, hi]) {
+                let (u, v) = (d.math.eval(raw as f64), e.math.eval(raw as f64));
+                assert!(
+                    u == v || (u.is_nan() && v.is_nan()),
+                    "{name} at {raw}: {u} and {v}"
+                );
+            }
+        };
+        for (ae, xe) in a.elements.iter().zip(&x.elements) {
+            let name = ae.title.as_str();
+            assert_eq!(
+                (&ae.title, &ae.description, &ae.categories, &ae.rests_on),
+                (&xe.title, &xe.description, &xe.categories, &xe.rests_on)
+            );
+            assert!(xe.id.is_some(), "{name}: given an id");
+            match (&ae.kind, &xe.kind) {
+                (Kind::Table(at), Kind::Table(xt)) => {
+                    same_data(name, &at.z, &xt.z);
+                    assert_eq!(at.z.column_major, xt.z.column_major, "{name}");
+                    for (aa, xa) in [(&at.x, &xt.x), (&at.y, &xt.y)] {
+                        match (aa, xa) {
+                            (Axis::Stored(d), Axis::Stored(e)) => same_data(name, d, e),
+                            (aa, xa) => assert_eq!(aa, xa, "{name}"),
+                        }
+                    }
+                    assert_eq!(
+                        a.table(&rom, at).unwrap(),
+                        x.table(&rom, xt).unwrap(),
+                        "{name}"
+                    );
+                }
+                (Kind::Constant(ad), Kind::Constant(xd)) => {
+                    same_data(name, ad, xd);
+                    assert_eq!(a.values(&rom, ad).unwrap(), x.values(&rom, xd).unwrap());
+                }
+                _ => panic!("{name}: another kind"),
+            }
+        }
+        // the formulas as text, as TunerPro shows them
+        assert!(text.contains("equation=\"0.5*X-10\""), "{text}");
+        let Kind::Constant(idle) = &x.element("IdleTarget").unwrap().kind else {
+            panic!()
+        };
+        let mut r = image();
+        assert!(x
+            .set(&mut r, idle, 0, 0, 900.0)
+            .unwrap_err()
+            .to_string()
+            .contains("ICA-55"));
+        // and that XDF, written again, reads back equal
+        let again = crate::xdf::parse(&crate::xdf::write(&x).unwrap()).unwrap();
+        assert_eq!(again.definition, x);
+    }
+
     /// ICA-199: an A2L written for this test, with no memory segments (addresses are file offsets, the image taken to
     /// begin at address 0): a curve on a FIX_AXIS_PAR axis, a two-by-two block whose order ROW_DIR gives, and a single
     /// value.
