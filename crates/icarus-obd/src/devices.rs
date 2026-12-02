@@ -608,6 +608,29 @@ pub const SLCAN: Capability = Capability {
     ..SOCKETCAN
 };
 
+/// A vehicle over Ethernet (DoIP, ISO 13400-2: `doip:HOST`, ICA-191), through an Ethernet OBD cable: read-only, its
+/// modules reached through the vehicle's gateway, so no CAN of Icarus's own. Tested on the simulated entity only.
+pub const DOIP: Capability = Capability {
+    name: "DoIP over Ethernet (read-only)",
+    reach: crate::link::Reach {
+        can11: false,
+        can29: false,
+        ms_can: false,
+    },
+    k_line: false,
+    j1850: false,
+    pins: Pins::None,
+    j2534: false,
+    wired: false,
+    link: "Ethernet",
+    voltage: false,
+    talk: true,
+    listen_only: false,
+    linux: "TCP/IP (doip:HOST[:PORT][#TARGET]), an Ethernet OBD cable on a wired network port",
+    support: Support::Untested,
+    clone_lines: false,
+};
+
 /// The simulated vehicle (every `sim` form): no adapter and no vehicle.
 pub const STAND_IN: Capability = Capability {
     name: "the simulated vehicle (a stand-in)",
@@ -672,6 +695,7 @@ pub fn capability_of(spec: &str, label: Option<&str>, wired: Option<bool>) -> Op
         Target::J2534(J2534Device::Mongoose(_)) => MONGOOSE,
         Target::Can(_) => SOCKETCAN,
         Target::Slcan { .. } => SLCAN,
+        Target::Doip(_) => DOIP,
     };
     if c.support != Support::StandIn {
         if let Some(w) = wired {

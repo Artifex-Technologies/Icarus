@@ -1553,6 +1553,34 @@ of OBD-II's own services. The rules it keeps:
 `icarus obd live`, `codes` and `info` read such a vehicle; `--adapter sim:j1979-2` (`SimCar::on_uds_obd`) is the
 simulated vehicle on it, a stand-in like every `sim:` form, and the tests run the command on it and on `sim`.
 
+## Vehicles over Ethernet: DoIP (ICA-191)
+
+`crates/icarus-obd/src/doip.rs`: DoIP (ISO 13400-2), for vehicles whose modules are reached over Ethernet (BMW's F and
+G series, newer VW and Audi, Volvo). Read-only first. The rules it keeps:
+
+1. **Nothing broadcast by default.** `icarus doip find HOST` sends one vehicle identification request to that address
+   on UDP 13400. Only `--broadcast` sends one to the whole local network, and `doip::identify` refuses the broadcast
+   address without it.
+2. **A link like every other.** `doip:HOST[:PORT][#TARGET]` parses into `Target::Doip` and opens a `DoipLink`, a
+   `Link`. Routing is activated once, as tester 0E00 unless `ICARUS_DOIP_TESTER` says another. A refused activation is
+   said in words with its code, and nothing more is sent.
+3. **Reads only, before the socket.** Every request passes `uds::check_read_only` before a byte is written, then
+   `lock::changes_vehicle` and `lock::writes_allowed`, as on every link. A write (2E), a routine (31), a session change
+   (10), a reset (11) and clearing (14) never reach the vehicle. No write path is wired to DoIP.
+4. **Every length bounded.** A header is checked before its payload is read: the version against its inverse, the
+   payload length against 64 KiB (`MAX_PAYLOAD`), and the length against what its type can hold. A bad header gets a
+   generic negative acknowledgment back, and the connection is closed and refused from then on.
+5. **The protocol's own waits.** The diagnostic message acknowledgment is waited for (2 s); a negative one is said in
+   words, and "unknown target" or "unreachable" counts as no answer, noted once. "Response pending" (7F xx 78) is
+   waited through, up to 20 times, without sending again. The entity's alive checks are answered.
+6. **Modules by logical address.** On DoIP a module is a 16-bit logical address, not a CAN ID (`Link::doip_target`).
+   The VIN is read with `22 F190` (`j1979::vins`). `obd info`, `obd codes` and `obd module ID` ask one module in UDS.
+   The commands built on OBD-II's own services (live data, Mode 06, readiness) are not wired to it.
+
+`doip::sim::Entity` is a simulated DoIP entity on 127.0.0.1, at ports the system picks: the tests run discovery,
+activation, the reads and every refusal against it. A real vehicle (read-only, with an Ethernet OBD cable) comes
+later.
+
 ## A definition written as an XDF (ICA-148)
 
 `xdf::write` in icarus-core writes a `Definition` as a TunerPro XML definition (XDFFORMAT 1.70), and `icarus def export
@@ -1647,6 +1675,11 @@ Definitions list offers `.xml` files too. The rules:
   vehicle, and the freeze frame (a code's snapshot records), Mode 06 and the in-use counters are not read from it. Clearing stays as `clear.rs` has it: OBD-II's `04`, which such a vehicle does not
   answer, and UDS `14` to one module; J1979-2's own clear request is not on its allow-list. A diesel's readiness groups
   are not asked.
+
+- DoIP (ICA-191) is tested on a simulated entity only and is read-only. Only the command line connects to it (the
+  window, recordings, `--record` and `icarus mcp` do not), and only `obd info`, `codes` and `module` read it. TLS
+  (port 3496) and activation types other than the default are not done. A real vehicle, read-only with an Ethernet OBD
+  cable, comes later.
 
 - The window's choice of adapter (ICA-233) is tested on a made-up computer only; a USB adapter is recognized by its
   chip's USB IDs, so a cable on a chip `devices::KNOWN` does not list is neither offered nor noticed when unplugged, and

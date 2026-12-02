@@ -65,7 +65,8 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   `mongoose.rs`: raw CAN, so `canlink::CanLink` over it; its stand-in `Cable` sits on `SimBus`), `sim:j2534`,
   `replay:FILE` (a capture played back, `replay.rs`: VINs masked, nothing written, nothing kept as a vehicle's; the
   file stays outside the repository, and `--record` refuses to write one inside a git working tree) and `sim:replay=FILE` (the simulated vehicle on a drive recording), `sim:bench[:OPTION,...]` (a bench engine computer,
-  `simecu.rs`: reads only, nothing kept as a vehicle's); `--record FILE`
+  `simecu.rs`: reads only, nothing kept as a vehicle's), `doip:HOST[:PORT][#TARGET]` (a vehicle over Ethernet,
+  ISO 13400-2, `doip.rs`, read-only; tests use its simulated entity `doip::sim::Entity` on 127.0.0.1); `--record FILE`
   writes a session `replay:` plays back; `ICARUS_ADAPTER` sets a default.
 - Shared repositories are references only, whatever their license: they show what is missing and how a device or format
   works; nothing is copied from them (no code, no data), and docs/REFERENCES.md credits what was learned from each. One

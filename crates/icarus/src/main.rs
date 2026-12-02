@@ -15,6 +15,7 @@ use icarus_obd::{
 };
 mod bench;
 mod data;
+mod doip;
 mod fuel;
 mod gps;
 mod image;
@@ -373,6 +374,12 @@ Fuel (a vehicle's fill-ups, in fuel.toml in its folder; nothing is sent to a veh
   icarus fuel list [--vin VIN]               the fill-ups, each with the tank's estimated blend after it
 
 Interfaces:
+  icarus doip find HOST[:PORT] [--seconds 2]
+                                             the DoIP entities (a BMW, VW or Volvo gateway on an Ethernet OBD cable) at
+                                             that address: each one's VIN, logical address, EID and GID. Read-only; a
+                                             vehicle identification request on UDP port 13400, nothing else
+  icarus doip find --broadcast [--seconds 2] the same asked of every host on the local network: a broadcast goes out
+                                             only with --broadcast
   icarus devices                             the tuners and interfaces plugged in (SCT, COBB, HP Tuners, CP210x/FTDI
                                              cables...), what each is and whether Icarus can open it; nothing is sent
   icarus doctor [--adapter A]                check my setup in one go: adapters and who may open them (the uucp
@@ -539,7 +546,9 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
 
   The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
-  ISO-TP over it itself). ICARUS_ADAPTER sets a default.
+  ISO-TP over it itself), doip:HOST[:PORT][#TARGET] (a vehicle over Ethernet, DoIP: read-only; port 13400 and the
+  gateway's own logical address unless given; the tester's address is 0E00 unless ICARUS_DOIP_TESTER sets another).
+  ICARUS_ADAPTER sets a default.
 
   replay:FILE as the adapter: no vehicle, a capture played back (a phone's Bluetooth log, a bus log, or a session
   written by --record). Each request is answered as the capture's module answered it, in recorded order and starting
@@ -751,6 +760,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("image") => image::cmd_image(&args[1..]),
         Some("obd") => cmd_obd(&args[1..]),
         Some("bench") => bench::cmd_bench(&args[1..]),
+        Some("doip") => doip::cmd_doip(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),
         Some("vehicles") => cmd_vehicles(),
         Some("dtc") => cmd_dtc(&args[1..]),
@@ -881,6 +891,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--smooth",
             "--partial",
             "--force",
+            "--broadcast",
         ]
         .contains(&a[i].as_str())
         {
@@ -1788,7 +1799,7 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
 /// The adapter `--adapter` (or ICARUS_ADAPTER) names, parsed.
 fn adapter_target(args: &Args) -> Result<(String, Target), String> {
     let spec = args.opt("adapter").map(str::to_string).or_else(|| std::env::var("ICARUS_ADAPTER").ok()).ok_or(
-        "which adapter? --adapter sim | /dev/ttyUSB0 | bt:AA:BB:CC:DD:EE:FF | tcp:host:port | can:can0 | openport | mongoose:/dev/ttyACM0 (or set ICARUS_ADAPTER)",
+        "which adapter? --adapter sim | /dev/ttyUSB0 | bt:AA:BB:CC:DD:EE:FF | tcp:host:port | can:can0 | openport | mongoose:/dev/ttyACM0 | doip:HOST (or set ICARUS_ADAPTER)",
     )?;
     let target = Target::parse(&spec)?;
     Ok((spec, target))
@@ -1856,6 +1867,13 @@ fn open_unrecorded(
     target: &Target,
     search: Search,
 ) -> Result<(Box<dyn Link>, Option<String>), String> {
+    // a vehicle over Ethernet (ICA-191): routing activated with the tester's address, read-only
+    if let Target::Doip(d) = target {
+        let tester = doip::tester()?;
+        return icarus_obd::doip::DoipLink::connect(d, tester)
+            .map(|l| (Box::new(l) as Box<dyn Link>, None))
+            .map_err(|e| format!("{spec}: {e}"));
+    }
     if let Target::J2534(dev) = target {
         return icarus_obd::passthru::open_link(dev)
             .map(|l| (l, None))
@@ -2163,7 +2181,7 @@ fn obd_bench(args: &Args) -> Result<(), String> {
     if args.opt("digit").is_some() {
         if matches!(
             adapter_target(args)?.1,
-            Target::Can(_) | Target::J2534(_) | Target::Slcan { .. }
+            Target::Can(_) | Target::J2534(_) | Target::Slcan { .. } | Target::Doip(_)
         ) {
             return Err(
                 "--digit is an ELM327 or STN adapter's response-count digit; this kind of link has none".into(),
@@ -2583,7 +2601,14 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             u8::from_str_radix(b, 16).map_err(|_| format!("{b} is not an address byte in hex"))
         })
         .transpose()?;
-    if let Some(why) = vehicles::request_id_refused(tx, &profiles()) {
+    // over DoIP (ICA-191) a module is named by its 16-bit logical address, not a CAN ID
+    if elm.doip_target().is_some() {
+        if tx > 0xFFFF || ext.is_some() {
+            return Err(format!(
+                "{id} is not a DoIP logical address (hex, 16 bits, e.g. 10 or 0010)"
+            ));
+        }
+    } else if let Some(why) = vehicles::request_id_refused(tx, &profiles()) {
         return Err(format!(
             "{why} (module request IDs are 700-7F7, or 18DAxxF1 on 29-bit CAN)"
         ));
@@ -2790,6 +2815,10 @@ fn info_header(elm: &mut dyn Link) {
 }
 
 fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
+    // a vehicle over DoIP (ICA-191): UDS only, at the module the link names
+    if elm.doip_target().is_some() {
+        return doip::obd_info(elm);
+    }
     if elm.obd_on_uds() {
         return obd_info_uds(elm);
     }
@@ -3082,6 +3111,10 @@ fn print_code(
 }
 
 fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
+    // a vehicle over DoIP (ICA-191): the codes of the module the link names, by UDS's 19 02
+    if elm.doip_target().is_some() {
+        return doip::obd_codes(elm);
+    }
     let all = profiles();
     let vin = j1979::vin(elm).map_err(e)?;
     let profile = vin.as_deref().and_then(|v| vehicles::for_vin(&all, v));

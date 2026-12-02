@@ -1043,10 +1043,14 @@ fn text_items(answers: &[Answer], pid: u8, item_len: usize) -> PerModule<Vec<Str
 /// with its donor's (ICA-178, `vincheck`). Each is read as `vin` reads the first: spaces dropped, the last 17 characters
 /// of a longer text. A capture played back gives the masked VIN once (`replay::MASKED_VIN`), as `vin` does. A vehicle on
 /// OBD over UDS (ICA-188) is asked as SAE J1979-2 has it (`j1979_2::vins`, 22 F802), so the Read-Only switch and what is
-/// kept by VIN know it.
+/// kept by VIN know it. A vehicle reached over DoIP (ICA-191) is asked in UDS, `22 F190`, at the module the link
+/// names (`Link::doip_target`).
 pub fn vins(elm: &mut dyn Link) -> Result<Vec<(String, String)>, ObdError> {
     if elm.obd_on_uds() {
         return crate::j1979_2::vins(elm);
+    }
+    if elm.doip_target().is_some() {
+        return uds_vins(elm);
     }
     let asked = elm.request(&[0x09, 0x02]);
     if elm.stand_in() == Some(crate::link::StandIn::Replay) {
@@ -1070,6 +1074,31 @@ pub fn vins(elm: &mut dyn Link) -> Result<Vec<(String, String)>, ObdError> {
                 .map(|s| s.replace(' ', ""))
                 .find(|s| s.len() >= 17)
                 .map(|s| (from, s[s.len() - 17..].to_string()))
+        })
+        .collect())
+}
+
+/// The VIN as UDS's identifier F190 holds it (`62 F1 90` and the characters), from each module that gave it: spaces and
+/// filler dropped, the last 17 characters of a longer text. A read: `uds::check_read_only` lets it through, and the
+/// link asks again underneath.
+fn uds_vins(link: &mut dyn Link) -> Result<Vec<(String, String)>, ObdError> {
+    let req = [0x22, 0xF1, 0x90];
+    crate::uds::check_read_only(&req)?;
+    let answers = match link.request(&req) {
+        Ok(a) => a,
+        Err(ObdError::NoData) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(answers
+        .into_iter()
+        .filter(|a| a.data.len() > 3 && a.data[..3] == [0x62, 0xF1, 0x90])
+        .filter_map(|a| {
+            let text: String = a.data[3..]
+                .iter()
+                .filter(|b| b.is_ascii_alphanumeric())
+                .map(|b| *b as char)
+                .collect();
+            (text.len() >= 17).then(|| (a.from, text[text.len() - 17..].to_string()))
         })
         .collect())
 }

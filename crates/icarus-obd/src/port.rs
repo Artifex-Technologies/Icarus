@@ -58,6 +58,8 @@ pub trait Port {
 ///   `openport` or `openport:/dev/ttyACM0`     a Tactrix OpenPort 2.0 J2534 cable (the first one plugged in, or that port)
 ///   `mongoose:/dev/ttyACM0`        a Drewtech Mongoose Pro J2534 cable on that port (raw CAN at 500 kbit/s, Icarus's ISO-TP)
 ///   `sim:j2534`                    the simulated car behind a simulated J2534 device
+///   `doip:HOST[:PORT][#TARGET]`    a vehicle over Ethernet (DoIP, ISO 13400-2: an Ethernet OBD cable), read-only; port
+///                                  13400 and the gateway's own logical address unless given (ICA-191)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// The simulated vehicle: engine running (`sim`) or ignition on, engine off (`sim:off`); `sim:listen` is a second adapter
@@ -107,6 +109,8 @@ pub enum Target {
     SimReplay(std::path::PathBuf),
     /// `sim:bench[:OPTION,...]`: a bench engine computer (`simecu`), set up as the options say.
     SimBench(crate::simecu::Bench),
+    /// `doip:HOST[:PORT][#TARGET]`: a vehicle over Ethernet (ISO 13400-2), reached through `doip::DoipLink`, read-only.
+    Doip(crate::doip::Spec),
 }
 
 /// Whether `spec`, an adapter as written, is a stand-in for one: every simulated vehicle (`sim` and each `sim:` form:
@@ -327,7 +331,8 @@ impl Target {
                     .is_ok_and(|p| usb_tty(pc, &p))
             }
             Target::Can(ifn) => usb_can(pc, ifn),
-            Target::Bluetooth { .. } | Target::Tcp(_) => false,
+            // an Ethernet cable is a cable, but a network address can lead anywhere (a switch, Wi-Fi beyond it)
+            Target::Bluetooth { .. } | Target::Tcp(_) | Target::Doip(_) => false,
         }
     }
 
@@ -450,6 +455,9 @@ impl Target {
         if can_name(s) {
             return Ok(Target::Can(s.to_string()));
         }
+        if let Some(rest) = s.strip_prefix("doip:") {
+            return crate::doip::Spec::parse(rest).map(Target::Doip);
+        }
         if let Some(rest) = s.strip_prefix("tcp:") {
             if !rest.contains(':') {
                 return Err("tcp: needs host:port, e.g. tcp:192.168.0.10:35000".into());
@@ -486,7 +494,7 @@ impl Target {
                 baud,
             });
         }
-        Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport, mongoose:/dev/ttyACM0 or replay:FILE"))
+        Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport, mongoose:/dev/ttyACM0, doip:HOST or replay:FILE"))
     }
 
     /// The byte stream to an ELM327/STN adapter. A CAN interface is not one: it is reached frame by frame
@@ -504,6 +512,13 @@ impl Target {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("{path} is an SLCAN adapter, opened listen-only for watching the bus (icarus bus watch, icarus learn); this needs an OBD adapter or a CAN interface"),
+                ))
+            }
+            // a vehicle over Ethernet: its own link (`doip::DoipLink`), never an ELM327
+            Target::Doip(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a DoIP vehicle is reached through Icarus's own DoIP link: the commands that ask the vehicle (icarus obd info, codes, module...) take it; the window and bus watching need an ELM327 adapter or a CAN interface for now",
                 ))
             }
             // spoken to by its own driver, never as an ELM327

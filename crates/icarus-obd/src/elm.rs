@@ -188,9 +188,10 @@ pub(crate) fn identify_port(port: Box<dyn Port>) -> Result<AdapterInfo, String> 
     Ok(identify_elm(adapter_on(port)?, None))
 }
 
-/// Why a CAN interface, an SLCAN adapter or a J2534 cable is not asked as an ELM327 adapter.
-const NOT_ELM: &str = "not an ELM327 or STN adapter (a CAN interface, an SLCAN adapter or a J2534 cable): it has no AT \
-                       commands";
+/// Why a CAN interface, an SLCAN adapter, a J2534 cable or a DoIP vehicle is not asked as an ELM327 adapter.
+const NOT_ELM: &str =
+    "not an ELM327 or STN adapter (a CAN interface, an SLCAN adapter, a J2534 cable or DoIP): it has \
+     no AT commands";
 
 /// The command that sets an ELM327's stored protocol back to automatic (ICA-236). The ELM327 data sheet (ELM327DSI, for
 /// v2.0; "SP 00 [erase the Stored Protocol]" and "SP h"): "SP h" sets the protocol "and also save[s] it as the new
@@ -249,7 +250,7 @@ pub fn protocol_reset_refused(target: &crate::port::Target) -> Option<&'static s
         | Target::SimReplay(_)
         | Target::SimBench(_) => None,
         Target::Replay(_) => Some("a capture played back: there is no adapter behind it to set"),
-        Target::Can(_) | Target::Slcan { .. } | Target::J2534(_) => Some(NOT_ELM),
+        Target::Can(_) | Target::Slcan { .. } | Target::J2534(_) | Target::Doip(_) => Some(NOT_ELM),
     }
 }
 
@@ -501,6 +502,9 @@ pub enum Protocol {
     Can11At250,
     Can29At250,
     J1939,
+    /// Diagnostics over Ethernet (ISO 13400-2, `doip`): no CAN reached by Icarus itself; the vehicle's gateway carries
+    /// each request to its module.
+    DoIp,
     Other(u8),
 }
 
@@ -572,6 +576,9 @@ impl Protocol {
             Protocol::Can11At250 => "ISO 15765-4 CAN, 11-bit IDs, 250 kbit/s",
             Protocol::Can29At250 => "ISO 15765-4 CAN, 29-bit IDs, 250 kbit/s",
             Protocol::J1939 => "SAE J1939 CAN (heavy trucks)",
+            Protocol::DoIp => {
+                "DoIP (ISO 13400-2): UDS over Ethernet, through the vehicle's gateway"
+            }
             Protocol::Other(_) => "a protocol Icarus does not name",
         }
     }

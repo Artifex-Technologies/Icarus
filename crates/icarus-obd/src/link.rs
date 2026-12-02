@@ -1,5 +1,5 @@
 //! The link to the vehicle's modules, whatever carries it: an ELM327/STN adapter (`elm`), a J2534 pass-through device
-//! (`passthru`: Tactrix OpenPort, VF Tuner's WiFlash, ...), or the simulated car. Everything above this (OBD-II services,
+//! (`passthru`: Tactrix OpenPort, VF Tuner's WiFlash, ...), a vehicle over Ethernet (`doip`), or the simulated car. Everything above this (OBD-II services,
 //! UDS/KWP, reports, tests) asks through a `Link` and does not care which.
 //!
 //! Every link to a real vehicle refuses, before sending, a request `lock::changes_vehicle` names when the session is read-only
@@ -171,6 +171,13 @@ pub trait Link {
     fn obd_on_uds(&self) -> bool {
         false
     }
+    /// The logical address a broadcast goes to, on a vehicle reached over DoIP (ISO 13400-2, ICA-191: `doip::DoipLink`).
+    /// Such a vehicle is asked in UDS only, one module at a time, each named by a 16-bit logical address rather than a
+    /// CAN ID: `j1979::vins` reads the VIN with `22 F190` there, and `obd info`, `codes` and `module` ask that module.
+    /// None on every other link.
+    fn doip_target(&self) -> Option<u16> {
+        None
+    }
 }
 
 /// A boxed link is a link (the command line picks the kind of link when it connects: an adapter or a CAN interface).
@@ -237,6 +244,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     }
     fn obd_on_uds(&self) -> bool {
         (**self).obd_on_uds()
+    }
+    fn doip_target(&self) -> Option<u16> {
+        (**self).doip_target()
     }
 }
 
