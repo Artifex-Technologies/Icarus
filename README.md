@@ -1520,7 +1520,12 @@ says so once), when anything answers (the look's engine speed request, or a read
 when I start live values or a recording. A key off that answers CAN ERROR (nothing on the bus acknowledges a request)
 is the vehicle asleep too, not a broken link; but CAN ERROR with the engine shown running (it answered a moment before,
 or the battery is at 13 V or more) is the adapter in trouble, and after a few tries it is opened again, the status
-saying why. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
+saying why. A battery charger or maintainer holds the battery at 13 V or more with the key off too: once the adapter
+has been opened again three times with nothing answering, the battery no longer counts as the engine running; the
+window opens the adapter once more with nothing sent to the vehicle, holds it and parks, saying a charger or
+maintainer is the likely cause, rather than open it every few seconds all night, and connects again as soon as the
+vehicle answers. `icarus record` keeps the same rule, and while it waits for the engine (`--auto`) a CAN ERROR with the
+battery under 13 V is the vehicle asleep, as NO DATA is, not a reason to let the adapter go. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
 An adapter that fails a look (its link gone, or three looks in a row) is let go, and a recording opens it again as it
 does after any drop. Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]

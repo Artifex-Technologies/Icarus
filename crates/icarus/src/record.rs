@@ -302,6 +302,18 @@ impl Driver for Cli {
         Ok(link)
     }
 
+    fn open_quiet(&mut self, protocol: u8) -> Result<Box<dyn Link>, String> {
+        // the same rules as `open`: never a device set to listen only, and by itself only one that names itself an
+        // adapter
+        icarus_obd::roles::Roles::load().may_talk(&self.spec)?;
+        if self.by_itself {
+            (self.gate)(&self.spec)?;
+        }
+        let elm = icarus_obd::elm::open_quiet(&self.target, protocol)
+            .map_err(|e| format!("{}: {e}", self.spec))?;
+        super::recorded(Box::new(elm))
+    }
+
     fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
         let mut offered: Vec<u8> = j1979::supported(link)
             .map_err(|e| e.to_string())?

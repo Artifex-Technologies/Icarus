@@ -846,6 +846,63 @@ pub fn running_volts() -> f64 {
     crate::charging::charging_level(crate::charging::Battery::Flooded)
 }
 
+/// Openings of the adapter after it was let go for "the engine runs but nothing answers" (`SweepError::Running` on the
+/// battery's word alone, ICA-237) with nothing answered since, after which the battery's voltage no longer counts as the
+/// engine running: a battery charger or maintainer holds it at the charging level with the key off, and opening the
+/// adapter again cures only an adapter's stuck CAN side, which the first opening would have.
+pub const CHARGER_REOPENS: u32 = 3;
+
+/// The adapter opened again for `SweepError::Running`, counted until the vehicle answers (ICA-237).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reopens {
+    /// The adapter was let go for `SweepError::Running`, and nothing has answered since.
+    pending: bool,
+    tries: u32,
+    charger: bool,
+}
+
+impl Reopens {
+    /// The adapter is let go for `SweepError::Running`.
+    pub fn let_go(&mut self) {
+        self.pending = true;
+    }
+
+    /// An opening of the adapter is tried (whether it connects or not): true when this is the `CHARGER_REOPENS`th since
+    /// it was let go with nothing answered, so from now on it is taken for a charger (said once, by the caller).
+    pub fn tried(&mut self) -> bool {
+        if !self.pending || self.charger {
+            return false;
+        }
+        self.tries += 1;
+        self.charger = self.tries >= CHARGER_REOPENS;
+        self.charger
+    }
+
+    /// Whether the battery's voltage is taken for a charger's rather than the engine's: no answer with it at the
+    /// charging level is the vehicle asleep.
+    pub fn charger(&self) -> bool {
+        self.charger
+    }
+
+    /// The vehicle answered a read: all forgotten.
+    pub fn answered(&mut self) {
+        *self = Reopens::default();
+    }
+}
+
+/// What is said once the adapter has been opened `CHARGER_REOPENS` times with nothing answering (`said`, what the adapter
+/// said in place of an answer) and the battery at `volts` (ICA-237).
+pub fn charger_words(volts: Option<f64>, said: Option<&str>) -> String {
+    format!(
+        "Nothing has answered{} through {CHARGER_REOPENS} openings of the adapter{}: a battery charger or maintainer \
+         is the likely cause, not the engine running, so this is taken as the vehicle asleep",
+        said.map(|s| format!(" ({s})")).unwrap_or_default(),
+        volts
+            .map(|v| format!(" with the battery at {v:.1} V"))
+            .unwrap_or_default()
+    )
+}
+
 /// What a recording is made from.
 pub struct Plan {
     /// The standard values the vehicle offers (`j1979::supported`): the fast ones every sweep, the rest in turn.
@@ -1011,6 +1068,9 @@ pub struct Recorder {
     answering: bool,
     /// What the adapter said in place of an answer, since the vehicle last answered ("CAN ERROR", "NO DATA").
     silence: Option<String>,
+    /// The battery at the charging level is a charger's (`Reopens::charger`, ICA-237): no answer then is the vehicle
+    /// asleep, not `SweepError::Running`.
+    charger: bool,
 }
 
 impl Recorder {
@@ -1164,6 +1224,7 @@ impl Recorder {
             resting: None,
             answering: false,
             silence: None,
+            charger: false,
         })
     }
 
@@ -1334,6 +1395,11 @@ impl Recorder {
         self.silence.as_deref()
     }
 
+    /// Whether the battery at the charging level is a charger's (`Reopens::charger`, ICA-237), for the sweeps from now.
+    pub fn set_charger(&mut self, charger: bool) {
+        self.charger = charger;
+    }
+
     /// At `t`, a stop of this kind: one a sweep saw, or with no sweep made (`Stop::Silent` while the window is parked,
     /// `Stop::NoAdapter` while the adapter is gone). The stop is noted when it was not already (its kind now the latest),
     /// and with `start_closing` the part being written is closed once it has lasted the close time (the computer still
@@ -1407,13 +1473,14 @@ impl Recorder {
                 }
             }
             // NO DATA is the vehicle asleep; CAN ERROR or UNABLE TO CONNECT is too, unless the engine is shown running
-            // (it answered the sweep before, or the battery is at the charging level): then the adapter is in trouble
+            // (it answered the sweep before, or the battery is at the charging level and not taken for a charger's):
+            // then the adapter is in trouble
             Err(e) if e.is_silence() => {
                 self.silence = Some(said_by_adapter(&e));
                 if !matches!(e, ObdError::NoData) {
                     let volts = link.voltage();
                     let was = std::mem::take(&mut self.answering);
-                    if was || volts.is_some_and(|v| v >= running_volts()) {
+                    if was || (!self.charger && volts.is_some_and(|v| v >= running_volts())) {
                         return Err(SweepError::Running { volts, error: e });
                     }
                 }
@@ -1780,6 +1847,11 @@ impl Default for Config {
 pub trait Driver {
     /// Opens the adapter and sets it up (the vehicle answering).
     fn open(&mut self) -> Result<Box<dyn Link>, String>;
+    /// Opens the adapter set up on `protocol` (its number) with nothing sent onto the bus, for a vehicle that answers
+    /// nothing even to `open` (ICA-237: `elm::open_quiet`); an adapter that cannot be opened so says why.
+    fn open_quiet(&mut self, _protocol: u8) -> Result<Box<dyn Link>, String> {
+        Err("this adapter is opened only with the vehicle answering".into())
+    }
     /// What a recording on this connection is made from.
     fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String>;
     /// Why recording must end now (Ctrl+C, SIGTERM), if it must.
@@ -1817,6 +1889,11 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
     let mut file_said: Option<String> = None;
     // when the engine was last seen running (or the drive began)
     let mut alive = 0.0f64;
+    // ICA-237: the openings of the adapter after it was let go for the engine shown running with nothing answering, the
+    // protocol it was on, and whether the link open now is one opened with the vehicle not answering (`open_quiet`)
+    let mut reopens = Reopens::default();
+    let mut protocol: Option<u8> = None;
+    let mut quiet = false;
     fn finish(
         rec: Option<Recorder>,
         d: &mut dyn Driver,
@@ -1858,9 +1935,19 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
         let Some(l) = link.as_mut() else {
             if last_try.is_none_or(|t| t.elapsed() >= cfg.retry) {
                 last_try = Some(Instant::now());
+                let charger_now = reopens.tried();
                 match d.open() {
                     Ok(mut l) => {
                         d.say(&format!("Connected: {}.", l.adapter()));
+                        if charger_now {
+                            d.say(&format!(
+                                "{}.",
+                                charger_words(
+                                    l.voltage(),
+                                    rec.as_ref().and_then(Recorder::silence)
+                                )
+                            ));
+                        }
                         // the same recording goes on only with the same vehicle: another VIN ends it (a new one starts)
                         if let Some(r) = rec.as_ref() {
                             if let Ok(now_vin) = j1979::vin(&mut *l) {
@@ -1878,6 +1965,36 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         glitches = 0;
                         last_err = None;
                         last_look = None;
+                    }
+                    // ICA-237: the adapter opened again and again with nothing answering, the battery at the charging
+                    // level: a charger's, so the adapter is opened without the vehicle and held, the vehicle taken as
+                    // asleep, rather than opened again every few seconds all night
+                    Err(e) if reopens.charger() && protocol.is_some() => {
+                        match protocol.map(|p| d.open_quiet(p)) {
+                            Some(Ok(mut l)) => {
+                                d.say(&format!(
+                                    "{}: the adapter is held, and the recording goes on when the vehicle answers.",
+                                    charger_words(
+                                        l.voltage(),
+                                        rec.as_ref().and_then(Recorder::silence)
+                                    )
+                                ));
+                                link = Some(l);
+                                quiet = true;
+                                glitches = 0;
+                                last_err = None;
+                                last_look = None;
+                            }
+                            _ => {
+                                if last_err.as_ref() != Some(&e) {
+                                    d.say(&format!(
+                                        "Waiting for the adapter ({e}); trying again every {} s.",
+                                        cfg.retry.as_secs()
+                                    ));
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         if last_err.as_ref() != Some(&e) {
@@ -1923,6 +2040,18 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                 match j1979::read_many(&mut **l, &[0x0C]) {
                     Ok(v) => {
                         glitches = 0;
+                        if v.iter().any(|x| !x.1.is_empty()) {
+                            reopens.answered();
+                            // the vehicle answered the adapter held without it (ICA-237): opened again to read it
+                            if std::mem::take(&mut quiet) {
+                                d.say(
+                                    "The vehicle answered: opening the adapter again to read it.",
+                                );
+                                link = None;
+                                last_try = None;
+                                continue;
+                            }
+                        }
                         let rpm = v
                             .iter()
                             .find(|x| x.0 == 0x0C)
@@ -1937,11 +2066,26 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         ));
                     }
                     Err(ObdError::NoData) => continue,
+                    // ICA-237: CAN ERROR or UNABLE TO CONNECT is the vehicle asleep too (with the key off nothing
+                    // acknowledges a request), unless the battery shows the engine running and is not taken for a
+                    // charger's: then it is the adapter's trouble, and it is opened again
+                    Err(e)
+                        if e.is_silence()
+                            && (reopens.charger()
+                                || !l.voltage().is_some_and(|v| v >= running_volts())) =>
+                    {
+                        continue
+                    }
                     Err(e) => {
                         glitches += 1;
                         if glitches >= cfg.glitches {
                             d.say(&format!("The adapter stopped answering ({e})."));
+                            if e.is_silence() {
+                                reopens.let_go();
+                                protocol = Some(l.protocol().number());
+                            }
                             link = None;
+                            quiet = false;
                         }
                         continue;
                     }
@@ -2018,9 +2162,22 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
         last_sweep = Some(Instant::now());
         let r = rec.as_mut().expect("recording");
         let now = secs();
+        r.set_charger(reopens.charger());
+        let on = l.protocol().number();
         match r.sweep(&mut **l, &[], now) {
             Ok(s) => {
                 glitches = 0;
+                if !s.values.is_empty() {
+                    reopens.answered();
+                    // the vehicle answered the adapter held without it (ICA-237): opened again to read it, the same
+                    // recording going on
+                    if std::mem::take(&mut quiet) {
+                        d.say("The vehicle answered: opening the adapter again to read it.");
+                        link = None;
+                        last_try = None;
+                        continue;
+                    }
+                }
                 if s.row && file_said.take().is_some() {
                     d.say("The recording's file is written again.");
                 }
@@ -2062,7 +2219,10 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         "{}: opening the adapter again; the recording goes on when it answers.",
                         capitalized(&e.to_string())
                     ));
+                    reopens.let_go();
+                    protocol = Some(on);
                     link = None;
+                    quiet = false;
                 } else {
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -2074,6 +2234,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         "The adapter stopped answering ({e}): the recording goes on when it is back."
                     ));
                     link = None;
+                    quiet = false;
                 } else {
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -2660,6 +2821,212 @@ mod tests {
             prune_after: 60.0,
             lock: None,
         }
+    }
+
+    /// The simulated vehicle with a battery charger on it (ICA-237): the battery reads 13.6 V (ATRV), and asleep every
+    /// request to the vehicle is answered CAN ERROR (with the key off nothing acknowledges it), a new connection's first
+    /// request too.
+    struct Charged {
+        car: SimCar,
+        asleep: Arc<AtomicBool>,
+        said: std::collections::VecDeque<u8>,
+    }
+
+    impl crate::port::Port for Charged {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            let line: String = String::from_utf8_lossy(data)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_uppercase();
+            if line == "ATRV" {
+                self.said.extend(b"13.6V\r\r>");
+                return Ok(());
+            }
+            if self.asleep.load(Ordering::SeqCst)
+                && !line.starts_with("AT")
+                && !line.starts_with("ST")
+            {
+                self.said.extend(b"CAN ERROR\r\r>");
+                return Ok(());
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            if self.said.is_empty() {
+                return self.car.recv(buf, timeout);
+            }
+            let n = buf.len().min(self.said.len());
+            for (b, s) in buf.iter_mut().zip(self.said.drain(..n)) {
+                *b = s;
+            }
+            Ok(n)
+        }
+    }
+
+    /// `icarus record` on the charged vehicle: asleep once the recording starts, awake again `WAKE_AFTER` after a charger
+    /// was said; the openings counted.
+    struct OnCharger {
+        asleep: Arc<AtomicBool>,
+        dir: PathBuf,
+        opens: u32,
+        quiet_opens: u32,
+        said: Vec<String>,
+        charger_said: Option<Instant>,
+    }
+
+    impl OnCharger {
+        const WAKE_AFTER: Duration = Duration::from_millis(1500);
+
+        fn port(&self) -> Box<Charged> {
+            Box::new(Charged {
+                car: SimCar::new(),
+                asleep: self.asleep.clone(),
+                said: Default::default(),
+            })
+        }
+    }
+
+    impl Driver for OnCharger {
+        fn open(&mut self) -> Result<Box<dyn Link>, String> {
+            self.opens += 1;
+            Elm::connect(self.port())
+                .map(|e| Box::new(e) as Box<dyn Link>)
+                .map_err(|e| e.to_string())
+        }
+        fn open_quiet(&mut self, protocol: u8) -> Result<Box<dyn Link>, String> {
+            self.quiet_opens += 1;
+            Elm::listen(self.port(), protocol)
+                .map(|e| Box::new(e) as Box<dyn Link>)
+                .map_err(|e| e.to_string())
+        }
+        fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
+            Ok(plan(link, &self.dir, false))
+        }
+        fn stop(&self) -> Option<String> {
+            let since = self.charger_said?.elapsed();
+            if since >= Self::WAKE_AFTER {
+                self.asleep.store(false, Ordering::SeqCst);
+            }
+            // a second after the vehicle answered again: rows written after it
+            (since >= Self::WAKE_AFTER + Duration::from_secs(1)).then(|| "the test is over".into())
+        }
+        fn say(&mut self, line: &str) {
+            if line.starts_with("Recording ") {
+                self.asleep.store(true, Ordering::SeqCst);
+            }
+            if line.contains("is the likely cause") && self.charger_said.is_none() {
+                self.charger_said = Some(Instant::now());
+            }
+            self.said.push(line.to_string());
+        }
+    }
+
+    /// ICA-237's done for `icarus record`: a charger at 13.6 V with the bus answering CAN ERROR is first taken for the
+    /// engine running (the adapter let go and opened again); after `CHARGER_REOPENS` openings with nothing answering the
+    /// adapter is opened once with nothing sent and held, a charger or maintainer said to be the likely cause, and it is
+    /// opened no more while the vehicle sleeps. Once the vehicle answers it is opened again and the recording goes on.
+    #[test]
+    fn a_charger_with_can_error_is_taken_as_asleep_after_the_reopens() {
+        let dir = scratch("charger");
+        let mut d = OnCharger {
+            asleep: Arc::new(AtomicBool::new(false)),
+            dir: dir.clone(),
+            opens: 0,
+            quiet_opens: 0,
+            said: Vec::new(),
+            charger_said: None,
+        };
+        let mut n = Notifier::new(true, Box::new(StandIn::every()));
+        let files = run(&quick(false), &mut d, &mut n).unwrap();
+        let said = d.said.join("\n");
+        assert!(said.contains("opening the adapter again"), "{said}");
+        assert!(
+            said.contains(
+                "Nothing has answered (CAN ERROR) through 3 openings of the adapter with the battery at 13.6 V: a \
+                 battery charger or maintainer is the likely cause"
+            ),
+            "{said}"
+        );
+        // the first connection, the openings counted, and the one after the vehicle answered: none while it slept
+        assert_eq!(d.opens, 1 + CHARGER_REOPENS + 1, "{said}");
+        assert_eq!(d.quiet_opens, 1);
+        assert!(said.contains("The vehicle answered: opening the adapter again to read it."));
+        assert_eq!(files.len(), 1, "one recording through it: {files:?}");
+        let s = drivelog::series(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert!(!s.t.is_empty(), "rows once the vehicle answered");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ICA-237: `icarus record --auto` waiting for the engine takes CAN ERROR with the battery under the charging level for
+    /// the vehicle asleep, as NO DATA, and keeps the adapter, rather than let it go after a few looks and open it again
+    /// every few seconds all night.
+    #[test]
+    fn waiting_for_the_engine_keeps_the_adapter_through_can_error() {
+        struct Waiting {
+            opens: u32,
+            until: Instant,
+        }
+        impl Driver for Waiting {
+            fn open(&mut self) -> Result<Box<dyn Link>, String> {
+                self.opens += 1;
+                // awake for the connection, then the key off: CAN ERROR at 12.4 V
+                struct KeyOff {
+                    car: SimCar,
+                    connected: bool,
+                    said: std::collections::VecDeque<u8>,
+                }
+                impl crate::port::Port for KeyOff {
+                    fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+                        let line = String::from_utf8_lossy(data).trim().to_uppercase();
+                        if line == "ATRV" {
+                            self.said.extend(b"12.4V\r\r>");
+                            return Ok(());
+                        }
+                        if line == "ATDPN" {
+                            self.connected = true;
+                        }
+                        if self.connected && line.starts_with("01") {
+                            self.said.extend(b"CAN ERROR\r\r>");
+                            return Ok(());
+                        }
+                        self.car.send(data)
+                    }
+                    fn recv(&mut self, buf: &mut [u8], t: Duration) -> std::io::Result<usize> {
+                        if self.said.is_empty() {
+                            return self.car.recv(buf, t);
+                        }
+                        let n = buf.len().min(self.said.len());
+                        for (b, s) in buf.iter_mut().zip(self.said.drain(..n)) {
+                            *b = s;
+                        }
+                        Ok(n)
+                    }
+                }
+                Elm::connect(Box::new(KeyOff {
+                    car: SimCar::new(),
+                    connected: false,
+                    said: Default::default(),
+                }))
+                .map(|e| Box::new(e) as Box<dyn Link>)
+                .map_err(|e| e.to_string())
+            }
+            fn plan(&mut self, _: &mut dyn Link) -> Result<Plan, String> {
+                Err("no recording in this test".into())
+            }
+            fn stop(&self) -> Option<String> {
+                (Instant::now() >= self.until).then(|| "the test is over".into())
+            }
+            fn say(&mut self, _: &str) {}
+        }
+        // a look every 100 ms for a second: ten CAN ERRORs, three of which let a dead adapter go
+        let mut d = Waiting {
+            opens: 0,
+            until: Instant::now() + Duration::from_secs(1),
+        };
+        let mut n = Notifier::new(true, Box::new(StandIn::every()));
+        run(&quick(true), &mut d, &mut n).unwrap();
+        assert_eq!(d.opens, 1, "the adapter kept");
     }
 
     /// ICA-208's done: on the simulated vehicle, engine off, then running, then off: the recording starts by itself once

@@ -579,8 +579,25 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   UNABLE TO CONNECT with the engine shown running (the vehicle answered the read just before, or the battery is at
   `drive::running_volts`, a flooded battery's charging level) is the adapter's trouble instead (its CAN side stuck):
   `SweepError::Running` in a recording, counted in the live values, and after `GLITCHES` in a row the adapter is let
-  go and opened again, the status saying "the engine runs (14.1 V) but nothing answers (CAN ERROR): opening the
-  adapter again". What the adapter said is named in the Parked and closed-part lines.
+  go and opened again by the worker (the live values' too, as a recording's: the window keeps its connection shown
+  meanwhile), the status saying "the engine runs (14.1 V) but nothing answers (CAN ERROR): opening the adapter
+  again". What the adapter said is named in the Parked and closed-part lines.
+- **A charger is not a running engine (ICA-237).** A battery charger or maintainer holds the battery at the charging
+  level with the key off, so the battery alone would keep a CAN ERROR key off "running" and the adapter opened again
+  every few seconds all night. The openings after such a let-go are counted (`drive::Reopens`, every try whether it
+  connects or not, until a read is answered); at the `CHARGER_REOPENS`th (3) the battery no longer counts as the engine
+  running (`Reopens::charger`, given to the recorder's sweeps and the live values' check): opening the adapter again
+  cures a stuck CAN side at the first try, so three without an answer are the vehicle asleep. A try that does not
+  connect then opens the adapter on the protocol it was on with nothing sent onto the bus (`elm::open_quiet`, set up as
+  a listener is, the protocol only tried); the window holds it and parks at once, and `icarus record` holds it as it
+  holds any silent link, its status saying "Nothing has answered (CAN ERROR) through 3 openings of the adapter with the
+  battery at 13.6 V: a battery charger or maintainer is the likely cause, not the engine running". The parked looks go
+  on as for any key off (ATRV, one engine speed request every 15 s); the first answer on the held adapter opens it
+  again as a connection to read the vehicle, and the recording goes on. Opened with no vehicle answering, the held
+  adapter carries no connection: a write confirmed before is refused, and the drive's code check asks nothing.
+  `icarus record --auto` waiting for the engine took CAN ERROR for a dead adapter at any voltage (three looks, then the
+  adapter let go and opened every few seconds); it is the vehicle asleep now, as NO DATA is, unless the battery shows
+  the engine running and is not taken for a charger's.
 - **A dead adapter is not a sleeping vehicle.** A look whose link fails (`ObdError::Io`), or three failed looks in a
   row, lets the adapter go as a recording's sweeps do: a recording opens it again every few seconds (ICA-112); without
   one, the window is told the connection is gone and connects again by itself.

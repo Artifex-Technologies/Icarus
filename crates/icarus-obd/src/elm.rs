@@ -320,6 +320,20 @@ pub fn listen_target(
     }
 }
 
+/// Opens the ELM327 or STN adapter `target` names, set up on `protocol` (its number, `Protocol::number`) with nothing sent
+/// onto the bus, as `listen_target` sets one up (ICA-237): for a vehicle that answers nothing even to a new connection's
+/// first request, so a parked program holds the adapter for its looks at the battery and engine speed rather than open it
+/// again every few seconds. Only an adapter on a serial port, Bluetooth, TCP or the simulated vehicle.
+pub fn open_quiet(target: &crate::port::Target, protocol: u8) -> Result<Elm, String> {
+    use crate::port::Target;
+    match target {
+        Target::Serial { .. } | Target::Bluetooth { .. } | Target::Tcp(_) | Target::Sim { .. } => {
+            listen_target(target, protocol).map(|(e, _)| e)
+        }
+        _ => Err("only an ELM327 or STN adapter is opened with the vehicle not answering".into()),
+    }
+}
+
 /// `connect_target` for a serial port, opened at a speed by `open` (a missing port or no permission is said at once).
 fn connect_serial(
     path: &str,
@@ -490,6 +504,23 @@ impl Protocol {
             9 => Protocol::Can29At250,
             10 => Protocol::J1939,
             n => Protocol::Other(n),
+        }
+    }
+
+    /// The adapter's number for it (`from_number`'s inverse).
+    pub fn number(self) -> u8 {
+        match self {
+            Protocol::J1850Pwm => 1,
+            Protocol::J1850Vpw => 2,
+            Protocol::Iso9141 => 3,
+            Protocol::Kwp5Baud => 4,
+            Protocol::KwpFast => 5,
+            Protocol::Can11At500 => 6,
+            Protocol::Can29At500 => 7,
+            Protocol::Can11At250 => 8,
+            Protocol::Can29At250 => 9,
+            Protocol::J1939 => 10,
+            Protocol::Other(n) => n,
         }
     }
 
@@ -2399,6 +2430,19 @@ fn parse_sized(lines: &[String], protocol: Protocol, frame: usize) -> Result<Par
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// ICA-237: a protocol's number is the one it was made from, so the adapter opened quietly is set up on the one the
+    /// connection had; and only an ELM327 or STN adapter is opened that way.
+    #[test]
+    fn the_protocol_numbers_go_both_ways() {
+        use super::Protocol;
+        for n in 1..=12u8 {
+            assert_eq!(Protocol::from_number(n).number(), n);
+        }
+        let quiet = super::open_quiet(&crate::port::Target::parse("sim").unwrap(), 6).unwrap();
+        assert_eq!(quiet.protocol, Protocol::Can11At500);
+        assert!(super::open_quiet(&crate::port::Target::Can("can0".into()), 6).is_err());
+    }
+
     /// ICA-103: what a probe heard through the wide filter keeps the start of a long message whose frames were cut off, as
     /// its first frame gives it, so the scan sees it was an answer; a whole message stays whole, and lines that are not
     /// frames are nothing heard.
