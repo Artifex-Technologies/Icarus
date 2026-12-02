@@ -1949,6 +1949,11 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         .transpose()?;
     if every.is_some() {
         actuator::catch_interrupt();
+    } else if session_reads {
+        // ICA-189 review: a Ctrl+C while a module is in the extended session only marks the run interrupted, so the
+        // pacer stops the reads and the module is put back (10 01) before the program ends; a second Ctrl+C ends it
+        // as always
+        actuator::catch_interrupt_once();
     }
     // ICA-180: watched over time (--every), the file is closed once the engine has been stopped a while and a new one
     // begins beside it when it runs again; one pass writes the one file
@@ -2384,6 +2389,82 @@ mod tests {
             session_reads: false,
             parts: None,
         }
+    }
+
+    /// ICA-189 review: `icarus obd data`'s run with session reads on for the simulated vehicle reads 22 1F05 (refused
+    /// outside the session) inside 10 03 and ends that module in 10 01; with them off nothing new is sent; and a stop
+    /// (what Ctrl+C sets, through the pacer's stop, which `Pacer::real` asks `actuator::interrupted` for) once the session
+    /// is open still ends it in 10 01. The real SIGINT flag is not raised here: it is one for the whole test process, and
+    /// would stop every other test's pacer.
+    #[test]
+    fn a_watch_with_session_reads_reads_inside_the_session_and_ends_in_10_01() {
+        let set = sim();
+        let session = |v: &ValueDef| v.id == "SIM_SESSION";
+        let to_700 = |elm: &mut Elm| -> Vec<Vec<u8>> {
+            elm.take_sent()
+                .into_iter()
+                .filter(|(_, h, _)| *h == 0x700)
+                .map(|(_, _, d)| d)
+                .collect()
+        };
+        let run = |w: &Watch, elm: &mut Elm, stop: fn() -> Option<String>| {
+            w.run(
+                elm,
+                &mut Pacer::new(Instant::now, no_sleep, stop),
+                &mut State::default(),
+                &mut |_| Ok(()),
+                None,
+                &|_| {},
+            )
+        };
+        // on
+        sessionread::switch_for_test(&[VIN]);
+        STOP_AFTER.with(|s| s.set(u32::MAX));
+        let mut w = watch(&set, &session, None, None);
+        w.session_reads = true;
+        let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        elm.take_sent();
+        let ran = run(&w, &mut elm, stop_after).unwrap();
+        assert_eq!(ran.stopped, None);
+        let sent = to_700(&mut elm);
+        assert_eq!(sent.first(), Some(&vec![0x10, 0x03]), "{sent:02X?}");
+        assert!(sent.contains(&vec![0x22, 0x1F, 0x05]), "{sent:02X?}");
+        assert_eq!(sent.last(), Some(&vec![0x10, 0x01]), "{sent:02X?}");
+        assert!(!sent.iter().any(|d| d.starts_with(&[0x10, 0x02])));
+        // off (the run's flag), and switched on for no vehicle: nothing new
+        for (flag, vins) in [(false, &[VIN][..]), (true, &[][..])] {
+            sessionread::switch_for_test(vins);
+            let mut w = watch(&set, &session, None, None);
+            w.session_reads = flag;
+            let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+            elm.take_sent();
+            run(&w, &mut elm, stop_after).unwrap();
+            let sent = to_700(&mut elm);
+            assert!(
+                !sent
+                    .iter()
+                    .any(|d| d[0] == 0x10 || d == &[0x22, 0x1F, 0x05]),
+                "{flag}: {sent:02X?}"
+            );
+        }
+        // a stop once the session is open: the run says it stopped, and the module is back in 10 01 (the run's check
+        // before module 700 is the first ask, the session's before its read the second)
+        sessionread::switch_for_test(&[VIN]);
+        STOP_AFTER.with(|s| s.set(1));
+        ASKED.with(|a| a.set(0));
+        let mut w = watch(&set, &session, None, None);
+        w.session_reads = true;
+        let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        elm.take_sent();
+        // (stopped before any data read went, the run says so as an error, as a stop before anything is asked does)
+        match run(&w, &mut elm, stop_after) {
+            Ok(ran) => assert!(ran.stopped.is_some(), "{ran:?}"),
+            Err(why) => assert!(why.contains("Ctrl+C"), "{why}"),
+        }
+        let sent = to_700(&mut elm);
+        assert_eq!(sent, [vec![0x10, 0x03], vec![0x10, 0x01]], "{sent:02X?}");
+        STOP_AFTER.with(|s| s.set(u32::MAX));
+        sessionread::switch_for_test(&[]);
     }
 
     /// Fields of a CSV line, quotes respected.

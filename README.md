@@ -1259,8 +1259,9 @@ default), and never on a Read-Only vehicle or in a guest session; never the prog
 The VIN on the port is checked first, tester present keeps the module in the session while it is read, the module is put
 back in its default session (`10 01`) afterward and on any error (if that fails, Icarus says so: the module leaves the
 session by itself a few seconds later), a module that refuses `10 03` has those reads skipped with a note, and every
-session is in the action log. `icarus obd data` does this on its first pass; the window, recordings and `icarus mcp`
-open no session. At least 50 ms between any two sends, a busy module
+session is in the action log. `icarus obd data` does this on its first pass, and a Ctrl+C then puts the module back
+(`10 01`) before the program ends (a second Ctrl+C ends it at once); a module behind a gateway (an address byte) gets
+no session reads yet. The window, recordings and `icarus mcp` open no session. At least 50 ms between any two sends, a busy module
 slowed, a refused request, one that keeps failing or a silent module dropped. Modules behind a gateway that answer
 with their own address byte first (Toyota's 750: tire pressure 2A, as OBDb's Tacoma set has it) are read through the
 adapter's extended addressing; a gateway whose answers carry another byte (BMW's), 29-bit IDs and K-line are listed as

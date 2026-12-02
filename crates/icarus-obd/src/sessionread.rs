@@ -17,7 +17,11 @@
 //! - Every session opened is in the action log (`audit`), with how it ended.
 //! - A module that answers `10 03` negatively has its session reads skipped, with a note.
 //! - The module goes back to `10 01` afterward, whatever happened: an error, a refusal, a stop. If `10 01` fails, a
-//!   warning says so, and that the module leaves the session by itself a few seconds after the last tester present.
+//!   warning says so, and that the module leaves the session by itself a few seconds after the last tester present. A
+//!   guard (`Open`) sends `10 01` if the reads are left any other way, a panic included.
+//! - A session request counts as answered only with its own session echoed (`50 03`, `50 01`).
+//! - A module behind a gateway (an address byte) gets no session request at all: its addressing for these requests has
+//!   not been checked on a vehicle.
 
 use crate::elm::Answer;
 use crate::link::Link;
@@ -87,32 +91,36 @@ pub fn list_in(file: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-home"))]
 thread_local! {
-    /// A test's own list, instead of the file in the real config folder.
+    /// A test's own list, instead of the file in the config folder (this crate's tests, and the window's and the
+    /// command's through the `test-home` feature: a test thread's switch is its own, never another test's).
     static FOR_TEST: std::cell::RefCell<Option<BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Switches session reads on for `vins` on this test thread (instead of the file in the real config folder).
-#[cfg(test)]
-pub(crate) fn switch_for_test(vins: &[&str]) {
+/// Switches session reads on for `vins` on this test thread (instead of the file in the config folder).
+#[cfg(any(test, feature = "test-home"))]
+pub fn switch_for_test(vins: &[&str]) {
     FOR_TEST.with(|t| *t.borrow_mut() = Some(vins.iter().map(|v| normal(v)).collect()));
 }
 
-/// The VINs with session reads switched on. In the window's and the command's tests (the `test-home` feature), only a
-/// test's own home's list; never the real config folder's.
-#[cfg(not(test))]
+/// The VINs with session reads switched on. In this crate's tests, the test's own list (`switch_for_test`), else none;
+/// in the window's and the command's tests (the `test-home` feature), the test thread's own list, else only a test
+/// home's file; never the real config folder's.
 pub fn switched_on() -> BTreeSet<String> {
-    let p = path();
-    #[cfg(feature = "test-home")]
-    let p = p.filter(|p| crate::in_test_area(p));
-    p.map(|p| list_in(&p)).unwrap_or_default()
-}
-
-/// In tests: the test's own list (`switch_for_test`), else none switched on.
-#[cfg(test)]
-pub fn switched_on() -> BTreeSet<String> {
-    FOR_TEST.with(|t| t.borrow().clone()).unwrap_or_default()
+    #[cfg(any(test, feature = "test-home"))]
+    if let Some(list) = FOR_TEST.with(|t| t.borrow().clone()) {
+        return list;
+    }
+    #[cfg(test)]
+    return BTreeSet::new();
+    #[cfg(not(test))]
+    {
+        let p = path();
+        #[cfg(feature = "test-home")]
+        let p = p.filter(|p| crate::in_test_area(p));
+        p.map(|p| list_in(&p)).unwrap_or_default()
+    }
 }
 
 /// Whether session reads are switched on for this VIN.
@@ -244,7 +252,12 @@ fn control(
         match a.refusal() {
             Some((_, 0x78 | 0x21)) => nap(Duration::from_millis(300)),
             Some((_, code)) => return Err(Control::Refused(code)),
-            None if a.data.first() == Some(&(data[0] + 0x40)) => return Ok(()),
+            // a session change is taken only with its own session echoed (50 03, 50 01): a 50 with another one is not
+            // this answer (ICA-189 review); tester present as before
+            None if data[0] == 0x10 && a.data.get(..2) == Some(&[0x50, data[1]][..]) => {
+                return Ok(())
+            }
+            None if data[0] != 0x10 && a.data.first() == Some(&(data[0] + 0x40)) => return Ok(()),
             None => {
                 return Err(Control::Failed(format!(
                     "an answer that is not one: {:02X?}",
@@ -273,6 +286,10 @@ pub fn read_module<'m>(
     let mut todo: Vec<(&'m RequestDef, Vec<&ValueDef>)> = Vec::new();
     // switched on for no vehicle: as module data has it, and nothing more asked
     let on = !switched_on().is_empty();
+    // a module behind a gateway (an address byte, `ext`): the session requests would need its address byte too, which
+    // has not been checked on a vehicle, so none is sent, not even the VIN read (ICA-189 review)
+    let gateway = on && m.module.ext.is_some();
+    const GATEWAY: &str = "behind a gateway: session reads not supported yet";
     for r in m.requests.iter().filter(|r| r.needs_session.is_some()) {
         let wanted: Vec<&ValueDef> = r
             .values
@@ -282,15 +299,22 @@ pub fn read_module<'m>(
         if wanted.is_empty() {
             continue;
         }
+        if gateway {
+            out.got.push((r, Outcome::Skipped(GATEWAY.into())));
+            continue;
+        }
         match moddata::may_send_in(gates, m, r, scope, on) {
             Err(o) => out.got.push((r, o)),
             Ok(()) => todo.push((r, wanted)),
         }
     }
+    let label = m.module.label();
+    if gateway && !out.got.is_empty() {
+        out.notes.push(format!("{label}: {GATEWAY}"));
+    }
     if todo.is_empty() {
         return out;
     }
-    let label = m.module.label();
     let skip_all =
         |out: &mut SessionReads<'m>, todo: &[(&'m RequestDef, Vec<&ValueDef>)], why: &str| {
             for (r, _) in todo {
@@ -311,6 +335,17 @@ pub fn read_module<'m>(
     ));
     out.opened = true;
     pacer.begin();
+    // from here the session is open (or may be): the guard sends 10 01 if this function is left any other way than by
+    // `close` below, a panic included
+    let mut open = Open {
+        link,
+        tx,
+        rx,
+        nap,
+        label: label.clone(),
+        closed: false,
+    };
+    let link: &mut dyn Link = &mut *open.link;
     match control(link, tx, rx, &[0x10, 0x03], nap) {
         Err(c) => {
             let why = match &c {
@@ -386,28 +421,62 @@ pub fn read_module<'m>(
     }
     // back to the default session, whatever happened above (a module that refused 10 03 is in it already; asked all the
     // same, it answers 50 01)
-    match control(link, tx, rx, &[0x10, 0x01], nap) {
-        Ok(()) => {
-            out.back = true;
-            crate::audit::log(&format!(
-                "session reads on {label}: back in the default session (10 01)"
-            ));
-        }
-        Err(c) => {
-            let warn = format!(
-                "WARNING: {label} did not go back to its default session (10 01: {}). It leaves the extended session by \
-                 itself a few seconds after the last tester present (its S3 timer, about 5 s); if in doubt, switch the \
-                 ignition off and on",
-                c.words()
-            );
-            crate::audit::log(&format!(
-                "session reads on {label}: 10 01 failed ({})",
-                c.words()
-            ));
-            out.notes.push(warn);
-        }
+    match open.close() {
+        Ok(()) => out.back = true,
+        Err(warn) => out.notes.push(warn),
     }
     out
+}
+
+/// A module put in the extended session (`read_module`): `close` sends 10 01, and if the session reads are left any
+/// other way (a panic between 10 03 and 10 01), dropping it sends 10 01 all the same (ICA-189 review).
+struct Open<'l, 'd> {
+    link: &'l mut (dyn Link + 'd),
+    tx: u32,
+    rx: u32,
+    nap: fn(Duration),
+    label: String,
+    closed: bool,
+}
+
+impl Open<'_, '_> {
+    /// Sends 10 01; the warning to say, loudly, when the module did not go back.
+    fn close(&mut self) -> Result<(), String> {
+        self.closed = true;
+        match control(&mut *self.link, self.tx, self.rx, &[0x10, 0x01], self.nap) {
+            Ok(()) => {
+                crate::audit::log(&format!(
+                    "session reads on {}: back in the default session (10 01)",
+                    self.label
+                ));
+                Ok(())
+            }
+            Err(c) => {
+                crate::audit::log(&format!(
+                    "session reads on {}: 10 01 failed ({})",
+                    self.label,
+                    c.words()
+                ));
+                Err(format!(
+                    "WARNING: {} did not go back to its default session (10 01: {}). It leaves the extended session by \
+                     itself a few seconds after the last tester present (its S3 timer, about 5 s); if in doubt, switch \
+                     the ignition off and on",
+                    self.label,
+                    c.words()
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for Open<'_, '_> {
+    fn drop(&mut self) {
+        if !self.closed {
+            if let Err(warn) = self.close() {
+                eprintln!("{warn}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -767,7 +836,8 @@ mod tests {
 
     #[test]
     fn the_switch_is_kept_by_vin() {
-        let dir = std::env::temp_dir().join(format!("icarus-sessionread-{}", std::process::id()));
+        // in the test run's own home (`crate::test_home`), never the real one
+        let dir = crate::test_home().join("sessionread-switch");
         let _ = std::fs::remove_dir_all(&dir);
         let f = dir.join("session-reads.toml");
         assert!(list_in(&f).is_empty(), "no file: off for every vehicle");
@@ -785,5 +855,84 @@ mod tests {
             "a blank VIN names no vehicle"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-189 review: a module behind a gateway (an address byte) gets no session request at all, not even the VIN read
+    /// that `allowed` makes: the session requests would need its address byte, which has not been checked on a vehicle.
+    #[test]
+    fn a_module_behind_a_gateway_gets_no_session_request() {
+        crate::lock::switch_for_test(&[]);
+        switch_for_test(&[VIN]);
+        let set = sim_set();
+        let mut m = engine_with_more(&set);
+        m.module.tx = 0x750;
+        m.module.ext = Some(0x2A);
+        let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        elm.take_sent();
+        let got = read_module(&mut elm, &mut pacer(), &set.gates, &m, &scope(), None);
+        assert!(!got.opened);
+        assert!(
+            got.notes
+                .iter()
+                .any(|n| n.contains("behind a gateway: session reads not supported yet")),
+            "{:?}",
+            got.notes
+        );
+        assert!(
+            got.got
+                .iter()
+                .filter(|(r, _)| r.needs_session.as_deref() == Some("10 03"))
+                .all(|(_, o)| matches!(o, Outcome::Skipped(w) if w.contains("behind a gateway"))),
+            "{got:?}"
+        );
+        assert!(elm.take_sent().is_empty(), "nothing sent at all");
+    }
+
+    /// ICA-189 review: a panic between 10 03 and 10 01 (here in the stop check, after the session opened) still sends
+    /// 10 01, by the guard's drop as the panic unwinds.
+    #[test]
+    fn a_panic_inside_the_session_still_ends_in_10_01() {
+        crate::lock::switch_for_test(&[]);
+        switch_for_test(&[VIN]);
+        let set = sim_set();
+        let m = engine_with_more(&set);
+        fn panics() -> Option<String> {
+            panic!("a bug between 10 03 and 10 01")
+        }
+        let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        elm.take_sent();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut p = Pacer::new(now, no_sleep, panics);
+            read_module(&mut elm, &mut p, &set.gates, &m, &scope(), None)
+        }));
+        assert!(caught.is_err(), "it panicked");
+        let log = sent(&mut elm);
+        let engine = to_engine(&log);
+        assert_eq!(engine.first(), Some(&vec![0x10, 0x03]), "{engine:02X?}");
+        assert_eq!(engine.last(), Some(&vec![0x10, 0x01]), "{engine:02X?}");
+        no_programming(&log);
+    }
+
+    /// ICA-189 review: a 10 03 answered with another session echoed (50 01) is not taken as the session opened: no read
+    /// goes, the module's session reads are skipped with a note, and 10 01 is asked all the same.
+    #[test]
+    fn a_session_answer_must_echo_its_own_session() {
+        crate::lock::switch_for_test(&[]);
+        switch_for_test(&[VIN]);
+        let set = sim_set();
+        let m = engine_with_more(&set);
+        let mut elm = Elm::connect(Box::new(
+            SimCar::engine_off().echoing_another_session(0x700),
+        ))
+        .unwrap();
+        elm.take_sent();
+        let got = read_module(&mut elm, &mut pacer(), &set.gates, &m, &scope(), None);
+        assert!(
+            matches!(outcome(&got, 0x1F05), Outcome::Skipped(w) if w.contains("could not be opened")),
+            "{got:?}"
+        );
+        let engine = to_engine(&sent(&mut elm));
+        assert!(!engine.iter().any(|d| d[0] == 0x22), "{engine:02X?}");
+        assert_eq!(engine.last(), Some(&vec![0x10, 0x01]));
     }
 }
