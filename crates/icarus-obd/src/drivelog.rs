@@ -400,13 +400,17 @@ pub fn track(s: &Series) -> Option<Vec<(f64, f64, Option<f64>)>> {
     )
 }
 
-/// A drive being recorded in the background by `icarus record` (it holds the recording lock, `reclock`, from its first row
-/// to the drive's end, through adapter drops): its newest recording. Nothing else should try for the vehicle meanwhile.
+/// A drive being recorded (the recording lock is held, `reclock`: by `icarus record` from a recording's start to the
+/// drive's end, by the window's Record drive, by `icarus obd live --csv`): the newest recording in the logs folder, else
+/// the lock itself (a CSV written elsewhere). Nothing else should try for the vehicle meanwhile.
 pub fn recording_now() -> Option<PathBuf> {
     if !crate::reclock::held() {
         return None;
     }
-    list(&folders()).into_iter().next()
+    list(&folders())
+        .into_iter()
+        .next()
+        .or_else(crate::reclock::path)
 }
 
 /// A recording's first line: the adapter it was made through, as the adapter names itself (`ATI`, and an STN chip's

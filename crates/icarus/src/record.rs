@@ -38,12 +38,30 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     });
     // the remembered adapter is opened by itself, so only while the device there names itself an OBD adapter
     let by_itself = named.is_none();
-    let spec = named
-        .or_else(drive::remembered_adapter)
-        .ok_or(
-            "which adapter? --adapter /dev/ttyUSB0@115200 | bt:AA:BB:CC:DD:EE:FF | sim:drive ... (or set ICARUS_ADAPTER; \
-             --auto also takes the one the window connected to last)",
-        )?;
+    let spec = match named.or_else(drive::remembered_adapter) {
+        Some(s) => s,
+        // by itself (the service), no real adapter to use yet: it waits quietly for one rather than end, which would
+        // have the service started again every few seconds
+        None if auto => {
+            drive::catch_stop_signals();
+            match wait_for_adapter(
+                drive::remembered_adapter,
+                actuator::interrupted,
+                || std::thread::sleep(Duration::from_secs(5)),
+                |l| eprintln!("icarus record: {l}"),
+            ) {
+                Some(s) => s,
+                None => return Ok(()),
+            }
+        }
+        None => {
+            return Err(
+                "which adapter? --adapter /dev/serial/by-id/...@115200 | bt:AA:BB:CC:DD:EE:FF | sim:drive ... (or set \
+                 ICARUS_ADAPTER; --auto also takes the one the window remembers)"
+                    .into(),
+            )
+        }
+    };
     let target = Target::parse(&spec)?;
     let mut cfg = Config {
         auto,
@@ -118,6 +136,29 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// With no adapter named and none remembered that is a real one (`--auto`, the service): says so once, then looks again
+/// for the remembered adapter after each `wait` until there is one, or `stop` says to end (None).
+fn wait_for_adapter(
+    mut adapter: impl FnMut() -> Option<String>,
+    stop: impl Fn() -> bool,
+    mut wait: impl FnMut(),
+    mut say: impl FnMut(&str),
+) -> Option<String> {
+    say(
+        "no adapter to record from yet (none named, and none remembered that is a real adapter): waiting for one \
+         (connect to it once in the window, or set ICARUS_ADAPTER)",
+    );
+    loop {
+        if stop() {
+            return None;
+        }
+        wait();
+        if let Some(a) = adapter() {
+            return Some(a);
+        }
+    }
 }
 
 /// The command line's side of the loop: the real adapter, the vehicle's set, the terminal (or the journal).
@@ -391,6 +432,47 @@ fn redecode(args: &Args) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// ICA-233's third review: `icarus record` never talks through a listen-only device, also when it is named by a
+    /// link to the port set to listen only, or the reverse (a port and a link made up in the temporary folder, the roles
+    /// in this test run's own home).
+    #[test]
+    fn a_listen_only_device_is_not_recorded_through_by_its_link() {
+        let d = std::env::temp_dir().join(format!("icarus-cli-listen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let port = d.join("ttyUSB0");
+        std::fs::write(&port, "").unwrap();
+        let link = d.join("usb-made-up-OBDLink_EX-if00-port0");
+        std::os::unix::fs::symlink(&port, &link).unwrap();
+        let (by_port, by_id) = (
+            format!("{}@115200", port.display()),
+            format!("{}@115200", link.display()),
+        );
+        for (listen, adapter) in [(&by_port, &by_id), (&by_id, &by_port)] {
+            let mut roles = icarus_obd::roles::Roles::default();
+            roles.set_listen(listen, true);
+            roles.save().unwrap();
+            let mut cli = Cli {
+                spec: adapter.clone(),
+                target: Target::parse(adapter).unwrap(),
+                gps: None,
+                modules: false,
+                settings_error: None,
+                watch: WatchList::default(),
+                profiles: vehicles::builtin(),
+                dir: std::env::temp_dir(),
+                pending: vec![],
+                how: None,
+                by_itself: false,
+                gate: icarus_obd::devices::may_open_by_itself,
+            };
+            let e = cli.open().err().unwrap();
+            assert!(e.contains("set to listen only"), "{e}");
+        }
+        let _ = std::fs::remove_file(icarus_obd::roles::Roles::path().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// ICA-233 review: the service's remembered adapter is opened only while the device at it names itself an OBD
     /// adapter (`gate`, here one of the test's own refusing what it is asked); an adapter named for the run is opened
     /// whatever it is.
@@ -484,6 +566,32 @@ mod tests {
             )
             .unwrap(),
             vec!["Cylinder #1 misfire count", "none"]
+        );
+    }
+
+    /// The third review: with no real adapter to use (none named, none remembered, or only a stand-in remembered), the
+    /// service says so once and waits for one, rather than end and be started again every 15 s; Ctrl+C or SIGTERM ends
+    /// the wait. Counted looks, no clock.
+    #[test]
+    fn the_service_waits_quietly_for_an_adapter() {
+        let looks = std::cell::Cell::new(0);
+        let said = std::cell::RefCell::new(Vec::new());
+        let found = wait_for_adapter(
+            || {
+                looks.set(looks.get() + 1);
+                (looks.get() == 3).then(|| "bt:AA:BB:CC:DD:EE:01".to_string())
+            },
+            || false,
+            || {},
+            |l| said.borrow_mut().push(l.to_string()),
+        );
+        assert_eq!(found.as_deref(), Some("bt:AA:BB:CC:DD:EE:01"));
+        assert_eq!(said.borrow().len(), 1, "said once");
+        assert!(said.borrow()[0].starts_with("no adapter to record from yet"));
+        assert_eq!(
+            wait_for_adapter(|| None, || true, || {}, |_| {}),
+            None,
+            "stopped"
         );
     }
 

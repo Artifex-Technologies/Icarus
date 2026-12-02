@@ -11,7 +11,7 @@
 //! and radio sticks) is listed, and opened only when I pick it.
 
 use icarus_obd::devices::Found;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Between two tries of the adapter a round starts with while it does not answer.
@@ -34,28 +34,9 @@ pub struct Candidate {
     pub sure: bool,
 }
 
-/// The device an adapter as written is: its port or address without the speed or channel.
-fn device(s: &str) -> &str {
-    s.trim().split(['@', '#']).next().unwrap_or("")
-}
-
-/// Whether two adapters as written are one device: the same port at another speed (`/dev/ttyUSB0` and
-/// `/dev/ttyUSB0@115200`), the same Bluetooth address on another channel.
-pub fn same_device(a: &str, b: &str) -> bool {
-    device(a) == device(b)
-}
-
-/// Whether two ports as written are one, also through a symlink: `same_device`, or both lead to one file (`resolve`:
-/// `std::fs::canonicalize` in the window; `/dev/serial/by-id/...` is a link to `/dev/ttyUSB0`).
-pub fn same_port(a: &str, b: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -> bool {
-    if same_device(a, b) {
-        return true;
-    }
-    let (a, b) = (device(a), device(b));
-    a.starts_with('/')
-        && b.starts_with('/')
-        && resolve(Path::new(a)).is_some_and(|x| resolve(Path::new(b)) == Some(x))
-}
+/// Whether two adapters as written are one device by their text, or one port through links (`port::same_device`,
+/// `port::same_port`: the rules a listen-only device is known by too).
+pub use icarus_obd::port::{same_device, same_port};
 
 /// The USB-serial devices plugged in that an OBD adapter can be on (`Found::adapter`: an OBD cable's chip with a serial
 /// port), each at its kind's speed and named by what it says it is; `sure` when its USB product string names an OBD
@@ -218,7 +199,7 @@ fn missed(tried: &str, why: &str) -> String {
 fn takeable(c: &[Candidate], tried: &str, skip: &[String]) -> Vec<Candidate> {
     c.iter()
         .filter(|c| {
-            c.sure && !same_device(&c.spec, tried) && !skip.iter().any(|s| same_device(s, &c.spec))
+            c.sure && !same_port(&c.spec, tried) && !skip.iter().any(|s| same_port(s, &c.spec))
         })
         .cloned()
         .collect()
@@ -724,16 +705,13 @@ mod tests {
         std::fs::write(&port, "").unwrap();
         let by_id = dir.join("usb-made-up-gps-if00-port0");
         std::os::unix::fs::symlink(&port, &by_id).unwrap();
-        let resolve = |p: &Path| std::fs::canonicalize(p).ok();
         assert!(same_port(
             &format!("{}@38400", port.display()),
-            &by_id.display().to_string(),
-            &resolve
+            &by_id.display().to_string()
         ));
         assert!(!same_port(
             "/dev/ttyUSB0@115200",
-            &by_id.display().to_string(),
-            &resolve
+            &by_id.display().to_string()
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }

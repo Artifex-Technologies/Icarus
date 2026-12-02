@@ -3,13 +3,17 @@
 # two minutes. Recordings go to ~/Documents/Icarus/logs, as the window's Record drive.
 #
 # Installed off. To turn it on:   systemctl --user enable --now icarus-record
-# To name the adapter:            systemctl --user edit icarus-record   ([Service] Environment=ICARUS_ADAPTER=/dev/ttyUSB0@115200)
+# To name the adapter:            systemctl --user edit icarus-record   ([Service] Environment=ICARUS_ADAPTER=...)
+#                                 by its stable name, /dev/serial/by-id/usb-...-if00-port0@115200 (ls /dev/serial/by-id):
+#                                 a named adapter is opened as named, and /dev/ttyUSB0 can be another device after a replug
+# With no adapter named and none remembered, it waits quietly for one (said once in the journal).
 # Silent (no sounds or notices):  the same, with Environment=ICARUS_QUIET=1
 # What it did:                    journalctl --user -u icarus-record
 #
 # While it holds the adapter, the window cannot have it (one program per adapter); while it records a drive (from the
 # recording's start to the drive's end, through adapter drops) it holds the recording lock, and the window connects to
-# no other real adapter either, saying so, until the drive ends. While it only waits for the adapter or the engine, the
+# no other real adapter either, and lets go of one it is on, saying so, until the drive ends. The window's own Record
+# drive and icarus obd live --csv hold the same lock while they record. While it only waits for the adapter or the engine, the
 # window is free. To use the adapter in the window during a drive: stop the service first
 # (systemctl --user stop icarus-record), or watch the drive on the Logs page.
 # The remembered adapter is opened only while the device at it names itself an OBD adapter (its USB product string).

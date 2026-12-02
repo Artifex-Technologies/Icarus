@@ -290,6 +290,43 @@ pub fn may_open_by_itself_in(
     spec: &str,
 ) -> Result<(), String> {
     let spec = spec.trim();
+    // a J2534 cable or an SLCAN adapter on a port (`openport:`, `mongoose:`, `slcan:`): the device there must be that
+    // driver's own, by its USB IDs (`openport` alone finds its cable by them itself)
+    for (prefix, ids, what) in [
+        (
+            "openport:",
+            Some((0x0403u16, 0xcc4du16)),
+            "a Tactrix OpenPort 2.0",
+        ),
+        ("mongoose:", None, "a Drewtech Mongoose"),
+        ("slcan:", None, "an SLCAN adapter"),
+    ] {
+        let Some(rest) = spec.strip_prefix(prefix) else {
+            continue;
+        };
+        let path = rest.split(['@', '#']).next().unwrap_or(rest);
+        let Some(real) = tree.resolve(Path::new(path)) else {
+            return Ok(());
+        };
+        let tty = real
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let found = scan_in(tree, usb_root)
+            .into_iter()
+            .find(|f| f.ports.contains(&tty));
+        return match (found, ids) {
+            (Some(f), Some(ids)) if (f.vendor, f.product) == ids => Ok(()),
+            (Some(f), _) => Err(format!(
+                "{path} is now {} {}, not {what} Icarus recognizes by its USB IDs: Icarus opens it only when picked \
+                 or named",
+                f.known.maker, f.known.name
+            )),
+            (None, _) => Err(format!(
+                "{path} is not {what} Icarus recognizes by its USB IDs: Icarus opens it only when picked or named"
+            )),
+        };
+    }
     if !spec.starts_with('/') {
         return Ok(());
     }
@@ -615,9 +652,31 @@ mod tests {
             dev.join("ttyUSB9").display().to_string(),
             "bt:AA:BB:CC:DD:EE:01".into(),
             "sim".into(),
+            "openport".into(),
         ] {
             assert!(gate(spec.clone()).is_ok(), "{spec}");
         }
+        // the third review: a driver's own port form is judged by that driver's USB IDs
+        usb(
+            &sys,
+            "1-3",
+            "0403",
+            "cc4d",
+            ("Tactrix Inc.", "OpenPort 2.0"),
+            1,
+            4,
+        );
+        std::fs::create_dir_all(sys.join("1-3:1.0/tty/ttyACM0")).unwrap();
+        std::fs::write(dev.join("ttyACM0"), "").unwrap();
+        let acm0 = dev.join("ttyACM0").display().to_string();
+        assert!(gate(format!("openport:{acm0}")).is_ok());
+        let not_openport = gate(format!("openport:{}", dev.join("ttyUSB1").display())).unwrap_err();
+        assert!(
+            not_openport.contains("not a Tactrix OpenPort 2.0 Icarus recognizes"),
+            "{not_openport}"
+        );
+        assert!(gate(format!("mongoose:{acm0}")).is_err());
+        assert!(gate(format!("slcan:{acm0}@115200#500k")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

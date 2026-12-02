@@ -56,7 +56,9 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              adds what the values asked for give: manifold vacuum in inHg (33 and 0B),
                                              AFR as lambda x 14.7 (44, 24/34, 28/38), each bank's total fuel trim
                                              (06+07, 08+09) and the gear by ratio (0C and 0D, with the vehicle's garage
-                                             gears: named once the ratio has held for 3 readings)
+                                             gears: named once the ratio has held for 3 readings). With --csv on a
+                                             real vehicle it holds the recording lock while it writes (refused
+                                             while another recording holds it)
   icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules]
                 [--watch-list NAME] [--watch NAME]...
                                              record a drive (~/Documents/Icarus/logs, as the window's Record drive):
@@ -72,10 +74,12 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              drive once the engine has been off
                                              or the adapter gone for SECS (120). The adapter is held by this program
                                              alone, and while a drive is recorded (through adapter drops, not while
-                                             it waits for the engine) the recording lock keeps the window off every
-                                             other real adapter. Without --adapter or ICARUS_ADAPTER, the remembered
-                                             adapter is opened only while the device there names itself an OBD
-                                             adapter. Adapter glitches do not end it; an engine started again goes into a
+                                             it waits for the engine) it holds the recording lock, which keeps the
+                                             window off every other real adapter (the window's Record drive and obd
+                                             live --csv hold it too). Without --adapter or ICARUS_ADAPTER, the
+                                             remembered adapter is opened only while the device there names itself an
+                                             OBD adapter; name one by its stable name
+                                             (/dev/serial/by-id/...@115200). With none to use, --auto waits for one. Adapter glitches do not end it; an engine started again goes into a
                                              part file. A sound and a desktop notification when it starts, stalls (no
                                              rows for 10 s), resumes and stops, unless --quiet or ICARUS_QUIET=1. GPS
                                              positions, elevation and speed as the window's GPS setting says;
@@ -1963,7 +1967,8 @@ fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Resu
         }
     };
     icarus_obd::actuator::catch_interrupt_once();
-    let mut pacer = icarus_obd::moddata::Pacer::real();
+    let mut pacer =
+        icarus_obd::moddata::Pacer::real(icarus_obd::link::Link::stand_in(elm).is_some());
     // what the identity read brought: the name checks read what the module said of itself there (but the VIN), and the
     // identification block asks none of those identifiers again
     let found = match discover::module(elm, &mut pacer, &vehicle, m, &read.answers) {
@@ -2098,11 +2103,13 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
     let cvns = j1979::cvns(elm).map_err(e)?;
     let sup = j1979::supported(elm).map_err(e)?;
     // the service 09 info types each module offers (09 00, ICA-125): one read, through discovery's allow-list
-    let info = icarus_obd::discover::info_types(elm, &mut icarus_obd::moddata::Pacer::real())
-        .unwrap_or_else(|why| {
-            eprintln!("note: the modules' info types (09 00) were not read: {why}");
-            Vec::new()
-        });
+    let stand_in = icarus_obd::link::Link::stand_in(elm).is_some();
+    let info =
+        icarus_obd::discover::info_types(elm, &mut icarus_obd::moddata::Pacer::real(stand_in))
+            .unwrap_or_else(|why| {
+                eprintln!("note: the modules' info types (09 00) were not read: {why}");
+                Vec::new()
+            });
     println!("\nModules:");
     for (from, module, _) in &sup {
         let name = names
@@ -3809,6 +3816,15 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             .flatten()
             .and_then(|v| garage::tires(&v))
             .and_then(|t| t.factor().ok())
+    } else {
+        None
+    };
+    // a CSV of a real vehicle is a recording: it holds the recording lock while it is written (ICA-233's third review),
+    // so the window keeps its own adapter off the vehicle meanwhile; another recording holding it refuses this one
+    let _recording = if args.opt("csv").is_some() && elm.stand_in().is_none() {
+        Some(icarus_obd::reclock::take().map_err(|e| {
+            format!("{e} (a drive is being recorded: icarus record, or the window's Record drive): not recording here")
+        })?)
     } else {
         None
     };

@@ -1465,9 +1465,10 @@ pub fn obd_suggest(args: &Args, from: &[String]) -> Result<(), String> {
             }
         }
     });
+    let stand_in = icarus_obd::link::Link::stand_in(&o.elm).is_some();
     let got = naming::sample(
         &mut o.elm,
-        &mut Pacer::real(),
+        &mut Pacer::real(stand_in),
         &o.set.gates,
         &modules,
         &scope,
@@ -1720,9 +1721,10 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         today: today(),
         new_set,
     };
+    let stand_in = icarus_obd::link::Link::stand_in(&elm).is_some();
     let ran = watch.run(
         &mut elm,
-        &mut Pacer::real(),
+        &mut Pacer::real(stand_in),
         &mut state,
         &mut save,
         csv.as_mut().map(|f| f as &mut dyn Write),

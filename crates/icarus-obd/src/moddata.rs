@@ -1411,21 +1411,25 @@ impl Pacer {
     }
 
     /// The real clock; the gap raised by `ICARUS_DATA_GAP_MS` (never lowered below 50 ms); stops on Ctrl+C (when
-    /// `actuator::catch_interrupt` was called) and when a drive is being recorded.
-    pub fn real() -> Pacer {
+    /// `actuator::catch_interrupt` was called) and, on a real vehicle (not `stand_in`: the simulated vehicle or a replay
+    /// is no vehicle a recording is on), when a drive is being recorded in the background.
+    pub fn real(stand_in: bool) -> Pacer {
+        fn interrupted() -> Option<String> {
+            crate::actuator::interrupted().then(|| "stopped (Ctrl+C)".into())
+        }
         fn stop() -> Option<String> {
-            if crate::actuator::interrupted() {
-                return Some("stopped (Ctrl+C)".into());
-            }
-            crate::drivelog::recording_now()
-                .map(|p| format!("a recording owns the adapter ({})", p.display()))
+            interrupted().or_else(|| {
+                crate::drivelog::recording_now()
+                    .map(|p| format!("a recording owns the vehicle ({})", p.display()))
+            })
         }
         let gap = std::env::var("ICARUS_DATA_GAP_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or(MIN_GAP);
-        Pacer::new(Instant::now, std::thread::sleep, stop).with_gap(gap)
+        let stops: fn() -> Option<String> = if stand_in { interrupted } else { stop };
+        Pacer::new(Instant::now, std::thread::sleep, stops).with_gap(gap)
     }
 
     /// A longer gap between requests (a shorter one than 50 ms is not taken).

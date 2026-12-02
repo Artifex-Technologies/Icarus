@@ -267,7 +267,7 @@ fn read_with(
                 || u32::from_str_radix(want.trim_start_matches("0x"), 16).ok() == Some(m.module.tx)
         }
     };
-    let mut pacer = Pacer::real();
+    let mut pacer = Pacer::real(link.stand_in().is_some());
     let mut changed = new_set;
     let mut modules = Vec::new();
     for m in set.modules.iter().filter(|m| wanted(m)) {

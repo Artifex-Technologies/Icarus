@@ -77,17 +77,6 @@ fn tool_list() -> Value {
     ])
 }
 
-/// The adapter the window last connected to (icarus-app writes ~/.config/icarus/adapter).
-fn remembered_adapter() -> Option<String> {
-    // through icarus-obd's `env`, so tests never read the real home's (ICA-225)
-    let base = icarus_obd::env("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| icarus_obd::env("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    let t = std::fs::read_to_string(base.join("icarus/adapter")).ok()?;
-    let a = t.lines().next()?.trim().to_string();
-    (!a.is_empty()).then_some(a)
-}
-
 /// The recorded drives: the list (newest first, at most 20) and the newest one's summary, or the named one's.
 fn drive_logs(file: Option<&str>) -> Result<String, String> {
     drive_logs_in(&icarus_obd::drivelog::folders(), file)
@@ -179,21 +168,46 @@ fn learning_sessions(file: Option<&str>) -> Result<String, String> {
 }
 
 fn connect() -> Result<Elm, String> {
-    // a drive being recorded has the adapter (one Bluetooth connection): taking it would end the recording
-    if let Some(p) = icarus_obd::drivelog::recording_now() {
-        return Err(format!(
-            "the adapter is busy recording a drive ({}); drive_logs reads recordings, the one being written included",
-            p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
-        ));
-    }
-    // the adapter named in this server's definition, else the one the window last connected to (~/.config/icarus/adapter),
-    // so a definition need not carry a Bluetooth address
-    let spec = std::env::var("ICARUS_ADAPTER").ok().filter(|a| !a.trim().is_empty()).or_else(remembered_adapter).ok_or_else(|| {
-        "no adapter: set ICARUS_ADAPTER in this server's definition (e.g. bt:AA:BB:CC:DD:EE:FF), or connect once in the window".to_string()
-    })?;
+    let spec = adapter_for(
+        std::env::var("ICARUS_ADAPTER")
+            .ok()
+            .filter(|a| !a.trim().is_empty()),
+        icarus_obd::drive::remembered_adapter,
+        icarus_obd::devices::may_open_by_itself,
+    )?;
     icarus_obd::elm::connect_target(&Target::parse(&spec)?)
         .map(|(elm, _)| elm)
         .map_err(|e| format!("{spec}: {e}"))
+}
+
+/// The adapter an assistant's question is asked through: never while a drive is being recorded (the recording lock is
+/// held: by `icarus record` for its whole drive, the window's Record drive, `icarus obd live --csv`), since a second
+/// program on the vehicle, or on its one Bluetooth connection, would cut into the recording. Then the adapter named in
+/// this server's definition (ICARUS_ADAPTER), else the one the window remembers (never a stand-in:
+/// `drive::remembered_adapter`), opened by itself only while the device at it names itself an OBD adapter (`gate`:
+/// `devices::may_open_by_itself`, so a J2534 flasher or a board that took the remembered port is never sent ELM327
+/// commands).
+fn adapter_for(
+    named: Option<String>,
+    remembered: impl FnOnce() -> Option<String>,
+    gate: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    if let Some(p) = icarus_obd::drivelog::recording_now() {
+        return Err(format!(
+            "a drive is being recorded ({}); drive_logs reads recordings, the one being written included",
+            p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+        ));
+    }
+    if let Some(n) = named {
+        return Ok(n);
+    }
+    let spec = remembered().ok_or_else(|| {
+        "no adapter: set ICARUS_ADAPTER in this server's definition (e.g. bt:AA:BB:CC:DD:EE:FF), or connect once in the \
+         window"
+            .to_string()
+    })?;
+    gate(&spec)?;
+    Ok(spec)
 }
 
 fn code_line(code: &str, extra: &str, profile: Option<&vehicles::Profile>) -> String {
@@ -871,5 +885,45 @@ mod tests {
             !elm.take_sent().iter().any(|(_, tx, _)| *tx == 0x7C0),
             "nothing was sent to the cluster"
         );
+    }
+
+    /// ICA-233's third review: an assistant's adapter. The remembered one is opened only while the device at it names
+    /// itself an OBD adapter (`gate`, here the test's own); one named in the server's definition is used as named; and
+    /// nothing is opened while a drive is being recorded (the recording lock held, as `icarus record`, the window's Record
+    /// drive and `icarus obd live --csv` hold it), named or not.
+    #[test]
+    fn an_assistant_never_meets_a_recording_or_opens_a_bare_chip() {
+        fn bare_chip(spec: &str) -> Result<(), String> {
+            Err(format!(
+                "{spec} is now CP2102 USB to UART Bridge Controller, which does not name itself an OBD adapter"
+            ))
+        }
+        fn adapter(_: &str) -> Result<(), String> {
+            Ok(())
+        }
+        let old_port = || Some("/dev/ttyUSB0@115200".to_string());
+        assert!(adapter_for(None, old_port, bare_chip)
+            .unwrap_err()
+            .contains("does not name itself an OBD adapter"));
+        assert_eq!(
+            adapter_for(None, || Some("bt:AA:BB:CC:DD:EE:01".into()), adapter).as_deref(),
+            Ok("bt:AA:BB:CC:DD:EE:01")
+        );
+        assert_eq!(
+            adapter_for(Some("/dev/ttyUSB0@115200".into()), || None, bare_chip).as_deref(),
+            Ok("/dev/ttyUSB0@115200"),
+            "named in the definition: as named"
+        );
+        assert!(adapter_for(None, || None, adapter)
+            .unwrap_err()
+            .starts_with("no adapter"));
+        let recording = icarus_obd::reclock::take().unwrap();
+        assert!(
+            adapter_for(Some("bt:AA:BB:CC:DD:EE:01".into()), || None, adapter)
+                .unwrap_err()
+                .starts_with("a drive is being recorded"),
+            "refused while a recording holds the lock"
+        );
+        drop(recording);
     }
 }

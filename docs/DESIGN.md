@@ -310,20 +310,28 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   itself an adapter) or, for a Bluetooth one, answers again (asked once a minute).
 - **One program per adapter; no second adapter on a vehicle being recorded.** An adapter another program holds (a
   serial port's lock; an RFCOMM connection refused as busy, `port::rfcomm_refusal`) is said to be in use, and no other
-  adapter is taken in its place. `icarus record` holds the recording lock (`reclock`, `recording.lock` in Icarus's state
-  folder for every program) from a recording's start to the drive's end, through adapter drops and reopens
-  (`drive::Config::lock`), never while it only waits for the adapter or the engine; the window never takes it. While it
-  is held, the window's automatic connects (start, tries again, switch, going back, plugging in) do not open a real
-  adapter and say so, and a pick is refused with the reason, before the connection open now is ended; a stand-in is
-  never kept from the window (`port::stands_in`: every `sim` form, `replay:`, a `tcp:` emulator on this computer).
-  `drivelog::recording_now` is the lock's answer (a background recording's newest file), for `icarus mcp` and module
-  data's pacer as well.
-- **By itself, only a device that names itself an OBD adapter** (`devices::may_open_by_itself`, the window's `gate`, and
-  `icarus record` with the remembered adapter): a port is opened only while the device on it now names itself one in its
-  USB product string, whatever the path remembered; a port with nothing at it is let through (the open fails), an
-  unknown device is not. A USB adapter is remembered by its `/dev/serial/by-id/...` name, only once it has connected
-  (`to_remember`), and only when it names itself one; a stand-in is never remembered, and one found in the file is not
-  taken (`drive::remembered_adapter`).
+  adapter is taken in its place. The recording lock (`reclock`, `recording.lock` in Icarus's state folder for every
+  program) is held by whatever records a real vehicle: `icarus record` from a recording's start to the drive's end,
+  through adapter drops and reopens (`drive::Config::lock`; taken again on a later sweep when it was busy at the start,
+  `take_in` asking for `TAKE_WAIT` past a look at it), never while it only waits; the window's own Record drive
+  (`rec_lock`; refused, with the reason, while another holds it); `icarus obd live --csv`. While another program holds
+  it, the window's automatic connects (start, tries again, switch, going back, plugging in) do not open a real adapter
+  and say so, a pick is refused with the reason before the connection open now is ended, and a window on a real
+  adapter lets go of it (`tick`, looking once a second) and connects again when the lock is free. Only a simulated
+  vehicle or a replay is never kept off (`port::is_simulated`); an emulator on this computer is kept off like any
+  adapter. `drivelog::recording_now` is the lock's answer, for `icarus mcp` and module data's pacer (`Pacer::real`,
+  whose stop is not asked on a stand-in).
+- **Without my say, only a device that names itself an OBD adapter** (`devices::may_open_by_itself`: the window's
+  `gate`, `icarus record` and `icarus mcp` with the remembered adapter): a port is opened only while the device on it now
+  names itself one in its USB product string, whatever the path remembered; a port with nothing at it is let through
+  (the open fails), an unknown device is not; `openport:`, `mongoose:` and `slcan:` ports must hold their driver's USB
+  IDs. In the window the gate is asked of everything from memory, a button connecting the field as it was included; an
+  adapter I typed, picked or named this session (`vouched`) is opened when I ask, and on its tries again only while the
+  device seen then is still at the port (`device_at`). A USB adapter is remembered by its `/dev/serial/by-id/...` name,
+  only once it has connected (`to_remember`), and only when it names itself one; a connection is known by that name
+  from then on (an old-form remembered file rewritten to it); comparisons of ports follow links (`port::same_port`), the
+  listen-only roles' included (`Roles::is_listen`). A stand-in is never remembered, and one found in the file is not
+  taken (`drive::remembered_adapter`); with nothing real to use, `icarus record --auto` waits quietly for one.
 - **Plugging in and out** is seen by reading sysfs every 2 s on the scout's thread (the window never waits; the paired
   list comes after the first look at USB, through `systree`'s door, which ends `bluetoothctl` after a few seconds): an
   adapter plugged in while nothing is connected is taken (one) or offered (several); the adapter in use unplugged ends

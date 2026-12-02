@@ -1322,23 +1322,33 @@ connection (a recording instead goes on when it is back, as through any adapter 
 off the window's own thread, and `bluetoothctl` is ended when it has not answered in a few seconds (it waits for ever
 when the Bluetooth service is not running).
 
-A drive being recorded in the background keeps the window off the vehicle: `icarus record` (by hand or as the service)
-holds a recording lock (`~/.local/state/icarus/recording.lock`) from the start of a recording to the drive's end,
-through adapter drops and reopens, and not while it only waits for the adapter or the engine. While it is held, the
-window connects to no real adapter by itself ("A drive is being recorded in the background (icarus record): the window
-connects when it ends"), and an adapter I pick is refused with that reason (stop the recording first); the simulated
-vehicle and a replay are never kept from it. The window never takes the lock, so a window left open on the simulator
-never keeps a drive from being recorded. An adapter another program holds (a serial port's lock, or a Bluetooth adapter
-that refuses the connection because another program or a phone app is connected to it) is said to be in use, and the
-window takes no other adapter in its place.
+One recording of a vehicle at a time: whatever records a real vehicle holds a recording lock
+(`~/.local/state/icarus/recording.lock`): `icarus record` (by hand or as the service) from the start of a recording to
+the drive's end, through adapter drops and reopens, and not while it only waits for the adapter or the engine; the
+window's own Record drive while it records (refused, with the reason, while another recording holds it); `icarus obd
+live --csv` while it writes. While another program holds it, the window connects to no real adapter by itself ("A drive
+is being recorded in the background (icarus record): the window connects when it ends"), refuses an adapter I pick with
+that reason (stop the recording first), and lets go of a real adapter it is connected to, saying so, connecting again
+once the recording ends; `icarus mcp` and module-data reads on a real vehicle wait too. The simulated vehicle and a
+replay are never kept off and take no lock, so a window left open on the simulator never keeps a drive from being
+recorded; an adapter emulator on this computer (`tcp:` to localhost) is kept off like any adapter. An adapter another
+program holds (a serial port's lock, or a Bluetooth adapter that refuses the connection because another program or a
+phone app is connected to it) is said to be in use, and the window takes no other adapter in its place.
 
-By itself (at start, on the tries again, going back to the remembered adapter, and in `icarus record --auto`), Icarus
-opens a USB port only while the device on it names itself an OBD adapter in its USB product string: a remembered port
-path can hold another device after a replug (a J2534 flasher or a microcontroller board on the same chip taking
-`/dev/ttyUSB0` while the adapter is unplugged), so what is there now decides. A USB adapter is remembered by its stable
-name (`/dev/serial/by-id/...`, which carries its maker, product and serial number), only once it has connected, and
-only when it names itself an OBD adapter: a bare USB-serial cable I pick is used for that session only. A stand-in (the
-simulated vehicle in any form, a replay, an adapter emulator on this computer) is never remembered.
+Icarus opens a USB port without my say only while the device on it names itself an OBD adapter in its USB product
+string: at start, on the tries again, going back to the remembered adapter, in `icarus record --auto`, in `icarus mcp`,
+and also when a button connects what the adapter field holds from memory ("Scan my vehicle", Connect without typing),
+which then says to pick it in the list to open it anyway. A remembered port path can hold another device after a replug
+(a J2534 flasher or a microcontroller board on the same chip taking `/dev/ttyUSB0` while the adapter is unplugged), so
+what is there now decides; `openport:` and `mongoose:` and `slcan:` ports are judged by their driver's USB IDs. An
+adapter I type, pick or name is opened when I ask, and on its tries again only while the device seen when I chose it is
+still at the port. A USB adapter is remembered by its stable name (`/dev/serial/by-id/...`, which carries its maker,
+product and serial number), only once it has connected, and only when it names itself an OBD adapter: a bare
+USB-serial cable I pick is used for that session only, and a remembered file in the old form (`/dev/ttyUSB0@115200`) is
+rewritten to the stable name of the adapter found on it. A stand-in (the simulated vehicle in any form, a replay, an
+adapter emulator on this computer) is never remembered. A device set to listen only is known by its port, through
+links: a by-id adapter on a port set to listen only, or the reverse, is never talked through, by the window, `icarus
+record` or the worker.
 
 Every connect attempt and how it ended goes in `~/.local/state/icarus/connections.log` (64 KiB at most, the older half
 dropped past that; the same line again, a sleeping adapter's every try, is one line with a count; no VIN; nothing written

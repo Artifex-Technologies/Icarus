@@ -1630,7 +1630,9 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     if let Some(p) = &cfg.lock {
                         match crate::reclock::take_in(p) {
                             Ok(h) => lock = Some(h),
-                            Err(e) => d.say(&format!("Note: {e}: recording anyway.")),
+                            Err(e) => d.say(&format!(
+                                "Note: {e}: recording anyway, and taking it as soon as it is free."
+                            )),
                         }
                     }
                     n.started(alive, &r.name());
@@ -1674,6 +1676,12 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
             std::thread::sleep(w);
         }
         last_sweep = Some(Instant::now());
+        // the recording lock not taken at the start (busy then): asked again on each sweep, never waited for
+        if lock.is_none() {
+            if let Some(p) = &cfg.lock {
+                lock = crate::reclock::try_take_in(p).ok();
+            }
+        }
         let r = rec.as_mut().expect("recording");
         let now = secs();
         match r.sweep(&mut **l, &[], now) {
@@ -2461,6 +2469,51 @@ mod tests {
             !crate::reclock::held_in(&lock),
             "let go when the drive ended"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The third review: a recording that found the lock busy at its start (another recording, or a look at it in the way)
+    /// records anyway and takes the lock on a later sweep once it is free, rather than go the whole drive without it.
+    #[test]
+    fn a_recording_takes_the_lock_once_it_is_free() {
+        let dir = scratch("locklater");
+        let lock = dir.join("state/icarus/recording.lock");
+        let other = crate::reclock::take_in(&lock).unwrap();
+        let opens = Arc::new(AtomicU32::new(0));
+        let mut bench = Bench {
+            engine: Arc::new(AtomicBool::new(true)),
+            dir: dir.clone(),
+            opens: opens.clone(),
+            refuse: Default::default(),
+            die_after: None,
+            later_vin: None,
+            gps: None,
+            stop_at: Instant::now() + Duration::from_secs(4),
+            said: Default::default(),
+            lock_seen: None,
+        };
+        let (l2, o2) = (lock.clone(), opens.clone());
+        let watcher = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(3);
+            while o2.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            drop(other);
+            let mut taken = false;
+            while !taken && Instant::now() < end {
+                taken = crate::reclock::held_in(&l2);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            taken
+        });
+        let mut cfg = quick(false);
+        cfg.lock = Some(lock.clone());
+        let mut n = Notifier::new(true, Box::new(StandIn::every()));
+        let files = run(&cfg, &mut bench, &mut n).unwrap();
+        assert!(watcher.join().unwrap(), "taken on a later sweep");
+        assert_eq!(files.len(), 1, "recorded all along");
+        assert!(!crate::reclock::held_in(&lock), "let go at the end");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

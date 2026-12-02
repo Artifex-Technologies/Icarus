@@ -62,14 +62,14 @@ impl Roles {
         std::fs::write(p, self.text())
     }
 
-    /// Whether `spec` is set to listen only: as written, or the same device with another speed or channel
-    /// (`/dev/ttyUSB0` and `/dev/ttyUSB0@115200`, `bt:AA:...` and `bt:AA:...#2`).
+    /// Whether `spec` is set to listen only: as written, the same device with another speed or channel
+    /// (`/dev/ttyUSB0` and `/dev/ttyUSB0@115200`, `bt:AA:...` and `bt:AA:...#2`), or the same port through a link
+    /// (`port::same_port`: a `/dev/serial/by-id/...` adapter and a `/dev/ttyUSB0` listen entry, and the reverse).
     pub fn is_listen(&self, spec: &str) -> bool {
         let spec = spec.trim();
-        let device = |s: &str| s.split(['@', '#']).next().unwrap_or("").trim().to_string();
         self.listen
             .iter()
-            .any(|l| l == spec || device(l) == device(spec))
+            .any(|l| l == spec || crate::port::same_port(l, spec))
     }
 
     pub fn set_listen(&mut self, spec: &str, listen: bool) {
@@ -128,5 +128,35 @@ mod tests {
         assert!(
             bt.may_talk("bt:AA:BB:CC:DD:EE:FF#2").is_err() && bt.may_talk("/dev/ttyUSB1").is_ok()
         );
+    }
+
+    /// ICA-233's third review: a listen-only device is known by its port through a link, both ways: a by-id adapter
+    /// whose link leads to a port set to listen only, and a port adapter whose by-id link is set to listen only (a port
+    /// and a link made up in the temporary folder).
+    #[test]
+    fn a_listening_device_is_known_through_its_link() {
+        let d = std::env::temp_dir().join(format!("icarus-roles-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let port = d.join("ttyUSB0");
+        std::fs::write(&port, "").unwrap();
+        let by_id = d.join("usb-made-up-adapter-if00-port0");
+        std::os::unix::fs::symlink(&port, &by_id).unwrap();
+        let other = d.join("ttyUSB1");
+        std::fs::write(&other, "").unwrap();
+        let by_port = Roles {
+            listen: vec![format!("{}@115200", port.display())],
+        };
+        assert!(by_port
+            .may_talk(&format!("{}@115200", by_id.display()))
+            .is_err());
+        assert!(by_port.may_talk(&other.display().to_string()).is_ok());
+        let by_link = Roles {
+            listen: vec![by_id.display().to_string()],
+        };
+        assert!(by_link
+            .may_talk(&format!("{}@38400", port.display()))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

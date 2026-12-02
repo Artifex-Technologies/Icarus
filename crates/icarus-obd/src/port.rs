@@ -111,6 +111,46 @@ pub fn stands_in(spec: &str) -> bool {
     s == "sim" || s.starts_with("sim:") || s.starts_with("replay:") || loopback_tcp(s)
 }
 
+/// Whether `spec` is a simulated vehicle or a capture played back (`sim`, every `sim:` form, `replay:`): no vehicle
+/// behind it at all, so a recording in the background never keeps the window off it (an emulator on this computer,
+/// `tcp:` to loopback, stands in for an adapter but may be bridged to a real one, so it is kept off like any adapter).
+pub fn is_simulated(spec: &str) -> bool {
+    let s = spec.trim();
+    s == "sim" || s.starts_with("sim:") || s.starts_with("replay:")
+}
+
+/// The device an adapter as written is: its port or address without the speed, channel or bit rate.
+fn device_of(s: &str) -> &str {
+    s.trim().split(['@', '#']).next().unwrap_or("")
+}
+
+/// Whether two adapters as written are one device by their text: the same port at another speed (`/dev/ttyUSB0` and
+/// `/dev/ttyUSB0@115200`), the same Bluetooth address on another channel.
+pub fn same_device(a: &str, b: &str) -> bool {
+    device_of(a) == device_of(b)
+}
+
+/// Whether two adapters as written are one port, also through links (`follow`): `/dev/serial/by-id/...` leads to
+/// `/dev/ttyUSB0`, so a by-id adapter and a port path are one device while it is plugged in.
+pub fn same_port(a: &str, b: &str) -> bool {
+    if same_device(a, b) {
+        return true;
+    }
+    let (a, b) = (device_of(a), device_of(b));
+    a.starts_with('/')
+        && b.starts_with('/')
+        && follow(Path::new(a)).is_some_and(|x| follow(Path::new(b)) == Some(x))
+}
+
+/// Where a path leads with its links followed (`fs::canonicalize`). In a test build only a path in the temporary folder
+/// is followed, so no test looks at this computer's /dev.
+pub fn follow(p: &Path) -> Option<PathBuf> {
+    if crate::test_home_active() && !p.starts_with(std::env::temp_dir()) {
+        return None;
+    }
+    std::fs::canonicalize(p).ok()
+}
+
 /// Whether `s` is `tcp:HOST:PORT` with HOST this computer (`localhost`, 127.0.0.0/8, `[::1]`).
 fn loopback_tcp(s: &str) -> bool {
     let Some((host, _)) = s.strip_prefix("tcp:").and_then(|r| r.rsplit_once(':')) else {
@@ -1562,6 +1602,10 @@ pub(crate) mod tests {
                 && !stands_in("bt:AA:BB:CC:DD:EE:FF")
                 && !stands_in("tcp:192.0.2.10:35000")
         );
+        // the third review: only a simulated vehicle or a replay is never kept off by a recording; an emulator on this
+        // computer may be bridged to a real adapter
+        assert!(is_simulated("sim:drive") && is_simulated("sim") && is_simulated("replay:x"));
+        assert!(!is_simulated("tcp:127.0.0.1:35000") && !is_simulated("/dev/ttyUSB0"));
     }
 
     #[test]
