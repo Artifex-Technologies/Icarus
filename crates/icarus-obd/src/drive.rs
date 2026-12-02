@@ -778,11 +778,19 @@ impl Part {
     }
 }
 
-/// Why a sweep failed: the link (the caller tries again, or opens the adapter again) or the recording's own file (a
-/// part that could not be made, written or closed: never the adapter's fault, ICA-180).
+/// Why a sweep failed: the link (the caller tries again, or opens the adapter again), no answer while the engine is
+/// shown running (the same), or the recording's own file (a part that could not be made, written or closed: never the
+/// adapter's fault, ICA-180).
 #[derive(Debug)]
 pub enum SweepError {
     Link(ObdError),
+    /// CAN ERROR or UNABLE TO CONNECT to every request while the engine is shown running: the vehicle answered the
+    /// sweep before, or the battery is at the charging level (`volts`, as read now). An adapter whose CAN side is stuck
+    /// answers so; opening it again is the way back, as for any link error.
+    Running {
+        volts: Option<f64>,
+        error: ObdError,
+    },
     File(String),
 }
 
@@ -796,9 +804,46 @@ impl std::fmt::Display for SweepError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             SweepError::Link(e) => write!(f, "{e}"),
+            SweepError::Running {
+                volts: Some(v),
+                error,
+            } => write!(
+                f,
+                "the engine runs ({v:.1} V) but nothing answers ({})",
+                said_by_adapter(error)
+            ),
+            SweepError::Running { volts: None, error } => write!(
+                f,
+                "the vehicle answered a moment ago but nothing answers now ({})",
+                said_by_adapter(error)
+            ),
             SweepError::File(e) => write!(f, "the recording's file: {e}"),
         }
     }
+}
+
+/// `s` with its first letter a capital.
+pub fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// What the adapter said in place of an answer, in its own words: "CAN ERROR", "UNABLE TO CONNECT", "NO DATA".
+pub fn said_by_adapter(e: &ObdError) -> String {
+    match e {
+        ObdError::NoData => "NO DATA".into(),
+        ObdError::NoConnection(_) => "UNABLE TO CONNECT".into(),
+        ObdError::Adapter(m) => m.trim().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The battery at or over this shows the engine running whatever the battery is (`charging::charging_level` of the
+/// lower of the two, a flooded battery's): no answer then is the adapter's trouble, not a sleeping vehicle (ICA-180).
+pub fn running_volts() -> f64 {
+    crate::charging::charging_level(crate::charging::Battery::Flooded)
 }
 
 /// What a recording is made from.
@@ -962,6 +1007,10 @@ pub struct Recorder {
     stop: Option<(f64, Stop)>,
     /// The part was closed for this stop, and the next begins when it ends.
     resting: Option<Stop>,
+    /// The last sweep had values: no answer right after it is not taken for the vehicle asleep.
+    answering: bool,
+    /// What the adapter said in place of an answer, since the vehicle last answered ("CAN ERROR", "NO DATA").
+    silence: Option<String>,
 }
 
 impl Recorder {
@@ -983,7 +1032,8 @@ impl Recorder {
     /// answered), and a part is closed once a stop has lasted `after`: nothing answering (`Stop::Silent`), the adapter
     /// gone (`idle` with `Stop::NoAdapter`), or the engine under `RUNNING_RPM` with the vehicle standing
     /// (`Stop::Engine`; a hybrid moving on its battery is no stop). The next part begins when the stop ends: something
-    /// answers again, and the engine runs or the vehicle moves. The computer is kept awake only while a part is written.
+    /// answers again, and the engine runs or the vehicle moves. The computer is kept awake for the whole recording, a
+    /// part closed for a stop included.
     pub fn start_closing(
         plan: Plan,
         prune_after: f64,
@@ -1112,6 +1162,8 @@ impl Recorder {
             close_after: None,
             stop: None,
             resting: None,
+            answering: false,
+            silence: None,
         })
     }
 
@@ -1276,6 +1328,12 @@ impl Recorder {
         Ok(path)
     }
 
+    /// What the adapter said in place of an answer since the vehicle last answered ("CAN ERROR", "NO DATA"), for what
+    /// is said of a silence.
+    pub fn silence(&self) -> Option<&str> {
+        self.silence.as_deref()
+    }
+
     /// At `t`, a stop of this kind: one a sweep saw, or with no sweep made (`Stop::Silent` while the window is parked,
     /// `Stop::NoAdapter` while the adapter is gone). The stop is noted when it was not already (its kind now the latest),
     /// and with `start_closing` the part being written is closed once it has lasted the close time (the computer still
@@ -1348,8 +1406,25 @@ impl Recorder {
                     }
                 }
             }
-            Err(e) if e.is_silence() => {}
+            // NO DATA is the vehicle asleep; CAN ERROR or UNABLE TO CONNECT is too, unless the engine is shown running
+            // (it answered the sweep before, or the battery is at the charging level): then the adapter is in trouble
+            Err(e) if e.is_silence() => {
+                self.silence = Some(said_by_adapter(&e));
+                if !matches!(e, ObdError::NoData) {
+                    let volts = link.voltage();
+                    let was = std::mem::take(&mut self.answering);
+                    if was || volts.is_some_and(|v| v >= running_volts()) {
+                        return Err(SweepError::Running { volts, error: e });
+                    }
+                }
+            }
             Err(e) => return Err(e.into()),
+        }
+        if !s.values.is_empty() {
+            self.answering = true;
+            self.silence = None;
+        } else {
+            self.answering = false;
         }
         s.rpm = s.values.iter().find(|v| v.0 == 0x0C).map(|v| v.1);
         // a value read in turn that never answered in the first minute is no longer asked (ICA-87)
@@ -1738,6 +1813,8 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
     let mut last_look: Option<Instant> = None;
     let mut glitches = 0u32;
     let mut last_sweep: Option<Instant> = None;
+    // a file error said once, then again only when it changes or clears (a full disk would say it every sweep)
+    let mut file_said: Option<String> = None;
     // when the engine was last seen running (or the drive began)
     let mut alive = 0.0f64;
     fn finish(
@@ -1944,6 +2021,9 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
         match r.sweep(&mut **l, &[], now) {
             Ok(s) => {
                 glitches = 0;
+                if s.row && file_said.take().is_some() {
+                    d.say("The recording's file is written again.");
+                }
                 for note in &s.notes {
                     d.say(note);
                 }
@@ -1969,8 +2049,23 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
             }
             // the file, not the adapter: said, and the part is tried again at the next row
             Err(SweepError::File(e)) => {
-                d.say(&format!("The recording's file: {e}"));
+                if file_said.as_ref() != Some(&e) {
+                    d.say(&format!("The recording's file: {e}"));
+                    file_said = Some(e);
+                }
                 std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e @ SweepError::Running { .. }) => {
+                glitches += 1;
+                if glitches >= cfg.glitches {
+                    d.say(&format!(
+                        "{}: opening the adapter again; the recording goes on when it answers.",
+                        capitalized(&e.to_string())
+                    ));
+                    link = None;
+                } else {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
             Err(SweepError::Link(e)) => {
                 glitches += 1;

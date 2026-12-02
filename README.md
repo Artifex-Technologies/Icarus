@@ -233,8 +233,8 @@ cranking voltage when I give it, else by rules of thumb for a 12 V battery near 
 borderline, 10 V or more healthy. A starter pulls any battery down more than a volt, so an engine that started with a
 smaller dip is "not caught" (the adapter was too slow to see the bottom), never healthy; a dip read at fewer than 4
 reads a second (counted through the dip, not the whole wait) is "too slow to judge", and one with a read unanswered in
-it is "not caught" (an adapter that stops answering under the starter's load suggests a deep dip), unless it is weak
-anyway. The test is refused while a recording is on (the window's Record drive, or another program's), since it reads
+it is "not caught" (an adapter that stops answering under the starter's load suggests a deep dip; a read missed just
+before the first low reading counts, one followed by a reading at rest does not), unless it is weak anyway. The test is refused while a recording is on (the window's Record drive, or another program's), since it reads
 the voltage as fast as the adapter answers. The engine counts as started on two readings in a row at
 the charging level and at least 0.2 V above resting (more than ATRV's 0.1 V step). No start within the time ends the
 test with nothing judged. A key off that answers CAN ERROR or UNABLE TO CONNECT counts as no answer (the engine off); a
@@ -1398,10 +1398,13 @@ for 30 seconds, the window stops asking for values and says "Parked" (requests e
 MX+ awake). Every 15 seconds it looks: it reads the battery (ATRV) and asks the engine computer for engine speed once;
 while a recording waits, it reads the battery every 2 seconds (an adapter command, nothing on the bus), so the next
 drive's start is caught within seconds. It reads the vehicle again when the battery reaches the charging level for the
-battery chosen in the Battery and charging card (13.2 V for an AGM, 13.0 V for a flooded one), when anything answers
-(the look's engine speed request, or a read I ask for, such as a scan), or at once when I start live values or a
-recording. A key off that answers CAN ERROR (nothing on the bus acknowledges a request) is the vehicle asleep too, not
-a broken link. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
+battery chosen in the Battery and charging card (13.2 V for an AGM, 13.0 V for a flooded one) after a look found it
+under that (a charger or maintainer holding it up, with nothing answering, does not unpark it at every look; the window
+says so once), when anything answers (the look's engine speed request, or a read I ask for, such as a scan), or at once
+when I start live values or a recording. A key off that answers CAN ERROR (nothing on the bus acknowledges a request)
+is the vehicle asleep too, not a broken link; but CAN ERROR with the engine shown running (it answered a moment before,
+or the battery is at 13 V or more) is the adapter in trouble, and after a few tries it is opened again, the status
+saying why. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
 An adapter that fails a look (its link gone, or three looks in a row) is let go, and a recording opens it again as it
 does after any drop. Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]

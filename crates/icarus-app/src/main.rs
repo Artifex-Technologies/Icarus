@@ -6724,8 +6724,10 @@ pub(crate) struct Recording {
 
 /// A home of a test's own for the tests that run the worker (it reads the config folder and writes the vehicle's record,
 /// code history and folder): HOME and the XDG folders point into a temp folder, one such test at a time, and the folder
-/// is removed after. The variables are not put back: a worker still running after a failed test can then only write into
-/// the removed folder, never the real home.
+/// is removed after and the variables put back. No worker outlives it: every test worker is a `TestWorker`, stopped and
+/// joined when it goes (a failed test included), and the drop checks none is left running. And with the `test-home`
+/// feature, `icarus_obd::env` takes a home only inside the temporary folder, so whatever is put back, the real home is
+/// never written.
 #[cfg(test)]
 pub(crate) struct TestHome {
     pub(crate) dir: std::path::PathBuf,

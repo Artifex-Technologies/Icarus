@@ -478,6 +478,15 @@ pub(crate) fn run_paced(
     let mut looked = now();
     let mut probed = now();
     let mut look_failures = 0u32;
+    // ICA-180 third review: a look found the battery under the charging level since parking (only a rise from there
+    // shows the engine started, not a charger holding it up), and the charger's case was said; what the adapter said
+    // in place of the live values' answers, and whether the last live read had any, and failed live reads in a row
+    // with the engine shown running
+    let mut low_seen = false;
+    let mut charger_said = false;
+    let mut live_silence: Option<String> = None;
+    let mut live_answering = false;
+    let mut live_glitches = 0u32;
     let mut answers_seen = 0u64;
     let mut battery = icarus_obd::charging::Battery::Agm;
     let mut last_kept = Instant::now();
@@ -1195,9 +1204,15 @@ pub(crate) fn run_paced(
                 looked = now() - PARKED_LOOK;
                 probed = now() - PARKED_LOOK;
                 look_failures = 0;
+                low_seen = false;
+                charger_said = false;
                 answers_seen = elm.as_ref().map_or(0, |e| e.answered);
                 send(Event::Parked(true));
-                send(Event::Status(parked_words(battery)));
+                let said = recorder
+                    .as_ref()
+                    .and_then(|r| r.silence().map(str::to_string))
+                    .or(live_silence.clone());
+                send(Event::Status(parked_words(battery, said.as_deref())));
             }
             None if parked => {
                 let t = now();
@@ -1228,19 +1243,35 @@ pub(crate) fn run_paced(
                 // the battery, then (it not at the charging level, and the engine speed request due) one engine speed
                 // request: any answer to it ends the parking, since nothing answered before (the key on, the engine
                 // running or not)
+                // the battery at the charging level counts only as a rise from under it since parking: one held there
+                // from the start (a charger or maintainer, or the surface charge just after a drive) is no start
                 let look = match e.read_voltage() {
-                    Ok(Some(v)) if v >= level => Look::Charging(v),
-                    Ok(_) if t - probed < PARKED_LOOK => {
+                    Ok(Some(v)) if v >= level && low_seen => Look::Charging(v),
+                    Ok(v) => {
                         look_failures = 0;
-                        Look::Asleep
-                    }
-                    Ok(_) => {
-                        look_failures = 0;
-                        probed = t;
-                        match j1979::read(e, 0x0C) {
-                            Ok(r) if !r.is_empty() => Look::Answered(r[0].value),
-                            Err(ObdError::Io(x)) => Look::Gone(x.to_string()),
-                            _ => Look::Asleep,
+                        match v {
+                            Some(v) if v >= level => {
+                                if !std::mem::replace(&mut charger_said, true) {
+                                    send(Event::Status(format!(
+                                        "The battery reads {v:.1} V with nothing answering: a charger or maintainer \
+                                         on it, or the charge left from the drive. The window reads the vehicle \
+                                         again when anything answers, or when the battery has been under {level:.1} V \
+                                         at a look and reaches it again."
+                                    )));
+                                }
+                            }
+                            Some(_) => low_seen = true,
+                            None => {}
+                        }
+                        if t - probed < PARKED_LOOK {
+                            Look::Asleep
+                        } else {
+                            probed = t;
+                            match j1979::read(e, 0x0C) {
+                                Ok(r) if !r.is_empty() => Look::Answered(r[0].value),
+                                Err(ObdError::Io(x)) => Look::Gone(x.to_string()),
+                                _ => Look::Asleep,
+                            }
                         }
                     }
                     Err(x) => {
@@ -1405,6 +1436,22 @@ pub(crate) fn run_paced(
                     Err(SweepError::File(why)) => {
                         file_failed(&why, &mut recorder, &mut notifier, &send)
                     }
+                    // no answer with the engine shown running: the adapter's trouble, opened again after GLITCHES
+                    Err(err @ SweepError::Running { .. }) => {
+                        glitches += 1;
+                        if glitches >= GLITCHES {
+                            elm = None;
+                            connection = None;
+                            lost = true;
+                            reopened = now();
+                            send(Event::Status(format!(
+                                "{}: opening the adapter again; the recording goes on once it answers.",
+                                capitalized(&err.to_string())
+                            )));
+                        } else {
+                            pause(Duration::from_millis(150));
+                        }
+                    }
                     Err(SweepError::Link(err)) => {
                         glitches += 1;
                         if matches!(err, ObdError::Io(_)) || glitches >= GLITCHES {
@@ -1439,14 +1486,46 @@ pub(crate) fn run_paced(
                                 });
                             }
                         }
+                        live_answering = any;
                         if any {
                             answered = t;
+                            live_glitches = 0;
+                            live_silence = None;
                         } else {
                             pause(Duration::from_millis(150));
                         }
                     }
-                    // no answer at all (a CAN error with the key off among them): the vehicle asleep, not a failure
-                    Err(e) if e.is_silence() => pause(Duration::from_millis(150)),
+                    // no answer at all (a key off's CAN error among them): the vehicle asleep, not a failure; but CAN
+                    // ERROR or UNABLE TO CONNECT with the engine shown running (it answered the read before, or the
+                    // battery is at the charging level) is the adapter's trouble, and it is opened again
+                    Err(err) if err.is_silence() => {
+                        live_silence = Some(icarus_obd::drive::said_by_adapter(&err));
+                        let volts = (!matches!(err, ObdError::NoData))
+                            .then(|| e.measure_voltage())
+                            .flatten();
+                        let shown = !matches!(err, ObdError::NoData)
+                            && (std::mem::take(&mut live_answering)
+                                || volts.is_some_and(|v| v >= icarus_obd::drive::running_volts()));
+                        if shown {
+                            live_glitches += 1;
+                        }
+                        if shown && live_glitches >= GLITCHES {
+                            let why = SweepError::Running { volts, error: err };
+                            live_glitches = 0;
+                            elm = None;
+                            connection = None;
+                            vin = None;
+                            calibration = None;
+                            live.clear();
+                            send(Event::Status(format!(
+                                "{}: opening the adapter again.",
+                                capitalized(&why.to_string())
+                            )));
+                            send(Event::Disconnected);
+                        } else {
+                            pause(Duration::from_millis(150));
+                        }
+                    }
                     Err(err) => {
                         live.clear();
                         send(Event::Failed(err.to_string()));
@@ -1469,27 +1548,24 @@ enum Look {
     Gone(String),
 }
 
-/// What the window says when it parks (ICA-180): why, what it still sends, and how to read the vehicle again.
-fn parked_words(battery: icarus_obd::charging::Battery) -> String {
+/// What the window says when it parks (ICA-180): why (with what the adapter said in place of an answer, `said`), what
+/// it still sends, and how to read the vehicle again.
+fn parked_words(battery: icarus_obd::charging::Battery, said: Option<&str>) -> String {
     format!(
-        "Parked: no module has answered for {PARKED_AFTER:.0} s, so the window stops asking for values. Every \
+        "Parked: no module has answered for {PARKED_AFTER:.0} s{}, so the window stops asking for values. Every \
          {PARKED_LOOK:.0} s it reads the battery (ATRV; every {RECORDING_LOOK:.0} s while a recording waits) and asks the \
          engine computer for engine speed once; it reads \
          again when the battery reaches {:.1} V (the charging level for {}) or anything answers. Those looks may keep \
          an STN adapter such as the MX+ from sleeping (not checked on one). To read now: stop and start Live data, \
          start a recording, or run any read (Scan, a report).",
+        said.map(|s| format!(" (the adapter says {s})"))
+            .unwrap_or_default(),
         icarus_obd::charging::charging_level(battery),
         battery.name()
     )
 }
 
-/// `s` with its first letter a capital.
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
-}
+use icarus_obd::drive::capitalized;
 
 /// What the recording says when its file was closed for a stop (ICA-180: `Recorder::start_closing`); a file that
 /// could not be closed ends the recording (`file_failed`).
@@ -1501,9 +1577,16 @@ fn said_closed(
 ) {
     match closed {
         Ok(Some((p, why))) => {
+            // what the adapter said in place of an answer, with a silence
+            let said = recorder
+                .as_ref()
+                .and_then(|r| r.silence())
+                .filter(|_| why == Stop::Silent)
+                .map(|s| format!(", the adapter saying {s},"))
+                .unwrap_or_default();
             let line = format!(
-                "{} for {} s: {} is closed, and the recording goes on in a new file when that ends. Record drive \
-                 stays on, keeping the recording lock and the computer awake.",
+                "{}{said} for {} s: {} is closed, and the recording goes on in a new file when that ends. Record \
+                 drive stays on, keeping the recording lock and the computer awake.",
                 capitalized(why.words()),
                 icarus_obd::drive::STOPPED_CLOSE.as_secs(),
                 p.file_name()
@@ -1531,8 +1614,9 @@ fn file_failed(
         let _ = r.close();
         notifier.stopped(rows, &name);
     }
-    let said = format!("the recording stopped: its file could not be written ({why})");
-    send(Event::Status(capitalized(&said)));
+    // said once: the window's line for a failed recording begins "The recording ended:"
+    let said = format!("its file could not be written ({why})");
+    send(Event::Status(format!("The recording stopped: {said}")));
     send(Event::Recording(Rec::Failed(said)));
 }
 
@@ -2710,6 +2794,83 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert_eq!(paths, &vec![first, second]);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-180 (third review): CAN ERROR to every request with the engine shown running (the battery at 14.1 V) is the
+    /// adapter's trouble, not the vehicle asleep: after a few sweeps the adapter is let go and opened again, and the
+    /// status says why; it does not park.
+    #[test]
+    fn can_error_with_the_engine_running_opens_the_adapter_again() {
+        let _home = crate::TestHome::new("worker-can-error-running");
+        let nap = Nap::new();
+        nap.can_error
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(record_start()).unwrap();
+        next_file(&erx);
+        nap.set(false, 14.1);
+        let seen = until(&erx, "the adapter opened again", &|e| {
+            if matches!(e, Event::Parked(true)) {
+                panic!("parked with the engine running");
+            }
+            matches!(e, Event::Status(s) if s.contains("opening the adapter again"))
+        });
+        let Some(Event::Status(said)) = seen.last() else {
+            unreachable!()
+        };
+        assert!(
+            said.starts_with("The engine runs (14.1 V) but nothing answers (CAN ERROR)"),
+            "{said}"
+        );
+        nap.set(true, 14.1);
+        until(&erx, "connected again", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        ctx.send(Cmd::Record(None)).unwrap();
+        until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-180 (third review): a battery held at the charging level by a charger or maintainer, with nothing answering,
+    /// does not unpark the window at every look (said once); the battery falling under the level and rising to it again
+    /// (the engine started) does.
+    #[test]
+    fn a_charger_does_not_unpark_the_window() {
+        let _home = crate::TestHome::new("worker-charger");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(Cmd::Live(vec![0x0D])).unwrap();
+        nap.set(false, 13.6);
+        let from = nap.mark();
+        parks(&erx, false);
+        until(
+            &erx,
+            "the charger said",
+            &|e| matches!(e, Event::Status(s) if s.contains("a charger or maintainer")),
+        );
+        nap.looks(from, "ATRV", 3);
+        // three looks at 13.6 V: still parked, nothing more said of it
+        while let Ok(e) = erx.try_recv() {
+            assert!(!matches!(e, Event::Parked(false)), "unparked by a charger");
+            if let Event::Status(s) = &e {
+                assert!(!s.contains("a charger or maintainer"), "said twice");
+            }
+        }
+        let low = nap.mark();
+        nap.set(false, 12.4);
+        nap.looks(low, "ATRV", 1);
+        nap.set(true, 14.1);
+        let seen = until(&erx, "read again", &|e| matches!(e, Event::Parked(false)));
+        assert!(!seen.is_empty());
         drop(ctx);
         worker.join().unwrap();
     }

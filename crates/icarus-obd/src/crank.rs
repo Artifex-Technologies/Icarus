@@ -259,12 +259,28 @@ pub fn judge(resting: f64, readings: &[(f64, Option<f64>)], started: bool, setup
     let end = (0..readings.len())
         .find(|&i| high(i) && high(i + 1))
         .unwrap_or(readings.len());
-    let begin = readings[..end]
-        .iter()
-        .position(|r| r.1.is_none_or(|v| v < resting - CLEARLY_ABOVE))
-        .unwrap_or(0);
+    // the dip begins at the first low reading, with the unanswered reads just before it; a read unanswered counts only
+    // when the next reading that answered is still low (one followed by a reading at resting is no brown-out)
+    let is_low = |v: f64| v < resting - CLEARLY_ABOVE;
+    let begin = match readings[..end].iter().position(|r| r.1.is_some_and(is_low)) {
+        Some(mut b) => {
+            while b > 0 && readings[b - 1].1.is_none() {
+                b -= 1;
+            }
+            b
+        }
+        None => end,
+    };
     let dip = &readings[begin..end];
-    let unanswered = dip.iter().filter(|r| r.1.is_none()).count();
+    let unanswered = (begin..end)
+        .filter(|&i| {
+            readings[i].1.is_none()
+                && readings[i + 1..]
+                    .iter()
+                    .find_map(|r| r.1)
+                    .is_none_or(is_low)
+        })
+        .count();
     let lasted = readings.get(end).or(readings.last()).map_or(0.0, |r| r.0)
         - readings.get(begin).map_or(0.0, |r| r.0);
     let dip_rate = if lasted > 0.0 {
@@ -819,6 +835,26 @@ mod tests {
             c.words
         );
         assert!(c.started && c.missed == 2);
+    }
+
+    /// Third review of ICA-182: a read unanswered before cranking starts (followed by a reading at resting) is no
+    /// brown-out: the start is judged as it was read.
+    #[test]
+    fn a_miss_before_the_crank_is_no_brown_out() {
+        let mut volts = vec![Some(12.6); 11];
+        volts.extend([
+            None,
+            Some(12.6),
+            Some(12.5),
+            Some(10.4),
+            Some(10.6),
+            Some(10.9),
+        ]);
+        volts.extend([Some(13.9), Some(14.0)]);
+        let mut link = Scripted::new(Some(0.0), &volts, 0.05);
+        let c = crank(&mut link, &Setup::new(Battery::Agm)).0.unwrap();
+        assert_eq!(c.verdict, Verdict::Healthy, "{}", c.words);
+        assert_eq!(c.missed, 1);
     }
 
     /// A dip read at fewer than MIN_RATE reads a second is never healthy: "too slow to judge", with the rate; a weak

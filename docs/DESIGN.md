@@ -400,9 +400,11 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
   values, says "Parked" with how to read again, and every `PARKED_LOOK` (15 s) looks: the battery (`Elm::read_voltage`,
   ATRV) and, under the charging level, one engine speed request (01 0C). While a recording waits, the battery is read
   every `RECORDING_LOOK` (2 s: an adapter command, nothing on the bus), so the next drive's start is caught within
-  seconds; the engine speed request stays every 15 s. It reads again on the first of: the battery at
-  the charging level for the battery chosen (`charging::charging_level`, told to the worker at every connection: the
-  full resting voltage plus 0.4 V, which a battery alone does not hold); any answer at all (`Elm::answered` counts the
+  seconds; the engine speed request stays every 15 s. It reads again on the first of: the battery rising to the
+  charging level for the battery chosen (`charging::charging_level`, told to the worker at every connection: the full
+  resting voltage plus 0.4 V, which a battery alone does not hold), counted only once a look since parking found it
+  under the level, so a charger or maintainer holding it there (or the charge left just after a drive) does not
+  unpark the window at every look (said once); any answer at all (`Elm::answered` counts the
   requests answered, so the look's engine speed request or a read I ask for, a scan or a report, ends it: the vehicle
   had been silent, so an answer means it woke, the key on whether or not the engine runs); live values or a recording
   started; a new connection. Stopping live values with nothing recorded ends it too. Any answer also gives the reads a
@@ -412,7 +414,12 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 - **No answer is not a failure.** NO DATA, UNABLE TO CONNECT and a CAN error (with the key off nothing acknowledges a
   request, and some adapters say CAN ERROR) are silence (`ObdError::is_silence`): a recording's sweep with nothing in
   it, the live values unanswered, a module read `Outcome::Silent` (never `Failed`, which drops a request for the run).
-  So such a key off parks the window instead of letting the adapter go and connecting again all night.
+  So such a key off parks the window instead of letting the adapter go and connecting again all night. CAN ERROR or
+  UNABLE TO CONNECT with the engine shown running (the vehicle answered the read just before, or the battery is at
+  `drive::running_volts`, a flooded battery's charging level) is the adapter's trouble instead (its CAN side stuck):
+  `SweepError::Running` in a recording, counted in the live values, and after `GLITCHES` in a row the adapter is let
+  go and opened again, the status saying "the engine runs (14.1 V) but nothing answers (CAN ERROR): opening the
+  adapter again". What the adapter said is named in the Parked and closed-part lines.
 - **A dead adapter is not a sleeping vehicle.** A look whose link fails (`ObdError::Io`), or three failed looks in a
   row, lets the adapter go as a recording's sweeps do: a recording opens it again every few seconds (ICA-112); without
   one, the window is told the connection is gone and connects again by itself.
