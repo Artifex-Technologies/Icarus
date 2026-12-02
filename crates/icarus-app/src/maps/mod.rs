@@ -1,9 +1,10 @@
 //! The Maps page: a definition and an image opened (with a second image or a version to compare), the list of maps, a
 //! map's cells, 2D graph or 3D surface (`table.rs`, `surface.rs`), editing a cell or a rectangle of them with the
-//! buttons and keys, and the edit history (`edit.rs`, ICA-137), opening the files (`load.rs`) and the image's versions
-//! (`versions.rs`).
+//! buttons and keys, and the edit history (`edit.rs`, ICA-137), opening the files (`load.rs`), the image's versions
+//! (`versions.rs`), and finding maps: the category tree, the search, the filters and favorites (`find.rs`, ICA-138).
 
 mod edit;
+mod find;
 mod load;
 mod surface;
 mod table;
@@ -13,6 +14,7 @@ mod window_tests;
 
 use edit::{box_value, edit_bar, map_keys, show_value, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
+use find::{Filter, LastLog, Level, Pick};
 use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Element, Kind};
 use icarus_core::history::{Entry, History};
@@ -63,6 +65,34 @@ pub(crate) struct Maps {
     pub(crate) vin: Option<String>,
     /// What the image open says it is, and whose calibration it is (ICA-143), worked out when it was opened.
     identity: Option<Identity>,
+    /// The window's level for maps (ICA-138), set by the window and changed here: Expert shows the maps the definition
+    /// leaves untagged too.
+    pub(crate) expert: bool,
+    /// The definition's favorite maps, by title, kept in its sidecar (ICA-138), and what reading or writing it said.
+    favorites: Vec<String>,
+    favorites_note: Option<String>,
+    only_favorites: bool,
+    /// The vehicle's most recent recording's column units, and whether the list shows only the maps they fit.
+    last_log: Option<LastLog>,
+    only_last_log: bool,
+    /// The path box whose list of the vehicle folders' files is open.
+    browse: Option<Pick>,
+    /// The status line's parts worked out when the files were opened: the checksums, and the warnings.
+    checksums: Checksums,
+    warnings: Vec<String>,
+}
+
+/// The checksums of the image as it was read, for the status line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Checksums {
+    /// No description for this definition.
+    Unknown,
+    /// The description did not read.
+    Unread,
+    /// Every one right: how many.
+    Right(usize),
+    /// Those not right, by name.
+    Wrong(Vec<String>),
 }
 
 /// What an image says it is and whose it is (ICA-143), as the Maps page shows it.
@@ -111,8 +141,160 @@ impl Maps {
             version_delete: None,
             vin: None,
             identity: None,
+            expert: false,
+            favorites: Vec::new(),
+            favorites_note: None,
+            only_favorites: false,
+            last_log: None,
+            only_last_log: false,
+            browse: None,
+            checksums: Checksums::Unknown,
+            warnings: Vec::new(),
         }
     }
+
+    /// The status line (ICA-138): the checksums of the image as read, the edits, and the warnings (maps an edit is
+    /// refused for while a check is open, the image's size against the definition's, the favorites' sidecar); and
+    /// whether it holds anything to look at before saving.
+    pub(crate) fn status(&self) -> (String, bool) {
+        let (Some(def), Some(rom)) = (&self.def, &self.rom) else {
+            return (
+                "Nothing open: a definition and an image, then Open.".into(),
+                false,
+            );
+        };
+        let checksums = match &self.checksums {
+            Checksums::Unknown => {
+                "Checksums unknown for this definition (a saved file is for study, not for a module)".to_string()
+            }
+            Checksums::Unread => "Checksums: their description did not read".to_string(),
+            Checksums::Right(n) => format!("Checksums OK: {n} known, right in the image as read"),
+            Checksums::Wrong(bad) => format!("Checksums not right in the image as read: {}", bad.join(", ")),
+        };
+        let changes = rom.changes();
+        let edits = if changes.is_empty() {
+            "no edits".to_string()
+        } else {
+            let mut maps: Vec<&str> = changes
+                .iter()
+                .flat_map(|r| def.covering(r.clone()))
+                .map(|e| e.title.as_str())
+                .collect();
+            maps.sort_unstable();
+            maps.dedup();
+            format!(
+                "{} map(s) edited, {} byte(s) in {} place(s)",
+                maps.len(),
+                changes.iter().map(|r| r.len()).sum::<usize>(),
+                changes.len()
+            )
+        };
+        let mut warnings = self.warnings.clone();
+        warnings.extend(self.favorites_note.clone());
+        let warn = !warnings.is_empty() || !matches!(self.checksums, Checksums::Right(_));
+        let warned = if warnings.is_empty() {
+            "no warnings".to_string()
+        } else {
+            format!("Warnings: {}", warnings.join("; "))
+        };
+        (format!("{checksums} · {edits} · {warned}"), warn)
+    }
+
+    /// The vehicle folders' files for the box `pick`, each a button that puts its path in the box.
+    fn browse_list(&mut self, ui: &mut egui::Ui, pick: Pick) {
+        let files = find::vehicle_files(&icarus_obd::garage::library(), pick);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            if files.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No such files in the garage's vehicle folders (Definitions, OEM tunes, Custom tunes): type \
+                         the path instead.",
+                    )
+                    .weak(),
+                );
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("browse")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (label, path) in files {
+                        if ui.selectable_label(false, label).clicked() {
+                            let p = path.display().to_string();
+                            match pick {
+                                Pick::Definition => self.def_path = p,
+                                Pick::Image => self.bin_path = p,
+                                Pick::Compare => self.cmp_path = p,
+                            }
+                            self.browse = None;
+                        }
+                    }
+                });
+        });
+    }
+
+    /// Marks the map `title` a favorite, or not, in the definition's sidecar; the favorites as kept, or why not.
+    fn favorite(&mut self, title: &str, on: bool) {
+        let Some(config) = find::config_dir() else {
+            self.favorites_note = Some("favorites not kept: no config folder".into());
+            return;
+        };
+        match find::set_favorite(
+            std::path::Path::new(self.def_path.trim()),
+            &config,
+            title,
+            on,
+        ) {
+            Ok(f) => {
+                self.favorites = f;
+                self.favorites_note = None;
+            }
+            Err(e) => self.favorites_note = Some(format!("favorites not kept: {e}")),
+        }
+    }
+}
+
+/// One map's row in the list.
+struct MapRow<'a> {
+    title: &'a str,
+    chosen: bool,
+    changed: bool,
+    favorite: bool,
+}
+
+/// A map's row: its title (amber when the second image changes it), a dot at the end for a favorite; whether it was
+/// clicked. It is painted, so it says its name and state for a screen reader (and the window's tests) itself.
+fn map_row(ui: &mut egui::Ui, pal: &theme::Palette, rh: f32, row: &MapRow) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), rh), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            row.chosen,
+            row.title,
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        if row.chosen {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), pal.select);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), pal.hover);
+        }
+        let col = if row.changed { pal.amber } else { pal.text };
+        ui.painter().text(
+            rect.left_center() + vec2(6.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            row.title,
+            egui::FontId::proportional(13.0),
+            col,
+        );
+        if row.favorite {
+            ui.painter()
+                .circle_filled(rect.right_center() - vec2(10.0, 0.0), 3.5, pal.amber);
+        }
+    }
+    resp.clicked()
 }
 
 /// How a table is shown: its cells, a 2D graph or a 3D surface (surface.rs), and the 3D view's turn and tilt (radians).
@@ -164,15 +346,31 @@ fn choose_map(
 impl Maps {
     /// The page: what to open, the edits and saving them, the versions, the list of maps and the chosen one.
     pub(crate) fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let browse = &mut self.browse;
+        let mut toggle = |ui: &mut egui::Ui, label: &str, pick: Pick| {
+            if ui
+                .selectable_label(*browse == Some(pick), label)
+                .on_hover_text("The files in the garage's vehicle folders, to choose from")
+                .clicked()
+            {
+                *browse = if *browse == Some(pick) {
+                    None
+                } else {
+                    Some(pick)
+                };
+            }
+        };
         egui::Grid::new("paths")
-            .num_columns(2)
+            .num_columns(3)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
                 ui.label("Definition (.xdf, .a2l)");
                 ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0));
+                toggle(ui, "Definitions...", Pick::Definition);
                 ui.end_row();
                 ui.label("Image (.bin)");
                 ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(520.0));
+                toggle(ui, "Images...", Pick::Image);
                 ui.end_row();
                 ui.label("Compare with");
                 ui.add(
@@ -182,14 +380,25 @@ impl Maps {
                         )
                         .desired_width(520.0),
                 );
+                toggle(ui, "Images and versions...", Pick::Compare);
                 ui.end_row();
             });
+        if let Some(pick) = self.browse {
+            self.browse_list(ui, pick);
+        }
         ui.horizontal(|ui| {
             if ui.button("Open").clicked() {
                 self.load();
             }
             ui.label(RichText::new(&self.note).weak());
         });
+        // always shown: the checksums, the edits, and what to know before saving (ICA-138)
+        let (status, warn) = self.status();
+        ui.label(
+            RichText::new(status)
+                .small()
+                .color(if warn { pal.amber } else { pal.text }),
+        );
         if let Some(id) = &self.identity {
             ui.label(RichText::new(&id.line).small());
             egui::CollapsingHeader::new(
@@ -213,6 +422,11 @@ impl Maps {
             changed,
             search,
             only_changed,
+            only_favorites,
+            only_last_log,
+            last_log,
+            expert,
+            favorites,
             selected,
             cell,
             sel_end,
@@ -383,80 +597,97 @@ impl Maps {
         }
         ui.add_space(4.0);
         let q = search.to_lowercase();
-        let shown: Vec<usize> = def
-            .elements
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| {
-                (!*only_changed || changed[*i])
-                    && (q.is_empty()
-                        || e.title.to_lowercase().contains(&q)
-                        || e.description.to_lowercase().contains(&q))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let filter = Filter {
+            query: &q,
+            only_changed: *only_changed,
+            only_favorites: *only_favorites,
+            last_log: last_log.as_ref().filter(|_| *only_last_log),
+            level: if *expert {
+                Level::Expert
+            } else {
+                Level::Tuning
+            },
+        };
+        let (shown, above) = find::shown(def, &filter, changed, favorites);
+        let groups = find::tree(def, &shown);
+        // a search or a filter opens every heading; so does a single one
+        let narrowed = !q.is_empty() || *only_changed || *only_favorites || *only_last_log;
+        let open_all = narrowed || groups.len() == 1;
+        let mut fav_act: Option<(String, bool)> = None;
         let avail = ui.available_height();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(300.0);
                 ui.add(
                     egui::TextEdit::singleline(search)
-                        .hint_text("Search maps")
+                        .hint_text("Search maps: a name, a word, a unit (rpm, °F)")
                         .desired_width(300.0),
                 );
-                if cmp.is_some() {
-                    ui.checkbox(only_changed, "only what changed");
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if cmp.is_some() {
+                        ui.checkbox(only_changed, "only what changed");
+                    }
+                    ui.checkbox(only_favorites, "favorites");
+                    let used = ui.add_enabled(
+                        last_log.is_some(),
+                        egui::Checkbox::new(only_last_log, "used in the last log"),
+                    );
+                    match last_log {
+                        Some(l) => used.on_hover_text(l.rule()),
+                        None => used.on_disabled_hover_text(
+                            "No recording of this vehicle (or any, with none named) was found to go by",
+                        ),
+                    };
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Level").small());
+                    ui.selectable_value(expert, false, "Tuning")
+                        .on_hover_text("The maps the definition puts in a category");
+                    ui.selectable_value(expert, true, "Expert")
+                        .on_hover_text("Every map, those the definition leaves untagged (Other) too");
+                });
+                let held = if above > 0 {
+                    format!("; {above} more at Expert")
+                } else {
+                    String::new()
+                };
                 ui.label(
-                    RichText::new(format!("{} shown", shown.len()))
+                    RichText::new(format!("{} shown{held}", shown.len()))
                         .small()
                         .weak(),
                 );
                 let rh = 22.0;
                 egui::ScrollArea::vertical()
                     .id_salt("elements")
-                    .max_height(avail - 70.0)
+                    .max_height(avail - 110.0)
                     .auto_shrink([false, false])
-                    .show_rows(ui, rh, shown.len(), |ui, range| {
-                        for &i in &shown[range] {
-                            let e = &def.elements[i];
-                            let sel = *selected == Some(i);
-                            let (rect, resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), rh),
-                                Sense::click(),
-                            );
-                            // the row's name and state for a screen reader (and the window's tests): it is painted,
-                            // not a widget that says so itself
-                            resp.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    true,
-                                    sel,
-                                    &e.title,
-                                )
-                            });
-                            if sel {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(4), pal.select);
-                            } else if resp.hovered() {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(4), pal.hover);
-                            }
-                            let col = if changed.get(i).copied().unwrap_or(false) {
-                                pal.amber
-                            } else {
-                                pal.text
-                            };
-                            ui.painter().text(
-                                rect.left_center() + vec2(6.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                &e.title,
-                                egui::FontId::proportional(13.0),
-                                col,
-                            );
-                            if resp.clicked() {
-                                choose_map(selected, cell, sel_end, value_text, value_exact, i);
-                            }
+                    .show(ui, |ui| {
+                        for (name, maps) in &groups {
+                            egui::CollapsingHeader::new(format!("{name} ({})", maps.len()))
+                                .id_salt(("category", name.as_str()))
+                                .default_open(open_all)
+                                .open(narrowed.then_some(true))
+                                .show(ui, |ui| {
+                                    for &i in maps {
+                                        let e = &def.elements[i];
+                                        let row = MapRow {
+                                            title: &e.title,
+                                            chosen: *selected == Some(i),
+                                            changed: changed.get(i).copied().unwrap_or(false),
+                                            favorite: favorites.contains(&e.title),
+                                        };
+                                        if map_row(ui, pal, rh, &row) {
+                                            choose_map(
+                                                selected,
+                                                cell,
+                                                sel_end,
+                                                value_text,
+                                                value_exact,
+                                                i,
+                                            );
+                                        }
+                                    }
+                                });
                         }
                     });
             });
@@ -467,6 +698,16 @@ impl Maps {
                     return;
                 };
                 let e = &def.elements[i];
+                let mut fav = favorites.contains(&e.title);
+                if ui
+                    .checkbox(&mut fav, "Favorite")
+                    .on_hover_text(
+                        "Kept with the definition, in its sidecar file beside it (or in the config folder)",
+                    )
+                    .changed()
+                {
+                    fav_act = Some((e.title.clone(), fav));
+                }
                 edit_bar(
                     ui,
                     pal,
@@ -507,6 +748,9 @@ impl Maps {
         }
         if let Some(a) = vact {
             self.version_msg = version_act(self, a).unwrap_or_else(|e| e);
+        }
+        if let Some((title, on)) = fav_act {
+            self.favorite(&title, on);
         }
         // apply what was asked for
         let Some(ed) = edit else { return };

@@ -633,6 +633,21 @@ impl Definition {
             .collect()
     }
 
+    /// The open checks (backlog rows not in `CHECKS_DONE`) that `e`'s own reading rests on, each once: while any is
+    /// open, an edit of its values is refused (ICA-199). The Maps page counts such maps in its status line.
+    pub fn open_checks(&self, e: &Element) -> Vec<&'static str> {
+        let mut rests = Vec::new();
+        self.rests_on(e, &mut rests, &mut Vec::new());
+        let mut out: Vec<&'static str> = rests
+            .into_iter()
+            .map(Unchecked::check)
+            .filter(|c| !CHECKS_DONE.contains(c))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Why an edit of the bytes `at` (of `d`, when it is a cell's) is refused, if it is: while a check is open
     /// (`CHECKS_DONE` with `done` in its place), no element resting on it is edited, the edited cell's own formula and
     /// every element whose own bytes (its values, its stored axes, a switch's byte) include `at` counted. A value Icarus

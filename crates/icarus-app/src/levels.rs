@@ -1,6 +1,7 @@
 //! The window's levels (ICA-74): **Basic** for everyone (diagnostics, troubleshooting, analysis); **Advanced** shows more and
 //! unlocks control of each module, as a dealer tool does (actuator tests, module settings, learning from another tool, the bus
-//! view); **Tuning**, only while Advanced is on, unlocks tuning (Maps). Kept per computer in `~/.config/icarus/window.toml`; a
+//! view); **Tuning**, only while Advanced is on, unlocks tuning (Maps), and inside it **Expert** shows the maps a definition
+//! leaves without a category too (ICA-138, chosen on the Maps page). Kept per computer in `~/.config/icarus/window.toml`; a
 //! fresh one is Basic. Hiding a page is not the only guard: every change to a vehicle keeps its own checks, and a vehicle set to
 //! Read-Only in the Garage stays read-only at every level.
 //!
@@ -86,6 +87,8 @@ pub struct Levels {
     pub advanced: bool,
     /// Only ever on with `advanced`.
     pub tuning: bool,
+    /// The Maps page shows every map, the untagged ones too (ICA-138). Only ever on with `tuning`.
+    pub expert: bool,
     pub units: Units,
     pub theme: Theme,
     /// The first-start welcome was seen (ICA-78).
@@ -109,6 +112,7 @@ impl Levels {
         self.advanced = on;
         if !on {
             self.tuning = false;
+            self.expert = false;
         }
     }
 
@@ -126,6 +130,7 @@ impl Levels {
                     "welcomed" => l.welcomed = on,
                     "record_quiet" => l.record_quiet = on,
                     "tuning" => l.tuning = on,
+                    "expert" => l.expert = on,
                     "units" => {
                         l.units = Units::ALL
                             .into_iter()
@@ -145,14 +150,18 @@ impl Levels {
         if !l.advanced {
             l.tuning = false;
         }
+        if !l.tuning {
+            l.expert = false;
+        }
         l
     }
 
     pub fn text(self) -> String {
         format!(
-            "# Icarus's window: its levels (Basic unless these say otherwise), units and theme\nadvanced = {}\ntuning = {}\nunits = \"{}\"\ntheme = \"{}\"\nwelcomed = {}\nrecord_quiet = {}\n",
+            "# Icarus's window: its levels (Basic unless these say otherwise), units and theme\nadvanced = {}\ntuning = {}\nexpert = {}\nunits = \"{}\"\ntheme = \"{}\"\nwelcomed = {}\nrecord_quiet = {}\n",
             self.advanced,
             self.advanced && self.tuning,
+            self.advanced && self.tuning && self.expert,
             self.units.word(),
             self.theme.word(),
             self.welcomed,
@@ -270,5 +279,18 @@ mod tests {
             "a file from before the welcome: someone who knows Icarus"
         );
         assert!(!Levels::read("welcomed = false\n").welcomed);
+    }
+
+    /// ICA-138: Expert (every map on the Maps page) is kept with the levels, only ever on with Tuning; Advanced off
+    /// takes it with Tuning.
+    #[test]
+    fn expert_is_kept_and_needs_tuning() {
+        let e = Levels::parse("advanced = true\ntuning = true\nexpert = true\n");
+        assert!(e.expert);
+        assert_eq!(Levels::parse(&e.text()), e);
+        assert!(!Levels::parse("advanced = true\nexpert = true\n").expert);
+        let mut off = e;
+        off.set_advanced(false);
+        assert!(!off.expert && !Levels::parse(&off.text()).expert);
     }
 }

@@ -844,6 +844,25 @@ pub fn by_name(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|p| p.file_name().is_some_and(|f| f == name))
 }
 
+/// A recording's column names (after its time column), from its header alone: the `#` lines before it are passed over
+/// (at most 64 lines read), so a long drive is not read whole. None when it has no header.
+pub fn header(path: &Path) -> Option<Vec<String>> {
+    use std::io::BufRead;
+    let f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let line = f
+        .lines()
+        .take(64)
+        .map_while(Result::ok)
+        .find(|l| !l.starts_with('#'))?;
+    Some(
+        split(&line)
+            .into_iter()
+            .skip(1)
+            .map(|n| n.trim().to_string())
+            .collect(),
+    )
+}
+
 /// What a summary says under the fuel trims, from the recording as columns: what limited the vehicle (`limits`, ICA-115)
 /// and, for a recording made with GPS, how far the speed the vehicle reports is off over the whole drive (`speedo`,
 /// ICA-116).

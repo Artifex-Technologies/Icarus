@@ -2,18 +2,20 @@
 //! checksum description), keyed to it by the SHA-256 of its bytes, so a file made for one definition is never read for
 //! another, or for the same definition after it was edited.
 //!
-//! The schema, `format_version = 1`:
+//! The schema, `format_version = 2`:
 //!
 //! ```toml
-//! format_version = 1          # the schema's version: an Icarus reads only the versions it knows
+//! format_version = 2          # the schema's version: an Icarus reads only the versions it knows
 //! kind = "sidecar"            # "sidecar" or "recipe"
 //! definition_sha256 = "..."   # the SHA-256 of the definition file's bytes, 64 lowercase hex digits
 //! note = "..."                # optional: what this file is, in my words
+//! favorites = ["Spark", ...]  # optional (version 2, ICA-138): the maps I marked, by title, for the Maps page
 //! ```
 //!
-//! Every key is checked: a newer `format_version` is refused with the reason (written by a newer Icarus, nothing in it
-//! read), and so is a key this version does not have, a kind other than the one asked for, or a `definition_sha256`
-//! that is not this definition's.
+//! Version 1 is the same without `favorites`. A file is written as the lowest version that holds it (1 with no
+//! favorites), so an Icarus that reads only version 1 still reads a file without them. Every key is checked: a newer
+//! `format_version` is refused with the reason (written by a newer Icarus, nothing in it read), and so is a key its
+//! version does not have, a kind other than the one asked for, or a `definition_sha256` that is not this definition's.
 //!
 //! Where one lives: beside the definition, as `<definition file name>.sidecar.toml` or `.recipe.toml`; when the
 //! definition's folder cannot be written to (a read-only share, a folder of someone else's), in my config folder, under
@@ -25,11 +27,18 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// The newest schema this Icarus reads, and the one it writes.
-pub const FORMAT_VERSION: i64 = 1;
+/// The newest schema this Icarus reads and writes.
+pub const FORMAT_VERSION: i64 = 2;
 
-/// The keys of `FORMAT_VERSION`'s schema.
-const KEYS: [&str; 4] = ["format_version", "kind", "definition_sha256", "note"];
+/// The keys of version 1's schema; version 2 adds `favorites`.
+const KEYS_1: [&str; 4] = ["format_version", "kind", "definition_sha256", "note"];
+const KEYS_2: [&str; 5] = [
+    "format_version",
+    "kind",
+    "definition_sha256",
+    "note",
+    "favorites",
+];
 
 /// Which file of a definition's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +66,8 @@ pub struct File {
     /// The SHA-256 of the definition file's bytes, in lowercase hex.
     pub definition_sha256: String,
     pub note: Option<String>,
+    /// The maps marked as favorites, by title, in the order they were marked (version 2).
+    pub favorites: Vec<String>,
 }
 
 impl File {
@@ -66,6 +77,7 @@ impl File {
             kind,
             definition_sha256: crate::moddata::sha256_hex(definition),
             note: None,
+            favorites: vec![],
         }
     }
 }
@@ -90,10 +102,11 @@ pub fn parse(text: &str) -> Result<File, String> {
             "format_version {version} is no version Icarus writes (1 is the first)"
         ));
     }
-    if let Some(key) = table.keys().find(|k| !KEYS.contains(&k.as_str())) {
+    let keys: &[&str] = if version == 1 { &KEYS_1 } else { &KEYS_2 };
+    if let Some(key) = table.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(format!(
             "unknown key {key:?}: format_version {version} has only {}",
-            KEYS.join(", ")
+            keys.join(", ")
         ));
     }
     let text_of = |key: &str| -> Result<Option<String>, String> {
@@ -112,6 +125,17 @@ pub fn parse(text: &str) -> Result<File, String> {
         Some(k) => return Err(format!("kind {k:?} is neither \"sidecar\" nor \"recipe\"")),
         None => return Err("no kind (\"sidecar\" or \"recipe\")".into()),
     };
+    let favorites = match table.get("favorites") {
+        None => vec![],
+        Some(v) => v
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .map(|t| t.as_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+            })
+            .ok_or("favorites is not a list of map titles")?,
+    };
     let sha = text_of("definition_sha256")?.ok_or("no definition_sha256")?;
     if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(format!(
@@ -122,21 +146,27 @@ pub fn parse(text: &str) -> Result<File, String> {
         kind,
         definition_sha256: sha,
         note: text_of("note")?,
+        favorites,
     })
 }
 
-/// The file's text, as `save` writes it.
+/// The file's text, as `save` writes it: the lowest version that holds it (1 without favorites).
 pub fn render(f: &File) -> String {
     let quoted = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let version = if f.favorites.is_empty() { 1 } else { 2 };
     let mut out = format!(
         "# Icarus: a definition's {kind} file (docs/DESIGN.md, \"A definition's sidecar and recipe files\").\n\
-         format_version = {FORMAT_VERSION}\nkind = {}\ndefinition_sha256 = {}\n",
+         format_version = {version}\nkind = {}\ndefinition_sha256 = {}\n",
         quoted(f.kind.word()),
         quoted(&f.definition_sha256),
         kind = f.kind.word(),
     );
     if let Some(n) = &f.note {
         out.push_str(&format!("note = {}\n", quoted(n)));
+    }
+    if !f.favorites.is_empty() {
+        let list: Vec<String> = f.favorites.iter().map(|t| quoted(t)).collect();
+        out.push_str(&format!("favorites = [{}]\n", list.join(", ")));
     }
     out
 }
@@ -388,6 +418,7 @@ mod tests {
                 kind: Kind::Sidecar,
                 definition_sha256: SHA.into(),
                 note: Some("made up for the test".into()),
+                favorites: vec![],
             }
         );
         assert_eq!(parse(&render(&f)).unwrap(), f);
@@ -405,9 +436,9 @@ mod tests {
     #[test]
     fn what_is_refused_says_why() {
         let newer =
-            parse(&text("").replace("format_version = 1", "format_version = 2")).unwrap_err();
+            parse(&text("").replace("format_version = 1", "format_version = 3")).unwrap_err();
         assert!(
-            newer.contains("format_version 2 is newer") && newer.contains("update Icarus"),
+            newer.contains("format_version 3 is newer") && newer.contains("update Icarus"),
             "{newer}"
         );
         // a newer file's own keys are not what it is refused for: its version is
@@ -441,6 +472,37 @@ mod tests {
             let got = parse(&bad).unwrap_err();
             assert!(got.contains(why), "{bad:?}: {got}");
         }
+    }
+
+    /// ICA-138: favorites round-trip through the sidecar beside the definition, in the order marked (titles with
+    /// quotes and other characters kept as they are); a file without favorites is written as version 1, which an
+    /// Icarus reading only version 1 still reads; version 1 has no `favorites` key, and favorites that are not a list
+    /// of titles are refused.
+    #[test]
+    fn favorites_round_trip_through_the_sidecar() {
+        let d = folder("favorites");
+        let config = d.join("config");
+        let def = d.join("made-up.xdf");
+        std::fs::write(&def, b"<XDFFORMAT>made up</XDFFORMAT>").unwrap();
+        let mut f = File::new(Kind::Sidecar, &std::fs::read(&def).unwrap());
+        assert!(render(&f).contains("format_version = 1\n"));
+        f.favorites = vec!["Spark".into(), "Fuel \"main\" [rpm]".into()];
+        let text = render(&f);
+        assert!(text.contains("format_version = 2\n"), "{text}");
+        let at = save(&def, &config, &f).unwrap();
+        assert_eq!(at, d.join("made-up.xdf.sidecar.toml"));
+        let back = load(&def, &config, Kind::Sidecar).unwrap().file.unwrap().0;
+        assert_eq!(back.favorites, f.favorites);
+        assert_eq!(back, f);
+        let v1 = format!("{}favorites = [\"Spark\"]\n", self::text(""));
+        assert!(parse(&v1)
+            .unwrap_err()
+            .contains("unknown key \"favorites\""));
+        let bad = self::text("favorites = [1]\n").replace("= 1\n", "= 2\n");
+        assert!(parse(&bad)
+            .unwrap_err()
+            .contains("not a list of map titles"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// What `load` gives with nothing passed over.
@@ -496,7 +558,7 @@ mod tests {
             .unwrap_err()
             .contains("made for another definition"));
         // a newer Icarus's file there: refused, and left as it is
-        let newer = text("").replace("= 1\n", "= 2\n");
+        let newer = text("").replace("= 1\n", "= 3\n");
         std::fs::write(&at, &newer).unwrap();
         assert!(save(&def, &config, &edited).unwrap_err().contains("newer"));
         assert_eq!(std::fs::read_to_string(&at).unwrap(), newer);

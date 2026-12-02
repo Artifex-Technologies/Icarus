@@ -93,17 +93,24 @@ fn opened(home: &TestHome) -> Harness<'static, Maps> {
     let mut maps = Maps::empty();
     maps.def_path = def.display().to_string();
     maps.bin_path = image.display().to_string();
-    let pal = theme::palette_for(true, None);
-    let mut h = Harness::builder()
-        .with_size(vec2(1280.0, 1100.0))
-        .build_ui_state(
-            move |ui: &mut egui::Ui, m: &mut Maps| m.page(ui, &pal),
-            maps,
-        );
+    // the test definition gives no categories, so its maps are Expert (ICA-138)
+    maps.expert = true;
+    let mut h = page(maps);
     h.get_by_label("Open").click();
     h.run();
     assert!(h.state().rom.is_some(), "{}", h.state().note);
     h
+}
+
+/// The page on `maps`, as the window draws it.
+fn page(maps: Maps) -> Harness<'static, Maps> {
+    let pal = theme::palette_for(true, None);
+    Harness::builder()
+        .with_size(vec2(1280.0, 1100.0))
+        .build_ui_state(
+            move |ui: &mut egui::Ui, m: &mut Maps| m.page(ui, &pal),
+            maps,
+        )
 }
 
 /// The byte at `at` of the edited image.
@@ -410,6 +417,81 @@ fn the_image_line_says_whose_calibration_it_is() {
     h.get_by_label_contains(
         "To the vehicle connected: not this vehicle's: none of its calibration IDs",
     );
+}
+
+/// ICA-138's done: the status line is on the page before anything is open, and once a definition and an image are open
+/// it says the checksums (none known for this definition), the edits (none, then one map's byte as it is made), and the
+/// warning that one map is shown but not edited while ICA-54 is open (ICA-199).
+#[test]
+fn the_status_line_shows() {
+    let home = TestHome::new("maps-status");
+    let mut h = page(Maps::empty());
+    h.run();
+    h.get_by_label("Nothing open: a definition and an image, then Open.");
+    let mut h = opened(&home);
+    h.get_by_label_contains("Checksums unknown for this definition");
+    h.get_by_label_contains(" · no edits · ");
+    h.get_by_label_contains(
+        "Warnings: 1 map(s) shown but not edited while check ICA-54 is open (ICA-199)",
+    );
+    h.get_by_label("Spark").click();
+    h.run();
+    h.get_by_label("10.0").click();
+    h.run();
+    h.get_by_label("+").click();
+    h.run();
+    h.get_by_label_contains(" · 1 map(s) edited, 1 byte(s) in 1 place(s) · ");
+}
+
+/// ICA-138 on the page: a definition with a category (Spark under Ignition) shows that heading at the Tuning level
+/// and holds the four untagged maps back, counted; Expert shows them under Other. Spark marked a favorite is kept in
+/// the sidecar beside the definition (in the scratch home) and the favorites filter shows it alone.
+#[test]
+fn categories_levels_and_favorites_on_the_page() {
+    let home = TestHome::new("maps-tree");
+    let def = home.dir.join("test.xdf");
+    std::fs::write(
+        &def,
+        DEF.replace(
+            "<deftitle>Test ECU</deftitle>",
+            "<deftitle>Test ECU</deftitle>\n    <CATEGORY index=\"0x0\" name=\"Ignition\" />",
+        )
+        .replace(
+            "<title>Spark</title>",
+            "<title>Spark</title>\n    <CATEGORYMEM index=\"0\" category=\"1\" />",
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.dir.join("stock.bin"), vec![0u8; 0x30]).unwrap();
+    let mut maps = Maps::empty();
+    maps.def_path = def.display().to_string();
+    maps.bin_path = home.dir.join("stock.bin").display().to_string();
+    let mut h = page(maps);
+    h.get_by_label("Open").click();
+    h.run();
+    h.get_by_label("Ignition (1)");
+    assert!(h.query_by_label("Other (4)").is_none());
+    h.get_by_label_contains("1 shown; 4 more at Expert");
+    h.get_by_label("Spark").click();
+    h.run();
+    h.get_by_label("Favorite").click();
+    h.run();
+    assert_eq!(h.state().favorites, ["Spark"]);
+    let side = std::fs::read_to_string(home.dir.join("test.xdf.sidecar.toml")).unwrap();
+    assert!(side.contains("favorites = [\"Spark\"]"), "{side}");
+
+    h.get_by_label("Expert").click();
+    h.run();
+    assert!(h.state().expert);
+    h.get_by_label("Other (4)").click();
+    h.run();
+    h.get_by_label("Fuel");
+    h.get_by_label("favorites").click();
+    h.run();
+    h.get_by_label_contains("1 shown");
+    assert!(h.query_by_label("Fuel").is_none());
+    assert!(h.query_by_label("Other (1)").is_none() && h.query_by_label("Other (4)").is_none());
+    h.get_by_label("Ignition (1)");
 }
 
 /// A single value opens at its only cell in the frame it is chosen: its value box, never "Click a cell" first.

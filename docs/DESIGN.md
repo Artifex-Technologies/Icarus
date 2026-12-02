@@ -268,6 +268,27 @@ read from the page's output), and the edit history's Revert, Undo all and Undo. 
 a scratch home (`TestHome`). Each step's stored byte is checked, a value past the limits and an edit refused while a check
 is open are shown where the page shows edit errors, and nothing else of the image changes.
 
+**Finding maps** (ICA-138, `crates/icarus-app/src/maps/find.rs`). The list is a tree: a heading per category in the order
+the definition first uses them (a map in several is under each), the maps with none under "Other", last. A map's level
+inside Tuning is Tuning when its definition gives it a category and Expert when it gives none: nothing says what an
+untagged map is for. The Level choice beside the list is the window's (`expert` in `window.toml`, only ever on with
+Tuning), and the maps above it are held back and counted. The search looks in a map's title, its description and the
+units of its values and axes (lowercase, as a part: "°f", "rpm"). The filters: only what changed (with a second image),
+favorites, and used in the last log: the maps with an axis whose unit, as the definition gives it, is the same (trimmed,
+capitals aside) as the unit in brackets at the end of a column's name in the vehicle's most recent recording (`[hex]`
+columns left out). That vehicle is the one whose garage folder holds the image, else the one connected; its newest
+recording is counted as its maintenance card counts them (its Logs and the shared folder, another vehicle's and a
+stand-in's left out), and with no vehicle it is the newest recording of all; only the recording's header is read.
+Favorites are titles kept in the definition's sidecar (version 2's `favorites`, ICA-139's rules: keyed to the
+definition's bytes, written whole, a file that does not read or is another definition's left as it is and the change
+refused with the reason). The file boxes are typed, with a list of the garage's vehicle folders' files beside each
+(Definitions for the definition, OEM tunes and Custom tunes for images, and versions for the box to compare with), not
+a file dialog: the window has none for any page, the crates for one (rfd and what it pulls in, a portal or GTK) would be
+a new dependency for this alone, and the vehicle folders are where definitions and images are kept. The status line
+under Open is always drawn: the checksums of the image as read (all right, which are not, unknown, or their description
+unread), the maps and bytes edited, and the warnings (maps an edit is refused for while a check is open, by check,
+`Definition::open_checks`; the image's size against the definition's; a sidecar that did not read).
+
 ## Never brick a module (the rules every write follows)
 
 A module is bricked when a write stops halfway or puts the wrong thing in. Icarus's writes follow these, in code:
@@ -1323,13 +1344,15 @@ map lists it and one that is locked.
 checksum description), with its reader and writer: a sidecar (`kind = "sidecar"`) for what belongs to the
 definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the definition is for. The rules it keeps:
 
-1. **Versioned.** Every file starts `format_version = 1`. A file of a newer version is refused with the reason
-   (written by a newer Icarus, nothing in it read), before anything else in it is looked at.
+1. **Versioned.** Every file starts with its `format_version` (1, or 2 since ICA-138). A file of a newer version is
+   refused with the reason (written by a newer Icarus, nothing in it read), before anything else in it is looked at. A
+   file is written as the lowest version that holds it, so one without favorites is still version 1.
 2. **Keyed to the definition's bytes.** `definition_sha256` is the SHA-256 of the definition file (lowercase hex). A
    file whose hash is not the definition's is refused as another definition's, so a sidecar is never read for a
    definition that was edited or replaced since it was written.
 3. **Every key known.** Version 1 has `format_version`, `kind` (`"sidecar"` or `"recipe"`), `definition_sha256` and an
-   optional `note`; any other key is refused by name.
+   optional `note`; version 2 adds an optional `favorites`, the titles of the maps I marked on the Maps page (ICA-138);
+   any other key, or `favorites` in a version 1 file, is refused by name.
 4. **Where it lives.** Beside the definition (`<file>.sidecar.toml`, `<file>.recipe.toml`), or, when the definition's
    folder cannot be written to, in my config folder under `definitions/<sha256>/` (`~/.config/icarus/definitions/`),
    which is read when there is none beside it. The caller passes the config folder, as `icarus-obd` finds it.

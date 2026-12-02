@@ -1,7 +1,7 @@
-//! Opening the Maps page's files: the definition, the image, the second image or version to compare, and the
-//! definition's checksum descriptions.
+//! Opening the Maps page's files: the definition, the image, the second image or version to compare, the definition's
+//! checksum descriptions and favorites, what the image says it is (ICA-143) and the vehicle's last drive's columns.
 
-use super::{changed_elements, Identity, Maps};
+use super::{changed_elements, find, Checksums, Identity, Maps};
 use icarus_core::rom::Rom;
 
 impl Maps {
@@ -34,6 +34,7 @@ impl Maps {
                 None => vec![false; p.definition.elements.len()],
             };
             let n = changed.iter().filter(|c| **c).count();
+            let mut warnings = vec![];
             m.note = format!(
                 "{} elements{}{}",
                 p.definition.elements.len(),
@@ -50,28 +51,52 @@ impl Maps {
             );
             if let Some(size) = p.definition.image_size {
                 if size != bin.len() {
-                    m.note.push_str(&format!(
-                        ". Note: the definition is for 0x{size:X} bytes, the image has 0x{:X}",
+                    let said = format!(
+                        "the definition is for 0x{size:X} bytes, the image has 0x{:X}",
                         bin.len()
-                    ));
+                    );
+                    m.note.push_str(&format!(". Note: {said}"));
+                    warnings.push(said);
                 }
             }
+            // the maps an edit is refused for while a check is open (ICA-199), counted by check
+            let mut open: Vec<(&str, usize)> = vec![];
+            for e in &p.definition.elements {
+                for c in p.definition.open_checks(e) {
+                    match open.iter_mut().find(|(x, _)| *x == c) {
+                        Some((_, k)) => *k += 1,
+                        None => open.push((c, 1)),
+                    }
+                }
+            }
+            for (check, k) in open {
+                warnings.push(format!(
+                    "{k} map(s) shown but not edited while check {check} is open (ICA-199)"
+                ));
+            }
             let cpath = icarus_core::checksum::file_for(std::path::Path::new(m.def_path.trim()));
-            (m.specs, m.specs_note) = match std::fs::read_to_string(&cpath) {
+            (m.specs, m.specs_note, m.checksums) = match std::fs::read_to_string(&cpath) {
                 Ok(t) => match icarus_core::checksum::parse(&t, bin.len()) {
                     Ok(v) => {
                         let st = icarus_core::checksum::check(&v, &bin, &bin);
-                        let bad: Vec<&str> = st.iter().filter(|s| !s.trusted).map(|s| s.name.as_str()).collect();
+                        let bad: Vec<String> = st.iter().filter(|s| !s.trusted).map(|s| s.name.clone()).collect();
                         let note = if bad.is_empty() {
                             format!("{} checksum(s) known, right in this image: corrected when you save", v.len())
                         } else {
                             format!("checksums not matching this image (never corrected): {}", bad.join(", "))
                         };
-                        (v, note)
+                        let state = if bad.is_empty() { Checksums::Right(v.len()) } else { Checksums::Wrong(bad) };
+                        (v, note, state)
                     }
-                    Err(e) => (Vec::new(), format!("{}: {e}", cpath.display())),
+                    Err(e) => (Vec::new(), format!("{}: {e}", cpath.display()), Checksums::Unread),
                 },
-                Err(_) => (Vec::new(), "checksums unknown for this definition: a saved file is for study, not for a module".into()),
+                Err(_) => (Vec::new(), "checksums unknown for this definition: a saved file is for study, not for a module".into(), Checksums::Unknown),
+            };
+            m.warnings = warnings;
+            // the definition's favorites (ICA-138), from its sidecar
+            (m.favorites, m.favorites_note) = match find::config_dir() {
+                Some(config) => find::favorites(std::path::Path::new(m.def_path.trim()), &config),
+                None => (vec![], Some("favorites not read: no config folder".into())),
             };
             m.save_path = icarus_core::edit::default_path(std::path::Path::new(m.bin_path.trim()))
                 .display()
@@ -84,11 +109,14 @@ impl Maps {
             m.versions = icarus_core::version::list(std::path::Path::new(m.bin_path.trim()), &bin);
             m.version_shown = m.versions.iter().position(|(p, _)| p.as_path() == cmp_path);
             m.version_msg.clear();
-            m.identity = Some(identity(
-                &bin,
-                std::path::Path::new(m.bin_path.trim()),
-                m.vin.as_deref(),
-            ));
+            // the vehicle the image is judged against and whose last drive the list can go by: the one whose folder
+            // holds the image, else the one connected
+            let vehicle = icarus_obd::imageid::vehicle_of(std::path::Path::new(m.bin_path.trim()))
+                .map(|v| (v, "the vehicle whose folder holds it"))
+                .or_else(|| m.vin.clone().map(|v| (v, "the vehicle connected")));
+            m.identity = Some(identity(&bin, vehicle.as_ref()));
+            m.last_log = find::last_log(vehicle.as_ref().map(|(v, _)| v.as_str()));
+            m.only_last_log &= m.last_log.is_some();
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
             m.cmp = cmp.map(Rom::new);
@@ -113,24 +141,27 @@ impl Maps {
             m.version_shown = None;
             m.version_delete = None;
             m.identity = None;
+            m.favorites.clear();
+            m.favorites_note = None;
+            m.last_log = None;
+            m.only_last_log = false;
+            m.checksums = Checksums::Unknown;
+            m.warnings.clear();
             m.note = e;
         }
     }
 }
 
-/// What the image `bin` (at `path`) says it is, and whose calibration it is (ICA-143): the vehicle whose folder holds
-/// it, else the one connected (`connected`), by the calibration IDs kept for it. Only read: nothing is written.
-pub(crate) fn identity(bin: &[u8], path: &std::path::Path, connected: Option<&str>) -> Identity {
+/// What the image `bin` says it is, and whose calibration it is (ICA-143) to `vehicle` (its VIN, and which vehicle
+/// that is in words), by the calibration IDs kept for it. Only read: nothing is written.
+fn identity(bin: &[u8], vehicle: Option<&(String, &str)>) -> Identity {
     let id = icarus_core::identity::identify(bin);
     let mut lines = id.lines().into_iter();
     let size = lines.next().unwrap_or_default();
     let runs: Vec<String> = lines.by_ref().take(2).collect();
     let family = lines.next().unwrap_or_default();
-    let whose = match icarus_obd::imageid::vehicle_of(path)
-        .map(|v| (v, "the vehicle whose folder holds it"))
-        .or_else(|| connected.map(|v| (v.to_string(), "the vehicle connected")))
-    {
-        Some((vin, which)) => match icarus_obd::imageid::for_vehicle(bin, &vin) {
+    let whose = match vehicle {
+        Some((vin, which)) => match icarus_obd::imageid::for_vehicle(bin, vin) {
             Ok(v) => format!("To {which}: {}", v.words()),
             Err(e) => format!("To {which}: {e}"),
         },

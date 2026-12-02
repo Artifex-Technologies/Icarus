@@ -1088,7 +1088,7 @@ two to try.
 
 ## Basic, Advanced and Tuning
 
-The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Maps. The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
+The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Maps; inside it, the Maps page's **Expert** level shows the maps a definition leaves without a category too (kept with the levels). The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
 
 ## What each vehicle answered
 
@@ -1365,6 +1365,21 @@ of it, and the keys work on the cells chosen while the value box is not being ty
 | Ctrl+C | copy the chosen cells with their axes, tab-separated |
 | Ctrl+V | paste tab-separated text with axes where its axes say (refused when they are not the map's) |
 | Ctrl+Z / Ctrl+Shift+Z | undo / redo |
+
+**Finding maps.** The Maps page lists the definition's maps under a heading per category, as the definition names them
+(a map in two categories is under both); the maps it gives no category are under **Other**, shown only at the Expert
+level (the Level choice beside the list, kept with the window's levels): nothing says what they are for. The search
+finds a map by its name, its description or a unit its values or axes are in ("°F", "rpm"). Beside it: **only what
+changed** (with a second image), **favorites** (the Favorite box above a map marks it; kept with the definition in
+its sidecar file, `<definition>.sidecar.toml` beside it, or under `~/.config/icarus/definitions/` when its folder
+cannot be written to), and **used in the last log**: the maps with an axis in a unit that a column of the vehicle's most
+recent recording is in (the unit the definition gives the axis, and the unit in brackets at the end of the column's
+name, the same apart from capitals; the vehicle is the one whose folder holds the image, else the one connected, and
+with neither, the newest recording of all). "Definitions...", "Images..." and "Images and versions..." beside the path
+boxes list the files in the garage's vehicle folders (Definitions, OEM tunes, Custom tunes) to choose from; any other
+file is typed. A line under Open always says the checksums (known and right, not right, or unknown), how many maps and
+bytes are edited, and the warnings: maps shown but not edited while a check is open, an image of another size than the
+definition's, a sidecar that did not read.
 
 Every edit is listed under "Edit history (this session)" with its time, the map, what was done and the cells' values
 before and after; "Revert #n" takes one edit back alone, the later ones kept, unless a later edit changed the same

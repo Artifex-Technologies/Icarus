@@ -4408,6 +4408,7 @@ impl App {
                     self.tuning_ask = true;
                 } else {
                     self.levels.tuning = false;
+                    self.levels.expert = false;
                     self.save_levels();
                 }
             }
@@ -6358,7 +6359,13 @@ impl eframe::App for App {
                     Page::Maps => {
                         // whose an image opened is, when it is not in a vehicle's folder (ICA-143)
                         self.maps.vin = self.info.as_ref().and_then(|i| i.vin.clone());
-                        self.maps.page(ui, &pal)
+                        // the level for maps is the window's, changed on the page (ICA-138)
+                        self.maps.expert = self.levels.expert;
+                        self.maps.page(ui, &pal);
+                        if self.maps.expert != self.levels.expert {
+                            self.levels.expert = self.maps.expert;
+                            self.save_levels();
+                        }
                     }
                     page => {
                         egui::ScrollArea::vertical()
