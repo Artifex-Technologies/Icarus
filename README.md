@@ -1909,7 +1909,8 @@ cargo test --workspace
 cargo build --release      # target/release/icarus
 ```
 
-Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`.
+Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`. The window's tests drive its pages in-process with
+`egui_kittest` (a test-only dependency): they need no display and no GPU.
 
 ## Layout
 

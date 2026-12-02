@@ -152,6 +152,16 @@ refusals do not stop it; `Definition::unchecked_notes` names each element it cha
 now, with the open check, and the Maps page (when a version is shown, and when "Edit from it" takes it as the edits) and
 `icarus version image ... --def DEF` say them.
 
+**The Maps page is tested as I use it** (ICA-136, `crates/icarus-app/src/maps/window_tests.rs`). egui_kittest (egui's
+own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process
+(`Maps::page`) and drives it through what the accessibility tree says of its widgets: Open, a map in the list (each row
+names itself and whether it is chosen), a cell, the - and + buttons, + with Shift held (Shift changes nothing today: one
+step as well), a value typed into the box and Enter. The page has no keys of its own for a map besides Enter in the box.
+No renderer is on (no `wgpu`, no snapshots), so nothing is drawn and no window opens: the tests run under
+`cargo test --workspace` without a display or a GPU. The definition and image are tiny files written for the tests into
+a scratch home (`TestHome`). Each step's stored byte is checked, a value past the limits and an edit refused while a check
+is open are shown where the page shows edit errors, and nothing else of the image changes.
+
 ## Never brick a module (the rules every write follows)
 
 A module is bricked when a write stops halfway or puts the wrong thing in. Icarus's writes follow these, in code:

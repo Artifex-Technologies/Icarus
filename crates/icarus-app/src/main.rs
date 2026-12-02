@@ -6228,7 +6228,7 @@ impl eframe::App for App {
                 }
                 ui.add_space(6.0);
                 match self.page {
-                    Page::Maps => self.page_maps(ui, &pal),
+                    Page::Maps => self.maps.page(ui, &pal),
                     page => {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])

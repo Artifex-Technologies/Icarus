@@ -7,8 +7,9 @@ mod load;
 mod surface;
 mod table;
 mod versions;
+#[cfg(test)]
+mod window_tests;
 
-use crate::App;
 use edit::{edit_bar, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
 use icarus_core::def::{fmt_num, Definition, Kind};
@@ -127,21 +128,22 @@ fn choose_map(
     *selected = Some(i);
 }
 
-impl App {
-    pub(crate) fn page_maps(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+impl Maps {
+    /// The page: what to open, the edits and saving them, the versions, the list of maps and the chosen one.
+    pub(crate) fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         egui::Grid::new("paths")
             .num_columns(2)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
                 ui.label("Definition (.xdf, .a2l)");
-                ui.add(egui::TextEdit::singleline(&mut self.maps.def_path).desired_width(520.0));
+                ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0));
                 ui.end_row();
                 ui.label("Image (.bin)");
-                ui.add(egui::TextEdit::singleline(&mut self.maps.bin_path).desired_width(520.0));
+                ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(520.0));
                 ui.end_row();
                 ui.label("Compare with");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.maps.cmp_path)
+                    egui::TextEdit::singleline(&mut self.cmp_path)
                         .hint_text(
                             "optional: a modified image or a .version.toml, to see what it changed",
                         )
@@ -151,9 +153,9 @@ impl App {
             });
         ui.horizontal(|ui| {
             if ui.button("Open").clicked() {
-                self.maps.load();
+                self.load();
             }
-            ui.label(RichText::new(&self.maps.note).weak());
+            ui.label(RichText::new(&self.note).weak());
         });
         ui.add_space(6.0);
         let mut edit: Option<MapEdit> = None;
@@ -180,7 +182,7 @@ impl App {
             version_msg,
             version_delete,
             ..
-        } = &mut self.maps;
+        } = self;
         let (Some(def), Some(rom_mut)) = (def.as_ref(), rom.as_mut()) else {
             return;
         };
@@ -366,6 +368,16 @@ impl App {
                                 vec2(ui.available_width(), rh),
                                 Sense::click(),
                             );
+                            // the row's name and state for a screen reader (and the window's tests): it is painted,
+                            // not a widget that says so itself
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    sel,
+                                    &e.title,
+                                )
+                            });
                             if sel {
                                 ui.painter()
                                     .rect_filled(rect, CornerRadius::same(4), pal.select);
@@ -403,18 +415,18 @@ impl App {
             });
         });
         if let Some(a) = vact {
-            self.maps.version_msg = version_act(&mut self.maps, a).unwrap_or_else(|e| e);
+            self.version_msg = version_act(self, a).unwrap_or_else(|e| e);
         }
         // apply what was asked for
         let Some(ed) = edit else { return };
-        let (Some(i), Some(rom)) = (self.maps.selected, self.maps.rom.as_mut()) else {
+        let (Some(i), Some(rom)) = (self.selected, self.rom.as_mut()) else {
             return;
         };
-        let Some(def) = self.maps.def.as_ref() else {
+        let Some(def) = self.def.as_ref() else {
             return;
         };
         let e = &def.elements[i];
-        let (row, col) = self.maps.cell.unwrap_or((0, 0));
+        let (row, col) = self.cell.unwrap_or((0, 0));
         let result: Result<(), String> = match (ed, &e.kind) {
             (MapEdit::UndoAll, _) => {
                 rom.revert();
@@ -452,14 +464,14 @@ impl App {
             _ => Ok(()),
         };
         match result {
-            Ok(()) => self.maps.save_note.clear(),
-            Err(e) => self.maps.save_note = e,
+            Ok(()) => self.save_note.clear(),
+            Err(e) => self.save_note = e,
         }
         // the value shown in the box follows the cell
-        if let (Some(rom), Some((r, c))) = (self.maps.rom.as_ref(), self.maps.cell) {
+        if let (Some(rom), Some((r, c))) = (self.rom.as_ref(), self.cell) {
             if let Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d) = &e.kind {
                 if let Ok(v) = def.values(rom, d) {
-                    self.maps.value_text = fmt_num(v[r][c], d.decimals);
+                    self.value_text = fmt_num(v[r][c], d.decimals);
                 }
             }
         }

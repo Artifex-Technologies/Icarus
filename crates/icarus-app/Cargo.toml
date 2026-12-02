@@ -21,3 +21,7 @@ yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev 
 # ICA-225: this crate's tests keep out of the real home (HOME/XDG only a test's own temp folder; icarus-obd's lib.rs
 # `env`). Dev-dependencies only: a release build never has the feature.
 icarus-obd = { path = "../icarus-obd", features = ["test-home"] }
+# ICA-136: the window's pages driven in-process (clicks, keys, the accessibility tree), egui's own test harness at
+# eframe's egui version (MIT OR Apache-2.0). No features: nothing is drawn (no wgpu, no snapshots), so it runs without a
+# display or a GPU.
+egui_kittest = "0.36.2"
