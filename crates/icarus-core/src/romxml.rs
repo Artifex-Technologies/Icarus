@@ -1001,7 +1001,6 @@ fn decimals(f: &str) -> u8 {
 mod tests {
     use super::*;
     use crate::rom::Rom;
-    use std::path::PathBuf;
 
     /// A base definition written for these tests in EcuFlash's layout: named scalings, and tables without addresses.
     const BASE: &str = r#"<!-- Written by hand for Icarus's tests -->
@@ -1143,11 +1142,8 @@ mod tests {
 </XDFFORMAT>"#;
 
     /// A folder of the test's own, empty, in the temp folder.
-    fn folder(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("icarus-romxml-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn folder(name: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("romxml-{name}"))
     }
 
     fn image() -> Rom {

@@ -1153,11 +1153,9 @@ OK
     }
 
     /// A folder of this test's own in the temporary folder.
-    fn folder(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("icarus-replay-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// Removed when the test ends (ICA-240: a failing test's too).
+    fn folder(tag: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("replay-{tag}"))
     }
 
     /// ICA-127: a request is answered by the module it goes to and its bytes, in recorded order, starting over when the

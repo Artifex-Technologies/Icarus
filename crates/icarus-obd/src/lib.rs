@@ -123,12 +123,103 @@ pub(crate) fn in_test_area(p: &std::path::Path) -> bool {
         && p.starts_with(std::env::temp_dir())
 }
 
+/// The start of a test run's home folder's name; the run's process ID follows.
+#[cfg(any(test, feature = "test-home"))]
+const TEST_HOME_PREFIX: &str = "icarus-obd-test-home-";
+
 /// This test run's own home folder (made when first asked), in the system's temporary folder.
+///
+/// ICA-240: a run's home can't be removed as the run ends (Rust runs no destructor for a static), so the first call in each
+/// run sweeps away the homes earlier runs left behind instead.
 #[cfg(any(test, feature = "test-home"))]
 pub(crate) fn test_home() -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("icarus-obd-test-home-{}", std::process::id()));
+    static SWEPT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let tmp = std::env::temp_dir();
+    SWEPT.get_or_init(|| sweep_old_test_homes(&tmp, std::path::Path::new("/proc")));
+    let d = tmp.join(format!("{TEST_HOME_PREFIX}{}", std::process::id()));
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// ICA-240: removes the home folders of earlier test runs from `tmp`: only an entry directly in it named exactly
+/// `icarus-obd-test-home-` and digits, that is a folder (not a symlink, which is never followed), owned by this user,
+/// and whose process is no longer running (no `proc/PID`). This run's own is kept. Errors are ignored; with no
+/// `proc/self` (no process list to ask) nothing is removed.
+#[cfg(any(test, feature = "test-home"))]
+fn sweep_old_test_homes(tmp: &std::path::Path, proc: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    if !proc.join("self").exists() {
+        return;
+    }
+    // SAFETY: getuid has no preconditions and can't fail.
+    let me = unsafe { libc::getuid() };
+    let own = std::process::id().to_string();
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(TEST_HOME_PREFIX)) else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == own {
+            continue;
+        }
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !m.file_type().is_dir() || m.uid() != me || proc.join(pid).exists() {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// A test's own scratch folder in the system's temporary folder, made empty when made and removed when dropped (so a
+/// test that fails removes it too). ICA-240: tests used to leave theirs behind.
+#[cfg(any(test, feature = "test-home"))]
+#[derive(Debug)]
+pub struct TestDir(std::path::PathBuf);
+
+#[cfg(any(test, feature = "test-home"))]
+impl TestDir {
+    /// `icarus-{tag}-{process}-{count}` in the temporary folder: tests run side by side, each with its own.
+    pub fn new(tag: &str) -> TestDir {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("icarus-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("a test's scratch folder");
+        TestDir(d)
+    }
+
+    /// The folder.
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-home"))]
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-home"))]
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-home"))]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -146,5 +237,82 @@ mod tests {
         assert!(!super::in_test_area(&tmp.join("../home/someone")));
         assert!(!super::in_test_area(std::path::Path::new("relative/state")));
         assert!(super::test_home_active());
+    }
+
+    /// ICA-240: the sweep, on a fake temporary folder: a dead run's home goes; a running one's (this process's) stays; a
+    /// symlink with a matching name is neither followed nor removed; other names stay.
+    #[test]
+    fn the_sweep_removes_only_dead_runs_homes() {
+        let fake = super::TestDir::new("obd-sweep");
+        let tmp = fake.join("tmp");
+        let home = |pid: &str| tmp.join(format!("{}{pid}", super::TEST_HOME_PREFIX));
+        // above the highest PID Linux can give (2^22), so never a running process
+        let dead = home("4194305");
+        std::fs::create_dir_all(dead.join("state")).unwrap();
+        std::fs::write(dead.join("state/log"), "x").unwrap();
+        let live = home(&std::process::id().to_string());
+        std::fs::create_dir_all(&live).unwrap();
+        let target = fake.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep"), "x").unwrap();
+        let link = home("4194306");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let others = [
+            tmp.join(super::TEST_HOME_PREFIX),
+            home("12x"),
+            home("-4194307"),
+            tmp.join("icarus-obd-test-home4194308"),
+            tmp.join("other-4194309"),
+        ];
+        for o in &others {
+            std::fs::create_dir_all(o).unwrap();
+        }
+        let dead_file = home("4194310");
+        std::fs::write(&dead_file, "x").unwrap();
+
+        super::sweep_old_test_homes(&tmp, std::path::Path::new("/proc"));
+
+        assert!(!dead.exists(), "a dead run's home is removed");
+        assert!(live.is_dir(), "this run's home is kept");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink is kept"
+        );
+        assert!(target.join("keep").is_file(), "its target is untouched");
+        for o in &others {
+            assert!(o.is_dir(), "{o:?} is kept");
+        }
+        assert!(dead_file.is_file(), "a file is not a home");
+    }
+
+    /// ICA-240: with no process list to ask, every run looks dead, so nothing is removed.
+    #[test]
+    fn the_sweep_removes_nothing_without_a_process_list() {
+        let fake = super::TestDir::new("obd-sweep-noproc");
+        let dead = fake.join(format!("{}4194305", super::TEST_HOME_PREFIX));
+        std::fs::create_dir_all(&dead).unwrap();
+        super::sweep_old_test_homes(&fake, &fake.join("no-proc"));
+        assert!(dead.is_dir());
+    }
+
+    /// ICA-240: a test's scratch folder goes when its guard does, a failing test's too.
+    #[test]
+    fn a_test_dir_is_removed_when_dropped() {
+        let d = super::TestDir::new("obd-testdir");
+        let p = d.to_path_buf();
+        std::fs::write(d.join("f"), "x").unwrap();
+        drop(d);
+        assert!(!p.exists());
+        let p2 = std::sync::Mutex::new(None);
+        let r = std::panic::catch_unwind(|| {
+            let d = super::TestDir::new("obd-testdir-panic");
+            *p2.lock().unwrap() = Some(d.to_path_buf());
+            panic!("a failing test");
+        });
+        assert!(r.is_err());
+        assert!(!p2.into_inner().unwrap().unwrap().exists());
     }
 }

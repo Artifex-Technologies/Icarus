@@ -22,14 +22,9 @@ fn drive(n: usize, timing: f64) -> String {
 
 #[test]
 fn two_recordings_by_name_and_a_minimum_row_count() {
-    let home: PathBuf = std::env::temp_dir().join(format!(
-        "icarus-logs-compare-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    // removed when the test ends (ICA-240: a failing test's too)
+    let own = icarus_obd::TestDir::new("logs-compare");
+    let home: PathBuf = own.to_path_buf();
     let logs = home.join("Documents/Icarus/logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("a.csv"), drive(12, 25.0)).unwrap();

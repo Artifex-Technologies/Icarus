@@ -383,11 +383,8 @@ pub fn list(image: &Path, original: &[u8]) -> Vec<(PathBuf, Version)> {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("icarus-version-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp(name: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("version-{name}"))
     }
 
     #[test]

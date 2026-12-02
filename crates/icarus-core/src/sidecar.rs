@@ -457,11 +457,8 @@ mod tests {
     }
 
     /// A temporary folder of the test's own, empty.
-    fn folder(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("icarus-sidecar-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn folder(name: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("sidecar-{name}"))
     }
 
     /// The schema as documented reads, with and without its note, and what is written reads back the same.

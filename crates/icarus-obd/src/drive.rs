@@ -2483,17 +2483,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "icarus-drive-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// A test's own folder, removed when the test ends (ICA-240: a failing test's too).
+    fn scratch(tag: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("drive-{tag}"))
     }
 
     /// The simulated vehicle's built-in set, as used on it (no user folder, no home).
@@ -3100,7 +3092,7 @@ mod tests {
         let dir = scratch("charger");
         let mut d = OnCharger {
             asleep: Arc::new(AtomicBool::new(false)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: 0,
             quiet_opens: 0,
             said: Vec::new(),
@@ -3484,7 +3476,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: engine.clone(),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: Default::default(),
             refuse: Default::default(),
             die_after: None,
@@ -3557,7 +3549,7 @@ mod tests {
         let engine = Arc::new(AtomicBool::new(true));
         let mut bench = Bench {
             engine: engine.clone(),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: Default::default(),
             refuse: Default::default(),
             die_after: None,
@@ -3836,7 +3828,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: opens.clone(),
             refuse: refuse.clone(),
             die_after: Some(120),
@@ -3911,7 +3903,7 @@ mod tests {
         let opens = Arc::new(AtomicU32::new(0));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: opens.clone(),
             refuse: refuse.clone(),
             die_after: Some(120),
@@ -3971,7 +3963,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: Default::default(),
             refuse: Default::default(),
             die_after: None,
@@ -4033,7 +4025,7 @@ mod tests {
         let opens = Arc::new(AtomicU32::new(0));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: opens.clone(),
             refuse: Default::default(),
             die_after: None,
@@ -4080,7 +4072,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: Default::default(),
             refuse: Default::default(),
             die_after: None,
@@ -4121,7 +4113,7 @@ mod tests {
         let opens = Arc::new(AtomicU32::new(0));
         let mut bench = Bench {
             engine: engine.clone(),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: opens.clone(),
             refuse: Default::default(),
             die_after: None,
@@ -4171,7 +4163,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: Default::default(),
             refuse: Default::default(),
             die_after: Some(120),
@@ -4213,7 +4205,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::new()));
         let mut bench = Bench {
             engine: Arc::new(AtomicBool::new(true)),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             opens: Default::default(),
             refuse: Default::default(),
             die_after: None,

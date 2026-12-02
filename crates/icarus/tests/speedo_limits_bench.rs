@@ -2,23 +2,17 @@
 //! `icarus obd bench`, on made-up recordings and the simulated vehicle, in a home of the test's own (HOME in a temp
 //! folder, removed after), so nothing of the real home is read.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
-fn home(tag: &str) -> PathBuf {
-    let home = std::env::temp_dir().join(format!(
-        "icarus-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+/// A home of the test's own, removed when the test ends (ICA-240: a failing test's too).
+fn home(tag: &str) -> icarus_obd::TestDir {
+    let home = icarus_obd::TestDir::new(tag);
     std::fs::create_dir_all(home.join("Documents/Icarus/logs")).unwrap();
     home
 }
 
-fn icarus(home: &PathBuf, args: &[&str]) -> (bool, String, String) {
+fn icarus(home: &Path, args: &[&str]) -> (bool, String, String) {
     let o = Command::new(env!("CARGO_BIN_EXE_icarus"))
         .args(args)
         .env("HOME", home)

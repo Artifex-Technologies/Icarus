@@ -1132,10 +1132,9 @@ mod tests {
             .unwrap()
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("icarus-settings-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    /// A test's own folder, removed when the test ends (ICA-240: a failing test's too).
+    fn scratch(name: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("settings-{name}"))
     }
 
     #[test]

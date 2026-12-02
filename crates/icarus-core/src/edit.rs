@@ -131,11 +131,8 @@ mod tests {
     use super::*;
     use crate::rom::Cell;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("icarus-edit-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp(name: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("edit-{name}"))
     }
 
     #[test]

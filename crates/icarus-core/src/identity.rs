@@ -473,9 +473,7 @@ mod tests {
     /// refused by its size (a sparse file: nothing is written to the disk).
     #[test]
     fn only_a_regular_file_within_the_limit_is_read() {
-        let d = std::env::temp_dir().join(format!("icarus-identity-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::TestDir::new("identity");
         let small = d.join("made-up.bin");
         std::fs::write(&small, b"made up").unwrap();
         assert_eq!(read(&small).unwrap(), b"made up");

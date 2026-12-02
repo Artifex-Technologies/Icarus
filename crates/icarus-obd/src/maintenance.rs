@@ -1537,18 +1537,9 @@ fn drives_text(n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "icarus-maintenance-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// A test's own folder, removed when the test ends (ICA-240: a failing test's too).
+    fn scratch(tag: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("maintenance-{tag}"))
     }
 
     fn day(s: &str) -> i64 {
@@ -1848,7 +1839,7 @@ mod tests {
         for (n, t) in &files {
             std::fs::write(logs.join(n), t).unwrap();
         }
-        let dir = home.clone();
+        let dir = home.to_path_buf();
         add(
             &dir,
             Service::new(Kind::SparkPlugs, "2026-11-29", Some(84_213), "NGK"),

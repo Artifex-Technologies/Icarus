@@ -347,11 +347,9 @@ pub fn gps_for_run(given: Option<&str>, saved: &RecSettings) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("icarus-recsettings-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    /// A test's own folder, removed when the test ends (ICA-240: a failing test's too).
+    fn scratch(tag: &str) -> crate::TestDir {
+        crate::TestDir::new(&format!("recsettings-{tag}"))
     }
 
     /// ICA-234: the GPS setting is kept and read back; a missing file is the defaults (no GPS); a file that does not

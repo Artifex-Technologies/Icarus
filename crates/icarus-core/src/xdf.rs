@@ -1916,9 +1916,7 @@ second line</description>
         );
         assert!(!err.contains("EGR duty"), "{err}");
 
-        let dir = std::env::temp_dir().join(format!("icarus-xdf-refused-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("xdf-refused");
         let out = dir.join("out.xdf");
         assert!(save(&def, &[], &out, false).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no file made");
@@ -1954,8 +1952,7 @@ second line</description>
     #[test]
     fn save_keeps_what_it_should_and_writes_whole() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("icarus-xdf-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("xdf-save");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let input = dir.join("in.xdf");
         let base = dir.join("base.xml");
