@@ -138,6 +138,45 @@ fn adapter_only(target: &crate::port::Target) -> Result<(Elm, Option<String>), S
     }
 }
 
+/// Opens the adapter `target` names for a bench check (ICA-193, `Elm::bench`): a serial adapter looked for at the
+/// usual speeds as `connect_target` does, or the simulated adapter (`sim`, `sim:bench`). Every other kind is refused
+/// with nothing opened: the bench check speaks to an ELM327 or STN adapter on a cable (`bench::target` says which).
+pub fn bench_target(target: &crate::port::Target) -> Result<(Elm, Option<String>), String> {
+    use crate::port::Target;
+    match target {
+        Target::Serial { path, baud } => bench_serial(path, *baud, &mut |b| {
+            Target::Serial {
+                path: path.clone(),
+                baud: b,
+            }
+            .open()
+        }),
+        Target::Sim { .. } | Target::SimBench(_) => {
+            let port = target.open().map_err(|e| e.to_string())?;
+            Elm::bench(port)
+                .map(|e| (e, None))
+                .map_err(|e| e.to_string())
+        }
+        _ => Err(
+            "the bench check speaks to an ELM327 or STN adapter on a USB cable (or the simulated one) only".into(),
+        ),
+    }
+}
+
+/// `bench_target` on a serial port: its speed found as `connect_serial_with` finds it, with the adapter only set up
+/// (no protocol command, so nothing a speed's try could take for a wrong speed), then the protocol tried and checked
+/// once at the speed that answered (`Elm::bench_protocol`): a refusal there ends it, with no other speed tried and the
+/// adapter not reset again.
+pub(crate) fn bench_serial(
+    path: &str,
+    baud: u32,
+    open: &mut dyn FnMut(u32) -> io::Result<Box<dyn Port>>,
+) -> Result<(Elm, Option<String>), String> {
+    let (elm, note) = connect_serial_with(path, baud, open, &|p, reset| Elm::setup(p, "", reset))?;
+    let elm = elm.bench_protocol().map_err(|e| format!("{path}: {e}"))?;
+    Ok((elm, note))
+}
+
 /// `adapter_only` on a port opened already (Bluetooth, Wi-Fi, the simulated adapter).
 pub(crate) fn adapter_on(port: Box<dyn Port>) -> Result<Elm, String> {
     Elm::setup(port, "", Reset::Full).map_err(|e| e.to_string())
@@ -832,6 +871,42 @@ impl Elm {
         let mut elm = Elm::setup(port, &format!("ATTP{protocol:X}"), reset)?;
         elm.protocol = Protocol::from_number(protocol);
         Ok(elm)
+    }
+
+    /// Sets the adapter up for a bench check (ICA-193, `bench`): reset and its formatting (`setup` with no protocol
+    /// command), then the protocol checked (`bench_protocol`). Only the adapter is spoken to; nothing goes onto the bus,
+    /// not even `connect`'s search.
+    pub fn bench(port: Box<dyn Port>) -> Result<Elm, ObdError> {
+        Elm::setup(port, "", Reset::Full)?.bench_protocol()
+    }
+
+    /// ISO 15765-4 CAN at 500 kbit/s with 11-bit IDs tried (`ATTP6`), never set (`ATSP6`, which the ELM327 data sheet
+    /// says writes the protocol into the adapter's memory at once as its default; see `ERASE_STORED_PROTOCOL`). The data
+    /// sheet's TP h is SP h without that immediate write, but with the adapter's memory function on (AT M1, or its pin 5
+    /// high at power-up) a protocol tried and found valid is stored as the new default all the same: Icarus does not
+    /// change that setting. The adapter must take `ATTP6` and then say it is on protocol 6 itself (`ATDPN` answering
+    /// `6`): a search's `A6`, or any other, is refused in the check's own words, as `ObdError::ReadOnly`. It runs once,
+    /// after the serial speed is found (`bench_serial`), so no refusal is taken for an adapter at the wrong speed.
+    pub(crate) fn bench_protocol(mut self) -> Result<Elm, ObdError> {
+        let refused =
+            |why: String| ObdError::ReadOnly(format!("bench check: {why}: the check stops here"));
+        let tried = self.command("ATTP6", Duration::from_secs(2))?;
+        if !tried.iter().any(|l| l == "OK") {
+            return Err(refused(format!(
+                "the adapter did not take ATTP6 (it answered {tried:?})"
+            )));
+        }
+        let dpn = self.command("ATDPN", Duration::from_secs(2))?;
+        match dpn.first().map(|s| s.trim()) {
+            Some("6") => {
+                self.protocol = Protocol::Can11At500;
+                Ok(self)
+            }
+            said => Err(refused(format!(
+                "after ATTP6 the adapter says it is on protocol {} (ATDPN), not 6 (CAN, 11-bit, 500 kbit/s)",
+                said.filter(|s| !s.is_empty()).unwrap_or("(nothing)")
+            ))),
+        }
     }
 
     /// The requests sent onto the bus since the last call (ICA-80): (when, request ID, bytes), oldest first.
@@ -2323,7 +2398,7 @@ fn parse_sized(lines: &[String], protocol: Protocol, frame: usize) -> Result<Par
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// ICA-103: what a probe heard through the wide filter keeps the start of a long message whose frames were cut off, as
     /// its first frame gives it, so the scan sees it was an answer; a whole message stays whole, and lines that are not
     /// frames are nothing heard.
@@ -2926,11 +3001,11 @@ mod tests {
     }
 
     /// The reply a rigged adapter gives a command, None to let the simulated adapter answer it.
-    type Rig = dyn FnMut(&str) -> Option<String> + Send;
+    pub(crate) type Rig = dyn FnMut(&str) -> Option<String> + Send;
 
     /// The simulated adapter with some commands answered otherwise (`rig`: the reply for a command, None to let the
     /// simulated adapter answer it); every command is logged.
-    struct Rigged {
+    pub(crate) struct Rigged {
         car: SimCar,
         rig: Box<Rig>,
         log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -2961,7 +3036,7 @@ mod tests {
     }
 
     /// `car` rigged by `rig`, with the log of every command sent to it.
-    fn rigged(
+    pub(crate) fn rigged(
         car: SimCar,
         rig: impl FnMut(&str) -> Option<String> + Send + 'static,
     ) -> (Box<Rigged>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

@@ -12,6 +12,7 @@ use icarus_obd::{
     actuator, benchmake, bus, charging, clear, dtc, garage, lock, lookup, mode06, nhtsa, report,
     settings, sim, slcan, socketcan, uds, vehicles, vin,
 };
+mod bench;
 mod data;
 mod fuel;
 mod gps;
@@ -439,6 +440,29 @@ Trouble codes:
                                              request that fails with it is asked again without, three in a row turn it
                                              off (sim:engine, a simulated vehicle with one OBD-II module, tries it)
 
+Bench ECM (a spare engine computer on a bench harness; read-only by construction):
+  icarus bench check --adapter A [--volts LOW-HIGH] [--spread V]
+                                             a check before any work on it. Asks first, each typed: the ECM's BOOT pin
+                                             unconnected, the harness checked against the service information, the
+                                             bench supply's current limit, the vehicle's own port empty and Bluetooth
+                                             adapters off, the ECM out of any vehicle, the label's part number (and a
+                                             meter's reading and the current draw, if I have them), at a terminal only:
+                                             answers piped in are refused. The adapter must be named with --adapter
+                                             (ICARUS_ADAPTER and the remembered one are not used) and be a cable on
+                                             USB: Bluetooth, Wi-Fi, a pty or a link to an rfcomm port are refused before
+                                             anything is opened. Protocol 6 is tried with ATTP6, not set with ATSP6
+                                             (ATSP6 writes the adapter's stored protocol at once; an adapter whose memory
+                                             function is on still stores a tried protocol that proves valid), and must
+                                             be what the adapter says it is on: otherwise the check stops. Then about
+                                             ten supply readings over ten seconds inside the window and steady
+                                             (12.5-14.5 V, spreading under 0.2 V: Icarus's defaults, from no source),
+                                             none of a vehicle's other modules answering (7B0, 780, 7C0, 7C4: one that
+                                             does ends it, \"this is a vehicle, not a bench\"), and reads only:
+                                             calibration IDs, CVNs, PIDs and info types offered by the Main and any Sub
+                                             CPU, the VIN masked, the identity values, engine and road speed (both must
+                                             be 0), PID 42 beside the adapter's reading, codes and monitors (never
+                                             cleared), and this computer's charger and battery for information
+
   The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
   ISO-TP over it itself). ICARUS_ADAPTER sets a default.
@@ -646,6 +670,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("checksums") => cmd_checksums(&args[1..]),
         Some("version") => cmd_version(&args[1..]),
         Some("obd") => cmd_obd(&args[1..]),
+        Some("bench") => bench::cmd_bench(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),
         Some("vehicles") => cmd_vehicles(),
         Some("dtc") => cmd_dtc(&args[1..]),

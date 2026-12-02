@@ -411,6 +411,10 @@ pub struct SimCar {
     /// The adapter searches for the protocol with the next request (ATSP0, and after ATZ), as an ELM327 does: on OBD
     /// over UDS a request nothing answers then ends in "UNABLE TO CONNECT".
     searching: bool,
+    /// The protocol was chosen by the automatic search (ATSP0, ATTP A6..., and after ATZ), not set or tried alone
+    /// (ATTP6): ATDPN answers with an "A" first, as an ELM327's automatic option stays on once its search has found the
+    /// protocol.
+    auto: bool,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -777,6 +781,7 @@ impl SimCar {
             module_vins: Vec::new(),
             uds_obd: false,
             searching: true,
+            auto: true,
         }
     }
 
@@ -2517,6 +2522,7 @@ impl SimCar {
                 (self.header, self.filter, self.priority) = (self.functional(), None, 0x18);
                 self.ms = false;
                 self.searching = true;
+                self.auto = true;
                 // a full reset puts the serial speed back too (the ELM327 datasheet: a speed set by AT BRD lasts until
                 // AT Z; the warm start AT WS keeps it)
                 if let Some(line) = self.serial.as_mut().filter(|_| c == "ATZ") {
@@ -2546,8 +2552,12 @@ impl SimCar {
                 self.spaces = c.ends_with('1');
                 ok
             }
-            "ATDPN" if self.make == Make::Honda => vec!["A7".into()],
-            "ATDPN" => vec!["A6".into()],
+            // the protocol it is on: "A" first when the automatic search chose it (ATSP0; still so once the search has
+            // found it), the number alone after a protocol was set or tried by itself (ATTP6)
+            "ATDPN" => {
+                let n = if self.make == Make::Honda { "7" } else { "6" };
+                vec![format!("{}{n}", if self.auto { "A" } else { "" })]
+            }
             "ATMA" | "STMA" | "STM" => {
                 if c != "ATMA" && !self.stn {
                     self.say(&["?".to_string()]);
@@ -2707,6 +2717,7 @@ impl SimCar {
                 self.ms = false;
                 self.searching = matches!(p, "0" | "00")
                     || (p.len() == 2 && (p.starts_with('A') || p.ends_with('A')));
+                self.auto = self.searching;
                 ok
             }
             _ if c.starts_with("ATL") || c.starts_with("ATST") || c.starts_with("ATAT") => ok,
@@ -3059,6 +3070,30 @@ mod tests {
         s.send(b"ATE0\r0902\r").unwrap();
         let n = s.recv(&mut [0u8; 512], Duration::ZERO).unwrap();
         assert!(n > 0);
+    }
+
+    /// ATDPN as an ELM327 answers it: "A6" while the automatic search chose the protocol, before and after the search
+    /// has found it (the automatic option stays on), "6" after the protocol was tried by itself (ATTP6), and "A6" again
+    /// after ATSP0 or a reset.
+    #[test]
+    fn atdpn_keeps_the_a_after_an_automatic_search() {
+        let mut s = SimCar::new();
+        let dpn = |s: &mut SimCar, before: &str| {
+            s.send(format!("ATE0\r{before}ATDPN\r").as_bytes()).unwrap();
+            let mut b = [0u8; 512];
+            let n = s.recv(&mut b, Duration::ZERO).unwrap();
+            let text = String::from_utf8_lossy(&b[..n]).into_owned();
+            text.split(['\r', '>'])
+                .rfind(|l| !l.is_empty())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(dpn(&mut s, ""), "A6");
+        assert_eq!(dpn(&mut s, "ATSP0\r0100\r"), "A6", "the search found it");
+        assert_eq!(dpn(&mut s, "ATTP6\r"), "6");
+        assert_eq!(dpn(&mut s, "0100\r"), "6");
+        assert_eq!(dpn(&mut s, "ATSP0\r"), "A6");
+        assert_eq!(dpn(&mut s, "ATTP6\rATZ\rATE0\r"), "A6");
     }
 
     /// ICA-80: a second simulated adapter listening on the same bus sees another adapter's requests and their answers, and

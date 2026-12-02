@@ -12,6 +12,7 @@ pub mod actuator;
 pub mod adapter_bench;
 pub mod asbuilt;
 pub mod audit;
+pub mod bench;
 pub mod benchmake;
 pub mod bus;
 pub mod cables;

@@ -2040,6 +2040,40 @@ drive, and nothing it answers is kept as a vehicle's: its donor VIN gets no vehi
 health history, no fuel log, gearing or Read-Only entry, and a blank VIN keeps nothing by VIN at all. A bench make (`--make`, the window's Bench make) is kept only on a connection whose
 VIN reads blank, as on a real bench ECM; the donor VIN names Toyota, so none is needed there.
 
+### Checking a bench ECM
+
+Before any work on a spare engine computer on my bench, `icarus bench check` looks at it, reading only:
+
+```sh
+icarus bench check --adapter /dev/serial/by-id/usb-...@115200       # a cable on USB, named every time
+icarus bench check --adapter sim:bench                              # the simulated bench ECM
+icarus bench check --adapter A --volts 12.8-14.2 --spread 0.1       # my own supply limits
+```
+
+It asks first, and I type each answer: that the ECM's BOOT pin is unconnected, that the harness was checked pin by pin
+against the service information, the bench supply's current limit, that the vehicle's own OBD port is empty and every
+Bluetooth adapter off, that the ECM is out of any vehicle, and the part number on its label (a multimeter's reading and
+the current draw too, if I have them). Nothing is assumed: anything but "yes" ends it, and the questions are asked only
+at a terminal (answers piped in from a file or a script are refused).
+
+The adapter must be named with `--adapter` (ICARUS_ADAPTER and the remembered adapter are not used for it) and be a
+cable on USB: Bluetooth, Wi-Fi, a pty and a link to a Bluetooth `rfcomm` port are refused before anything is opened.
+Protocol 6 (CAN, 11-bit, 500 kbit/s) is tried with `ATTP6`, not set with `ATSP6`: the ELM327 data sheet says `ATSP6`
+writes the adapter's stored protocol at once, and `ATTP6` does not, but an adapter whose memory function is on (`AT M1`,
+or its pin 5 high at power-up) stores a tried protocol that proves valid as its new default all the same. The adapter
+must say it is on protocol 6, or the check stops there. Then the supply is read ten times over ten seconds and must stay inside
+12.5-14.5 V and spread less than 0.2 V (Icarus's defaults, from no source: `--volts` and `--spread` set mine); a meter
+reading I typed is shown beside it. It is the bench supply, not a battery's charge. None of a vehicle's other modules
+may answer (7B0, 780, 7C0, 7C4): one that does ends it with "this is a vehicle, not a bench" and nothing more sent.
+Toyota's gateway (750) is not asked: it answers only a request carrying a module's address byte, which the check never
+sends. A Sub CPU (7E9) is recorded.
+
+What it shows: every calibration ID and CVN the Main and Sub CPU give, the PIDs and info types each offers, the VIN masked, the identity values, engine and
+road speed (both must be 0), the module's own supply (PID 42) beside the adapter's reading, the codes and monitors
+(recorded, never cleared), and this computer's charger and battery, for information. Every request goes through an
+allow-list of reads of its own and a floor that refuses anything that would change a module, whatever the Read-Only
+switch says and whatever VIN the ECM gives; the run is read-only as with `--read-only` too.
+
 Through a CAN interface Icarus speaks ISO 15765-2 (ISO-TP) itself over raw frames, with no ELM327 in between and no kernel
 `can-isotp` module: OBD-II's broadcast on `7DF` (or `18DB33F1`; it tries 11-bit CAN, then 29-bit), each module at its own
 IDs, long answers and requests put together and split with flow control both ways, "response pending" waited out, a

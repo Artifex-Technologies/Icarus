@@ -1060,6 +1060,62 @@ trying the bench rules before a real one is on my bench. The rules it keeps:
 
 The programming side (sessions, security access, erasing and downloading, boot mode, faults on demand) is not in it.
 
+## Checking a bench ECM (ICA-193)
+
+`crates/icarus-obd/src/bench.rs`, `icarus bench check --adapter A`: a look at a spare engine computer on a bench harness
+before any work on it. It is read-only by construction, each part in code:
+
+1. **Its own allow-list** (`bench::allowed`), which also asks `uds::check_read_only` and `lock::changes_vehicle`:
+   service 01's support bit maps (00, 20 ... E0) and PIDs 01, 0C, 0D and 42; 03, 07 and 0A; service 09's 00, 02, 04,
+   06 and 0A; tester present 3E 00 and 3E 01 (`uds::present`); and 22 with the identifiers of `uds::IDENTITY`. Only to
+   the addresses it asks (`bench::ASKED`: 7E0, 7E1, 701 and the four below), or to every module at once. A test walks
+   every request of one or two bytes and every 22 identifier through it.
+2. **A floor of its own** (`BenchLink`): a request `lock::changes_vehicle` names is refused before the allow-list is
+   asked, whatever `read-only.toml` says and whatever VIN the ECM gives; a hand-back (10 01, 2F .. .. 00) is not on the
+   list either. It sits on top of ICA-192's session floor, which the command holds for the run.
+3. **The adapter** named with `--adapter` on the line (`bench::target`): ICARUS_ADAPTER and the remembered adapter are
+   never asked. Bluetooth and Wi-Fi are refused by kind, a serial port that is not a cable on USB (a pty, a link to an
+   `rfcomm` port, a built-in port; rule 5's `Target::wired`) by where it leads, and every link but an ELM327 or STN
+   adapter (or the simulated one) by kind, all before anything is opened. A drive being recorded (the recording lock)
+   means an adapter is on a vehicle, and refuses the check too.
+4. **My confirmations**, asked at the start and typed (`bench::Answers::ask`): the ECM's BOOT pin unconnected, the
+   harness checked against the service information, the bench supply's current limit in amps, the vehicle's own port
+   empty and every Bluetooth adapter off, the ECM out of any vehicle, and the part number on its label. Each "yes" must
+   be typed; an empty line or the end of the input refuses. A meter's reading and the supply's current draw may be
+   typed too.
+5. **The protocol** tried, not set (`Elm::bench_protocol`: `ATTP6`, never `ATSP6`). The ELM327 data sheet (ELM327DSI,
+   "TP h" and "M0 and M1"): TP h is SP h except that the protocol "is not immediately saved in internal EEPROM memory";
+   but "if the memory function is enabled (AT M1), and this new protocol that you are trying is found to be valid, that
+   protocol will then be stored in memory as the new default", and the memory function's default is pin 5's level at
+   power-up. So `ATTP6` writes nothing at once, and an adapter with its memory function on may still store protocol 6;
+   Icarus does not change that setting here. The adapter must take `ATTP6` and then answer `ATDPN` with `6` (a search's
+   `A6` or any other is refused). It is checked once, after a serial adapter's speed is found with the adapter only set
+   up (`elm::bench_serial`), so a refusal ends the check: no other speed is tried and the adapter is not reset again.
+   Nothing goes onto the bus before it. The simulated adapter answers `ATDPN` as a real one does: the number alone
+   after `ATTP6`, `A` first when the automatic search chose the protocol (also once it has found it).
+6. **The supply** (`bench::supply`): ten fresh `ATRV` readings a second apart (the clock is the caller's: the tests
+   count the waits), each inside a window and spreading less than a limit I set (`--volts`, `--spread`; the defaults,
+   12.5-14.5 V and under 0.2 V, are Icarus's own, from no source, and said so). A reading that does not come fails, as
+   does one outside the window or readings that spread too far. It is shown as the supply, not a battery's charge.
+7. **A bench, not a vehicle**: a presence check at 7B0, 780, 7C0 and 7C4 (a vehicle's other modules); the first that
+   answers ends the check, "this is a vehicle, not a bench", with nothing more sent. Then the
+   engine computer must answer at 7E0. A Sub CPU answering (7E9, or 709 for 701) is recorded, not failed. Toyota's
+   gateway (750) is not asked: it answers only a request carrying a module's address byte, which the check never sends
+   (`BenchLink` refuses one), so a plain presence check there proves nothing; detection rests on the four above.
+8. **What it reads** (`bench::Baseline`): every calibration ID and CVN each CPU gives, its name, the PIDs its bit maps
+   offer and the info types 09 00 lists, the VIN masked
+   (`vin::masked`), the identity values (22 F187 on, the VIN's masked), engine and road speed (both must read 0), PID
+   42 beside the adapter's average, the stored, pending and permanent codes and each CPU's monitors (recorded, never
+   cleared), and, for information, this computer's charger and battery from `/sys/class/power_supply`
+   (`bench::laptop_power_in`, tested on made-up trees; a test build reads no real one).
+
+Tests run it on `sim:bench` behind a rigged adapter that logs every command: every request that reached the adapter is
+on the allow-list and a read, no clear, no `ATSP` but `ATSP0` (of which there is none); the floor refuses 10, 11, 14,
+04, 27, 28, 2E, 2F, 31, 34-37, 3B, 3D, 23 and A8 with nothing sent, with the Read-Only list empty or naming the donor
+VIN and with a donor or blank VIN; no adapter, Bluetooth, Wi-Fi, a pty and links to one or to an `rfcomm` port are
+refused before anything is opened; `ATDPN` other than `6`, a supply unreadable, out of its window or unsteady, and the
+`vehicle` variant each fail; the Sub CPU is recorded and both calibration IDs are in the baseline.
+
 ## Discovery reads (ICA-125)
 
 `crates/icarus-obd/src/discover.rs`: four cheap reads that say what a module has, once it is known what the module
@@ -1284,6 +1340,9 @@ simulated vehicle on it, a stand-in like every `sim:` form, and the tests run th
   app has been tried with Icarus. A USB Ethernet adapter or dock on the cdc_ether or cdc_ncm driver with a gateway
   would be taken for a tether; the source says which interface and driver it took.
 
+- The bench check (ICA-193) is tested on the simulated bench ECM only: no real ECM has been on my bench yet. Its
+  supply limits are Icarus's defaults, from no source, and the addresses that tell a vehicle from a bench are the
+  simulated vehicle's (Toyota's); a make whose other modules sit elsewhere would need its own.
 - The discovery reads are tested on the simulated vehicle only. A module on 29-bit CAN gets none of them (as it gets
   no module data).
 - A changed module is asked again what the vehicle's record spared it (ICA-229), not what its `module-data.toml`
