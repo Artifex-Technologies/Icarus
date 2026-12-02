@@ -1393,7 +1393,17 @@ cells, a 2D graph or a 3D surface; versions of the image); **Logs** lists the re
 condition, with fuel cut while coasting and the warm-up counted apart and left out; its full-throttle stretches with commanded and measured lambda, a lean one in red; what limited the vehicle, and how
 far the speed the vehicle reports is off over a drive recorded with GPS: "Comparing drives"), charts it on one time line with its derived values (AFR as lambda x 14.7, total trims, manifold vacuum, the gear as the transmission reports it and by ratio), lays a chosen value out over engine speed and load like a tuner's table (each cell
 the mean of its readings), and draws the drive's GPS track coloured by speed when it was recorded with GPS (the shape only:
-no map is fetched). Start options:
+no map is fetched). A parked vehicle is left alone: when no module has answered the live values or a recording's sweeps
+for 30 seconds, the window stops asking for values and says "Parked" (requests every sweep keep an adapter such as the
+MX+ awake). Every 15 seconds it looks: it reads the battery (ATRV) and asks the engine computer for engine speed once;
+while a recording waits, it reads the battery every 2 seconds (an adapter command, nothing on the bus), so the next
+drive's start is caught within seconds. It reads the vehicle again when the battery reaches the charging level for the
+battery chosen in the Battery and charging card (13.2 V for an AGM, 13.0 V for a flooded one), when anything answers
+(the look's engine speed request, or a read I ask for, such as a scan), or at once when I start live values or a
+recording. A key off that answers CAN ERROR (nothing on the bus acknowledges a request) is the vehicle asleep too, not
+a broken link. Those looks may still keep an STN adapter such as the MX+ from sleeping; I have not checked that on one.
+An adapter that fails a look (its link gone, or three looks in a row) is let go, and a recording opens it again as it
+does after any drop. Start options:
 `--connect [--adapter A] --page modules --scan`, `--live`, `--page trail --gauges`, `--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]` with `--map NAME` and `--view cells|2d|3d`, `--learn [--mark TEXT]
 [--learn-seconds N]` (a learning watch at start, for demonstrations), `--read-only` (a read-only session: "The Read-Only
 switch"), `--guest` (a friend's vehicle: nothing kept, nothing changed: "Guest mode").
@@ -1572,7 +1582,25 @@ whether it had a fix as the part began, that it did not open, that the settings 
 "GPS"), and in a second part and later which drive it is a part of (`# part N of the drive that began in ...`). `--auto` (what the service runs)
 waits for the adapter (`--adapter`, `ICARUS_ADAPTER`, else the one the window connected to last), starts once the engine
 runs, and ends the drive once the engine has been off, or the adapter gone, for `--off-after` seconds (120); an engine
-started again within that time goes into a part file of the same drive. The adapter is held by one program at a time,
+started again within that time goes into a part file of the same drive. The window's Record drive stays on through a
+stop instead: its first file begins with the first row the vehicle answers (so a recording started long before the
+engine leaves no file of a header alone), and a file is closed once nothing has answered, the adapter has been gone, or
+the engine has been under 400 rpm with the vehicle standing, for 30 seconds; a hybrid moving on its battery, or the
+engine stopped for a short light, closes nothing. The next part file begins when that ends, its `# part` line saying
+what ended it (the engine started, the vehicle moved, the vehicle answered again, the adapter came back); a stop ends
+only on the engine running or the vehicle moving as read, so a missed speed reading starts no new part. While a file is
+closed, Record drive stays on and keeps the recording lock and the laptop awake (the lid closed at a stop for fuel does
+not suspend it). No rows are written while a file is closed: the stop's first 30 seconds are the closed part's last
+rows, and the next part's `# began:` line says when it ended, so how long the vehicle stood is known; idle time and idle
+fuel count only the engine running, which is never during such a stop. A part's file that cannot be made, written or
+closed ends the window's recording with the reason (the adapter stays connected); `icarus record` says it and tries
+again at the next row. A second recording in the same second gets a number, up to 100 names.
+`icarus obd data --every MS --csv FILE` closes its file once no module has answered for 30 seconds (never for the engine
+being off: a key-on watch of the doors and locks goes on), asks the silent modules again every 15 seconds, and goes on
+in a file beside it when one answers (`FILE-part2.csv`, or `FILE-part2-2.csv` and on when that name is taken, up to 100
+names, never over a file). A key off that answers CAN ERROR or UNABLE TO CONNECT is no answer, so the modules are not
+dropped for the run. Each row is flushed as it is written and a file is synced when it closes; a file that cannot be written ends the
+watch with the reason, the vehicle's module-data state saved first. The adapter is held by one program at a time,
 and while a drive is being recorded the window connects to no real adapter by itself and says so ("Which adapter the
 window connects to"); the service opens the remembered adapter only while the device there names itself an OBD
 adapter. A glitch does not end a recording: a failed sweep is tried again,

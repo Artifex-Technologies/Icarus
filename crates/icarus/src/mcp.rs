@@ -901,12 +901,17 @@ mod tests {
         );
     }
 
+    /// Taken by each test that asks `adapter_for`: one of them holds the recording lock a moment (in this run's own
+    /// home, shared by the tests side by side), which would refuse another's adapter meanwhile.
+    static RECORDING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// ICA-233's third review: an assistant's adapter. The remembered one is opened only while the device at it names
     /// itself an OBD adapter (`gate`, here the test's own); one named in the server's definition is used as named; and
     /// nothing is opened while a drive is being recorded (the recording lock held, as `icarus record`, the window's Record
     /// drive and `icarus obd live --csv` hold it), named or not.
     #[test]
     fn an_assistant_never_meets_a_recording_or_opens_a_bare_chip() {
+        let _one = RECORDING_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         fn bare_chip(spec: &str) -> Result<(), String> {
             Err(format!(
                 "{spec} is now CP2102 USB to UART Bridge Controller, which does not name itself an OBD adapter"
@@ -952,6 +957,7 @@ mod tests {
     /// whether this server's definition names it or the window remembers it; another adapter is used as before.
     #[test]
     fn an_assistant_never_talks_through_a_listening_device() {
+        let _one = RECORDING_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         fn adapter(_: &str) -> Result<(), String> {
             Ok(())
         }

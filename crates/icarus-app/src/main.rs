@@ -408,6 +408,10 @@ struct App {
     /// The cranking test (ICA-182): the battery maker's lowest cranking voltage as typed, one running, and the last
     /// result with where it was kept.
     crank: CrankCard,
+    /// The worker has parked the vehicle (ICA-180): no module answered, so only the battery is read until the engine runs.
+    parked: bool,
+    /// The battery fitted as last told to the worker (`Cmd::BatteryKind`), so a change of the card's choice is sent.
+    battery_told: Option<bool>,
     /// The bus monitor: the source (adapter or a Linux CAN interface), its last view.
     bus_can: bool,
     bus_ifname: String,
@@ -723,6 +727,8 @@ impl App {
             asking: false,
             charging: None,
             crank: CrankCard::default(),
+            parked: false,
+            battery_told: None,
             bus_can: false,
             bus_ifname: "can0".into(),
             bus_dbc_path: String::new(),
@@ -972,10 +978,17 @@ impl App {
                     .recording
                     .take()
                     .map_or((0, vec![list]), |r| (r.rows, r.said));
-                self.status = format!(
-                    "Recording {values} values to {} (the Logs page shows it as it comes in).",
-                    name(&path)
-                );
+                // ICA-180: a recording's first file is made with the first row the vehicle answers
+                self.status = if path.as_os_str().is_empty() {
+                    format!(
+                        "Recording {values} values: waiting for the first row the vehicle answers."
+                    )
+                } else {
+                    format!(
+                        "Recording {values} values to {} (the Logs page shows it as it comes in).",
+                        name(&path)
+                    )
+                };
                 self.recording = Some(Recording {
                     path,
                     values,
@@ -996,14 +1009,18 @@ impl App {
             worker::Rec::Stopped { rows, paths } => {
                 self.recording = None;
                 self.rec_lock = None;
-                self.status = format!(
-                    "Saved {rows} rows to {} (see the Logs page).",
-                    paths
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                self.status = if paths.is_empty() {
+                    "Recording stopped: no rows were recorded (the vehicle never answered).".into()
+                } else {
+                    format!(
+                        "Saved {rows} rows to {} (see the Logs page).",
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
                 if self.live_on {
                     self.send_live();
                 }
@@ -1163,6 +1180,15 @@ impl App {
                 Event::Connected(info) => {
                     self.link = Link::On;
                     self.dropped.clear();
+                    // ICA-180: a new connection is not parked, and its worker hears the battery fitted at once (its
+                    // charging level ends a parking), not only once the Battery and charging card is shown
+                    self.parked = false;
+                    self.battery_told = Some(self.battery_agm);
+                    let _ = self.tx.send(Cmd::BatteryKind(if self.battery_agm {
+                        icarus_obd::charging::Battery::Agm
+                    } else {
+                        icarus_obd::charging::Battery::Flooded
+                    }));
                     // the field shows the bench make this connection kept (ICA-222), none on any other: a reconnect,
                     // an auto-connect or another vehicle starts without it
                     self.bench_make = match &info.make {
@@ -1374,6 +1400,7 @@ impl App {
                 Event::Disconnected => {
                     self.link = Link::Off;
                     self.info = None;
+                    self.parked = false;
                     // a guest's report goes with its connection (ICA-172)
                     self.shown_report = None;
                     // a bench make belongs to the connection it was named for (ICA-222): gone with it
@@ -1516,6 +1543,7 @@ impl App {
                     self.module_data = Some(r.map(|b| *b));
                 }
                 Event::Recording(r) => self.on_recording(r),
+                Event::Parked(p) => self.parked = p,
                 Event::Reading { pid, value, at } => {
                     let h = self.history.entry(pid).or_default();
                     h.push_back((at, value));
@@ -2901,6 +2929,15 @@ impl App {
                     .weak(),
                 );
             }
+            // the battery fitted, for a parked vehicle's charging level (ICA-180)
+            if self.battery_told != Some(self.battery_agm) {
+                self.battery_told = Some(self.battery_agm);
+                let _ = self.tx.send(Cmd::BatteryKind(if self.battery_agm {
+                    icarus_obd::charging::Battery::Agm
+                } else {
+                    icarus_obd::charging::Battery::Flooded
+                }));
+            }
             ui.separator();
             if let Some(setup) = self.crank.ui(ui, pal, self.battery_agm) {
                 self.live_on = false;
@@ -3491,6 +3528,18 @@ impl App {
         if self.live_on && self.gauges_on {
             ui.label(RichText::new("The trail gauges are being read (their page); Start here reads these values instead.").weak());
         }
+        if self.parked {
+            ui.label(
+                RichText::new(format!(
+                    "Parked: no module answers, so the values are not asked for. Every {:.0} s the battery is read and \
+                     the engine computer asked once; the values come back when the battery shows the engine running \
+                     or anything answers. To read now: Stop and Start here, start a recording, or run any read (Scan, \
+                     a report).",
+                    worker::PARKED_LOOK
+                ))
+                .color(pal.amber),
+            );
+        }
         ui.horizontal(|ui| {
             if self.live_on && !self.gauges_on {
                 if ui.button("Stop").clicked() {
@@ -3510,7 +3559,7 @@ impl App {
                 self.gauges_on = false;
                 self.send_live();
             }
-            if let Some((rows, n, file)) = self.recording.as_ref().map(|r| (r.rows, r.values, r.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())) {
+            if let Some((rows, n, file)) = self.recording.as_ref().map(|r| (r.rows, r.values, r.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "no file yet: waiting for the first row the vehicle answers".into()))) {
                 if ui.button("Stop recording").clicked() {
                     self.stop_recording();
                 }

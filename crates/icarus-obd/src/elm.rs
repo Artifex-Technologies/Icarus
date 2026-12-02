@@ -298,6 +298,19 @@ pub enum ObdError {
     ReadOnly(String),
 }
 
+impl ObdError {
+    /// Whether this is no answer rather than a failure: NO DATA, UNABLE TO CONNECT, or a CAN error (with the key off
+    /// nothing on the bus acknowledges a request, and some adapters say CAN ERROR for it). A sleeping vehicle answers
+    /// so; a dead link (`Io`) or an answer that does not add up is a failure (ICA-180).
+    pub fn is_silence(&self) -> bool {
+        match self {
+            ObdError::NoData | ObdError::NoConnection(_) => true,
+            ObdError::Adapter(m) => m.to_uppercase().contains("CAN ERROR"),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for ObdError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -497,6 +510,9 @@ pub struct Elm {
     sums: std::collections::HashMap<crate::record::Asked, (u64, u8)>,
     /// How many requests the record spared on this connection.
     pub spared: usize,
+    /// How many requests onto the bus brought an answer back on this connection (lines of hex: a module's data or its
+    /// refusal), whoever asked: a parked window reads the vehicle again once one does (ICA-180).
+    pub answered: u64,
     /// The make named for a bench ECU on this connection (ICA-222, `benchmake::bind`): kept only when its VIN was blank
     /// when it was named, and gone with the connection.
     bench: Option<String>,
@@ -767,6 +783,7 @@ impl Elm {
             refused: Default::default(),
             sums: Default::default(),
             spared: 0,
+            answered: 0,
             bench: None,
             count: Count::default(),
             obd_on_uds: false,
@@ -820,12 +837,17 @@ impl Elm {
     /// first). Never the reading from when it connected (`voltage`, for showing): the write paths judge the battery by
     /// this, and an hour-old 12.6 V says nothing about the battery now.
     pub fn measure_voltage(&mut self) -> Option<f64> {
-        self.command("ATRV", Duration::from_secs(2))
-            .ok()
-            .and_then(|r| {
-                r.first()
-                    .and_then(|v| v.trim().trim_end_matches('V').parse::<f64>().ok())
-            })
+        self.read_voltage().ok().flatten()
+    }
+
+    /// `measure_voltage`, with what went wrong kept: an error when the adapter could not be asked (`ObdError::Io`: the
+    /// link is gone) or did not answer in time, None when it answered with no number. A parked window tells a dead
+    /// adapter from a sleeping vehicle by it (ICA-180).
+    pub fn read_voltage(&mut self) -> Result<Option<f64>, ObdError> {
+        Ok(self
+            .command("ATRV", Duration::from_secs(2))?
+            .first()
+            .and_then(|v| v.trim().trim_end_matches('V').parse::<f64>().ok()))
     }
 
     /// Whether the port this adapter was opened on is a cable all the way (`Port::wired`). Judged by the open port
@@ -888,7 +910,7 @@ impl Elm {
                 .to_uppercase()
         };
         let echo = squash(cmd);
-        Ok(text
+        let lines: Vec<String> = text
             .split(['\r', '\n', '>'])
             .map(|l| l.trim().to_string())
             .filter(|l| {
@@ -897,7 +919,20 @@ impl Elm {
                     && !l.starts_with("SEARCHING")
                     && !l.starts_with("BUS INIT")
             })
-            .collect())
+            .collect();
+        // a request answered: a line of hex (a module's data or refusal, ISO-TP's "0:" counters included), not words
+        // such as NO DATA or CAN ERROR
+        let request = cmd.len() >= 2 && cmd.bytes().all(|b| b.is_ascii_hexdigit());
+        if request
+            && lines.iter().any(|l| {
+                l.bytes().any(|b| b.is_ascii_hexdigit())
+                    && l.bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b == b' ' || b == b':')
+            })
+        {
+            self.answered += 1;
+        }
+        Ok(lines)
     }
 
     fn raw_request(&mut self, hex: &str, timeout: Duration) -> Result<Vec<String>, ObdError> {

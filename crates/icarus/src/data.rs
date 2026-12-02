@@ -1138,6 +1138,76 @@ struct Watch<'a> {
     today: String,
     /// The set was chosen for this vehicle just now: the state is saved even if nothing else changes.
     new_set: bool,
+    /// `--csv` with `--every` (ICA-180): the rows go to part files, the first the file named; one is closed once no
+    /// module has answered for `drive::STOPPED_CLOSE` (the vehicle asleep), and the next begins when one answers again.
+    /// None: the rows go to the `csv` given to `run`, one file.
+    parts: Option<Parts<'a>>,
+}
+
+/// A part file of a watch: written a row at a time, each row flushed as it is written, synced when the part closes.
+trait PartFile: Write {
+    /// Flushed and synced to the disk: the part is done.
+    fn sync(&mut self) -> std::io::Result<()>;
+}
+
+impl PartFile for std::io::BufWriter<std::fs::File> {
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.flush()?;
+        self.get_ref().sync_all()
+    }
+}
+
+/// While a watch's file is closed for a silence (ICA-180), how often the modules that stopped answering are asked
+/// again (seconds): a module three reads unanswered is otherwise asked nothing more in the run.
+const ASK_AGAIN: f64 = 15.0;
+
+/// Where a watch's rows go part by part (ICA-180), and the clock its stops are timed by.
+struct Parts<'a> {
+    /// Part `n` (from 1) opened: its file and its name, for what is said.
+    open: &'a dyn Fn(u32) -> Result<(Box<dyn PartFile>, String), String>,
+    /// Seconds from anywhere (the computer's clock; a test's counted one).
+    clock: &'a dyn Fn() -> f64,
+}
+
+/// The file for part `n` of `--csv FILE`: the file itself first (replaced, as one pass's `--csv` is), then
+/// `FILE-part2.csv` and on beside it, never over a file already there: a name taken (an earlier run's part) gets a
+/// number (`FILE-part2-2.csv`), as a drive recording's part does.
+fn csv_part(file: &str, n: u32) -> Result<(Box<dyn PartFile>, String), String> {
+    let open = |name: &str, new: bool| {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true);
+        if new {
+            o.create_new(true);
+        } else {
+            o.create(true).truncate(true);
+        }
+        o.open(name)
+    };
+    if n == 1 {
+        let f = open(file, false).map_err(|x| format!("{file}: {x}"))?;
+        return Ok((Box::new(std::io::BufWriter::new(f)), file.to_string()));
+    }
+    let p = std::path::Path::new(file);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut k = 1;
+    loop {
+        let name = p
+            .with_file_name(if k == 1 {
+                format!("{stem}-part{n}.csv")
+            } else {
+                format!("{stem}-part{n}-{k}.csv")
+            })
+            .display()
+            .to_string();
+        match open(&name, true) {
+            Ok(f) => return Ok((Box::new(std::io::BufWriter::new(f)), name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 100 => k += 1,
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
 }
 
 /// How a run ended.
@@ -1173,9 +1243,18 @@ impl Watch<'_> {
         let start = Instant::now();
         let mut pass = 0u64;
         let mut stopped = None;
+        // ICA-180, with `parts`: the part being written (None while closed for a silence), its number, since when no
+        // module has answered; and a file that could not be written, which ends the run after the state is saved
+        let mut part: Option<(Box<dyn PartFile>, String)> = None;
+        let mut part_no = 0u32;
+        let mut silent_since: Option<f64> = None;
+        let mut looked = 0.0f64;
+        let mut failed: Option<String> = None;
         'passes: loop {
             let t0 = Instant::now();
             let first = pass == 0;
+            // whether any module gave values this pass (none: asleep, unless every request was not due)
+            let (mut gave, mut asked) = (false, false);
             for m in &self.chosen {
                 if let Err(why) = moddata::reachable(m) {
                     if first {
@@ -1210,6 +1289,8 @@ impl Watch<'_> {
                     }
                 }
                 for (r, o) in &got {
+                    gave |= matches!(o, Outcome::Values(_));
+                    asked |= !matches!(o, Outcome::NotDue);
                     changed |= state.record(moddata::key(m, r), o, &self.today);
                     note_outcome(&mut last, m, r, o);
                     match o {
@@ -1251,7 +1332,62 @@ impl Watch<'_> {
                     let names: Vec<&str> = columns.iter().map(|c| c.1.as_str()).collect();
                     println!("\ntime_s, {}", names.join(", "));
                     if let Some(f) = csv.as_mut() {
-                        writeln!(f, "{}", csv_header(&columns)).map_err(|x| x.to_string())?;
+                        if let Err(x) = writeln!(f, "{}", csv_header(&columns)) {
+                            failed = Some(x.to_string());
+                            break 'passes;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = &self.parts {
+                // nothing answering (the vehicle asleep) closes the part once it has lasted STOPPED_CLOSE; a module
+                // answering again begins the next. Engine speed is not asked: a key-on, engine-off watch of the doors
+                // and locks goes on, and no request is added to the pass
+                let now = (p.clock)();
+                if !gave && asked {
+                    let since = *silent_since.get_or_insert(now);
+                    let after = icarus_obd::drive::STOPPED_CLOSE.as_secs_f64();
+                    if now - since >= after {
+                        if let Some((mut w, name)) = part.take() {
+                            if let Err(x) = w.sync() {
+                                failed = Some(format!("{name}: {x}"));
+                                break 'passes;
+                            }
+                            println!(
+                                "No module has answered for {after:.0} s: {name} is closed; the rows go on in a new file \
+                                 when one answers again (each asked again every {ASK_AGAIN:.0} s)."
+                            );
+                            looked = now;
+                        }
+                    }
+                }
+                // closed for a silence, the modules a silence dropped are asked again now and then (the next pass)
+                if part.is_none() && !first && now - looked >= ASK_AGAIN {
+                    looked = now;
+                    pacer.ask_again();
+                }
+                if gave {
+                    silent_since = None;
+                }
+                if part.is_none() && (first || gave) {
+                    part_no += 1;
+                    let opened = (p.open)(part_no).and_then(|(mut w, name)| {
+                        writeln!(w, "{}", csv_header(&columns))
+                            .and_then(|_| w.flush())
+                            .map_err(|x| format!("{name}: {x}"))?;
+                        Ok((w, name))
+                    });
+                    match opened {
+                        Ok((w, name)) => {
+                            if part_no > 1 {
+                                println!("A module answers again: the rows go on in {name}.");
+                            }
+                            part = Some((w, name));
+                        }
+                        Err(why) => {
+                            failed = Some(why);
+                            break 'passes;
+                        }
                     }
                 }
             }
@@ -1260,7 +1396,17 @@ impl Watch<'_> {
                 let t = format!("{:.2}", start.elapsed().as_secs_f64());
                 println!("{t}, {}", cells.join(", "));
                 if let Some(f) = csv.as_mut() {
-                    writeln!(f, "{t},{}", cells.join(",")).map_err(|x| x.to_string())?;
+                    if let Err(x) = writeln!(f, "{t},{}", cells.join(",")) {
+                        failed = Some(x.to_string());
+                        break 'passes;
+                    }
+                }
+                // each row flushed as it is written, so a crash keeps every row before it
+                if let Some((w, name)) = part.as_mut() {
+                    if let Err(x) = writeln!(w, "{t},{}", cells.join(",")).and_then(|_| w.flush()) {
+                        failed = Some(format!("{name}: {x}"));
+                        break 'passes;
+                    }
                 }
             }
             pass += 1;
@@ -1279,9 +1425,17 @@ impl Watch<'_> {
         if pass == 0 && !self.set.set.source.attribution.is_empty() {
             println!("\n{}", self.set.set.source.attribution);
         }
-        // what the vehicle did is kept however the run ended
-        if changed {
+        if let Some((mut w, name)) = part.take() {
+            if let Err(x) = w.sync() {
+                failed.get_or_insert(format!("{name}: {x}"));
+            }
+        }
+        // what the vehicle did is kept however the run ended, a file that could not be written included
+        if changed || failed.is_some() {
             save(state)?;
+        }
+        if let Some(why) = failed {
+            return Err(why);
         }
         match stopped {
             // stopped before anything was asked: that is an error (a recording owns the adapter)
@@ -1748,8 +1902,19 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
     if every.is_some() {
         actuator::catch_interrupt();
     }
-    let mut csv = args
-        .opt("csv")
+    // ICA-180: watched over time (--every), the file is closed once the engine has been stopped a while and a new one
+    // begins beside it when it runs again; one pass writes the one file
+    let file = args.opt("csv").map(str::to_string);
+    let open_part = |n: u32| csv_part(file.as_deref().unwrap_or_default(), n);
+    let t0 = Instant::now();
+    let clock = || t0.elapsed().as_secs_f64();
+    let parts = (every.is_some() && file.is_some()).then_some(Parts {
+        open: &open_part,
+        clock: &clock,
+    });
+    let mut csv = file
+        .as_deref()
+        .filter(|_| parts.is_none())
         .map(|p| std::fs::File::create(p).map_err(|x| format!("{p}: {x}")))
         .transpose()?;
     let watch = Watch {
@@ -1768,6 +1933,7 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         show_refused: args.opt("refused").is_some(),
         today: today(),
         new_set,
+        parts,
     };
     let stand_in = icarus_obd::link::Link::stand_in(&elm).is_some();
     let ran = watch.run(
@@ -2166,6 +2332,7 @@ mod tests {
             show_refused: false,
             today: "2026-11-14".into(),
             new_set: true,
+            parts: None,
         }
     }
 
@@ -2221,6 +2388,241 @@ mod tests {
             assert_eq!(fields(l), n, "{l}");
         }
         assert!(saved >= 1);
+    }
+
+    /// A part file kept in memory, shared with the test.
+    struct Kept(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Kept {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl PartFile for Kept {
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The simulated vehicle, engine off (the key on), behind a port that answers NO DATA to every request to the
+    /// vehicle while the counted clock is in `asleep`, and keeps every request sent.
+    struct Sleepy {
+        car: SimCar,
+        said: std::collections::VecDeque<u8>,
+        clock: std::sync::Arc<std::sync::Mutex<f64>>,
+        asleep: std::ops::Range<f64>,
+        /// What it says while asleep: NO DATA, or a key off's CAN ERROR.
+        says: &'static [u8],
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl icarus_obd::port::Port for Sleepy {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            let line: String = data
+                .iter()
+                .map(|b| *b as char)
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_uppercase();
+            self.sent.lock().unwrap().push(line.clone());
+            if !line.starts_with("AT") && self.asleep.contains(&*self.clock.lock().unwrap()) {
+                self.said.extend(self.says.iter());
+                return Ok(());
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            if self.said.is_empty() {
+                return self.car.recv(buf, timeout);
+            }
+            let n = buf.len().min(self.said.len());
+            for (b, s) in buf.iter_mut().zip(self.said.drain(..n)) {
+                *b = s;
+            }
+            Ok(n)
+        }
+    }
+
+    /// ICA-180 (review): `obd data --every --csv` closes its file only once no module has answered for 30 s, never
+    /// for the engine being off: a key-on, engine-off watch (0 rpm) keeps its file, so a door or lock toggled then is
+    /// kept. Asleep from 20 s to 70 s: the file is closed 30 s in, nothing written while closed, and a second begins
+    /// when the modules answer again, each with the header. No engine speed request (01 0C) is added to the passes. A
+    /// pass a second on a counted clock (moved by the waits between passes).
+    #[test]
+    fn a_silence_closes_the_csv_and_an_answer_begins_the_next() {
+        use std::sync::{Arc, Mutex};
+        STOP_AFTER.with(|s| s.set(u32::MAX));
+        let set = sim();
+        let all = |_: &ValueDef| true;
+        let clock = Arc::new(Mutex::new(0.0f64));
+        let sent: Arc<Mutex<Vec<String>>> = Default::default();
+        let mut elm = Elm::connect(Box::new(Sleepy {
+            car: SimCar::engine_off(),
+            said: Default::default(),
+            clock: clock.clone(),
+            asleep: 20.0..70.0,
+            says: b"NO DATA\r\r>",
+            sent: sent.clone(),
+        }))
+        .unwrap();
+        sent.lock().unwrap().clear();
+        type File = Arc<Mutex<Vec<u8>>>;
+        let files: Arc<Mutex<Vec<File>>> = Default::default();
+        let f = files.clone();
+        let open = move |n: u32| -> Result<(Box<dyn PartFile>, String), String> {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            f.lock().unwrap().push(buf.clone());
+            Ok((Box::new(Kept(buf)), format!("doors-part{n}.csv")))
+        };
+        let c = clock.clone();
+        let now = move || *c.lock().unwrap();
+        // a long --every, so a wait always comes (a slow pass never skips one): the clock is the test's
+        let mut w = watch(&set, &all, Some(Duration::from_secs(60)), Some(100));
+        w.parts = Some(Parts {
+            open: &open,
+            clock: &now,
+        });
+        let c = clock.clone();
+        w.run(
+            &mut elm,
+            &mut Pacer::new(Instant::now, no_sleep, stop_after),
+            &mut State::default(),
+            &mut |_| Ok(()),
+            None,
+            &move |_| *c.lock().unwrap() += 1.0,
+        )
+        .unwrap();
+        let files = files.lock().unwrap();
+        assert_eq!(files.len(), 2, "two files");
+        let text: Vec<String> = files
+            .iter()
+            .map(|b| String::from_utf8(b.lock().unwrap().clone()).unwrap())
+            .collect();
+        let rows = |t: &str| t.lines().count() - 1;
+        for t in &text {
+            assert!(t.starts_with("time_s,"), "each part has the header: {t}");
+        }
+        // the first: 0 s to the close 30 s into the silence (20 s to 50 s); the modules asked again every 15 s from
+        // the close, at 65 s (still asleep) and 80 s: the second from the pass after, 81 s, to the 100th pass
+        assert_eq!(rows(&text[0]), 50, "{}", text[0]);
+        assert_eq!(rows(&text[1]), 19, "{}", text[1]);
+        assert!(
+            !sent.lock().unwrap().iter().any(|l| l == "010C"),
+            "no engine speed request"
+        );
+    }
+
+    /// ICA-180 (second review): a key off that answers CAN ERROR all night is no answer, not a failure: the modules are
+    /// not dropped for good, and the watch goes on in a second file when they answer again.
+    #[test]
+    fn a_key_off_that_answers_can_error_resumes() {
+        use std::sync::{Arc, Mutex};
+        STOP_AFTER.with(|s| s.set(u32::MAX));
+        let set = sim();
+        let all = |_: &ValueDef| true;
+        let clock = Arc::new(Mutex::new(0.0f64));
+        let mut elm = Elm::connect(Box::new(Sleepy {
+            car: SimCar::engine_off(),
+            said: Default::default(),
+            clock: clock.clone(),
+            asleep: 10.0..400.0,
+            says: b"CAN ERROR\r\r>",
+            sent: Default::default(),
+        }))
+        .unwrap();
+        let opened = std::cell::Cell::new(0);
+        let open = |_: u32| -> Result<(Box<dyn PartFile>, String), String> {
+            opened.set(opened.get() + 1);
+            Ok((Box::new(Kept(Default::default())), "doors.csv".into()))
+        };
+        let c = clock.clone();
+        let now = move || *c.lock().unwrap();
+        let mut w = watch(&set, &all, Some(Duration::from_secs(60)), Some(420));
+        w.parts = Some(Parts {
+            open: &open,
+            clock: &now,
+        });
+        let c = clock.clone();
+        w.run(
+            &mut elm,
+            &mut Pacer::new(Instant::now, no_sleep, stop_after),
+            &mut State::default(),
+            &mut |_| Ok(()),
+            None,
+            &move |_| *c.lock().unwrap() += 1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            opened.get(),
+            2,
+            "a second file once the modules answer again"
+        );
+    }
+
+    /// ICA-180 (review): a part's name already taken (an earlier run's `FILE-part2.csv`) gets a number, never an error
+    /// mid-drive; and a part that cannot be opened ends the watch with the reason, the state saved first.
+    #[test]
+    fn a_part_takes_the_next_free_name_and_a_failure_still_saves() {
+        let dir = std::env::temp_dir().join(format!("icarus-data-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doors.csv").display().to_string();
+        std::fs::write(dir.join("doors-part2.csv"), "an earlier run's\n").unwrap();
+        let (_, name) = csv_part(&file, 2).unwrap();
+        assert!(name.ends_with("doors-part2-2.csv"), "{name}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("doors-part2.csv")).unwrap(),
+            "an earlier run's\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // the second part cannot be opened: the run ends with why, and the state was saved after it
+        use std::sync::{Arc, Mutex};
+        STOP_AFTER.with(|s| s.set(u32::MAX));
+        let set = sim();
+        let all = |_: &ValueDef| true;
+        let clock = Arc::new(Mutex::new(0.0f64));
+        let mut elm = Elm::connect(Box::new(Sleepy {
+            car: SimCar::engine_off(),
+            said: Default::default(),
+            clock: clock.clone(),
+            asleep: 5.0..40.0,
+            says: b"NO DATA\r\r>",
+            sent: Default::default(),
+        }))
+        .unwrap();
+        let refused = std::cell::Cell::new(false);
+        let open = |n: u32| -> Result<(Box<dyn PartFile>, String), String> {
+            if n > 1 {
+                refused.set(true);
+                return Err("doors-part2.csv: the disk is full".into());
+            }
+            Ok((Box::new(Kept(Default::default())), "doors.csv".into()))
+        };
+        let c = clock.clone();
+        let now = move || *c.lock().unwrap();
+        let mut w = watch(&set, &all, Some(Duration::from_secs(60)), Some(60));
+        w.parts = Some(Parts {
+            open: &open,
+            clock: &now,
+        });
+        let saved_after = std::cell::Cell::new(false);
+        let c = clock.clone();
+        let why = w
+            .run(
+                &mut elm,
+                &mut Pacer::new(Instant::now, no_sleep, stop_after),
+                &mut State::default(),
+                &mut |_| {
+                    saved_after.set(refused.get());
+                    Ok(())
+                },
+                None,
+                &move |_| *c.lock().unwrap() += 1.0,
+            )
+            .unwrap_err();
+        assert!(why.contains("the disk is full"), "{why}");
+        assert!(saved_after.get(), "the state saved after the failure");
     }
 
     #[test]

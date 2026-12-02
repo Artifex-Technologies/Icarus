@@ -28,7 +28,10 @@
 //!
 //! When the engine stops and starts again during one recording (a stop for fuel), the next rows go into a new part file
 //! (`drive-...-part2.csv`): one file per ignition cycle. A row is flushed as it is written, and a part is closed (flushed
-//! and synced) when it ends, so a recording cut off by a crash keeps every row before it.
+//! and synced) when it ends, so a recording cut off by a crash keeps every row before it. A recorder made by
+//! `Recorder::start_closing` (the window's, ICA-180) instead begins its first part with its first row, closes the part
+//! being written once nothing has answered, the adapter has been gone, or the engine has been stopped with the vehicle
+//! standing, for `STOPPED_CLOSE`, so a parked vehicle's file is not left open, and begins the next when that ends.
 //!
 //! `run` is the recording loop of `icarus record`: it waits for the adapter (trying again while the vehicle sleeps), with
 //! `--auto` waits for the engine to run and ends the drive once the engine has been off or the adapter gone for a while,
@@ -68,6 +71,11 @@ pub fn drive_set(offered: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 /// Engine speed at or above this is the engine running (a cranking engine turns at 150-300 rpm).
 pub const RUNNING_RPM: f64 = 400.0;
+
+/// How long a stop lasts (nothing answering, the adapter gone, or the engine under `RUNNING_RPM` with the vehicle
+/// standing) before the window's recording closes its file (ICA-180: `Recorder::start_closing`); the next file begins
+/// when the stop ends.
+pub const STOPPED_CLOSE: Duration = Duration::from_secs(30);
 
 /// The least time between two module-data requests of a recording: a sweep of the standard values keeps its pace, and
 /// module values (which change slowly: temperatures, learned corrections) come every few seconds each.
@@ -737,23 +745,59 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect()
 }
 
+/// Where a part's rows go: written and flushed row by row, synced to the disk when the part ends.
+trait PartOut: Write + Send {
+    fn sync(&mut self) -> std::io::Result<()>;
+}
+
+impl PartOut for std::io::BufWriter<std::fs::File> {
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.flush()?;
+        self.get_ref().sync_all()
+    }
+}
+
 /// A part being written.
 struct Part {
     path: PathBuf,
-    out: std::io::BufWriter<std::fs::File>,
+    out: Box<dyn PartOut>,
     t0: Option<f64>,
 }
 
 impl Part {
+    /// Flushed and synced: what is written is on the disk. The part stays as it is when this fails.
+    fn finish(&mut self) -> Result<(), String> {
+        self.out
+            .sync()
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
     fn close(mut self) -> Result<PathBuf, String> {
-        self.out
-            .flush()
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        self.out
-            .get_ref()
-            .sync_all()
-            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        self.finish()?;
         Ok(self.path)
+    }
+}
+
+/// Why a sweep failed: the link (the caller tries again, or opens the adapter again) or the recording's own file (a
+/// part that could not be made, written or closed: never the adapter's fault, ICA-180).
+#[derive(Debug)]
+pub enum SweepError {
+    Link(ObdError),
+    File(String),
+}
+
+impl From<ObdError> for SweepError {
+    fn from(e: ObdError) -> Self {
+        SweepError::Link(e)
+    }
+}
+
+impl std::fmt::Display for SweepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            SweepError::Link(e) => write!(f, "{e}"),
+            SweepError::File(e) => write!(f, "the recording's file: {e}"),
+        }
     }
 }
 
@@ -804,6 +848,11 @@ pub struct Sweep {
     pub rpm: Option<f64>,
     /// A new part file began with this sweep (the engine started again).
     pub new_part: Option<PathBuf>,
+    /// The part being written was closed with this sweep, and why: a stop that lasted the recorder's close time
+    /// (ICA-180, `Recorder::start_closing`).
+    pub closed: Option<(PathBuf, Stop)>,
+    /// The new part (`new_part`) begins after a part closed for this stop, ended this way (ICA-180).
+    pub resumed: Option<(Stop, Ended)>,
     /// What to say: a value no longer read, a module request dropped.
     pub notes: Vec<String>,
     /// How fast it records, said once after the first `RATE_AFTER_S` (ICA-218): the rows a second and how often the watched
@@ -816,6 +865,51 @@ impl Sweep {
     pub fn running(&self) -> Option<bool> {
         self.rpm.map(|r| r >= RUNNING_RPM)
     }
+}
+
+/// Why a recording that closes its file through a stop (`Recorder::start_closing`, ICA-180) closed one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The engine under `RUNNING_RPM` with the vehicle standing (under 1 km/h).
+    Engine,
+    /// Nothing answering: the vehicle or the adapter asleep (the window parked).
+    Silent,
+    /// The adapter gone (dropped, unplugged, out of range).
+    NoAdapter,
+}
+
+impl Stop {
+    /// What lasted, in words: "the engine has been stopped (the vehicle standing)".
+    pub fn words(self) -> &'static str {
+        match self {
+            Stop::Engine => "the engine has been stopped (the vehicle standing)",
+            Stop::Silent => "nothing has answered (the vehicle or the adapter asleep)",
+            Stop::NoAdapter => "the adapter has been gone",
+        }
+    }
+
+    /// What ended it, in words, for the next part's header and what is said: "the engine started after a stop", "the
+    /// adapter came back, the vehicle moving".
+    pub fn ended_by(self, by: Ended) -> String {
+        let now = match by {
+            Ended::Engine => "the engine running",
+            Ended::Moved => "the vehicle moving",
+        };
+        match (self, by) {
+            (Stop::Engine, Ended::Engine) => "the engine started after a stop".into(),
+            (Stop::Engine, Ended::Moved) => "the vehicle moved after a stop".into(),
+            (Stop::Silent, _) => format!("the vehicle answered again after a silence, {now}"),
+            (Stop::NoAdapter, _) => format!("the adapter came back, {now}"),
+        }
+    }
+}
+
+/// What ended a stop (ICA-180): the engine running, or the vehicle moving with it under running speed (a hybrid on its
+/// battery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Engine,
+    Moved,
 }
 
 /// A drive being recorded.
@@ -845,7 +939,8 @@ pub struct Recorder {
     ran: bool,
     stopped: bool,
     pub vin: Option<String>,
-    /// Kept while recording: the computer does not sleep.
+    /// Kept while recording, a part closed for a stop included: the computer does not sleep (a lid closed at a stop
+    /// for fuel would suspend it, and the rest of the trip would be lost).
     _awake: Option<crate::power_guard::Inhibit>,
     /// Why the computer could not be kept awake, when it could not (said once, when the recording starts).
     pub awake_missing: Option<String>,
@@ -859,6 +954,14 @@ pub struct Recorder {
     rate_after: f64,
     /// The `# fuel:` line's source, asked as each part begins (ICA-211).
     fuel: Option<crate::fuel::FuelSource>,
+    /// Close the part being written once a stop has lasted this long (seconds), and begin the next when it ends
+    /// (ICA-180: `start_closing`); None: a part stays open through a stop, as `icarus record`'s does (its `--auto` ends
+    /// the drive at `Config::off_after` instead).
+    close_after: Option<f64>,
+    /// The stop going on: since when, and what it is now.
+    stop: Option<(f64, Stop)>,
+    /// The part was closed for this stop, and the next begins when it ends.
+    resting: Option<Stop>,
 }
 
 impl Recorder {
@@ -870,6 +973,42 @@ impl Recorder {
 
     /// `start`, with a value read in turn that never answers in its first `prune_after` seconds no longer asked (ICA-87).
     pub fn start_pruning(plan: Plan, prune_after: f64) -> Result<Recorder, String> {
+        let mut r = Recorder::made(plan, prune_after)?;
+        r.next_part(None)?;
+        Ok(r)
+    }
+
+    /// A recording that closes its file through a stop (ICA-180: the window's Record drive): `start_pruning`, but its
+    /// first part is made with the first row the vehicle answers (no file of a header alone for a vehicle that never
+    /// answered), and a part is closed once a stop has lasted `after`: nothing answering (`Stop::Silent`), the adapter
+    /// gone (`idle` with `Stop::NoAdapter`), or the engine under `RUNNING_RPM` with the vehicle standing
+    /// (`Stop::Engine`; a hybrid moving on its battery is no stop). The next part begins when the stop ends: something
+    /// answers again, and the engine runs or the vehicle moves. The computer is kept awake only while a part is written.
+    pub fn start_closing(
+        plan: Plan,
+        prune_after: f64,
+        after: Duration,
+    ) -> Result<Recorder, String> {
+        let mut r = Recorder::made(plan, prune_after)?;
+        r.close_after = Some(after.as_secs_f64());
+        Ok(r)
+    }
+
+    /// The recorder `plan` makes, with no part yet (the computer kept awake from now on, when the plan says so).
+    fn made(plan: Plan, prune_after: f64) -> Result<Recorder, String> {
+        let (awake, awake_missing) = if plan.keep_awake {
+            match crate::power_guard::Inhibit::recording("Recording a drive") {
+                Ok(i) => (Some(i), None),
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "{e}: recording anyway, but the computer may sleep (the lid closed) and stop it"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let mut gps_missing = plan
             .settings_error
             .as_ref()
@@ -943,20 +1082,7 @@ impl Recorder {
                 names.push(raw_name(m, r));
             }
         }
-        let (awake, awake_missing) = if plan.keep_awake {
-            match crate::power_guard::Inhibit::recording("Recording a drive") {
-                Ok(i) => (Some(i), None),
-                Err(e) => (
-                    None,
-                    Some(format!(
-                        "{e}: recording anyway, but the computer may sleep (the lid closed) and stop it"
-                    )),
-                ),
-            }
-        } else {
-            (None, None)
-        };
-        let mut r = Recorder {
+        Ok(Recorder {
             fast,
             rest,
             rest_at: 0,
@@ -983,9 +1109,10 @@ impl Recorder {
             rate_said: false,
             rate_after: RATE_AFTER_S,
             fuel: plan.fuel,
-        };
-        r.next_part()?;
-        Ok(r)
+            close_after: None,
+            stop: None,
+            resting: None,
+        })
     }
 
     /// What the recording says about its GPS as it starts (ICA-234): the line, and a notice's title when it is worth one
@@ -1073,21 +1200,25 @@ impl Recorder {
             .unwrap_or_default()
     }
 
-    /// Ends the part being written (if any) and begins the next.
-    fn next_part(&mut self) -> Result<PathBuf, String> {
-        if let Some(p) = self.part.take() {
-            self.closed.push(p.close()?);
+    /// Ends the part being written (if any) and begins the next; `after`: the stop a part was closed for before it, and
+    /// what ended it. Nothing changes until the new file is made: a part that cannot be closed stays the one written, a
+    /// file that cannot be made is tried again at the next row.
+    fn next_part(&mut self, after: Option<(Stop, Ended)>) -> Result<PathBuf, String> {
+        if let Some(p) = self.part.as_mut() {
+            p.finish()?;
         }
-        self.part_no += 1;
+        let no = self.part_no + 1;
+        // the file's name says when its rows begin (a recording that waits for its first row: when that came)
+        let stamp = if no == 1 { stamp() } else { self.stamp.clone() };
         // a guest's drive is not recorded (ICA-172): asked before each part's file is made
         crate::guest::writes("a recording")?;
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let base = if self.part_no == 1 {
-            format!("drive-{}", self.stamp)
+        let base = if no == 1 {
+            format!("drive-{stamp}")
         } else {
-            format!("drive-{}-part{}", self.stamp, self.part_no)
+            format!("drive-{stamp}-part{no}")
         };
-        // never over another file: a second recording in the same second gets a number
+        // never over another file: a second recording in the same second gets a number (up to 100 names)
         let mut n = 1;
         let (path, file) = loop {
             let name = if n == 1 {
@@ -1114,10 +1245,11 @@ impl Recorder {
             head.push(line.replace(['\r', '\n'], " "));
         }
         head.push(self.gps_line());
-        if self.part_no > 1 {
+        if no > 1 {
             head.push(format!(
-                "# part {} of the drive that began in drive-{}.csv (the engine started again)",
-                self.part_no, self.stamp
+                "# part {no} of the drive that began in drive-{stamp}.csv ({})",
+                after.map_or("the engine started again".into(), |(was, by)| was
+                    .ended_by(by))
             ));
         }
         writeln!(
@@ -1128,14 +1260,48 @@ impl Recorder {
         )
         .and_then(|_| out.flush())
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        // the new file made: the part before it (finished above) is closed, and this one begins
+        if let Some(p) = self.part.take() {
+            self.closed.push(p.path);
+        }
         self.part = Some(Part {
             path: path.clone(),
-            out,
+            out: Box::new(out),
             t0: None,
         });
+        self.part_no = no;
+        self.stamp = stamp;
         self.ran = false;
         self.stopped = false;
         Ok(path)
+    }
+
+    /// At `t`, a stop of this kind: one a sweep saw, or with no sweep made (`Stop::Silent` while the window is parked,
+    /// `Stop::NoAdapter` while the adapter is gone). The stop is noted when it was not already (its kind now the latest),
+    /// and with `start_closing` the part being written is closed once it has lasted the close time (the computer still
+    /// kept awake). The part's path and why, when it was closed now; a part that cannot be closed (synced) stays the one
+    /// written, and the error says why.
+    pub fn idle(&mut self, t: f64, why: Stop) -> Result<Option<(PathBuf, Stop)>, String> {
+        let since = match &mut self.stop {
+            Some((since, was)) => {
+                *was = why;
+                *since
+            }
+            None => {
+                self.stop = Some((t, why));
+                t
+            }
+        };
+        match (self.close_after, self.part.is_some()) {
+            (Some(after), true) if t - since >= after => {
+                self.part.as_mut().expect("a part").finish()?;
+                let p = self.part.take().expect("a part").path;
+                self.closed.push(p.clone());
+                self.resting = Some(why);
+                Ok(Some((p, why)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Closes the recording: the part being written flushed and synced. Every part's path, oldest first.
@@ -1149,8 +1315,15 @@ impl Recorder {
     /// One sweep at `t` seconds (any clock that goes on through the recording): the fast values and `extra` (values the
     /// live view wants besides), two of the rest in turn, a module request when one is due; a row written when anything
     /// answered. An adapter error is returned as it is (the caller tries again, or opens the adapter again): nothing is
-    /// written for that sweep.
-    pub fn sweep(&mut self, link: &mut dyn Link, extra: &[u8], t: f64) -> Result<Sweep, ObdError> {
+    /// written for that sweep. No answer at all (NO DATA, UNABLE TO CONNECT, a CAN error: the vehicle asleep,
+    /// `ObdError::is_silence`) is a sweep with nothing in it, not an error. A file that cannot be made or written is
+    /// `SweepError::File`.
+    pub fn sweep(
+        &mut self,
+        link: &mut dyn Link,
+        extra: &[u8],
+        t: f64,
+    ) -> Result<Sweep, SweepError> {
         let mut ask = self.fast.clone();
         for p in extra {
             if !ask.contains(p) {
@@ -1175,8 +1348,8 @@ impl Recorder {
                     }
                 }
             }
-            Err(ObdError::NoData) => {}
-            Err(e) => return Err(e),
+            Err(e) if e.is_silence() => {}
+            Err(e) => return Err(e.into()),
         }
         s.rpm = s.values.iter().find(|v| v.0 == 0x0C).map(|v| v.1);
         // a value read in turn that never answered in the first minute is no longer asked (ICA-87)
@@ -1198,16 +1371,53 @@ impl Recorder {
                 ));
             }
         }
-        // the engine started again after it stopped in this part: a new part, one per ignition cycle
-        match s.running() {
-            Some(true) if self.ran && self.stopped => {
-                let p = self.next_part().map_err(ObdError::Garbled)?;
-                s.new_part = Some(p);
-                self.ran = true;
+        if self.close_after.is_some() {
+            // ICA-180: a stop that lasts closes the part; one that ends begins the next. A stop ends only on the engine
+            // running or the vehicle moving as read: a sweep that did not read the speed ends none (no chain of tiny
+            // parts from a missed reading)
+            let kmh = s.values.iter().find(|v| v.0 == 0x0D).map(|v| v.1);
+            let by = if s.running() == Some(true) {
+                Some(Ended::Engine)
+            } else if kmh.is_some_and(|k| k >= 1.0) {
+                Some(Ended::Moved)
+            } else {
+                None
+            };
+            let engine_stop =
+                matches!(self.stop, Some((_, Stop::Engine))) || self.resting == Some(Stop::Engine);
+            let stop = if s.values.is_empty() {
+                Some(Stop::Silent)
+            } else if by.is_some() {
+                None
+            } else if s.running() == Some(false) || engine_stop || self.resting.is_some() {
+                Some(Stop::Engine)
+            } else {
+                None
+            };
+            match (stop, by) {
+                (Some(why), _) => s.closed = self.idle(t, why).map_err(SweepError::File)?,
+                (None, by) => {
+                    self.stop = None;
+                    if let (Some(was), Some(by)) = (self.resting, by) {
+                        s.new_part =
+                            Some(self.next_part(Some((was, by))).map_err(SweepError::File)?);
+                        self.resting = None;
+                        s.resumed = Some((was, by));
+                    }
+                }
             }
-            Some(true) => self.ran = true,
-            Some(false) if self.ran => self.stopped = true,
-            _ => {}
+        } else {
+            // the engine started again after it stopped in this part: a new part, one per ignition cycle
+            match s.running() {
+                Some(true) if self.ran && self.stopped => {
+                    let p = self.next_part(None).map_err(SweepError::File)?;
+                    s.new_part = Some(p);
+                    self.ran = true;
+                }
+                Some(true) => self.ran = true,
+                Some(false) if self.ran => self.stopped = true,
+                _ => {}
+            }
         }
         // the module requests: one in turn when due, then the watched ones (ICA-218), within the sweep's budget (only while
         // the vehicle answers)
@@ -1260,6 +1470,14 @@ impl Recorder {
                 }
             }
         }
+        // a recording that waits for its first row (`start_closing`) makes its first part now, and a stop going on counts
+        // from it
+        if self.part_no == 0 {
+            s.new_part = Some(self.next_part(None).map_err(SweepError::File)?);
+            if let Some((since, _)) = &mut self.stop {
+                *since = t;
+            }
+        }
         let Some(part) = self.part.as_mut() else {
             return Ok(s);
         };
@@ -1267,7 +1485,7 @@ impl Recorder {
         let line: Vec<String> = cells.iter().map(cell_text).collect();
         writeln!(part.out, "{:.2},{}", t - t0, line.join(","))
             .and_then(|_| part.out.flush())
-            .map_err(|e| ObdError::Garbled(format!("{}: {e}", part.path.display())))?;
+            .map_err(|e| SweepError::File(format!("{}: {e}", part.path.display())))?;
         self.rows += 1;
         s.row = true;
         // once, after the first RATE_AFTER_S: how fast it records, and how often the watched values came (ICA-218)
@@ -1749,7 +1967,12 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
-            Err(e) => {
+            // the file, not the adapter: said, and the part is tried again at the next row
+            Err(SweepError::File(e)) => {
+                d.say(&format!("The recording's file: {e}"));
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(SweepError::Link(e)) => {
                 glitches += 1;
                 if matches!(e, ObdError::Io(_)) || glitches >= cfg.glitches {
                     d.say(&format!(
@@ -2468,6 +2691,231 @@ mod tests {
         let rpm = s.find(&["engine speed [rpm]"]).unwrap();
         assert!(s.cols[rpm][0].is_some_and(|r| r >= RUNNING_RPM));
         assert_eq!(s.t[0], 0.0, "each part's time from its start");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The simulated vehicle replaying a made-up drive on a clock the test moves, behind a port that answers NO DATA to
+    /// every request to the vehicle while `quiet` (the vehicle asleep).
+    struct Quiet {
+        car: SimCar,
+        said: std::collections::VecDeque<u8>,
+        quiet: Arc<AtomicBool>,
+    }
+
+    impl crate::port::Port for Quiet {
+        fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            let line: String = data
+                .iter()
+                .map(|b| *b as char)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if self.quiet.load(Ordering::SeqCst) && !line.to_uppercase().starts_with("AT") {
+                self.said.extend(b"NO DATA\r\r>".iter());
+                return Ok(());
+            }
+            self.car.send(data)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            if self.said.is_empty() {
+                return self.car.recv(buf, timeout);
+            }
+            let n = buf.len().min(self.said.len());
+            for (b, s) in buf.iter_mut().zip(self.said.drain(..n)) {
+                *b = s;
+            }
+            Ok(n)
+        }
+        fn stand_in(&self) -> Option<crate::link::StandIn> {
+            self.car.stand_in()
+        }
+    }
+
+    /// A made-up drive, a row a second: (from, to, rpm, km/h).
+    fn drive_text(spans: &[(u32, u32, f64, f64)]) -> String {
+        let mut s = String::from("time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\"\n");
+        for &(a, b, rpm, kmh) in spans {
+            for t in a..b {
+                s += &format!("{t}.00,{rpm:.2},{kmh:.2}\n");
+            }
+        }
+        s
+    }
+
+    /// ICA-180 (review): a recorder made by `start_closing` (the window's) closes its part only for a stop that lasts
+    /// `STOPPED_CLOSE`: the engine under running speed with the vehicle standing, nothing answering, or the adapter gone;
+    /// never for a hybrid moving on its battery (0 rpm at 30 mph) or a start-stop light shorter than that. Each part is
+    /// closed with what happened, and the next is headed with what ended it. Two rows a second on the test's clock.
+    #[test]
+    fn a_stop_that_lasts_closes_the_file() {
+        let dir = scratch("stopped-close");
+        let clock = Arc::new(Mutex::new(0.0f64));
+        let c = clock.clone();
+        let text = drive_text(&[
+            (0, 10, 1500.0, 50.0),
+            (10, 60, 0.0, 48.0), // a hybrid on its battery: no stop
+            (60, 80, 0.0, 0.0),  // the engine stopped at a light, 20 s: no stop that lasts
+            (80, 90, 800.0, 20.0),
+            (90, 130, 0.0, 0.0), // stopped and standing for 40 s: closed at 120 s
+            (130, 300, 900.0, 10.0),
+        ]);
+        let car = SimCar::new()
+            .replaying(&text, Arc::new(move || *c.lock().unwrap()))
+            .unwrap();
+        let quiet = Arc::new(AtomicBool::new(false));
+        let mut elm = Elm::connect(Box::new(Quiet {
+            car,
+            said: Default::default(),
+            quiet: quiet.clone(),
+        }))
+        .unwrap();
+        let mut r =
+            Recorder::start_closing(plan(&mut elm, &dir, false), 60.0, STOPPED_CLOSE).unwrap();
+        let mut closed = Vec::new();
+        let mut began = Vec::new();
+        for k in 0..400 {
+            let t = k as f64 * 0.5;
+            *clock.lock().unwrap() = t;
+            // the vehicle asleep from 150 s to 190 s: nothing answers
+            quiet.store((150.0..190.0).contains(&t), Ordering::SeqCst);
+            let s = r.sweep(&mut elm, &[], t).unwrap();
+            if let Some(c) = s.closed {
+                closed.push((t, c.1));
+            }
+            if s.new_part.is_some() {
+                began.push((t, s.resumed));
+            }
+        }
+        assert_eq!(
+            closed,
+            vec![(120.0, Stop::Engine), (180.0, Stop::Silent)],
+            "the hybrid stretch and the short light close nothing"
+        );
+        assert_eq!(
+            began,
+            vec![
+                (0.0, None),
+                (130.0, Some((Stop::Engine, Ended::Engine))),
+                (190.0, Some((Stop::Silent, Ended::Engine)))
+            ]
+        );
+        let files = r.close().unwrap();
+        assert_eq!(files.len(), 3, "{files:?}");
+        let second = std::fs::read_to_string(&files[1]).unwrap();
+        assert!(
+            second.contains("# part 2 of the drive")
+                && second.contains(&Stop::Engine.ended_by(Ended::Engine)),
+            "{second}"
+        );
+        assert!(std::fs::read_to_string(&files[2])
+            .unwrap()
+            .contains(&Stop::Silent.ended_by(Ended::Engine)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A part's file that takes rows but fails to sync (a disk gone full, a card pulled).
+    struct Failing;
+    impl Write for Failing {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("the disk is full"))
+        }
+    }
+    impl PartOut for Failing {
+        fn sync(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("the disk is full"))
+        }
+    }
+
+    /// ICA-180 (second review): a part's file is never lost silently. A first part whose file cannot be made (its
+    /// folder not writable) is a file error, not an adapter's, and is made at the next row once it can be; a part that
+    /// cannot be closed for a stop stays the one written, with the error said, and the stop is not taken as done; the
+    /// computer is kept awake through a part closed for a stop; and a part begun when the adapter came back says so.
+    #[test]
+    fn a_part_is_never_lost_to_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("file-errors");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut p = plan(&mut elm, &dir, false);
+        p.keep_awake = true;
+        let mut r = Recorder::start_closing(p, 60.0, STOPPED_CLOSE).unwrap();
+        assert!(r._awake.is_some(), "kept awake from the start");
+        // root opens a file in a folder it may not write; the refusal is only asked of an ordinary user
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let e = r.sweep(&mut elm, &[], 0.0).unwrap_err();
+            assert!(matches!(e, SweepError::File(_)), "{e}");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let s = r.sweep(&mut elm, &[], 0.5).unwrap();
+        assert!(s.row && s.new_part.is_some(), "made at the next row");
+        assert!(r
+            .path()
+            .is_some_and(|p| p.ends_with(format!("drive-{}.csv", r.stamp))));
+        // the adapter gone 30 s: closed, the computer still kept awake; it comes back with the engine running
+        assert_eq!(r.idle(1.0, Stop::NoAdapter).unwrap(), None);
+        assert!(r.idle(31.0, Stop::NoAdapter).unwrap().is_some());
+        assert!(r._awake.is_some(), "kept awake through a closed part");
+        let s = r.sweep(&mut elm, &[], 32.0).unwrap();
+        assert_eq!(s.resumed, Some((Stop::NoAdapter, Ended::Engine)));
+        let second = s.new_part.unwrap();
+        assert!(std::fs::read_to_string(&second)
+            .unwrap()
+            .contains("(the adapter came back, the engine running)"));
+        // a part that cannot be synced: the close fails, is said, and the part stays the one written
+        r.part.as_mut().unwrap().out = Box::new(Failing);
+        assert_eq!(r.idle(40.0, Stop::NoAdapter).unwrap(), None);
+        let why = r.idle(70.0, Stop::NoAdapter).unwrap_err();
+        assert!(why.contains("the disk is full"), "{why}");
+        assert!(r.part.is_some() && r.resting.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ICA-180 (review): a recording that waits for its first row makes no file while nothing answers (a Record drive
+    /// started long before the vehicle wakes), its first when the vehicle answers; with no sweep at all (the adapter
+    /// gone) a part is closed 30 s on, said as the adapter gone. A recorder made by `start` (`icarus record`'s, whose
+    /// `--auto` ends the drive at `off_after`) keeps its part open through the same stops.
+    #[test]
+    fn a_recording_begins_with_its_first_row() {
+        let dir = scratch("first-row");
+        let quiet = Arc::new(AtomicBool::new(false));
+        let mut elm = Elm::connect(Box::new(Quiet {
+            car: SimCar::new(),
+            said: Default::default(),
+            quiet: quiet.clone(),
+        }))
+        .unwrap();
+        let p = plan(&mut elm, &dir, false);
+        quiet.store(true, Ordering::SeqCst);
+        let mut r = Recorder::start_closing(p, 60.0, STOPPED_CLOSE).unwrap();
+        for k in 0..100 {
+            let s = r.sweep(&mut elm, &[], k as f64 * 0.5).unwrap();
+            assert!(s.closed.is_none() && s.new_part.is_none() && !s.row);
+        }
+        assert!(r.path().is_none() && std::fs::read_dir(&dir).map_or(0, |d| d.count()) == 0);
+        quiet.store(false, Ordering::SeqCst);
+        let s = r.sweep(&mut elm, &[], 50.0).unwrap();
+        assert!(s.row && s.new_part.is_some() && s.resumed.is_none());
+        assert_eq!(r.idle(60.0, Stop::NoAdapter).unwrap(), None);
+        assert_eq!(r.idle(89.9, Stop::NoAdapter).unwrap(), None);
+        let (_, why) = r.idle(90.0, Stop::NoAdapter).unwrap().unwrap();
+        assert_eq!(why, Stop::NoAdapter);
+        assert_eq!(r.close().unwrap().len(), 1);
+        // icarus record's recorder: one part through the silence
+        let mut r = Recorder::start(plan(&mut elm, &dir, false)).unwrap();
+        assert!(r.sweep(&mut elm, &[], 0.0).unwrap().row);
+        quiet.store(true, Ordering::SeqCst);
+        for k in 1..100 {
+            assert!(r
+                .sweep(&mut elm, &[], k as f64 * 0.5)
+                .unwrap()
+                .closed
+                .is_none());
+        }
+        assert_eq!(r.close().unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

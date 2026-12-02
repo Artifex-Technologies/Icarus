@@ -1,6 +1,7 @@
 //! The vehicle side of the window: one thread owns the adapter (its reads block for up to seconds), takes commands from the
 //! window and sends back what it found. The window never waits on the vehicle.
 
+use icarus_obd::drive::{Stop, SweepError};
 use icarus_obd::elm::{Elm, ObdError};
 use icarus_obd::garage::{self, Described};
 use icarus_obd::j1979::{self, DtcKind, FreezeFrame, Monitors};
@@ -22,6 +23,9 @@ pub enum Cmd {
     /// (ICA-111: the advice under 12.4 V is said before the yes). A read: nothing goes onto the bus, and a running test
     /// is not ended by it. Answered with `Event::Battery`.
     Battery,
+    /// The battery fitted, as the Battery and charging card has it: a parked vehicle is read again once the battery
+    /// reaches its charging level (ICA-180, `charging::charging_level`). Ends nothing.
+    BatteryKind(icarus_obd::charging::Battery),
     /// The Guest switch (ICA-172: `icarus_obd::guest`), on or off: taken only between connections (a connection made
     /// as a guest stays one to its end), and answered with `Event::Guest`. A window started with `--guest` stays a guest
     /// whatever this says.
@@ -307,6 +311,9 @@ pub enum Event {
     /// A health check as kept and compared (ICA-214), or why it could not be read.
     Health(Result<Box<icarus_obd::health::Health>, String>),
     Charging(icarus_obd::charging::Check),
+    /// The vehicle is parked (true: no module answered for `PARKED_AFTER`, so nothing is asked but the battery) or read
+    /// again (false: the battery showed the engine running). ICA-180.
+    Parked(bool),
     /// A cranking test's result and where it was kept (or why not), or why it did not run.
     Crank(CrankResult),
     Bus(Box<BusView>),
@@ -371,6 +378,36 @@ fn open(spec: &str) -> Result<Elm, String> {
         .map_err(|e| format!("{spec}: {e}"))
 }
 
+/// After this long with no module answering the window's reads (live values, a recording's sweeps), the worker stops
+/// asking and says the vehicle is parked (ICA-180): requests every sweep would keep an adapter such as the MX+ awake.
+pub const PARKED_AFTER: f64 = 30.0;
+/// While parked, the battery is read (ATRV) this often, and the reads go on once it shows the engine running.
+pub const PARKED_LOOK: f64 = 15.0;
+/// While parked with a recording waiting, the battery is read this often (an adapter command, nothing on the bus), so
+/// the next drive's start is caught within seconds; the engine speed request stays every `PARKED_LOOK`.
+pub const RECORDING_LOOK: f64 = 2.0;
+/// How long a parked worker waits between looks at the clock (commands are taken between them).
+const PARKED_STEP: Duration = Duration::from_millis(250);
+
+/// The worker's clock and pause for what it times itself (ICA-180: parking, a recording's stops): the computer's, or a
+/// test's counted ones, so no test waits out 30 s or asserts a time measured by the computer's clock.
+pub(crate) struct Pace {
+    /// Seconds from anywhere.
+    pub now: Box<dyn Fn() -> f64>,
+    pub sleep: Box<dyn Fn(Duration)>,
+}
+
+impl Pace {
+    /// The computer's clock, from now, and its sleep.
+    fn real() -> Pace {
+        let t0 = Instant::now();
+        Pace {
+            now: Box::new(move || t0.elapsed().as_secs_f64()),
+            sleep: Box::new(std::thread::sleep),
+        }
+    }
+}
+
 /// `run`, with the adapters opened by `open` and the session floor asked through `floor` (a test gives simulated vehicles
 /// and a floor of its own).
 pub(crate) fn run_with(
@@ -381,6 +418,21 @@ pub(crate) fn run_with(
     open: &dyn Fn(&str) -> Result<Elm, String>,
     floor: Floor,
 ) {
+    run_paced(rx, tx, fence, repaint, open, floor, Pace::real())
+}
+
+/// `run_with`, timed by `pace` (a test gives a counted clock).
+pub(crate) fn run_paced(
+    rx: Receiver<Cmd>,
+    tx: Sender<Event>,
+    fence: fn() -> icarus_obd::fence::Fence,
+    repaint: impl Fn() + Send + 'static,
+    open: &dyn Fn(&str) -> Result<Elm, String>,
+    floor: Floor,
+    pace: Pace,
+) {
+    let now = &pace.now;
+    let pause = &pace.sleep;
     let send = |e: Event| {
         let _ = tx.send(e);
         repaint();
@@ -403,7 +455,7 @@ pub(crate) fn run_with(
     let mut recorder: Option<icarus_obd::drive::Recorder> = None;
     let mut notifier = icarus_obd::notify::Notifier::system(false);
     let mut glitches = 0u32;
-    let mut reopened = Instant::now();
+    let mut reopened = now();
     // the adapter dropped while recording and has not come back: when the recording stops, the window is told the
     // connection is gone, so it connects again by itself rather than show a link that is not there
     let mut lost = false;
@@ -418,6 +470,16 @@ pub(crate) fn run_with(
     let mut bench: Option<String> = None;
     // what the modules did with each request, kept in the vehicle's record (ICA-70)
     let mut outcomes: Vec<icarus_obd::record::Outcome> = Vec::new();
+    // ICA-180: when a module last answered the window's reads, whether the vehicle is parked (nothing asked but a look
+    // every PARKED_LOOK), when it last looked and how many looks in a row failed, the adapter's count of answers when
+    // it parked (one more ends the parking), and the battery fitted (its charging level ends it too)
+    let mut answered = now();
+    let mut parked = false;
+    let mut looked = now();
+    let mut probed = now();
+    let mut look_failures = 0u32;
+    let mut answers_seen = 0u64;
+    let mut battery = icarus_obd::charging::Battery::Agm;
     let mut last_kept = Instant::now();
     loop {
         // a module left out of a broadcast's answers is shown, never lost silently (each once a connection)
@@ -432,6 +494,24 @@ pub(crate) fn run_with(
                     .map(|(at, id, b)| (at.duration_since(start).as_secs_f64(), id, b))
                     .collect(),
             ));
+        }
+        // ICA-180: a module answered something asked while parked (a scan, a report, the look's engine speed): the
+        // vehicle is awake, and the window reads it again
+        // a command that took a while (a charging check, a scan) gives the reads their own PARKED_AFTER from its
+        // last answer, so it does not park them at once
+        if let Some(n) = elm
+            .as_ref()
+            .map(|e| e.answered)
+            .filter(|n| *n > answers_seen)
+        {
+            answers_seen = n;
+            answered = now();
+            if std::mem::take(&mut parked) {
+                send(Event::Parked(false));
+                send(Event::Status(
+                    "A module answered: the window reads the vehicle again.".into(),
+                ));
+            }
         }
         let busy = test.is_some() || recorder.is_some() || (!live.is_empty() && elm.is_some());
         // the vehicle's record: written every few seconds while busy, and whenever the worker is about to wait
@@ -491,6 +571,10 @@ pub(crate) fn run_with(
                 send(Event::Battery(
                     elm.as_mut().and_then(icarus_obd::elm::Elm::measure_voltage),
                 ));
+                continue;
+            }
+            Some(Cmd::BatteryKind(b)) => {
+                battery = b;
                 continue;
             }
             // anything else ends a running test first
@@ -579,6 +663,11 @@ pub(crate) fn run_with(
                         calibration = read.line;
                         elm = Some(e);
                         lost = false;
+                        // a new connection: the vehicle answered it, so it is not parked (ICA-180)
+                        if std::mem::take(&mut parked) {
+                            send(Event::Parked(false));
+                        }
+                        answered = now();
                         // the one line a guest session leaves (ICA-172): that it ran, with no VIN
                         if icarus_obd::guest::on() {
                             icarus_obd::audit::guest_session("a connection in the window");
@@ -599,6 +688,7 @@ pub(crate) fn run_with(
                 calibration = None;
                 connection = None;
                 live.clear();
+                parked = false;
                 send(Event::Disconnected);
             }
             Some(Cmd::Scan { profile, sweep }) => {
@@ -613,6 +703,14 @@ pub(crate) fn run_with(
                 }
             }
             Some(Cmd::Live(pids)) => {
+                // ICA-180: reads asked for now are tried (a parked vehicle is read again, given its own PARKED_AFTER
+                // before a silence parks it once more); with nothing more to read, there is no parking to show
+                if !pids.is_empty() || recorder.is_none() {
+                    answered = now();
+                    if std::mem::take(&mut parked) {
+                        send(Event::Parked(false));
+                    }
+                }
                 live = pids;
             }
             Some(Cmd::RecordQuiet(q)) => notifier.quiet = q,
@@ -670,6 +768,16 @@ pub(crate) fn run_with(
                         }
                         send(Event::Recording(Rec::Said(line)));
                         glitches = 0;
+                        // a recording asked for is tried at once, parked or not (ICA-180)
+                        answered = now();
+                        if std::mem::take(&mut parked) {
+                            send(Event::Parked(false));
+                        }
+                        if r.path().is_none() {
+                            send(Event::Status(
+                                "Recording: its first file begins with the first row the vehicle answers.".into(),
+                            ));
+                        }
                         recorder = Some(r);
                     }
                     Err(why) => send(Event::Recording(Rec::Failed(why))),
@@ -1050,7 +1158,11 @@ pub(crate) fn run_with(
                 }
             }
             Some(Cmd::BusStop) => {}
-            Some(Cmd::TestHold) | Some(Cmd::TestStop) | Some(Cmd::Battery) | Some(Cmd::Quit) => {}
+            Some(Cmd::TestHold)
+            | Some(Cmd::TestStop)
+            | Some(Cmd::Battery)
+            | Some(Cmd::BatteryKind(_))
+            | Some(Cmd::Quit) => {}
             None if test.is_some() => {
                 if last_hold.elapsed() > Duration::from_millis(500) {
                     end_test(&mut elm, &mut test, "the button was let go", &send);
@@ -1076,14 +1188,130 @@ pub(crate) fn run_with(
                     }
                 }
             }
+            // ICA-180: no module has answered the window's reads for a while: parked, nothing more asked of the vehicle
+            None if !parked && elm.is_some() && now() - answered >= PARKED_AFTER => {
+                parked = true;
+                // the first look at once; anything a module answers from now on ends the parking (the loop's top)
+                looked = now() - PARKED_LOOK;
+                probed = now() - PARKED_LOOK;
+                look_failures = 0;
+                answers_seen = elm.as_ref().map_or(0, |e| e.answered);
+                send(Event::Parked(true));
+                send(Event::Status(parked_words(battery)));
+            }
+            None if parked => {
+                let t = now();
+                let closed = recorder.as_mut().map(|r| r.idle(t, Stop::Silent));
+                if let Some(c) = closed {
+                    said_closed(c, &mut recorder, &mut notifier, &send);
+                }
+                let Some(e) = elm.as_mut() else {
+                    // the adapter is gone: the recording opens it again (ICA-112), and the next answer ends the parking
+                    parked = false;
+                    send(Event::Parked(false));
+                    continue;
+                };
+                // the battery every PARKED_LOOK, or every RECORDING_LOOK while a recording waits (an adapter command,
+                // nothing on the bus), so the next drive's start is not missed; the engine speed request every
+                // PARKED_LOOK
+                let every = if recorder.is_some() {
+                    RECORDING_LOOK
+                } else {
+                    PARKED_LOOK
+                };
+                if t - looked < every {
+                    pause(PARKED_STEP);
+                    continue;
+                }
+                looked = t;
+                let level = icarus_obd::charging::charging_level(battery);
+                // the battery, then (it not at the charging level, and the engine speed request due) one engine speed
+                // request: any answer to it ends the parking, since nothing answered before (the key on, the engine
+                // running or not)
+                let look = match e.read_voltage() {
+                    Ok(Some(v)) if v >= level => Look::Charging(v),
+                    Ok(_) if t - probed < PARKED_LOOK => {
+                        look_failures = 0;
+                        Look::Asleep
+                    }
+                    Ok(_) => {
+                        look_failures = 0;
+                        probed = t;
+                        match j1979::read(e, 0x0C) {
+                            Ok(r) if !r.is_empty() => Look::Answered(r[0].value),
+                            Err(ObdError::Io(x)) => Look::Gone(x.to_string()),
+                            _ => Look::Asleep,
+                        }
+                    }
+                    Err(x) => {
+                        look_failures += 1;
+                        if matches!(x, ObdError::Io(_)) || look_failures >= GLITCHES {
+                            Look::Gone(x.to_string())
+                        } else {
+                            Look::Asleep
+                        }
+                    }
+                };
+                match look {
+                    Look::Asleep => pause(PARKED_STEP),
+                    Look::Charging(v) => {
+                        parked = false;
+                        answered = t;
+                        send(Event::Parked(false));
+                        send(Event::Status(format!(
+                            "The battery reads {v:.1} V: the engine runs, so the window reads the vehicle again."
+                        )));
+                    }
+                    Look::Answered(rpm) => {
+                        parked = false;
+                        answered = t;
+                        send(Event::Parked(false));
+                        send(Event::Status(format!(
+                            "The engine computer answered ({rpm:.0} rpm) after the silence: the window reads the \
+                             vehicle again."
+                        )));
+                    }
+                    Look::Gone(why) => {
+                        // a dead link is not a sleeping vehicle: the adapter is let go, as a recording's sweeps let it go
+                        parked = false;
+                        send(Event::Parked(false));
+                        elm = None;
+                        connection = None;
+                        reopened = now();
+                        if recorder.is_some() {
+                            lost = true;
+                            send(Event::Status(format!(
+                                "The adapter stopped answering while parked ({why}): the recording goes on once it \
+                                 is back."
+                            )));
+                        } else {
+                            vin = None;
+                            calibration = None;
+                            live.clear();
+                            send(Event::Status(format!(
+                                "The adapter stopped answering while parked ({why})."
+                            )));
+                            send(Event::Disconnected);
+                        }
+                    }
+                }
+            }
             None if recorder.is_some() => {
-                let t = start.elapsed().as_secs_f64();
+                let t = now();
                 notifier.tick(t);
                 let Some(e) = elm.as_mut() else {
+                    // the adapter is gone: a stop that lasts closes the recording's file (ICA-180)
+                    let closed = recorder.as_mut().map(|r| r.idle(t, Stop::NoAdapter));
+                    if let Some(c) = closed {
+                        said_closed(c, &mut recorder, &mut notifier, &send);
+                        if recorder.is_none() {
+                            continue;
+                        }
+                    }
                     // ICA-112: the adapter dropped while recording: opened again every few seconds, the same recording
                     // going on once it answers (a new connection, so no earlier confirmation carries over)
-                    if reopened.elapsed() >= REOPEN && !spec.is_empty() {
-                        reopened = Instant::now();
+                    if now() - reopened >= REOPEN.as_secs_f64() && !spec.is_empty() {
+                        reopened = now();
                         // a new connection: no bench make carries over (ICA-222)
                         if let Ok((mut e, mut info)) = connect(open, &spec, &profiles, None) {
                             if recorder.as_ref().is_some_and(|r| r.vin != info.vin) {
@@ -1109,20 +1337,26 @@ pub(crate) fn run_with(
                             glitches = 0;
                             elm = Some(e);
                             lost = false;
+                            answered = now();
                             send(Event::Connected(Box::new(info)));
                             if let Some(c) = read.said {
                                 send(Event::Status(c));
                             }
                         }
                     } else {
-                        std::thread::sleep(Duration::from_millis(80));
+                        pause(Duration::from_millis(80));
                     }
                     continue;
                 };
-                let r = recorder.as_mut().expect("recording");
-                match r.sweep(e, &live, t) {
+                let swept = recorder.as_mut().expect("recording").sweep(e, &live, t);
+                match swept {
                     Ok(mut s) => {
                         glitches = 0;
+                        if !s.values.is_empty() {
+                            answered = t;
+                        }
+                        said_closed(Ok(s.closed.take()), &mut recorder, &mut notifier, &send);
+                        let Some(r) = recorder.as_mut() else { continue };
                         for (pid, value) in &s.values {
                             send(Event::Reading {
                                 pid: *pid,
@@ -1138,12 +1372,22 @@ pub(crate) fn run_with(
                             send(Event::Recording(Rec::Said(rate)));
                         }
                         if let Some(p) = s.new_part.take() {
-                            send(Event::Status(format!(
-                                "The engine started again: recording goes on in {}.",
-                                p.file_name()
-                                    .map(|f| f.to_string_lossy().into_owned())
-                                    .unwrap_or_default()
-                            )));
+                            let file = p
+                                .file_name()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            send(Event::Status(match s.resumed {
+                                Some((was, by)) => format!(
+                                    "{}: the recording goes on in {file}.",
+                                    capitalized(&was.ended_by(by))
+                                ),
+                                None if r.closed.is_empty() => format!("Recording to {file}."),
+                                None => {
+                                    format!(
+                                        "The engine started again: recording goes on in {file}."
+                                    )
+                                }
+                            }));
                             send(Event::Recording(Rec::Started {
                                 path: p,
                                 values: r.values(),
@@ -1154,41 +1398,55 @@ pub(crate) fn run_with(
                             send(Event::Recording(Rec::Rows(r.rows)));
                         } else {
                             // nothing answered (the ignition off?): not at full speed
-                            std::thread::sleep(Duration::from_millis(150));
+                            pause(Duration::from_millis(150));
                         }
                     }
-                    Err(err) => {
+                    // the recording's own file, not the adapter: the recording ends, said (the adapter is kept)
+                    Err(SweepError::File(why)) => {
+                        file_failed(&why, &mut recorder, &mut notifier, &send)
+                    }
+                    Err(SweepError::Link(err)) => {
                         glitches += 1;
                         if matches!(err, ObdError::Io(_)) || glitches >= GLITCHES {
                             elm = None;
                             connection = None;
                             lost = true;
-                            reopened = Instant::now();
+                            reopened = now();
                             send(Event::Status(format!(
                                 "The adapter stopped answering ({err}): the recording goes on once it is back."
                             )));
                         } else {
-                            std::thread::sleep(Duration::from_millis(150));
+                            pause(Duration::from_millis(150));
                         }
                     }
                 }
             }
             None => {
                 let Some(e) = elm.as_mut() else { continue };
-                // up to six values a request on CAN (j1979::read_many)
+                // up to six values a request on CAN (j1979::read_many); a vehicle that answers none (asleep: every
+                // request NO DATA, which read_many gives as no readings) is not asked at full speed
                 match j1979::read_many(e, &live) {
                     Ok(all) => {
+                        let t = now();
+                        let mut any = false;
                         for (pid, r) in all {
                             if let Some(x) = r.iter().find(|x| x.from == "7E8").or(r.first()) {
+                                any = true;
                                 send(Event::Reading {
                                     pid,
                                     value: x.value,
-                                    at: start.elapsed().as_secs_f64(),
+                                    at: t,
                                 });
                             }
                         }
+                        if any {
+                            answered = t;
+                        } else {
+                            pause(Duration::from_millis(150));
+                        }
                     }
-                    Err(ObdError::NoData) => {}
+                    // no answer at all (a CAN error with the key off among them): the vehicle asleep, not a failure
+                    Err(e) if e.is_silence() => pause(Duration::from_millis(150)),
                     Err(err) => {
                         live.clear();
                         send(Event::Failed(err.to_string()));
@@ -1197,6 +1455,85 @@ pub(crate) fn run_with(
             }
         }
     }
+}
+
+/// What a parked worker's look found (ICA-180).
+enum Look {
+    /// Nothing answered, and the battery is under the charging level.
+    Asleep,
+    /// The battery at the charging level: the engine runs.
+    Charging(f64),
+    /// The engine computer answered the look's engine speed request (rpm).
+    Answered(f64),
+    /// The adapter is gone (its link failed, or it failed `GLITCHES` looks in a row): why.
+    Gone(String),
+}
+
+/// What the window says when it parks (ICA-180): why, what it still sends, and how to read the vehicle again.
+fn parked_words(battery: icarus_obd::charging::Battery) -> String {
+    format!(
+        "Parked: no module has answered for {PARKED_AFTER:.0} s, so the window stops asking for values. Every \
+         {PARKED_LOOK:.0} s it reads the battery (ATRV; every {RECORDING_LOOK:.0} s while a recording waits) and asks the \
+         engine computer for engine speed once; it reads \
+         again when the battery reaches {:.1} V (the charging level for {}) or anything answers. Those looks may keep \
+         an STN adapter such as the MX+ from sleeping (not checked on one). To read now: stop and start Live data, \
+         start a recording, or run any read (Scan, a report).",
+        icarus_obd::charging::charging_level(battery),
+        battery.name()
+    )
+}
+
+/// `s` with its first letter a capital.
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// What the recording says when its file was closed for a stop (ICA-180: `Recorder::start_closing`); a file that
+/// could not be closed ends the recording (`file_failed`).
+fn said_closed(
+    closed: Result<Option<(std::path::PathBuf, Stop)>, String>,
+    recorder: &mut Option<icarus_obd::drive::Recorder>,
+    notifier: &mut icarus_obd::notify::Notifier,
+    send: &dyn Fn(Event),
+) {
+    match closed {
+        Ok(Some((p, why))) => {
+            let line = format!(
+                "{} for {} s: {} is closed, and the recording goes on in a new file when that ends. Record drive \
+                 stays on, keeping the recording lock and the computer awake.",
+                capitalized(why.words()),
+                icarus_obd::drive::STOPPED_CLOSE.as_secs(),
+                p.file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            );
+            send(Event::Status(line.clone()));
+            send(Event::Recording(Rec::Said(line)));
+        }
+        Ok(None) => {}
+        Err(why) => file_failed(&why, recorder, notifier, send),
+    }
+}
+
+/// The recording's file could not be made, written or closed (ICA-180): the recording ends (what it wrote is kept as
+/// far as it got), said in the status line and as a failed recording; the adapter stays connected.
+fn file_failed(
+    why: &str,
+    recorder: &mut Option<icarus_obd::drive::Recorder>,
+    notifier: &mut icarus_obd::notify::Notifier,
+    send: &dyn Fn(Event),
+) {
+    if let Some(r) = recorder.take() {
+        let (rows, name) = (r.rows, r.name());
+        let _ = r.close();
+        notifier.stopped(rows, &name);
+    }
+    let said = format!("the recording stopped: its file could not be written ({why})");
+    send(Event::Status(capitalized(&said)));
+    send(Event::Recording(Rec::Failed(said)));
 }
 
 /// A cranking test's result and where it was kept (or why not), or why it did not run.
@@ -1301,7 +1638,12 @@ fn start_recording(
         calibration,
         vin,
     };
-    let r = icarus_obd::drive::Recorder::start_pruning(plan, PRUNE_AFTER_S)?;
+    // ICA-180: the first file made with the first row; a file closed through a stop that lasts, the next when it ends
+    let r = icarus_obd::drive::Recorder::start_closing(
+        plan,
+        PRUNE_AFTER_S,
+        icarus_obd::drive::STOPPED_CLOSE,
+    )?;
     Ok((r, notes))
 }
 
@@ -1855,7 +2197,7 @@ pub(crate) mod tests {
             quiet: true,
             watch: vec![],
         };
-        let (r, _) = start_recording(
+        let (mut r, _) = start_recording(
             &mut elm,
             &offered,
             &vehicles::builtin(),
@@ -1866,6 +2208,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(r.follows_fuel_log());
+        // the first file is made with the first row (ICA-180)
+        assert!(r.sweep(&mut elm, &[], 0.0).unwrap().row);
         let path = r.close().unwrap().remove(0);
         assert!(path.starts_with(&home.dir));
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1877,7 +2221,7 @@ pub(crate) mod tests {
         assert!(!text.contains("# calibration:"), "{text}");
         // the line the connection's read gave is written as it is, a part not read said, the vehicle not asked again
         let line = "# calibration: 7E8 MADE-UP-CAL (CVN not read); 7E9 (not read)";
-        let (r, _) = start_recording(
+        let (mut r, _) = start_recording(
             &mut elm,
             &offered,
             &vehicles::builtin(),
@@ -1887,6 +2231,7 @@ pub(crate) mod tests {
             &[],
         )
         .unwrap();
+        assert!(r.sweep(&mut elm, &[], 0.0).unwrap().row);
         let text = std::fs::read_to_string(r.close().unwrap().remove(0)).unwrap();
         assert!(text.contains(&format!("\n{line}\n")), "{text}");
         assert!(!text.contains("ICARUS-SIM"), "{text}");
@@ -1942,11 +2287,9 @@ pub(crate) mod tests {
                 Event::Recording(Rec::Started { .. }) | Event::Recording(Rec::Failed(_))
             )
         });
-        let Some(Event::Recording(Rec::Started { path, values })) = seen.last() else {
+        let Some(Event::Recording(Rec::Started { values, .. })) = seen.last() else {
             panic!("not started");
         };
-        let path = path.clone();
-        assert!(path.starts_with(&home.dir), "{path:?}");
         assert!(*values > 20, "{values}");
         // ICA-218: what is watched is said as it starts
         until(
@@ -1954,6 +2297,9 @@ pub(crate) mod tests {
             "the watched values said",
             &|e| matches!(e, Event::Recording(Rec::Said(l)) if l.contains("torque converter lock-up (701 22 1F11)")),
         );
+        // the first file, made with the first row (ICA-180)
+        let path = next_file(&erx);
+        assert!(path.starts_with(&home.dir), "{path:?}");
         until(&erx, "a new connection", &|e| {
             matches!(e, Event::Connected(_))
         });
@@ -1984,6 +2330,430 @@ pub(crate) mod tests {
         drop(ctx);
         worker.join().unwrap();
         drop(home);
+    }
+
+    /// The simulated vehicle that can fall asleep, for ICA-180's tests: every line sent kept with the counted clock's
+    /// time, the clock moved 50 ms by each request to the vehicle. Asleep (`awake` off): NO DATA to every request.
+    /// `rpm_quiet`: NO DATA to engine speed (01 0C) even awake. ATRV answers `volts`. `dead`: the link fails (an
+    /// adapter gone), and opening it again fails until it is back.
+    #[derive(Clone, Default)]
+    struct Nap {
+        awake: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        rpm_quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Asleep, CAN ERROR in place of NO DATA (an adapter whose requests nothing acknowledges with the key off).
+        can_error: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        volts: std::sync::Arc<std::sync::Mutex<f64>>,
+        clock: std::sync::Arc<std::sync::Mutex<f64>>,
+        sent: std::sync::Arc<std::sync::Mutex<Vec<(f64, String)>>>,
+    }
+
+    struct Napping {
+        car: icarus_obd::sim::SimCar,
+        said: std::collections::VecDeque<u8>,
+        nap: Nap,
+    }
+
+    impl icarus_obd::port::Port for Napping {
+        fn send(&mut self, d: &[u8]) -> std::io::Result<()> {
+            use std::sync::atomic::Ordering;
+            let n = &self.nap;
+            if n.dead.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the adapter is gone",
+                ));
+            }
+            let line: String = String::from_utf8_lossy(d)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_uppercase();
+            let awake = n.awake.load(Ordering::SeqCst);
+            let mut clock = n.clock.lock().unwrap();
+            n.sent.lock().unwrap().push((*clock, line.clone()));
+            if line == "ATRV" {
+                let v = *n.volts.lock().unwrap();
+                self.said.extend(format!("{v:.1}V\r\r>").bytes());
+                return Ok(());
+            }
+            if line.starts_with("AT") || line.starts_with("ST") {
+                return self.car.send(d);
+            }
+            *clock += 0.05;
+            if !awake && n.can_error.load(Ordering::SeqCst) {
+                self.said.extend(b"CAN ERROR\r\r>".iter());
+                return Ok(());
+            }
+            if !awake || (line == "010C" && n.rpm_quiet.load(Ordering::SeqCst)) {
+                self.said.extend(b"NO DATA\r\r>".iter());
+                return Ok(());
+            }
+            self.car.send(d)
+        }
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+            if self.said.is_empty() {
+                return self.car.recv(buf, timeout);
+            }
+            let n = buf.len().min(self.said.len());
+            for (b, s) in buf.iter_mut().zip(self.said.drain(..n)) {
+                *b = s;
+            }
+            Ok(n)
+        }
+        fn stand_in(&self) -> Option<icarus_obd::link::StandIn> {
+            self.car.stand_in()
+        }
+    }
+
+    impl Nap {
+        /// Awake, the battery at 12.6 V.
+        fn new() -> Nap {
+            let n = Nap::default();
+            n.awake.store(true, std::sync::atomic::Ordering::SeqCst);
+            *n.volts.lock().unwrap() = 12.6;
+            n
+        }
+
+        fn set(&self, awake: bool, volts: f64) {
+            self.awake.store(awake, std::sync::atomic::Ordering::SeqCst);
+            *self.volts.lock().unwrap() = volts;
+        }
+
+        /// The worker on this vehicle, on the counted clock (each pause moves it by its length).
+        fn worker(
+            &self,
+        ) -> (
+            mpsc::Sender<Cmd>,
+            mpsc::Receiver<Event>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let (ctx, crx) = mpsc::channel();
+            let (etx, erx) = mpsc::channel();
+            let nap = self.clone();
+            let worker = std::thread::spawn(move || {
+                let (c1, c2) = (nap.clock.clone(), nap.clock.clone());
+                let n = nap.clone();
+                let open = move |_: &str| -> Result<Elm, String> {
+                    if n.dead.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err("the adapter is gone".into());
+                    }
+                    Elm::connect(Box::new(Napping {
+                        car: icarus_obd::sim::SimCar::new(),
+                        said: Default::default(),
+                        nap: n.clone(),
+                    }))
+                    .map_err(|e| e.to_string())
+                };
+                let pace = Pace {
+                    now: Box::new(move || *c1.lock().unwrap()),
+                    sleep: Box::new(move |d| {
+                        *c2.lock().unwrap() += d.as_secs_f64();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }),
+                };
+                run_paced(
+                    crx,
+                    etx,
+                    icarus_obd::fence::Fence::default,
+                    || {},
+                    &open,
+                    &|| Ok(()),
+                    pace,
+                )
+            });
+            (ctx, erx, worker)
+        }
+
+        /// How many lines were sent so far.
+        fn mark(&self) -> usize {
+            self.sent.lock().unwrap().len()
+        }
+
+        /// Waits (a real 30 s at most) for `n` lines `line` sent since `from`.
+        fn looks(&self, from: usize, line: &str, n: usize) {
+            let end = Instant::now() + Duration::from_secs(30);
+            while self.sent.lock().unwrap()[from..]
+                .iter()
+                .filter(|(_, l)| l == line)
+                .count()
+                < n
+            {
+                assert!(Instant::now() < end, "no looks at the battery");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn record_start() -> Cmd {
+        Cmd::Record(Some(RecordStart {
+            gps: None,
+            settings_error: None,
+            watch_slow: vec![],
+            quiet: true,
+            watch: vec![],
+        }))
+    }
+
+    /// The path of the next `Rec::Started` that names a file (a recording's first part begins with its first row).
+    fn next_file(erx: &mpsc::Receiver<Event>) -> std::path::PathBuf {
+        let seen = until(
+            erx,
+            "a file",
+            &|e| matches!(e, Event::Recording(Rec::Started { path, .. }) if !path.as_os_str().is_empty()),
+        );
+        match seen.last() {
+            Some(Event::Recording(Rec::Started { path, .. })) => path.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Waits for the vehicle to park after it falls asleep (and, while recording, the file to close), with no reading
+    /// meanwhile once parked.
+    fn parks(erx: &mpsc::Receiver<Event>, recording: bool) {
+        let (parked, closed) = (
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(!recording),
+        );
+        until(erx, "parked", &|e| {
+            match e {
+                Event::Parked(true) => parked.set(true),
+                Event::Recording(Rec::Said(l)) if l.contains("is closed") => closed.set(true),
+                Event::Reading { .. } if parked.get() => panic!("a reading while parked"),
+                _ => {}
+            }
+            parked.get() && closed.get()
+        });
+    }
+
+    /// ICA-180's acceptance, on a counted clock (each request to the vehicle moves it 50 ms, each of the worker's pauses
+    /// by its length): the simulated vehicle answers, is recorded and read live, then falls asleep (nothing answers, the
+    /// battery at 12.4 V). After 30 s with no answer the worker parks: from its first look to the one that finds the
+    /// engine running, nothing goes to the vehicle but the looks (ATRV and one engine speed request), 15 s apart, and
+    /// the recording's file is closed as nothing answering. Once the battery reads 14.1 V the live values come back and
+    /// a second file begins, headed as the vehicle answering again: two recordings.
+    #[test]
+    fn a_parked_vehicle_is_asked_nothing_until_its_engine_runs() {
+        let home = crate::TestHome::new("worker-parked");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        ctx.send(record_start()).unwrap();
+        let first = next_file(&erx);
+        until(
+            &erx,
+            "rows",
+            &|e| matches!(e, Event::Recording(Rec::Rows(n)) if *n >= 5),
+        );
+        nap.set(false, 12.4);
+        let slept = nap.mark();
+        parks(&erx, true);
+        nap.looks(slept, "010C", 2);
+        nap.set(true, 14.1);
+        until(&erx, "read again", &|e| matches!(e, Event::Parked(false)));
+        until(&erx, "a live value", &|e| {
+            matches!(e, Event::Reading { pid: 0x0C, .. })
+        });
+        let second = next_file(&erx);
+        until(&erx, "rows in it", &|e| {
+            matches!(e, Event::Recording(Rec::Rows(_)))
+        });
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { paths, .. })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(
+            paths,
+            &vec![first.clone(), second.clone()],
+            "two recordings"
+        );
+        assert!(std::fs::read_to_string(&second)
+            .unwrap()
+            .contains("the vehicle answered again after a silence"));
+        drop(ctx);
+        worker.join().unwrap();
+        // what went to the adapter: from the first look while asleep to the one that found the engine running, only
+        // the looks: ATRV at least 2 s apart while a recording waits, and 01 0C at least 15 s apart, on the counted clock
+        let sent = nap.sent.lock().unwrap();
+        let from = slept + sent[slept..].iter().position(|(_, l)| l == "ATRV").unwrap();
+        // the looks run on until the vehicle is read again: no other request among them
+        let window: Vec<&(f64, String)> = sent[from..]
+            .iter()
+            .take_while(|(_, l)| l.starts_with("AT") || l == "010C")
+            .collect();
+        let at = |line: &str| -> Vec<f64> {
+            window
+                .iter()
+                .filter(|(_, l)| l == line)
+                .map(|(t, _)| *t)
+                .collect()
+        };
+        let (looks, probes) = (at("ATRV"), at("010C"));
+        assert!(
+            looks.len() >= 3 && probes.len() >= 2,
+            "{looks:?} {probes:?}"
+        );
+        assert!(
+            looks
+                .windows(2)
+                .all(|w| w[1] - w[0] >= RECORDING_LOOK - 1e-6),
+            "{looks:?}"
+        );
+        assert!(
+            probes.windows(2).all(|w| w[1] - w[0] >= PARKED_LOOK - 1e-6),
+            "{probes:?}"
+        );
+        // parked once nothing had answered for 30 s: the first look comes that long after the vehicle fell asleep
+        assert!(looks[0] - sent[slept].0 >= PARKED_AFTER - 1.0, "{looks:?}");
+        drop(home);
+    }
+
+    /// ICA-180 (review): a parked window reads the vehicle again without the battery reaching the charging level (a
+    /// smart alternator, a clone's low ATRV, the key on with the engine off): when the look's engine speed request is
+    /// answered; when a read I ask for is answered (the on-board tests here, the engine speed request kept silent);
+    /// when I start live values or a recording; and the banner goes when I stop live values.
+    #[test]
+    fn a_parked_window_reads_again_when_anything_answers() {
+        let _home = crate::TestHome::new("worker-unpark");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        let park = |erx: &mpsc::Receiver<Event>| {
+            nap.set(false, 12.4);
+            parks(erx, false);
+        };
+        let read_again = |erx: &mpsc::Receiver<Event>, why: &str| -> String {
+            until(erx, why, &|e| matches!(e, Event::Parked(false)));
+            let said = until(erx, "what it says", &|e| matches!(e, Event::Status(_)));
+            match said.last() {
+                Some(Event::Status(s)) => s.clone(),
+                _ => unreachable!(),
+            }
+        };
+        ctx.send(Cmd::Live(vec![0x0D])).unwrap();
+        // the key on, the engine off (12.4 V): the look's engine speed request answers
+        park(&erx);
+        nap.set(true, 12.4);
+        let said = read_again(&erx, "the look answered");
+        assert!(said.contains("engine computer answered"), "{said}");
+        // a read I ask for, answered (the look's engine speed request kept silent)
+        park(&erx);
+        nap.rpm_quiet
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        nap.set(true, 12.4);
+        ctx.send(Cmd::SelfTests).unwrap();
+        let said = read_again(&erx, "a read answered");
+        assert!(said.contains("A module answered"), "{said}");
+        nap.rpm_quiet
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // a read I ask for ends the live values (as the window's do): they are asked for again
+        ctx.send(Cmd::Live(vec![0x0D])).unwrap();
+        // live values asked for again, the vehicle still asleep: tried at once
+        park(&erx);
+        ctx.send(Cmd::Live(vec![0x0D])).unwrap();
+        until(&erx, "read again for live values", &|e| {
+            matches!(e, Event::Parked(false))
+        });
+        // live values stopped: nothing is read, so nothing is parked
+        parks(&erx, false);
+        ctx.send(Cmd::Live(vec![])).unwrap();
+        until(&erx, "the banner gone", &|e| {
+            matches!(e, Event::Parked(false))
+        });
+        // a recording asked for: tried at once
+        ctx.send(Cmd::Live(vec![0x0D])).unwrap();
+        parks(&erx, false);
+        ctx.send(record_start()).unwrap();
+        until(&erx, "read again for a recording", &|e| {
+            matches!(e, Event::Parked(false))
+        });
+        ctx.send(Cmd::Record(None)).unwrap();
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-180 (second review): a key off that answers CAN ERROR to every request (nothing on the bus acknowledges it)
+    /// is the vehicle asleep, not a dead link: the window parks, and does not let the adapter go and connect again all
+    /// night; the recording goes on in a second file once the engine runs.
+    #[test]
+    fn a_key_off_that_answers_can_error_parks() {
+        let _home = crate::TestHome::new("worker-can-error");
+        let nap = Nap::new();
+        nap.can_error
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(record_start()).unwrap();
+        let first = next_file(&erx);
+        nap.set(false, 12.4);
+        let seen = std::cell::Cell::new(0);
+        let (parked, closed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        until(&erx, "parked", &|e| {
+            match e {
+                Event::Parked(true) => parked.set(true),
+                Event::Recording(Rec::Said(l)) if l.contains("is closed") => closed.set(true),
+                Event::Connected(_) => seen.set(seen.get() + 1),
+                Event::Status(s) if s.contains("stopped answering") => panic!("let go: {s}"),
+                _ => {}
+            }
+            parked.get() && closed.get()
+        });
+        assert_eq!(seen.get(), 0, "not connected again");
+        nap.set(true, 14.1);
+        let second = next_file(&erx);
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { paths, .. })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(paths, &vec![first, second]);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-180 (review): an adapter that dies while the vehicle is parked (a Bluetooth adapter dropping at a stop) is
+    /// let go as a recording's sweeps let one go, and opened again (ICA-112) once it is back: the recording goes on in
+    /// a second file.
+    #[test]
+    fn an_adapter_that_dies_while_parked_is_opened_again() {
+        let _home = crate::TestHome::new("worker-parked-dead");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(record_start()).unwrap();
+        let first = next_file(&erx);
+        nap.set(false, 12.4);
+        parks(&erx, true);
+        nap.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+        until(
+            &erx,
+            "the adapter let go",
+            &|e| matches!(e, Event::Status(s) if s.contains("stopped answering while parked")),
+        );
+        nap.set(true, 14.1);
+        nap.dead.store(false, std::sync::atomic::Ordering::SeqCst);
+        until(&erx, "opened again", &|e| matches!(e, Event::Connected(_)));
+        let second = next_file(&erx);
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { paths, .. })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(paths, &vec![first, second]);
+        drop(ctx);
+        worker.join().unwrap();
     }
 
     /// ICA-113 through the window's worker: connecting to the simulated vehicle leaves its calibration ID and verification
@@ -2025,16 +2795,8 @@ pub(crate) mod tests {
             watch: vec![],
         })))
         .unwrap();
-        let seen = until(&erx, "the start", &|e| {
-            matches!(
-                e,
-                Event::Recording(Rec::Started { .. }) | Event::Recording(Rec::Failed(_))
-            )
-        });
-        let Some(Event::Recording(Rec::Started { path, .. })) = seen.last() else {
-            panic!("not started");
-        };
-        let path = path.clone();
+        // the first file, made with the first row (ICA-180)
+        let path = next_file(&erx);
         ctx.send(Cmd::Record(None)).unwrap();
         until(&erx, "the end", &|e| {
             matches!(e, Event::Recording(Rec::Stopped { .. }))

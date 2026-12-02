@@ -393,6 +393,54 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 - **Tests** look at a made-up computer only (`scout::made_up::Desk`, a sysfs tree written into the temporary folder),
   never at this one's USB, Bluetooth or `bluetoothctl`.
 
+## A parked vehicle (ICA-180)
+
+- **The window leaves it alone.** The worker (`crates/icarus-app/src/worker.rs`) notes when a module last answered its
+  reads (the live values, a recording's sweeps). After `PARKED_AFTER` (30 s) with none it is parked: it asks for no
+  values, says "Parked" with how to read again, and every `PARKED_LOOK` (15 s) looks: the battery (`Elm::read_voltage`,
+  ATRV) and, under the charging level, one engine speed request (01 0C). While a recording waits, the battery is read
+  every `RECORDING_LOOK` (2 s: an adapter command, nothing on the bus), so the next drive's start is caught within
+  seconds; the engine speed request stays every 15 s. It reads again on the first of: the battery at
+  the charging level for the battery chosen (`charging::charging_level`, told to the worker at every connection: the
+  full resting voltage plus 0.4 V, which a battery alone does not hold); any answer at all (`Elm::answered` counts the
+  requests answered, so the look's engine speed request or a read I ask for, a scan or a report, ends it: the vehicle
+  had been silent, so an answer means it woke, the key on whether or not the engine runs); live values or a recording
+  started; a new connection. Stopping live values with nothing recorded ends it too. Any answer also gives the reads a
+  fresh `PARKED_AFTER`, so a command that took a while (a charging check) does not park them at once; the cranking test
+  is refused while a recording is on. The looks may keep an STN adapter such as the MX+ from sleeping (not checked on
+  one).
+- **No answer is not a failure.** NO DATA, UNABLE TO CONNECT and a CAN error (with the key off nothing acknowledges a
+  request, and some adapters say CAN ERROR) are silence (`ObdError::is_silence`): a recording's sweep with nothing in
+  it, the live values unanswered, a module read `Outcome::Silent` (never `Failed`, which drops a request for the run).
+  So such a key off parks the window instead of letting the adapter go and connecting again all night.
+- **A dead adapter is not a sleeping vehicle.** A look whose link fails (`ObdError::Io`), or three failed looks in a
+  row, lets the adapter go as a recording's sweeps do: a recording opens it again every few seconds (ICA-112); without
+  one, the window is told the connection is gone and connects again by itself.
+- **A recording closes its file through a long stop.** `icarus record --auto` already ends a drive once the engine has
+  been off or the adapter gone for `--off-after` (120 s), letting go of the recording lock, and records the next drive
+  when the engine runs; without `--auto` it records until stopped, as before. The window's Record drive had no such
+  end: a parked vehicle's file stayed open. Its recorder (`Recorder::start_closing`) makes its first part with the
+  first row answered, and closes the part being written once a stop has lasted `drive::STOPPED_CLOSE` (30 s): nothing
+  answering (`Stop::Silent`), the adapter gone (`Stop::NoAdapter`, through `Recorder::idle`), or the engine under
+  `RUNNING_RPM` with the vehicle standing (`Stop::Engine`). Engine speed alone is no stop: a hybrid moving on its
+  battery, or start-stop at a light shorter than that, closes nothing. The next part begins when the stop ends
+  (something answers, and the engine runs or the vehicle moves as read: a sweep that missed the speed ends nothing),
+  headed with what ended it (`Stop::ended_by`: the engine started, the vehicle moved, the vehicle answered again, the
+  adapter came back); what is said names what happened. The computer is kept awake and the recording lock held for as
+  long as Record drive is on, a closed part included, as before. No rows are written while a part is closed: the
+  stop's first 30 s are the closed part's last rows and the next part's `# began:` line dates its end, and idle time
+  and fuel count only the engine running. Nothing changes until a new file is made: a part that cannot be closed stays
+  the one written, a first part that cannot be made is made at the next row, and either is a `SweepError::File` (an
+  error from `idle`), never taken for the adapter's: the window ends the recording with the reason and keeps the
+  adapter, `icarus record` says it and tries again. A second file in the same second gets a number, up to 100 names.
+  `icarus record`'s recorder is unchanged (its `off_after` is that end).
+- **`obd data --every --csv`** closes its file only once no module has answered for 30 s, never for the engine being
+  off (a key-on watch of doors and locks goes on), and sends no request of its own for it. A module silent three
+  reads in a row is asked nothing more in a run (`moddata::Pacer`), so while the file is closed the silent modules are
+  asked again every 15 s (`Pacer::ask_again`); one answering begins the next file beside it (`FILE-part2.csv`, the next
+  free name when taken, up to 100, never over a file). Rows are flushed as written and a file synced when it closes; a file that
+  cannot be written ends the run with why, after the module-data state is saved.
+
 ## GPS in recordings (ICA-234)
 
 - **A setting, not a session's choice.** The GPS source and "record GPS" are kept in `~/.config/icarus/recording.toml`

@@ -1547,6 +1547,9 @@ pub fn fetch_request(
         Ok(DataAnswer::Data(d)) => Ok(d),
         Ok(DataAnswer::Refused(c)) => Err(Outcome::Refused(c)),
         Ok(DataAnswer::Silent) => Err(Outcome::Silent),
+        // a key off answers NO DATA, UNABLE TO CONNECT or CAN ERROR: no answer, not a failure that drops the request
+        // for good (ICA-180: a watch resumes when the vehicle wakes)
+        Err(e) if e.is_silence() => Err(Outcome::Silent),
         Err(e) => Err(Outcome::Failed(e.to_string())),
     };
     let mut out = ask(link);
@@ -1763,6 +1766,13 @@ impl Pacer {
     /// Why reading must stop now, if it must.
     pub fn stopped(&self) -> Option<String> {
         (self.stop)()
+    }
+
+    /// Asks the modules that stopped answering (three reads in a row unanswered) again from now on: a watch whose file
+    /// is closed for a silence looks now and then whether the vehicle woke (ICA-180). Refusals stay as they were.
+    pub fn ask_again(&mut self) {
+        self.gone.clear();
+        self.silent.clear();
     }
 
     /// How long `before` would wait now before asking `k` (the least gap, and a busy module's own slowdown), without
