@@ -57,17 +57,15 @@ pub fn append(file: &Path, when: &str, readings: &[Reading]) -> Result<(), Strin
 }
 
 /// Appends a reading to the history of the vehicle with this VIN; nothing without a VIN (the codes could belong to any
-/// vehicle), for a replayed capture's masked one (they are a recording's, not a vehicle's now), or for one that names
-/// no vehicle (`garage::storable`).
+/// vehicle), for a replayed capture's masked one (they are a recording's, not a vehicle's now), for one that names
+/// no vehicle (`garage::storable`), or in a bench session (`garage::keeps`).
 pub fn record(vin: Option<&str>, readings: &[Reading]) -> Result<(), String> {
     // a guest's codes are shown, not kept (ICA-172): nothing to say each time they are read
     if crate::guest::on() {
         return Ok(());
     }
     match vin {
-        Some(v) if v == crate::sim::VIN || crate::garage::storable(v) => {
-            append(&path(v)?, &crate::report::now(), readings)
-        }
+        Some(v) if crate::garage::keeps(v) => append(&path(v)?, &crate::report::now(), readings),
         _ => Ok(()),
     }
 }

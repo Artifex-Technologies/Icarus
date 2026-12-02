@@ -273,6 +273,9 @@ impl Record {
 pub fn path(vin: &str) -> Result<PathBuf, String> {
     // it makes the folder: not for a guest's vehicle, nor the simulated one's in the state folder (ICA-172)
     crate::guest::writes("the vehicle's record")?;
+    if crate::bench::on() {
+        return Err("a bench session (--bench) keeps no vehicle's record".into());
+    }
     if crate::replay::vin_is_masked(vin) {
         return Err("a replayed capture has no record (its VIN is masked)".into());
     }
@@ -324,10 +327,10 @@ fn save_in(file: &Path, r: &Record) -> Result<(), String> {
     std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Whether `vin`'s record is kept at all: not for a guest's vehicle (ICA-172), a replayed capture or a VIN that names
-/// no vehicle; quietly, since it is asked at every connect.
+/// Whether `vin`'s record is kept at all: not for a guest's vehicle (ICA-172), a replayed capture, a VIN that names
+/// no vehicle, or in a bench session (ICA-194); quietly, since it is asked at every connect.
 fn kept_for(vin: &str) -> bool {
-    !crate::guest::on() && (vin == crate::sim::VIN || crate::garage::storable(vin))
+    !crate::guest::on() && crate::garage::keeps(vin)
 }
 
 /// Adds `outcomes` to `vin`'s record.

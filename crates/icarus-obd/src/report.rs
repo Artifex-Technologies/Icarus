@@ -632,6 +632,10 @@ pub fn default_path(d: &Diagnosis) -> PathBuf {
         .chars()
         .map(|c| if c == ' ' || c == ':' { '-' } else { c })
         .collect();
+    // a bench session's report goes under its label (ICA-194)
+    if let Some(Ok(dir)) = crate::bench::session_folder() {
+        return dir.join(format!("report-{stamp}.md"));
+    }
     if let Some(v) = d.vin.as_deref().filter(|v| !garage::no_vehicle(v)) {
         let names = garage::load();
         return garage::folder_in(&garage::library(), v, names.get(v).map(String::as_str))
@@ -673,7 +677,13 @@ pub fn save(d: &Diagnosis, path: Option<PathBuf>) -> std::io::Result<PathBuf> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&p, markdown(d))?;
+    // a bench session's report keeps no VIN whole (ICA-194)
+    let text = if crate::bench::on() {
+        crate::bench::mask_vins(&markdown(d))
+    } else {
+        markdown(d)
+    };
+    std::fs::write(&p, text)?;
     Ok(p)
 }
 

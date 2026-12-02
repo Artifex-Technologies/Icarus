@@ -785,10 +785,7 @@ pub fn keep(vin: Option<&str>, read: &Reading) -> Result<Option<Kept>, String> {
     if crate::guest::on() {
         return Ok(None);
     }
-    let Some(vin) = vin
-        .map(str::trim)
-        .filter(|v| *v == crate::sim::VIN || crate::garage::storable(v))
-    else {
+    let Some(vin) = vin.map(str::trim).filter(|v| crate::garage::keeps(v)) else {
         return Ok(None);
     };
     if label(&read.modules).is_empty() {

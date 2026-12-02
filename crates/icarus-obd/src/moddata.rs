@@ -2005,8 +2005,8 @@ pub struct ValueState {
 /// `~/.local/state/icarus/sim/`. None for a vehicle whose VIN could not be read: its state is kept for the run only, never
 /// shared with the simulation's or another unknown vehicle's.
 pub fn state_path(vin: Option<&str>) -> Result<Option<PathBuf>, String> {
-    // a guest's vehicle (ICA-172): no folder, its state for the run only
-    if crate::guest::on() {
+    // a guest's vehicle (ICA-172), and a bench ECM (ICA-194): no folder, its state for the run only
+    if crate::guest::on() || crate::bench::on() {
         return Ok(None);
     }
     match vin {

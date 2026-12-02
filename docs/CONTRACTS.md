@@ -16,6 +16,8 @@ one with failed codes and others ends with "and N more it can set, none failed."
 numbers masked (bytes as `2A`, the line marked `[VIN masked]` or `[serial number masked]`), and `module_data` never reads
 `22 F190` or `22 F18C`.
 Nothing that clears codes, runs a test or writes is offered to a model; a test fails if a tool with such a name appears.
+Nothing of a bench ECM is offered either (ICA-194): no tool runs the bench check or reads its baselines, and a test fails
+if a tool's name or description mentions the bench.
 Nothing from an immobilizer, smart-key or certification module reaches a model: `vehicle_modules` does not ask them,
 `module_data` sends them no data request, and a learning session never holds their messages. The
 adapter comes from `ICARUS_ADAPTER` in the server's environment (`sim` for the simulated vehicle); `ICARUS_READ_ONLY=1` there

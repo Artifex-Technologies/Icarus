@@ -321,13 +321,21 @@ pub fn ensure_in(lib: &Path, vin: &str, name: Option<&str>) -> std::io::Result<P
 /// vehicle: a filler VIN would give every blank ECU one folder, and a VIN is used as a folder's name and a key in my
 /// files, so what a module sends in its place (`../`, a dot, a slash) must never get that far. Nor the simulated bench
 /// ECM's donor VIN (`simecu::DONOR_VIN`, ICA-151): well-formed, but a stand-in's, and nothing it answers is a
-/// vehicle's fact.
+/// vehicle's fact. Nor any VIN in a bench session (ICA-194, `bench::on`): a bench ECM gives its donor's VIN, and
+/// nothing it answers may land in the garage under it.
 pub fn storable(vin: &str) -> bool {
     let v = vin.trim();
     v.len() == 17
         && v.bytes().all(|b| b.is_ascii_alphanumeric())
         && !crate::benchmake::blank(v)
         && !v.eq_ignore_ascii_case(crate::simecu::DONOR_VIN)
+        && !crate::bench::on()
+}
+
+/// Whether what is read of the vehicle with this VIN is kept by it: the simulated vehicle's (in Icarus's state
+/// folder) and a VIN that names a vehicle (`storable`); never in a bench session (ICA-194).
+pub fn keeps(vin: &str) -> bool {
+    !crate::bench::on() && (vin == crate::sim::VIN || storable(vin))
 }
 
 /// Whether `vin` is no vehicle's: the simulated vehicle's, or one that cannot name a vehicle (`storable`: a replayed
@@ -342,6 +350,8 @@ pub fn no_vehicle(vin: &str) -> bool {
 pub fn unsavable(vin: &str) -> Result<(), String> {
     if storable(vin) {
         Ok(())
+    } else if crate::bench::on() {
+        Err("a bench session (--bench): nothing is saved under a VIN".into())
     } else if crate::replay::vin_is_masked(vin) {
         Err("this is a replayed capture (its VIN is masked), not a vehicle: nothing is saved for it".into())
     } else if vin.trim().eq_ignore_ascii_case(crate::simecu::DONOR_VIN) {
@@ -368,6 +378,12 @@ pub fn logs_dir(vin: Option<&str>) -> Result<PathBuf, String> {
             .and_then(|p| p.parent().map(|d| d.join(name)))
             .ok_or("no state folder")
     };
+    // a bench session's logs go under its label (ICA-194), whatever the VIN
+    if let Some(dir) = crate::bench::session_folder() {
+        let dir = dir?.join("Logs");
+        std::fs::create_dir_all(&dir).map_err(|x| format!("{}: {x}", dir.display()))?;
+        return Ok(dir);
+    }
     let dir = match vin {
         Some(v) if crate::replay::vin_is_masked(v) => state("replay")?,
         Some(v) if !no_vehicle(v) => ensure(v)

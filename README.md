@@ -2045,9 +2045,12 @@ VIN reads blank, as on a real bench ECM; the donor VIN names Toyota, so none is 
 Before any work on a spare engine computer on my bench, `icarus bench check` looks at it, reading only:
 
 ```sh
-icarus bench check --adapter /dev/serial/by-id/usb-...@115200       # a cable on USB, named every time
-icarus bench check --adapter sim:bench                              # the simulated bench ECM
-icarus bench check --adapter A --volts 12.8-14.2 --spread 0.1       # my own supply limits
+icarus bench check spare-ecm-1 --adapter /dev/serial/by-id/usb-...@115200   # a cable on USB, named every time
+icarus bench check spare-ecm-1 --adapter sim:bench                          # the simulated bench ECM
+icarus bench check spare-ecm-1 --adapter A --volts 12.8-14.2 --spread 0.1   # my own supply limits
+icarus bench list                                                           # every baseline kept
+icarus bench compare ~/Documents/Icarus/Bench/spare-ecm-1/baseline-....toml spare-ecm-1
+icarus obd info --adapter A --bench spare-ecm-1                             # a bench session
 ```
 
 It asks first, and I type each answer: that the ECM's BOOT pin is unconnected, that the harness was checked pin by pin
@@ -2073,6 +2076,23 @@ road speed (both must be 0), the module's own supply (PID 42) beside the adapter
 (recorded, never cleared), and this computer's charger and battery, for information. Every request goes through an
 allow-list of reads of its own and a floor that refuses anything that would change a module, whatever the Read-Only
 switch says and whatever VIN the ECM gives; the run is read-only as with `--read-only` too.
+
+A bench ECM gives its donor's VIN, and nothing it answers belongs in the garage under that VIN. So the baseline is kept
+under the label I give it (letters, digits, spaces, `-`, `_` and `.`, up to 64, no `/` or `..`, not starting or
+ending with a dot, never a VIN, and not one that differs from a label already there only by case):
+`~/Documents/Icarus/Bench/<label>/baseline-<UTC>.toml`, never over an earlier one, with the SHA-256 of its own content
+at its top, so `icarus bench list` says when a file is no longer as it was written. The action log gets one
+"bench-baseline" line (reads only, not a bench write; no VIN). `icarus bench compare A B` (each a label, for its
+newest baseline, or a file: a path with a `/` in it or a name ending in `.toml`) flags a calibration ID or CVN that changed as "reprogrammed", lists the codes added and removed,
+and says how far the supply drifted and the current draw I typed in each time. No bench tool is offered through
+`icarus mcp`.
+
+`--bench LABEL` on any `icarus obd` command makes it a bench session: read-only as with `--read-only`, and nothing is
+kept under the VIN (no vehicle folder, record, code or health history, module-data state, Read-Only entry, nothing
+sent to NHTSA). What `obd info`, `codes`, `scan` and `module` (with `--discover` too) print goes into the label's folder
+as `<command>-<UTC>.txt`; other `obd` commands' printed output is not kept there. Logs and a report saved without
+`--out` go there too. Every VIN a bench session prints or keeps is masked (its last six characters as `*`), and `obd
+codes` offers to name a vehicle in the garage only for a VIN that can name one, never a bench ECM's donor VIN.
 
 Through a CAN interface Icarus speaks ISO 15765-2 (ISO-TP) itself over raw frames, with no ELM327 in between and no kernel
 `can-isotp` module: OBD-II's broadcast on `7DF` (or `18DB33F1`; it tries 11-bit CAN, then 29-bit), each module at its own

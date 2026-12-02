@@ -633,6 +633,21 @@ mod tests {
         }
     }
 
+    /// ICA-194: nothing of a bench ECM is offered: no tool names or describes the bench check or its baselines, and
+    /// asking for one is refused as a tool that is not there.
+    #[test]
+    fn no_bench_tool_is_offered() {
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        for t in r["result"]["tools"].as_array().unwrap() {
+            let said = t.to_string().to_lowercase();
+            assert!(!said.contains("bench"), "{said}");
+        }
+        for name in ["bench_check", "bench", "bench_list", "bench_compare"] {
+            let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {}}})).unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name}");
+        }
+    }
+
     /// ICA-106: vehicle_check hands a model the VIN without its serial number unless show_vin asks for it whole.
     #[test]
     fn vehicle_check_hides_the_vins_serial_number_unless_asked() {

@@ -1102,10 +1102,9 @@ before any work on it. It is read-only by construction, each part in code:
    engine computer must answer at 7E0. A Sub CPU answering (7E9, or 709 for 701) is recorded, not failed. Toyota's
    gateway (750) is not asked: it answers only a request carrying a module's address byte, which the check never sends
    (`BenchLink` refuses one), so a plain presence check there proves nothing; detection rests on the four above.
-8. **What it reads** (`bench::Baseline`): every calibration ID and CVN each CPU gives, its name, the PIDs its bit maps
-   offer and the info types 09 00 lists, the VIN masked
-   (`vin::masked`), the identity values (22 F187 on, the VIN's masked), engine and road speed (both must read 0), PID
-   42 beside the adapter's average, the stored, pending and permanent codes and each CPU's monitors (recorded, never
+8. **What it reads** (`bench::Baseline`, kept as ICA-194 below has it): every calibration ID and CVN each CPU gives, its
+   name, the PIDs its bit maps offer and the info types 09 00 lists, the VIN masked (`vin::masked`), the identity
+   values (22 F187 on, the VIN's masked), engine and road speed (both must read 0), PID 42 beside the adapter's average, the stored, pending and permanent codes and each CPU's monitors (recorded, never
    cleared), and, for information, this computer's charger and battery from `/sys/class/power_supply`
    (`bench::laptop_power_in`, tested on made-up trees; a test build reads no real one).
 
@@ -1115,6 +1114,53 @@ on the allow-list and a read, no clear, no `ATSP` but `ATSP0` (of which there is
 VIN and with a donor or blank VIN; no adapter, Bluetooth, Wi-Fi, a pty and links to one or to an `rfcomm` port are
 refused before anything is opened; `ATDPN` other than `6`, a supply unreadable, out of its window or unsteady, and the
 `vehicle` variant each fail; the Sub CPU is recorded and both calibration IDs are in the baseline.
+
+## Bench storage (ICA-194)
+
+What a bench ECM answers is never a vehicle's, and never lands in the garage under its donor's VIN:
+
+1. **Baselines under a label.** `icarus bench check LABEL` keeps its baseline in
+   `~/Documents/Icarus/Bench/<label>/baseline-<UTC>.toml` (`bench::save_in`), never over another (a second of the same
+   second gets `-2`), its first lines the SHA-256 of everything after its own line (`bench::seal`; `bench::unseal` and
+   `icarus bench list` say when a file no longer matches it). The label is checked before anything is opened
+   (`bench::label_ok`: 1 to 64 letters, digits, spaces, `-`, `_` and `.`, no `/`, no `..`, not starting or ending with a
+   dot or a space), so the folder is always inside `Bench`. A label that reads as a VIN (seventeen letters and digits,
+   both among them) is refused, so the donor's VIN never names the folder, and so is one that differs from a folder
+   already there only by case (`bench::label_free_in`): a file system that ignores case would make the two one folder.
+   A guest session shows the baseline and keeps none.
+2. **The action log** gets one line a baseline, `bench-baseline (reads only, not a bench write): ...` with the label, the
+   file's name and the start of its SHA-256, never the VIN. It says the check wrote nothing: a rule that asks for a
+   write made on the bench first must look for its own line, and may never take this one for it.
+3. **A bench session** (`--bench LABEL` on any `icarus obd` command, `bench::hold`; `icarus bench check` is one too)
+   holds ICA-192's floor for the run and keeps nothing by VIN: `garage::storable` names no VIN a vehicle while it is on
+   and `garage::keeps` keeps nothing for the simulated vehicle either, so no vehicle folder, record (`record::path`),
+   code history, calibration history, health history, module-data state (`moddata::state_path`), name, tires or
+   Read-Only entry is written, and nothing is sent to NHTSA (`nhtsa`'s fetch refuses). What the command prints (`obd
+   info`, `codes`, `scan`, `module` and `module --discover`; the command line's `say!`) is kept as
+   `<command>-<UTC>.txt` under the label's folder (`bench::keep_output`); other `obd` commands' printed output is not
+   kept there. Its logs (`garage::logs_dir`) and a report saved without `--out` go there too. Every VIN it prints or
+   keeps is masked (`bench::mask_vins`: each run of seventeen letters and digits, a letter and a digit among them, as
+   `vin::masked` shows it): the `say!` lines, the kept files, the report (`report::save`) and the scan's note. `obd
+   codes` offers a garage entry (`icarus garage VIN "..."`) only for a VIN `garage::storable` names a vehicle, in a
+   session or not, so never for a bench ECM's donor VIN.
+4. **Compare** (`icarus bench compare A B`, `bench::compare`; each a label, for its newest, or a file when it has a
+   `/` in it or ends in `.toml`, never a file of a label's name in the current folder, `bench::find_in`): a
+   module whose calibration ID or CVN changed is flagged "reprogrammed", the codes added and removed are listed by kind,
+   and the supply's drift and the current draw I typed in are said.
+5. **Not offered to a model**: `icarus mcp` has no bench tool, and a test fails if a tool's name or description
+   mentions the bench.
+
+Tests: a check on `sim:bench` through the command leaves no `Vehicles` folder and one sealed baseline under the label,
+with one "bench-baseline" line and no VIN in the action log; `obd info`, `codes`, `scan` and `module` with `--bench`
+write under the label and never `Vehicles`; on the simulated vehicle, whose code history and record are kept in the
+state folder without `--bench`, a bench session keeps neither; in the library, a well-formed VIN (as a real donor's is)
+names no vehicle in a bench session, so the garage, the record, the calibration and module-data state, the Read-Only
+list and NHTSA all refuse it; compare on two baselines flags a changed CVN as reprogrammed and lists the codes added
+and removed; the floor holds (`obd clear --bench` refused before the adapter opens). After `obd info`, `codes`, `scan`,
+`module` and `report` in a bench session on the donor VIN, neither what they printed nor any file under the label holds
+that VIN whole, and `obd codes` offers no garage entry for it (it still does for the simulated vehicle's); labels that
+end with a dot, read as a VIN or differ from a folder only by case are refused, and a bare word given to compare is a
+label, never a file.
 
 ## Discovery reads (ICA-125)
 

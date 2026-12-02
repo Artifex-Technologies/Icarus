@@ -58,6 +58,10 @@ pub struct Recall {
 }
 
 fn fetch(url: &str) -> Result<String, String> {
+    // a bench session (ICA-194) sends nothing to NHTSA: its VIN is a donor's
+    if crate::bench::on() {
+        return Err("a bench session (--bench): nothing is sent to NHTSA".into());
+    }
     if !url.starts_with("https://") {
         return Err("only https".into());
     }

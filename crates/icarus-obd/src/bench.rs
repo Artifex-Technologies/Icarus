@@ -26,13 +26,21 @@
 //! What it reads is kept as a `Baseline`: every calibration ID and CVN (Main and Sub CPU), the VIN masked, the identity
 //! reads, engine speed and road speed (both must be 0), PID 42 beside the adapter's reading, the codes and monitors
 //! (never cleared) and, for information, this computer's own power (`laptop_power_in`).
+//!
+//! Bench storage (ICA-194): what a bench ECM answers is never a vehicle's, and never lands in the garage under its
+//! donor's VIN. A baseline goes to `~/Documents/Icarus/Bench/<label>/baseline-<UTC>.toml` (`save_in`), sealed with a
+//! SHA-256 of its own content (`seal`, `unseal`), and the action log gets one "bench-baseline" line (`BASELINE_LOG`).
+//! A bench session (`--bench LABEL` on an `icarus obd` command, `hold`) holds ICA-192's floor and sends every other
+//! result there too: while it is on, no VIN names a vehicle (`garage::storable`, `garage::keeps`), so nothing is kept
+//! in a vehicle's folder, its record, its code history or its module-data state, nothing goes to NHTSA, and logs and
+//! reports go under the label's folder (`session_folder`). `compare` says what changed between two baselines.
 
 use crate::elm::{Answer, ObdError, Protocol};
 use crate::j1979::{self, DtcKind};
 use crate::link::{Bus, Link, Reach, StandIn};
 use crate::port::{Computer, Target};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Where a vehicle's other modules answer and a bench ECM's harness has nothing: request IDs of other modules (7B0,
@@ -591,6 +599,11 @@ pub struct Laptop {
 /// What a bench check read and was told.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Baseline {
+    /// The bench label it was kept under (`label_ok`), and when it was taken, in UTC: both set when it is saved.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub taken: String,
     /// The adapter's own name (`ATI`, `STI`): no address of it.
     pub adapter: String,
     pub answers: Answers,
@@ -776,6 +789,8 @@ pub fn run(
         })
         .collect();
     Ok(Baseline {
+        label: String::new(),
+        taken: String::new(),
         adapter: link.adapter(),
         answers: answers.clone(),
         supply,
@@ -796,7 +811,14 @@ impl Baseline {
     pub fn lines(&self) -> Vec<String> {
         let a = &self.answers;
         let s = &self.supply;
-        let mut out = vec![
+        let mut out = vec![];
+        if !self.label.is_empty() {
+            out.push(format!(
+                "Bench label:      {} (taken {})",
+                self.label, self.taken
+            ));
+        }
+        out.extend([
             format!("Adapter:          {}", self.adapter),
             format!("Label part no.:   {}", a.label_part_number),
             format!(
@@ -811,7 +833,7 @@ impl Baseline {
                 s.high,
                 s.spread_limit
             ),
-        ];
+        ]);
         if let Some(m) = a.meter_volts {
             out.push(format!(
                 "Meter:            {m:.2} V typed in; the adapter's average is {:+.2} V from it",
@@ -948,8 +970,426 @@ pub fn laptop_power_in(dir: &Path) -> Laptop {
 
 /// This computer's power-supply class, read for the check's information: never in a test build (which reads only
 /// trees it makes up).
-pub fn power_folder() -> Option<std::path::PathBuf> {
-    (!crate::test_home_active()).then(|| std::path::PathBuf::from("/sys/class/power_supply"))
+pub fn power_folder() -> Option<PathBuf> {
+    (!crate::test_home_active()).then(|| PathBuf::from("/sys/class/power_supply"))
+}
+
+/// The flag that makes an `icarus obd` command a bench session (`hold`), with its label after it.
+pub const FLAG: &str = "--bench";
+
+/// What a saved baseline leaves in the action log, at the start of its line. It says the check read only and wrote
+/// nothing: no rule that asks for a write made on the bench first may take this line for one.
+pub const BASELINE_LOG: &str = "bench-baseline (reads only, not a bench write)";
+
+#[cfg(not(test))]
+static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own bench session, instead of the one for the whole run (tests run side by side in one process).
+    static SESSION_FOR_TEST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `label` may name a bench folder: 1 to 64 characters, letters, digits, spaces, `-`, `_` and `.` only, not
+/// starting or ending with a dot or a space (so never `.`, `..`, a hidden folder or a name some file systems change),
+/// and with no `..` anywhere; never a path separator, so the folder is always inside `Bench`. Nor a label that reads as
+/// a VIN (seventeen letters and digits, both among them): the donor's VIN must not name the folder by another road.
+pub fn label_ok(label: &str) -> Result<(), String> {
+    let n = label.chars().count();
+    if !(1..=64).contains(&n)
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        || label.starts_with(['.', ' '])
+        || label.ends_with(['.', ' '])
+        || label.contains("..")
+    {
+        return Err(format!(
+            "{label:?} is not a bench label: 1 to 64 letters, digits, spaces, '-', '_' or '.', not starting or ending \
+             with a dot or a space, with no '..' and no '/' (e.g. \"spare-ecm-1\")"
+        ));
+    }
+    if n == 17
+        && label.bytes().all(|b| b.is_ascii_alphanumeric())
+        && label.bytes().any(|b| b.is_ascii_digit())
+        && label.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return Err(format!(
+            "{label:?} reads as a VIN (seventeen letters and digits): a bench label never names the ECM by its VIN"
+        ));
+    }
+    Ok(())
+}
+
+/// Why `label` may not be used in `lib`: a folder there already has the same name but for case (\"Spare-ECM\" beside
+/// \"spare-ecm\"), which a file system that ignores case would make one folder.
+pub fn label_free_in(lib: &Path, label: &str) -> Result<(), String> {
+    let clash = std::fs::read_dir(lib)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .find(|n| n != label && n.eq_ignore_ascii_case(label));
+    match clash {
+        Some(n) => Err(format!(
+            "{label:?}: the bench folder {n:?} differs from it only by case; use {n:?}, or another label"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Makes this run a bench session under `label` (`--bench LABEL`): ICA-192's floor is held with it, so nothing on any
+/// module is changed, and from now on no VIN names a vehicle (`on`). Nothing turns it off; a second label refuses.
+pub fn hold(label: &str) -> Result<(), String> {
+    label_ok(label)?;
+    label_free_in(&library(), label)?;
+    crate::lock::hold_session_read_only();
+    #[cfg(test)]
+    SESSION_FOR_TEST.with(|s| *s.borrow_mut() = Some(label.to_string()));
+    #[cfg(not(test))]
+    if SESSION.get_or_init(|| label.to_string()) != label {
+        return Err("one bench label a run".into());
+    }
+    Ok(())
+}
+
+/// The label of this run's bench session, when it is one.
+pub fn session() -> Option<String> {
+    #[cfg(test)]
+    return SESSION_FOR_TEST.with(|s| s.borrow().clone());
+    #[cfg(not(test))]
+    SESSION.get().cloned()
+}
+
+/// Whether this run is a bench session: then no VIN names a vehicle, and nothing is kept by VIN.
+pub fn on() -> bool {
+    session().is_some()
+}
+
+/// Where bench results go: `~/Documents/Icarus/Bench` (through `crate::env`, so a test's own home in tests).
+pub fn library() -> PathBuf {
+    crate::env("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Documents/Icarus/Bench")
+}
+
+/// The folder of this run's bench session (`library` and its label), made if needed; None when this is no bench
+/// session.
+pub fn session_folder() -> Option<Result<PathBuf, String>> {
+    let dir = library().join(session()?);
+    Some(
+        std::fs::create_dir_all(&dir)
+            .map(|_| dir.clone())
+            .map_err(|e| format!("{}: {e}", dir.display())),
+    )
+}
+
+/// Now in UTC: (for a file's name, `20261202T101112Z`; for reading, `2026-12-02 10:11:12 UTC`).
+pub fn utc_now() -> (String, String) {
+    let t = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::gmtime_r(&t, &mut tm) };
+    let (y, mo, d) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    let (h, mi, s) = (tm.tm_hour, tm.tm_min, tm.tm_sec);
+    (
+        format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z"),
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC"),
+    )
+}
+
+/// A new file in `dir` named `<stem>-<stamp>.<ext>` (`-2`, `-3`... when one is there) holding `text`: never over
+/// another.
+fn new_file(dir: &Path, stem: &str, stamp: &str, ext: &str, text: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    for n in 1..1000 {
+        let name = match n {
+            1 => format!("{stem}-{stamp}.{ext}"),
+            n => format!("{stem}-{stamp}-{n}.{ext}"),
+        };
+        let p = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(mut f) => {
+                return f
+                    .write_all(text.as_bytes())
+                    .map(|_| p.clone())
+                    .map_err(|e| format!("{}: {e}", p.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Err(format!(
+        "{}: no free name for {stem}-{stamp}",
+        dir.display()
+    ))
+}
+
+/// The first line of a sealed baseline: what it is, and what its `sha256` line is the SHA-256 of.
+const SEAL_HEAD: &str =
+    "# Icarus bench baseline (ICA-194). sha256 is the SHA-256 of every line after its own.\n";
+
+/// `body` with its SHA-256 before it (`SEAL_HEAD`, then `sha256 = "..."`).
+pub fn seal(body: &str) -> String {
+    format!(
+        "{SEAL_HEAD}sha256 = \"{}\"\n{body}",
+        icarus_core::moddata::sha256_hex(body.as_bytes())
+    )
+}
+
+/// What a sealed text holds after its `sha256` line, when the SHA-256 there is that of it; why not, else (changed
+/// since it was written, or never sealed).
+pub fn unseal(text: &str) -> Result<&str, String> {
+    let at = text
+        .find("\nsha256 = \"")
+        .ok_or("no sha256 line: not a sealed bench baseline")?;
+    let line = &text[at + 1..];
+    let end = line.find('\n').ok_or("the sha256 line is the last")?;
+    let said = line[..end]
+        .trim_start_matches("sha256 = \"")
+        .trim_end_matches('"');
+    let body = &line[end + 1..];
+    if icarus_core::moddata::sha256_hex(body.as_bytes()) == said {
+        Ok(body)
+    } else {
+        Err("its SHA-256 does not match: it was changed after it was written".into())
+    }
+}
+
+/// Keeps `b` in `lib` (`library`, or a test's folder) under its label (`label_ok`), stamped now in UTC: a new
+/// `baseline-<UTC>.toml`, sealed (`seal`), never over another; and one `BASELINE_LOG` line in the action log, with the
+/// label, the file's name and the start of its SHA-256 (no VIN). Never in a vehicle's folder, and never in a guest
+/// session (ICA-172).
+pub fn save_in(lib: &Path, b: &mut Baseline) -> Result<PathBuf, String> {
+    crate::guest::writes("a bench baseline")?;
+    label_ok(&b.label)?;
+    label_free_in(lib, &b.label)?;
+    let (stamp, taken) = utc_now();
+    b.taken = taken;
+    let dir = lib.join(&b.label);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let body = toml::to_string(b).map_err(|e| e.to_string())?;
+    let p = new_file(&dir, "baseline", &stamp, "toml", &seal(&body))?;
+    crate::audit::log(&format!(
+        "{BASELINE_LOG}: a check of the bench ECM labeled {} kept in {} (sha256 {}...); nothing was written to it",
+        b.label,
+        p.file_name().unwrap_or_default().to_string_lossy(),
+        &icarus_core::moddata::sha256_hex(body.as_bytes())[..12]
+    ));
+    Ok(p)
+}
+
+/// A baseline read back from `file`, and whether its seal holds (`unseal`; why not, when it does not).
+pub fn load(file: &Path) -> Result<(Baseline, Result<(), String>), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let sealed = unseal(&text).map(|_| ());
+    let b = toml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((b, sealed))
+}
+
+/// Every baseline in `lib`, by label and then oldest first (the UTC stamp in its name sorts so).
+pub fn list_in(lib: &Path) -> Vec<PathBuf> {
+    let mut labels: Vec<PathBuf> = std::fs::read_dir(lib)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    labels.sort();
+    labels
+        .iter()
+        .flat_map(|d| {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("baseline-") && n.ends_with(".toml"))
+                })
+                .collect();
+            // by name without ".toml", so a second baseline of the same second (`-2`) sorts after the first
+            files.sort_by_key(|p| p.file_stem().map(|s| s.to_os_string()));
+            files
+        })
+        .collect()
+}
+
+/// The baseline `which` names in `lib`: a file when it has a path separator in it or ends in `.toml`, else a label (its
+/// newest baseline), never a file of that name in the current folder.
+pub fn find_in(lib: &Path, which: &str) -> Result<PathBuf, String> {
+    if which.contains('/') || which.ends_with(".toml") {
+        let p = Path::new(which);
+        return if p.is_file() {
+            Ok(p.to_path_buf())
+        } else {
+            Err(format!("{which}: no such baseline file"))
+        };
+    }
+    label_ok(which).map_err(|_| format!("{which}: neither a baseline file nor a bench label"))?;
+    let dir = lib.join(which);
+    list_in(lib)
+        .into_iter()
+        .rfind(|f| f.parent() == Some(dir.as_path()))
+        .ok_or(format!("no baseline kept under the label {which:?}"))
+}
+
+/// `text` with every VIN in it masked (`vin::masked`, its serial number hidden): each run of exactly seventeen letters
+/// and digits, with a letter and a digit among them, standing apart from other letters and digits. A bench session
+/// keeps and prints its text through this, so the donor's VIN is never whole in it, wherever a command put it.
+pub fn mask_vins(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let run = chars[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        if run == 0 {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let word: String = chars[i..i + run].iter().collect();
+        let vin_like = run == 17
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word.chars().any(|c| c.is_ascii_alphabetic());
+        out.push_str(&if vin_like {
+            crate::vin::masked(&word)
+        } else {
+            word
+        });
+        i += run;
+    }
+    out
+}
+
+/// Keeps `lines`, what a bench session's command printed (`what`, the command's own word: info, codes, scan,
+/// module...), in the session's folder as `<what>-<UTC>.txt`; None when this is no bench session.
+pub fn keep_output(what: &str, lines: &[String]) -> Option<Result<PathBuf, String>> {
+    let dir = match session_folder()? {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let what: String = what
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || *c == '-')
+        .take(20)
+        .collect();
+    let what = if what.is_empty() { "obd".into() } else { what };
+    let mut text = mask_vins(&lines.join("\n"));
+    text.push('\n');
+    Some(new_file(&dir, &what, &utc_now().0, "txt", &text))
+}
+
+/// What changed from one baseline (`a`) to a later one (`b`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comparison {
+    /// Each module whose calibration ID or CVN changed, said with both: it was reprogrammed.
+    pub reprogrammed: Vec<String>,
+    /// Codes in `b` and not in `a`, and in `a` and not in `b`, each with its kind.
+    pub codes_added: Vec<String>,
+    pub codes_removed: Vec<String>,
+    /// Everything said, in order.
+    pub lines: Vec<String>,
+}
+
+/// What changed from `a` to `b`: each module's calibration IDs and CVNs (a change flagged "reprogrammed"), a module
+/// answering in one only, the codes added and removed, the supply's drift, the current draw typed in, and the label's
+/// part number and the VIN (as masked) when they differ.
+pub fn compare(a: &Baseline, b: &Baseline) -> Comparison {
+    let mut c = Comparison::default();
+    let mut froms: Vec<&str> = a
+        .modules
+        .iter()
+        .chain(&b.modules)
+        .map(|m| m.from.as_str())
+        .collect();
+    froms.sort();
+    froms.dedup();
+    for from in froms {
+        let found = |x: &Baseline| x.modules.iter().find(|m| m.from == from).cloned();
+        match (found(a), found(b)) {
+            (Some(x), Some(y)) if x.calibration_ids != y.calibration_ids || x.cvns != y.cvns => {
+                let said = format!(
+                    "{from}: reprogrammed: calibration {} -> {}; CVN {} -> {}",
+                    x.calibration_ids.join(", "),
+                    y.calibration_ids.join(", "),
+                    x.cvns.join(", "),
+                    y.cvns.join(", ")
+                );
+                c.reprogrammed.push(said.clone());
+                c.lines.push(said);
+            }
+            (Some(_), Some(_)) => c
+                .lines
+                .push(format!("{from}: calibration and CVN the same")),
+            (Some(_), None) => c.lines.push(format!("{from}: answered in the first only")),
+            (None, Some(_)) => c.lines.push(format!("{from}: answered in the second only")),
+            (None, None) => {}
+        }
+    }
+    for (kind, x, y) in [
+        ("stored", &a.codes.stored, &b.codes.stored),
+        ("pending", &a.codes.pending, &b.codes.pending),
+        ("permanent", &a.codes.permanent, &b.codes.permanent),
+    ] {
+        c.codes_added.extend(
+            y.iter()
+                .filter(|k| !x.contains(k))
+                .map(|k| format!("{k} {kind}")),
+        );
+        c.codes_removed.extend(
+            x.iter()
+                .filter(|k| !y.contains(k))
+                .map(|k| format!("{k} {kind}")),
+        );
+    }
+    let list = |l: &[String]| {
+        if l.is_empty() {
+            "none".to_string()
+        } else {
+            l.join(", ")
+        }
+    };
+    c.lines
+        .push(format!("Codes added: {}", list(&c.codes_added)));
+    c.lines
+        .push(format!("Codes removed: {}", list(&c.codes_removed)));
+    c.lines.push(format!(
+        "Supply: {:.2} V -> {:.2} V ({:+.2} V drift, as the adapter read it)",
+        a.supply.mean(),
+        b.supply.mean(),
+        b.supply.mean() - a.supply.mean()
+    ));
+    let amps = |x: Option<f64>| x.map_or("not typed in".into(), |v| format!("{v:.2} A"));
+    c.lines.push(format!(
+        "Current draw: {} -> {} (as typed in)",
+        amps(a.answers.current_draw_amps),
+        amps(b.answers.current_draw_amps)
+    ));
+    if a.answers.label_part_number != b.answers.label_part_number {
+        c.lines.push(format!(
+            "Label part number: {} -> {}",
+            a.answers.label_part_number, b.answers.label_part_number
+        ));
+    }
+    if a.vin_masked != b.vin_masked {
+        c.lines.push(format!(
+            "VIN: {} -> {}",
+            a.vin_masked.as_deref().unwrap_or("(not given)"),
+            b.vin_masked.as_deref().unwrap_or("(not given)")
+        ));
+    }
+    c
 }
 
 #[cfg(test)]
@@ -1431,5 +1871,262 @@ mod tests {
         assert_eq!(laptop_power_in(&dir).on_ac, Some(true));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(power_folder(), None, "a test build reads no real /sys");
+    }
+
+    /// A folder of the test's own, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let d =
+                std::env::temp_dir().join(format!("icarus-bench-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Scratch(d)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// ICA-194: a label names a folder inside `Bench` and nothing else: no separator, no `..`, no hidden or empty
+    /// name, 64 characters at most.
+    #[test]
+    fn a_label_names_a_folder_inside_bench_only() {
+        for ok in [
+            "spare-ecm-1",
+            "Bench ECM 2",
+            "ecm_2.v1",
+            &"a".repeat(64),
+            &"a".repeat(17),
+            "1ABCDEFGH1234567",
+        ] {
+            label_ok(ok).unwrap();
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "a..b",
+            " x",
+            "x ",
+            "ecm.",
+            "1ABCDEFGH12345678",
+            crate::simecu::DONOR_VIN,
+            "tab\tx",
+            "line\nx",
+            "é",
+            &"a".repeat(65),
+        ] {
+            assert!(label_ok(bad).is_err(), "{bad:?}");
+            assert!(hold(bad).is_err(), "{bad:?}");
+        }
+        assert!(!on(), "a refused label holds no session");
+        // a folder that differs only by case is one folder on a file system that ignores case
+        let lib = Scratch::new("case");
+        std::fs::create_dir_all(lib.0.join("Spare-ECM")).unwrap();
+        label_free_in(&lib.0, "Spare-ECM").unwrap();
+        label_free_in(&lib.0, "other").unwrap();
+        assert!(label_free_in(&lib.0, "spare-ecm")
+            .unwrap_err()
+            .contains("only by case"));
+        let mut b = check("").0.unwrap();
+        b.label = "spare-ecm".into();
+        assert!(save_in(&lib.0, &mut b).is_err());
+        assert!(!lib.0.join("spare-ecm").exists());
+    }
+
+    /// ICA-194: what a bench session prints and keeps has every VIN masked, wherever it stands; other runs of letters
+    /// and digits are left as they are.
+    #[test]
+    fn a_bench_session_masks_every_vin() {
+        let donor = crate::simecu::DONOR_VIN;
+        let said = mask_vins(&format!(
+            "VIN:       {donor}\n| VIN | {donor} |\nicarus garage {donor} x\n(7E8 {donor})"
+        ));
+        assert!(!said.contains(donor), "{said}");
+        assert_eq!(said.matches("5TFICARUSBE******").count(), 4, "{said}");
+        for kept in [
+            "BENCH-CAL-MAIN01",
+            "BE4C0001",
+            "ABCDEFGHIJKLMNOPQ",
+            "12345678901234567",
+            "1ABCDEFGH123456789",
+            "41 0C 00 00",
+        ] {
+            assert_eq!(mask_vins(kept), kept);
+        }
+        hold("spare-ecm-1").unwrap();
+        let kept = keep_output("info", &[format!("VIN:       {donor}")])
+            .unwrap()
+            .unwrap();
+        let text = std::fs::read_to_string(&kept).unwrap();
+        assert!(
+            !text.contains(donor) && text.contains("5TFICARUSBE******"),
+            "{text}"
+        );
+    }
+
+    /// ICA-194: a baseline is kept under its label as `baseline-<UTC>.toml`, sealed with the SHA-256 of its content:
+    /// read back whole, a second never over the first and sorted after it, the newest found by the label, and one
+    /// changed byte breaks the seal.
+    #[test]
+    fn a_baseline_is_sealed_and_kept_under_its_label() {
+        let lib = Scratch::new("lib");
+        let mut b = check("").0.unwrap();
+        b.label = "spare-ecm-1".into();
+        let first = save_in(&lib.0, &mut b).unwrap();
+        let second = save_in(&lib.0, &mut b.clone()).unwrap();
+        assert_ne!(first, second);
+        for p in [&first, &second] {
+            assert_eq!(p.parent(), Some(lib.0.join("spare-ecm-1").as_path()));
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.starts_with("baseline-") && name.ends_with("Z.toml")
+                    || name.ends_with("-2.toml"),
+                "{name}"
+            );
+        }
+        let (back, sealed) = load(&first).unwrap();
+        sealed.unwrap();
+        assert_eq!(back, b);
+        assert!(b.taken.ends_with(" UTC"), "{}", b.taken);
+        assert_eq!(list_in(&lib.0), [first.clone(), second.clone()]);
+        assert_eq!(find_in(&lib.0, "spare-ecm-1").unwrap(), second);
+        assert_eq!(find_in(&lib.0, first.to_str().unwrap()).unwrap(), first);
+        assert!(find_in(&lib.0, "no-such-label").is_err());
+        assert!(find_in(&lib.0, "../x")
+            .unwrap_err()
+            .contains("no such baseline file"));
+        assert!(find_in(&lib.0, "missing.toml")
+            .unwrap_err()
+            .contains("no such baseline file"));
+        // a bare word is a label, never a file of that name in the current folder
+        assert!(find_in(&lib.0, "Cargo")
+            .unwrap_err()
+            .contains("no baseline kept under the label"));
+        let text = std::fs::read_to_string(&first).unwrap();
+        assert!(text.starts_with(SEAL_HEAD));
+        std::fs::write(&first, text.replace("BENCH-CAL-SUB01", "BENCH-CAL-SUB02")).unwrap();
+        assert!(load(&first)
+            .unwrap()
+            .1
+            .unwrap_err()
+            .contains("changed after"));
+        assert!(unseal("label = \"x\"\n").is_err());
+        let mut bad = b.clone();
+        bad.label = "../escape".into();
+        assert!(save_in(&lib.0, &mut bad).is_err());
+        assert!(!lib.0.parent().unwrap().join("escape").exists());
+    }
+
+    /// ICA-194: two baselines of one ECM, the second with another CVN on the Main CPU and its codes changed: the CVN
+    /// is flagged "reprogrammed", the codes added and removed are listed, and the supply's drift and the current draw
+    /// typed in are said.
+    #[test]
+    fn compare_flags_a_changed_cvn_as_reprogrammed() {
+        let lib = Scratch::new("compare");
+        let mut a = check("").0.unwrap();
+        a.label = "spare-ecm-1".into();
+        let mut b = a.clone();
+        b.modules[0].cvns = vec!["BE4C0099".into()];
+        b.codes.stored = vec![
+            "P0118 (7E8)".into(),
+            "P0300 (7E8)".into(),
+            "P0335 (7E8)".into(),
+        ];
+        b.codes.pending = vec!["P0300 (7E8)".into()];
+        b.supply.samples = vec![13.3; 10];
+        b.answers.current_draw_amps = Some(0.5);
+        let (fa, fb) = (
+            save_in(&lib.0, &mut a).unwrap(),
+            save_in(&lib.0, &mut b).unwrap(),
+        );
+        let (a, b) = (load(&fa).unwrap().0, load(&fb).unwrap().0);
+        let c = compare(&a, &b);
+        assert_eq!(c.reprogrammed.len(), 1, "{:?}", c.lines);
+        assert!(c.reprogrammed[0].starts_with("7E8: reprogrammed"));
+        assert!(c.reprogrammed[0].contains("BE4C0001 -> BE4C0099"));
+        assert_eq!(c.codes_added, ["P0300 (7E8) stored", "P0300 (7E8) pending"]);
+        assert_eq!(c.codes_removed, ["P0113 (7E8) stored"]);
+        let text = c.lines.join("\n");
+        assert!(text.contains("7E9: calibration and CVN the same"), "{text}");
+        assert!(text.contains("13.50 V -> 13.30 V (-0.20 V drift"), "{text}");
+        assert!(text.contains("0.35 A -> 0.50 A"), "{text}");
+        let same = compare(&a, &a);
+        assert!(
+            same.reprogrammed.is_empty()
+                && same.codes_added.is_empty()
+                && same.codes_removed.is_empty()
+        );
+    }
+
+    /// ICA-194: a bench session holds ICA-192's floor and keeps nothing by VIN: a well-formed VIN (as a real donor's
+    /// is) and the simulated vehicle's name no vehicle while it is on, so no vehicle folder, record, code history,
+    /// calibration history, module-data state or Read-Only entry is made, nothing goes to NHTSA, and logs go under the
+    /// label. Before it, the same VIN names a vehicle.
+    #[test]
+    fn a_bench_session_keeps_nothing_by_vin() {
+        const VIN: &str = "1ABCDEFGH12345678";
+        assert!(crate::garage::storable(VIN) && crate::garage::keeps(crate::sim::VIN));
+        assert_eq!(
+            keep_output("info", &["x".into()]),
+            None,
+            "no session, nothing kept"
+        );
+        hold("spare-ecm-1").unwrap();
+        assert_eq!(session().as_deref(), Some("spare-ecm-1"));
+        assert!(crate::lock::session_read_only());
+        assert!(crate::lock::session_allows_changes()
+            .unwrap_err()
+            .starts_with("session read-only"));
+        assert!(!crate::garage::storable(VIN) && !crate::garage::keeps(VIN));
+        assert!(!crate::garage::keeps(crate::sim::VIN));
+        assert!(crate::garage::unsavable(VIN)
+            .unwrap_err()
+            .contains("bench session"));
+        let lib = Scratch::new("garage");
+        assert!(crate::garage::ensure_in(&lib.0, VIN, None).is_err());
+        assert!(crate::record::path(VIN).is_err() && crate::record::path(crate::sim::VIN).is_err());
+        assert_eq!(crate::moddata::state_path(Some(VIN)), Ok(None));
+        assert_eq!(crate::moddata::state_path(Some(crate::sim::VIN)), Ok(None));
+        let read = crate::calibration::Reading::of(vec![crate::calibration::Module::new(
+            "7E8",
+            &["BENCH-CAL-MAIN01"],
+            &["BE4C0001"],
+        )]);
+        assert_eq!(crate::calibration::keep(Some(VIN), &read), Ok(None));
+        assert_eq!(
+            crate::calibration::keep(Some(crate::sim::VIN), &read),
+            Ok(None)
+        );
+        assert!(crate::lock::set_in(&lib.0.join("read-only.toml"), VIN, true).is_err());
+        assert!(crate::nhtsa::decode_vin(VIN)
+            .unwrap_err()
+            .contains("bench session"));
+        let logs = crate::garage::logs_dir(Some(VIN)).unwrap();
+        assert_eq!(logs, library().join("spare-ecm-1/Logs"));
+        let kept = keep_output("info", &["Adapter: x".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.parent(), Some(library().join("spare-ecm-1").as_path()));
+        assert!(kept
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("info-"));
+        assert!(
+            std::fs::read_dir(&lib.0).unwrap().next().is_none(),
+            "nothing in the garage"
+        );
     }
 }

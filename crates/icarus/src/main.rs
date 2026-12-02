@@ -25,6 +25,33 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+/// What an `icarus obd` command printed in a bench session (ICA-194, `--bench LABEL`), kept for its file under the
+/// label's folder (`bench::keep_output`).
+static BENCH_OUTPUT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Prints a line of an `icarus obd` command's answer, and keeps it in a bench session, where every VIN in it is masked
+/// (`bench::mask_vins`) both ways.
+fn say_line(line: String) {
+    let line = if icarus_obd::bench::on() {
+        icarus_obd::bench::mask_vins(&line)
+    } else {
+        line
+    };
+    println!("{line}");
+    if icarus_obd::bench::on() {
+        if let Ok(mut kept) = BENCH_OUTPUT.lock() {
+            kept.push(line);
+        }
+    }
+}
+
+/// `println!` for an `icarus obd` command's answer: kept as well in a bench session (`say_line`).
+macro_rules! say {
+    ($($t:tt)*) => {
+        say_line(format!($($t)*))
+    };
+}
+
 const HELP: &str = "icarus: vehicle tuning, learning and diagnostics
 
 Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf or an ASAM .a2l definition):
@@ -441,8 +468,13 @@ Trouble codes:
                                              off (sim:engine, a simulated vehicle with one OBD-II module, tries it)
 
 Bench ECM (a spare engine computer on a bench harness; read-only by construction):
-  icarus bench check --adapter A [--volts LOW-HIGH] [--spread V]
-                                             a check before any work on it. Asks first, each typed: the ECM's BOOT pin
+  icarus bench check LABEL --adapter A [--volts LOW-HIGH] [--spread V]
+                                             a check before any work on it, its baseline kept in
+                                             ~/Documents/Icarus/Bench/LABEL/baseline-<UTC>.toml (sealed with its
+                                             SHA-256; never under the donor's VIN; LABEL: letters, digits, spaces, '-',
+                                             '_', '.', 64 at most, no '..' or '/', not starting or ending with a dot,
+                                             never a VIN, and not one that differs from a folder there only by case).
+                                             Asks first, each typed: the ECM's BOOT pin
                                              unconnected, the harness checked against the service information, the
                                              bench supply's current limit, the vehicle's own port empty and Bluetooth
                                              adapters off, the ECM out of any vehicle, the label's part number (and a
@@ -462,6 +494,16 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
                                              CPU, the VIN masked, the identity values, engine and road speed (both must
                                              be 0), PID 42 beside the adapter's reading, codes and monitors (never
                                              cleared), and this computer's charger and battery for information
+  icarus bench list                          every baseline kept, by label, with its calibration IDs and whether it is
+                                             as written (its SHA-256)
+  icarus bench compare A B                   what changed from A to B (each a label, for its newest baseline, or a
+                                             file: a path with a '/' in it or a name ending in .toml):
+                                             a calibration ID or CVN changed (\"reprogrammed\"), codes added and
+                                             removed, the supply's drift, the current draw typed in
+  --bench LABEL, on any obd command: a bench session. Read-only as with --read-only; nothing is kept under the VIN (no
+  vehicle folder, record, code history or module-data state, nothing sent to NHTSA). What obd info, codes, scan and
+  module (with --discover too) print is kept as COMMAND-<UTC>.txt under ~/Documents/Icarus/Bench/LABEL, every VIN in it
+  masked; other obd commands' printed output is not kept there. Logs and a report saved without --out go there too
 
   The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
@@ -501,6 +543,11 @@ fn main() -> ExitCode {
     // ICARUS_READ_ONLY=1, which the lock reads itself
     if take_flag(&mut args, lock::SESSION_FLAG) {
         lock::hold_session_read_only();
+    }
+    // --bench LABEL on an obd command (ICA-194): a bench session, read-only, its results under the label's folder
+    if let Err(e) = take_bench(&mut args) {
+        eprintln!("icarus: {e}");
+        return ExitCode::FAILURE;
     }
     // --guest anywhere on the line (ICA-172): nothing of the vehicle is written, and the run is read-only; the action
     // log keeps one line that a guest session ran, when the command reaches a vehicle
@@ -720,6 +767,32 @@ fn guest_through(args: &[String]) -> Option<String> {
         .map(|s| format!(" {s}"))
         .unwrap_or_default();
     Some(format!("icarus {cmd}{sub}"))
+}
+
+/// Takes `--bench LABEL` out of `args`, wherever it stands, and makes the run a bench session under that label
+/// (`bench::hold`, which holds the session floor): only on an `icarus obd` command, the label checked first.
+fn take_bench(args: &mut Vec<String>) -> Result<(), String> {
+    let flag = icarus_obd::bench::FLAG;
+    let Some(i) = args.iter().position(|a| a == flag) else {
+        return Ok(());
+    };
+    let label = args
+        .get(i + 1)
+        .filter(|l| !l.starts_with("--"))
+        .cloned()
+        .ok_or("--bench needs the bench ECM's label (--bench spare-ecm-1)")?;
+    args.drain(i..i + 2);
+    if args.iter().any(|a| a == flag) {
+        return Err("one --bench a run".into());
+    }
+    if args.first().map(String::as_str) != Some("obd") {
+        return Err(
+            "--bench LABEL goes with an icarus obd command (a bench session); icarus bench check takes the label \
+             itself"
+                .into(),
+        );
+    }
+    icarus_obd::bench::hold(&label)
 }
 
 /// Takes every `flag` out of `args`, wherever it stands; whether there was one.
@@ -1849,7 +1922,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         keep_record(&mut *link);
         r
     };
-    match a.first().map(String::as_str) {
+    let r = match a.first().map(String::as_str) {
         Some("info") => with(&obd_info),
         Some("codes") => with(&obd_codes),
         Some("pids") => with(&obd_pids),
@@ -1876,7 +1949,18 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             "usage: icarus obd info|codes|pids|live|scan|module|data --adapter A (see icarus --help)"
                 .into(),
         ),
+    };
+    // a bench session (ICA-194): what the command printed goes under the label's folder, never a vehicle's
+    let printed = BENCH_OUTPUT.lock().map(|k| k.clone()).unwrap_or_default();
+    if !printed.is_empty() {
+        let what = a.first().map(String::as_str).unwrap_or("obd");
+        match icarus_obd::bench::keep_output(what, &printed) {
+            Some(Ok(p)) => eprintln!("Bench session: kept in {}", p.display()),
+            Some(Err(why)) => eprintln!("note: the bench session's output was not kept: {why}"),
+            None => {}
+        }
     }
+    r
 }
 
 /// `icarus obd bench` (ICA-118): the adapter's logging rate, measured on what a recording reads every sweep. With
@@ -2023,7 +2107,7 @@ fn profiles() -> Vec<vehicles::Profile> {
 
 fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     icarus_obd::actuator::catch_interrupt_once();
-    scan_lines(elm, args, &mut |line| println!("{line}"))
+    scan_lines(elm, args, &mut say_line)
 }
 
 /// What `obd scan` prints, line by line to `out`: the profile, each module as it is found (its identity, every stored VIN
@@ -2048,7 +2132,13 @@ fn scan_lines(elm: &mut dyn Link, args: &Args, out: &mut dyn FnMut(String)) -> R
         None => match vin.as_deref().and_then(|v| vehicles::for_vin(&all, v)) {
             Some(p) => p.clone(),
             None => {
-                eprintln!("note: no vehicle profile for this VIN ({}); scanning the OBD-II range only (--make or --sweep look further)", vin.as_deref().unwrap_or("none given"));
+                let said = vin.as_deref().unwrap_or("none given");
+                let said = if icarus_obd::bench::on() {
+                    icarus_obd::bench::mask_vins(said)
+                } else {
+                    said.to_string()
+                };
+                eprintln!("note: no vehicle profile for this VIN ({said}); scanning the OBD-II range only (--make or --sweep look further)");
                 vehicles::find(&all, "generic")?.clone()
             }
         },
@@ -2351,10 +2441,10 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     );
     let identity = vins.identity_shown(&read.identity);
     for line in module_lines(&read, &identity, vins.flag((read.addr.rx(), read.addr.ext))) {
-        println!("{line}");
+        say!("{line}");
     }
     for n in &vins.notes {
-        println!("VINs: {n}.");
+        say!("VINs: {n}.");
     }
     if args.opt("discover").is_some() {
         discover_module(elm, args, &read)?;
@@ -2385,7 +2475,7 @@ fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Resu
     let m = &read.addr;
     let show = |what: &str, lines: Vec<String>| {
         for (i, line) in lines.iter().enumerate() {
-            println!("     {:<17} {line}", if i == 0 { what } else { "" });
+            say!("     {:<17} {line}", if i == 0 { what } else { "" });
         }
     };
     icarus_obd::actuator::catch_interrupt_once();
@@ -2505,15 +2595,20 @@ fn e(x: icarus_obd::elm::ObdError) -> String {
 
 /// The first lines of `icarus obd info`: the adapter, the battery, the protocol, and why no writes when there are none.
 fn info_header(elm: &mut dyn Link) {
-    println!("Adapter:   {}", elm.adapter());
+    say!("Adapter:   {}", elm.adapter());
     if let Some(v) = elm.voltage() {
-        println!("Battery:   {v:.1} V at the OBD port");
+        say!("Battery:   {v:.1} V at the OBD port");
     }
-    println!("Protocol:  {}", elm.protocol().describe());
+    say!("Protocol:  {}", elm.protocol().describe());
     if icarus_obd::guest::on() {
-        println!("Writes:    none: a guest session (--guest): nothing is changed on the vehicle, nothing of it is kept");
+        say!("Writes:    none: a guest session (--guest): nothing is changed on the vehicle, nothing of it is kept");
+    } else if let Some(label) = icarus_obd::bench::session() {
+        say!(
+            "Writes:    none: a bench session (--bench {label}): nothing is changed on the ECM, nothing is kept under \
+             its VIN, and what is read goes under Bench/{label}"
+        );
     } else if lock::session_read_only() {
-        println!("Writes:    none: this session is read-only (--read-only or ICARUS_READ_ONLY=1)");
+        say!("Writes:    none: this session is read-only (--read-only or ICARUS_READ_ONLY=1)");
     }
 }
 
@@ -2522,7 +2617,7 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
         return obd_info_uds(elm);
     }
     info_header(elm);
-    println!(
+    say!(
         "VIN:       {}",
         j1979::vin(elm)
             .map_err(e)?
@@ -2540,14 +2635,14 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
                 eprintln!("note: the modules' info types (09 00) were not read: {why}");
                 Vec::new()
             });
-    println!("\nModules:");
+    say!("\nModules:");
     for (from, module, _) in &sup {
         let name = names
             .iter()
             .find(|n| &n.0 == from)
             .and_then(|n| n.2.first().cloned())
             .unwrap_or_default();
-        println!(
+        say!(
             "  {from}  {module}{}",
             if name.is_empty() {
                 String::new()
@@ -2556,10 +2651,10 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
             }
         );
         if let Some(c) = cals.iter().find(|c| &c.0 == from) {
-            println!("        calibration: {}", c.2.join(", "));
+            say!("        calibration: {}", c.2.join(", "));
         }
         if let Some(c) = cvns.iter().find(|c| &c.0 == from) {
-            println!("        verification number (CVN): {}", c.1.join(", "));
+            say!("        verification number (CVN): {}", c.1.join(", "));
         }
         if let Some(i) = info.iter().find(|i| &i.0 == from) {
             let types: Vec<String> =
@@ -2569,18 +2664,18 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
                         None => format!("{n:02X}"),
                     })
                     .collect();
-            println!("        info types (service 09): {}", types.join(", "));
+            say!("        info types (service 09): {}", types.join(", "));
         }
     }
     for line in monitor_info(elm)? {
-        println!("{line}");
+        say!("{line}");
     }
     if let Ok(a) = elm.request(&[0x01, 0x03]) {
         if let Some(x) = a
             .iter()
             .find(|a| a.data.len() >= 3 && a.data[..2] == [0x41, 0x03])
         {
-            println!("\nFuel system: {}", j1979::fuel_system(x.data[2]));
+            say!("\nFuel system: {}", j1979::fuel_system(x.data[2]));
         }
     }
     Ok(())
@@ -2592,11 +2687,11 @@ fn obd_info(elm: &mut dyn Link) -> Result<(), String> {
 fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
     use icarus_obd::j1979_2;
     info_header(elm);
-    println!(
+    say!(
         "OBD:       on UDS (SAE J1979-2): live values, vehicle information, codes and readiness are read with UDS's \
          reading services"
     );
-    println!(
+    say!(
         "VIN:       {}",
         j1979::vin(elm)
             .map_err(e)?
@@ -2608,14 +2703,14 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
     let sup = j1979_2::supported(elm).map_err(e)?;
     let codes = j1979_2::codes(elm).map_err(e)?;
     let ready = j1979_2::readiness(elm).map_err(e)?;
-    println!("\nModules:");
+    say!("\nModules:");
     for (from, module, _) in &sup {
         let name = names
             .iter()
             .find(|n| &n.0 == from)
             .and_then(|n| n.2.first().cloned())
             .unwrap_or_default();
-        println!(
+        say!(
             "  {from}  {module}{}",
             if name.is_empty() {
                 String::new()
@@ -2624,10 +2719,10 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
             }
         );
         if let Some(c) = cals.iter().find(|c| &c.0 == from) {
-            println!("        calibration: {}", c.2.join(", "));
+            say!("        calibration: {}", c.2.join(", "));
         }
         if let Some(c) = cvns.iter().find(|c| &c.0 == from) {
-            println!("        verification number (CVN): {}", c.1.join(", "));
+            say!("        verification number (CVN): {}", c.1.join(", "));
         }
     }
     // every module found by any of the reads, in the order first seen
@@ -2645,7 +2740,7 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
         }
     }
     for (from, module) in &modules {
-        println!("\n{module} ({from}):");
+        say!("\n{module} ({from}):");
         match (
             codes.modules.iter().find(|c| &c.0 == from),
             codes.refused.iter().find(|r| &r.from == from),
@@ -2653,7 +2748,7 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
             (Some((_, _, list)), _) => {
                 let light = list.iter().filter(|c| c.light()).count();
                 let confirmed = list.iter().filter(|c| c.confirmed()).count();
-                println!(
+                say!(
                     "  check-engine light {}, {confirmed} confirmed code(s)",
                     if light > 0 {
                         format!("asked for by {light} code(s)")
@@ -2662,14 +2757,14 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
                     }
                 );
             }
-            (None, Some(r)) => println!(
+            (None, Some(r)) => say!(
                 "  check-engine light and codes not read: {} (19 42)",
                 r.words()
             ),
-            (None, None) => println!("  check-engine light and codes: no answer to 19 42"),
+            (None, None) => say!("  check-engine light and codes: no answer to 19 42"),
         }
         if let Some(r) = ready.refused.iter().find(|r| &r.from == from) {
-            println!("  readiness not read in full: {} (19 56)", r.words());
+            say!("  readiness not read in full: {} (19 56)", r.words());
         }
         let groups = ready
             .modules
@@ -2678,7 +2773,7 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
             .map(|m| &m.2[..])
             .unwrap_or_default();
         for g in groups {
-            println!(
+            say!(
                 "  {:<28} {}; this drive cycle: {}",
                 g.name,
                 if g.complete {
@@ -2694,7 +2789,7 @@ fn obd_info_uds(elm: &mut dyn Link) -> Result<(), String> {
             );
         }
     }
-    println!(
+    say!(
         "\nReadiness by group (service 19 56): the groups' names are as I remember SAE J1979-2's list, not checked \
          against it."
     );
@@ -2765,7 +2860,7 @@ fn print_code(
 ) {
     // a maker's code by its meaning for this vehicle (ICA-177)
     match dtc::explain_for(code, profile, fit) {
-        Err(e) => println!("{indent}{code}: {e}"),
+        Err(e) => say!("{indent}{code}: {e}"),
         Ok(i) => {
             let text = i.text.clone().unwrap_or_else(|| {
                 if i.standard {
@@ -2774,7 +2869,7 @@ fn print_code(
                     "the maker's own code: look it up for this make".into()
                 }
             });
-            println!(
+            say!(
                 "{indent}{code}{}  {text}",
                 if states.is_empty() {
                     String::new()
@@ -2783,24 +2878,24 @@ fn print_code(
                 }
             );
             if let Some(r) = &i.reference {
-                println!("{indent}    source: {r}");
+                say!("{indent}    source: {r}");
             }
             if let Some(h) = i.hint {
-                println!("{indent}    where to start: {h}");
+                say!("{indent}    where to start: {h}");
             }
             for (label, t) in dtc::depth(&i) {
-                println!("{indent}    {}: {t}", label.to_lowercase());
+                say!("{indent}    {}: {t}", label.to_lowercase());
             }
             let parts = dtc::parts(code);
             if !parts.is_empty() {
-                println!("{indent}    parts usually involved: {}", parts.join(", "));
+                say!("{indent}    parts usually involved: {}", parts.join(", "));
             }
-            println!(
+            say!(
                 "{indent}    look it up: {}",
                 lookup::code_search(code, i.text.as_deref(), vehicle)
             );
             if let Some(p) = parts.first() {
-                println!(
+                say!(
                     "{indent}    find parts: {}",
                     lookup::part_search(p, vehicle)
                 );
@@ -2815,9 +2910,10 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
     let profile = vin.as_deref().and_then(|v| vehicles::for_vin(&all, v));
     let vehicle = vin.as_deref().and_then(garage::get);
     let fit = vehicles::VehicleFit::with(vin.as_deref(), vehicle.as_ref());
+    // only a VIN that names a vehicle is offered a garage entry: never a stand-in's, a blank one or a bench session's
     if vehicle.is_none() {
-        if let Some(v) = &vin {
-            println!("(Name this vehicle once for better searches and parts links: icarus garage {v} \"2017 Toyota Tacoma 3.5L V6\")\n");
+        if let Some(v) = vin.as_deref().filter(|v| garage::storable(v)) {
+            say!("(Name this vehicle once for better searches and parts links: icarus garage {v} \"2017 Toyota Tacoma 3.5L V6\")\n");
         }
     }
     let mut readings: Vec<icarus_obd::history::Reading> = Vec::new();
@@ -2891,7 +2987,7 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
                 .collect(),
         ));
         let any = list.iter().any(|l| !l.2.is_empty());
-        println!(
+        say!(
             "{label}: {}",
             if any || !refusals.is_empty() {
                 ""
@@ -2900,11 +2996,11 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
             }
         );
         for r in &refusals {
-            println!("  not read: {r}");
+            say!("  not read: {r}");
         }
         refused_any |= !refusals.is_empty();
         for (from, module, codes) in list.iter().filter(|l| !l.2.is_empty()) {
-            println!("  {module} ({from}):");
+            say!("  {module} ({from}):");
             for (c, states) in codes {
                 print_code(c, states, profile, vehicle.as_ref(), &fit, "    ");
             }
@@ -2922,7 +3018,7 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
         j1979::freeze_frame(elm).map_err(e)?
     };
     for f in frames {
-        println!(
+        say!(
             "\nFreeze frame, {} ({}){}: what the engine was doing when the code set",
             f.module,
             f.from,
@@ -2940,11 +3036,11 @@ fn obd_codes(elm: &mut dyn Link) -> Result<(), String> {
                 } else {
                     format!("{v:.1} {}", x.unit).trim_end().to_string()
                 };
-                println!("  {:<36} {shown}", x.name);
+                say!("  {:<36} {shown}", x.name);
             }
         }
     }
-    println!("\nicarus obd scan reads every module's own codes (ABS, airbags, body...); icarus obd report saves all of it.");
+    say!("\nicarus obd scan reads every module's own codes (ABS, airbags, body...); icarus obd report saves all of it.");
     Ok(())
 }
 
