@@ -557,6 +557,7 @@ mod tests {
             bus: None,
             kind: String::new(),
             checked: false,
+            source: String::new(),
         }
     }
 

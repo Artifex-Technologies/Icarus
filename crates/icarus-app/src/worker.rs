@@ -1005,6 +1005,15 @@ pub(crate) fn run_with(
                             .and_then(|d| learning::save(&d, &text))
                             .map(|p| p.display().to_string()),
                     );
+                    // each entry named on the Learning page and added names the session it was learned in (ICA-177)
+                    if let Some(Ok(p)) = &last.saved {
+                        learning::name_session(
+                            std::path::Path::new(p),
+                            &mut last.learned,
+                            &mut last.settings,
+                            &mut last.services,
+                        );
+                    }
                 }
                 send(Event::Bus(Box::new(last)));
                 if let Some(c) = pending {

@@ -1,4 +1,5 @@
-# Toyota, Lexus, Scion. Addresses from public sources; `checked` turns true once Icarus has seen the module answer there.
+# Toyota, Lexus, Scion. Each entry says where it came from (`source`); `checked` turns true once Icarus has seen the
+# module answer there.
 name = "Toyota / Lexus / Scion"
 wmi = ["JT", "2T", "3T", "4T", "5T"]
 notes = """Many Toyota modules speak KWP2000 on CAN rather than UDS; Icarus tries both. Body modules sit behind ID 750 with an
@@ -11,57 +12,69 @@ local_id_maps = true
 [[module]]
 tx = 0x7E0
 name = "engine (ECM)"
+source = "public sources"
 
 [[module]]
 tx = 0x7E1
 name = "transmission (ECT)"
+source = "public sources"
 
 # The engine and transmission computers' own diagnostic addresses (UDS), beside OBD-II's 7E0/7E1: where their own values
-# (a dealer tool's data list) are read. Public addresses (OBDb's Toyota signal sets list them); seen answering on a 2017
-# Tacoma, left unchecked until the owner decides (docs/plans/, private).
+# (a dealer tool's data list) are read. Seen answering on a 2017 Tacoma, left unchecked until the owner decides
+# (docs/plans/, private).
 [[module]]
 tx = 0x700
 name = "engine (UDS)"
+source = "public: OBDb's Toyota signal sets list it"
 
 [[module]]
 tx = 0x701
 name = "transmission (UDS)"
+source = "public: OBDb's Toyota signal sets list it"
 
 [[module]]
 tx = 0x7B0
 name = "ABS / VSC / TRC (skid control)"
+source = "public sources"
 
 [[module]]
 tx = 0x780
 name = "airbags (SRS)"
+source = "public sources"
 
 [[module]]
 tx = 0x781
 name = "occupant classification"
+source = "public sources"
 
 [[module]]
 tx = 0x7C0
 name = "instrument cluster (combination meter)"
+source = "public sources"
 
 [[module]]
 tx = 0x7C4
 name = "air conditioning"
+source = "public sources"
 
 [[module]]
 tx = 0x7A1
 name = "electric power steering"
+source = "public sources"
 
 [[module]]
 tx = 0x750
 rx = 0x758
 ext = 0x40
 name = "main body"
+source = "public sources"
 
 # The immobilizer, smart-key and certification modules are fenced by address (kind = "immobilizer", "smart-key" or
 # "certification"): Icarus reads their identity and nothing else, never writes to them, and learns nothing from them. None
 # is listed here: their addresses go in from my own truck's identity reads once I have confirmed them, never guessed. Until
 # then such a module is written down in ~/.config/icarus/vehicles/toyota.toml as a [[module]] with its tx, name and kind.
 
-# The maker's own trouble codes Icarus can explain (from public sources; add more here or in ~/.config/icarus/vehicles/).
-[codes]
-C1241 = "Low battery voltage (or abnormally high) at the skid control (ABS/VSC) module: often a weak battery or poor connection, not the module"
+# The maker's own trouble codes Icarus can explain, each with its source (add more here or in ~/.config/icarus/vehicles/).
+[codes.C1241]
+meaning = "Low battery voltage (or abnormally high) at the skid control (ABS/VSC) module: often a weak battery or poor connection, not the module"
+source = "public sources"

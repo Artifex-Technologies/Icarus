@@ -6,23 +6,29 @@ speaks only OBD-II and UDS/KWP2000 to it so far. Addresses below are from public
 [[module]]
 tx = 0x7E0
 name = "engine (ECM)"
+source = "public sources"
 
 [[module]]
 tx = 0x7E1
 name = "transmission (TCM)"
+source = "public sources"
 
 [[module]]
 tx = 0x7B0
 name = "ABS / VDC"
+source = "public sources"
 
 [[module]]
 tx = 0x780
 name = "airbags (SRS)"
+source = "public sources"
 
 [[module]]
 tx = 0x7C0
 name = "instrument cluster"
+source = "public sources"
 
 [[module]]
 tx = 0x7A1
 name = "electric power steering"
+source = "public sources"

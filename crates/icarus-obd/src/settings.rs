@@ -58,6 +58,9 @@ pub struct SettingDef {
     /// Seen working on a vehicle (a learned setting starts unchecked).
     #[serde(default)]
     pub checked: bool,
+    /// Where the entry came from (`vehicles::Profile`'s rule for `source`): a learned one names its session's file.
+    #[serde(default)]
+    pub source: String,
 }
 
 fn parked() -> Vec<Condition> {
@@ -565,6 +568,9 @@ pub fn to_toml(s: &SettingDef) -> String {
         t += &format!("note = {}\n", crate::vehicles::toml_string(&s.note));
     }
     t += &format!("checked = {}\n", s.checked);
+    if !s.source.is_empty() {
+        t += &format!("source = {}\n", crate::vehicles::toml_string(&s.source));
+    }
     t
 }
 

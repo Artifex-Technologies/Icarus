@@ -3387,9 +3387,9 @@ impl App {
             let adv = self.levels.advanced;
             let title = module_title(&m.addr, adv);
             card(ui, pal, &title, |ui| {
-                if adv && !m.addr.checked {
+                if adv && !(m.addr.checked && m.addr.source.is_empty()) {
                     ui.label(
-                        RichText::new("address from public sources, not yet checked on a vehicle")
+                        RichText::new(module_provenance(m.addr.checked, &m.addr.source))
                             .small()
                             .weak(),
                     );
@@ -4000,7 +4000,7 @@ impl App {
                         ui.label(RichText::new(&s.name).strong());
                         ui.label(
                             RichText::new(format!(
-                                "{:03X}, routine {:04X}{}{}",
+                                "{:03X}, routine {:04X}{}{}{}",
                                 s.module,
                                 s.routine,
                                 if s.wired { ", cable only" } else { "" },
@@ -4008,7 +4008,8 @@ impl App {
                                     ""
                                 } else {
                                     ", not yet checked on a vehicle"
-                                }
+                                },
+                                from_source(&s.source)
                             ))
                             .small()
                             .weak(),
@@ -4045,7 +4046,7 @@ impl App {
             card(ui, pal, &t.name, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "module {:03X}, {}, up to {} s{}",
+                        "module {:03X}, {}, up to {} s{}{}",
                         t.module,
                         t.protocol.label(),
                         t.max_seconds,
@@ -4053,7 +4054,8 @@ impl App {
                             ""
                         } else {
                             " · IDs not yet checked on a vehicle"
-                        }
+                        },
+                        from_source(&t.source)
                     ))
                     .small()
                     .weak(),
@@ -4791,14 +4793,15 @@ impl App {
             card(ui, pal, &d.name, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "module {:03X}, {}{}",
+                        "module {:03X}, {}{}{}",
                         d.module,
                         d.protocol.label(),
                         if d.checked {
                             ""
                         } else {
                             ", not yet checked on a vehicle"
-                        }
+                        },
+                        from_source(&d.source)
                     ))
                     .small()
                     .weak(),
@@ -6689,7 +6692,9 @@ fn code_row(
     vehicle: Option<&Described>,
     links: &mut Vec<String>,
 ) {
-    let info = dtc::explain(code, profile).ok();
+    // a maker's code by its meaning for this vehicle, as far as its name tells it (ICA-177)
+    let fit = icarus_obd::vehicles::VehicleFit::with(None, vehicle);
+    let info = dtc::explain_for(code, profile, &fit).ok();
     let text = info.as_ref().and_then(|i| i.text.clone());
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(code).strong().color(col));
@@ -6710,6 +6715,9 @@ fn code_row(
     });
     if let Some(i) = &info {
         ui.label(RichText::new(dtc::anatomy(i)).small().color(pal.dim));
+        if let Some(r) = &i.reference {
+            ui.label(RichText::new(format!("Source: {r}")).small().color(pal.dim));
+        }
     }
     if let Some(h) = info.as_ref().and_then(|i| i.hint) {
         ui.label(RichText::new(format!("Where to start: {h}")).small());
@@ -6749,6 +6757,29 @@ fn dot(ui: &mut egui::Ui, col: Color32, filled: bool) {
     } else {
         ui.painter()
             .circle_stroke(rect.center(), 4.0, Stroke::new(1.5, col));
+    }
+}
+
+/// " · from SOURCE" after an entry's checked state on the Tests and Module settings pages (ICA-177); nothing for an entry
+/// that names no source.
+fn from_source(source: &str) -> String {
+    if source.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · from {}", source.trim())
+    }
+}
+
+/// Where a module's address came from and whether it was checked on a vehicle, as the Modules page says it (ICA-177).
+fn module_provenance(checked: bool, source: &str) -> String {
+    let checked = if checked {
+        "checked on a vehicle"
+    } else {
+        "not yet checked on a vehicle"
+    };
+    match source.trim() {
+        "" => format!("address {checked}"),
+        s => format!("address from {s}, {checked}"),
     }
 }
 
@@ -7708,6 +7739,7 @@ mod advanced_detail {
             bus: None,
             kind: String::new(),
             checked: true,
+            source: String::new(),
         };
         assert_eq!(module_title(&a, false), "engine (ECM)");
         assert_eq!(module_title(&a, true), "7E0/7E8  engine (ECM)");

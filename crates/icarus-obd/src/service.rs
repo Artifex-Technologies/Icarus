@@ -48,6 +48,9 @@ pub struct ServiceDef {
     pub warning: String,
     #[serde(default)]
     pub checked: bool,
+    /// Where the entry came from (`vehicles::Profile`'s rule for `source`): a learned one names its session's file.
+    #[serde(default)]
+    pub source: String,
 }
 
 pub const MAX_SECONDS: u32 = 120;
@@ -308,6 +311,9 @@ pub fn to_toml(s: &ServiceDef) -> String {
         t += &format!("warning = {}\n", crate::vehicles::toml_string(&s.warning));
     }
     t += &format!("checked = {}\n", s.checked);
+    if !s.source.is_empty() {
+        t += &format!("source = {}\n", crate::vehicles::toml_string(&s.source));
+    }
     t
 }
 

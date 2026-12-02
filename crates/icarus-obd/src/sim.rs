@@ -3429,6 +3429,7 @@ pub fn settings() -> Vec<crate::settings::SettingDef> {
             conditions: vec![EngineOff, Stationary],
             note: String::new(),
             checked: true,
+            source: String::new(),
         }
     };
     let packed = |name: &str, mask: u8, values: &[(&str, u8)]| crate::settings::SettingDef {
@@ -3488,6 +3489,7 @@ pub fn services() -> Vec<crate::service::ServiceDef> {
             wired: false,
             warning: "Ignition on, engine off, pedal untouched until it finishes.".into(),
             checked: true,
+            source: String::new(),
         },
         ServiceDef {
             name: "Oil life reset (simulated)".into(),
@@ -3502,6 +3504,7 @@ pub fn services() -> Vec<crate::service::ServiceDef> {
             wired: false,
             warning: String::new(),
             checked: true,
+            source: String::new(),
         },
     ]
 }
@@ -3529,6 +3532,7 @@ pub fn tests() -> Vec<crate::actuator::TestDef> {
         warning: warning.into(),
         watch: if id == 0xF002 { Some(0x11) } else { None },
         checked: true,
+        source: String::new(),
     };
     vec![
         t(

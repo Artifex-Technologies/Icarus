@@ -1972,6 +1972,7 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         bus: None,
         kind: String::new(),
         checked: false,
+        source: String::new(),
     };
     if !uds::at_module(elm, &m, |l| uds::present(l, tx, m.rx())).map_err(e)? {
         return Err(format!("nothing answered at {id}"));
@@ -2261,7 +2262,8 @@ fn print_code(
     vehicle: Option<&garage::Described>,
     indent: &str,
 ) {
-    match dtc::explain(code, profile) {
+    // a maker's code by its meaning for this vehicle, as far as its name tells it (ICA-177)
+    match dtc::explain_for(code, profile, &vehicles::VehicleFit::with(None, vehicle)) {
         Err(e) => println!("{indent}{code}: {e}"),
         Ok(i) => {
             let text = i.text.clone().unwrap_or_else(|| {
@@ -2279,6 +2281,9 @@ fn print_code(
                     format!(" ({states})")
                 }
             );
+            if let Some(r) = &i.reference {
+                println!("{indent}    source: {r}");
+            }
             if let Some(h) = i.hint {
                 println!("{indent}    where to start: {h}");
             }
@@ -3009,7 +3014,8 @@ fn cmd_dtc(a: &[String]) -> Result<(), String> {
             .and_then(|v| vehicles::find(&all, &v.make).ok()),
     };
     for code in &args.pos {
-        let i = dtc::explain(code, profile).map_err(|x| x.to_string())?;
+        let fit = vehicles::VehicleFit::with(None, vehicle.as_ref());
+        let i = dtc::explain_for(code, profile, &fit).map_err(|x| x.to_string())?;
         println!("{}", dtc::anatomy(&i));
         print_code(code, "", profile, vehicle.as_ref(), "");
         if let Some(url) = vehicle.as_ref().and_then(lookup::parts_catalog) {
@@ -3456,6 +3462,8 @@ fn learn_session(
     let text = icarus_obd::learning::session_text(&an, &source, &vehicle, &modules);
     let dir = logs(vin.as_deref())?;
     let saved = icarus_obd::learning::save(&dir, &text)?;
+    // each entry printed names the session it was learned in (ICA-177)
+    icarus_obd::learning::name_session(&saved, &mut an.learned, &mut an.settings, &mut an.services);
     print!("{}", learn_summary(&an, &saved));
     watched?;
     if ask {

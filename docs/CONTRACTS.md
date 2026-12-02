@@ -44,6 +44,11 @@ or clear; nothing learned from it), and an entry of any profile aimed at it is l
 its read-back and its undo touch only those. `[bus]` names IDs the modules send unasked, by
 their hex ID (three digits, or eight for 29-bit): `"0B4" = "wheel speeds"`; the Bus page shows them, with each module's
 request and answer IDs, in its "what" column (a user file adds to the built-in table).
+Every `[[module]]`, `[[test]]`, `[[setting]]` and `[[service]]` may carry `source` (where it came from: a document, a URL
+pinned to a version, or "learned by watching another tool on DATE, session FILE"). A `[codes]` entry is a meaning as text,
+or a table or a list of tables with `meaning` and optional `years` (`[[from, to]]`), `models`, `engines` and `source`; of
+several, the vehicle's own is taken, and a limited one never fits a vehicle whose year, model or engine is not known.
+Files without these fields load as before; an unknown field is refused.
 Used by: Icarus itself, and anyone writing down a module found on a vehicle.
 
 ## Used by Icarus (provided elsewhere)

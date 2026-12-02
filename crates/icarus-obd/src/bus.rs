@@ -612,6 +612,7 @@ impl Analyzer {
             conditions: vec![Condition::EngineOff, Condition::Stationary],
             note: format!("Learned by watching another tool ({}): find out what it changes before relying on it.", crate::report::now()),
             checked: false,
+            source: String::new(),
         };
         match s
             .refused()
@@ -895,6 +896,7 @@ impl Analyzer {
                         crate::report::now()
                     ),
                     checked: false,
+                    source: String::new(),
                 };
                 // a request to every module (7DF) is checked once its answer says which module took it
                 let why = (tx != 0x7DF)
@@ -955,6 +957,7 @@ impl Analyzer {
             warning: format!("Learned by watching another tool ({}): find out what it drives before relying on it.", crate::report::now()),
             watch: None,
             checked: false,
+            source: String::new(),
         };
         // a request to every module (7DF) is checked once its answer says which module took it
         let why = (tx != 0x7DF)
@@ -1089,6 +1092,9 @@ pub fn to_toml(t: &TestDef) -> String {
         s += &format!("watch = 0x{w:02X}\n");
     }
     s += &format!("checked = {}\n", t.checked);
+    if !t.source.is_empty() {
+        s += &format!("source = {}\n", crate::vehicles::toml_string(&t.source));
+    }
     s
 }
 

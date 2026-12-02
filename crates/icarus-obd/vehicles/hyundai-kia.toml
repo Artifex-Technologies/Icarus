@@ -5,23 +5,29 @@ notes = "Addresses from public sources, still to be checked."
 [[module]]
 tx = 0x7E0
 name = "engine (ECM)"
+source = "public sources"
 
 [[module]]
 tx = 0x7E1
 name = "transmission (TCM)"
+source = "public sources"
 
 [[module]]
 tx = 0x7D1
 name = "ABS / ESC"
+source = "public sources"
 
 [[module]]
 tx = 0x7D2
 name = "airbags (SRS)"
+source = "public sources"
 
 [[module]]
 tx = 0x7A0
 name = "body (BCM)"
+source = "public sources"
 
 [[module]]
 tx = 0x7C6
 name = "instrument cluster"
+source = "public sources"

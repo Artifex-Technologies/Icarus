@@ -108,6 +108,9 @@ pub struct TestDef {
     pub watch: Option<u8>,
     #[serde(default)]
     pub checked: bool,
+    /// Where the entry came from (`vehicles::Profile`'s rule for `source`): a learned one names its session's file.
+    #[serde(default)]
+    pub source: String,
 }
 
 impl TestDef {

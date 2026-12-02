@@ -285,7 +285,9 @@ pub fn capital(s: &str) -> String {
 }
 
 fn code_block(out: &mut String, code: &str, states: &str, d: &Diagnosis) {
-    let info = dtc::explain(code, d.profile.as_ref());
+    // a maker's code by its meaning for this vehicle (ICA-177)
+    let fit = vehicles::VehicleFit::with(d.vin.as_deref(), d.vehicle.as_ref());
+    let info = dtc::explain_for(code, d.profile.as_ref(), &fit);
     let text = info.as_ref().ok().and_then(|i| i.text.clone());
     let _ = writeln!(
         out,
@@ -302,7 +304,10 @@ fn code_block(out: &mut String, code: &str, states: &str, d: &Diagnosis) {
         info.as_ref()
             .ok()
             .filter(|i| !i.source.is_empty() && i.source != "standard")
-            .map(|i| format!(" _(from {})_", i.source))
+            .map(|i| match &i.reference {
+                Some(r) => format!(" _(from {}; source: {r})_", i.source),
+                None => format!(" _(from {})_", i.source),
+            })
             .unwrap_or_default()
     );
     if let Some(h) = info.as_ref().ok().and_then(|i| i.hint) {
@@ -685,7 +690,7 @@ mod tests {
             "Intake manifold pressure (MAP): 7.0 psi absolute (48.0 kPa)",
             "### 7B0 ABS / VSC / TRC",
             "**C1241** (stored, present now) Low battery voltage",
-            "_(from Toyota / Lexus / Scion)_",
+            "_(from Toyota / Lexus / Scion; source: public sources)_",
             "## Live values",
         ] {
             assert!(md.contains(want), "missing {want:?} in\n{md}");

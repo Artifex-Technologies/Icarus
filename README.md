@@ -943,7 +943,8 @@ Or the **Learning** page: Start learning, type what you are about to do and pres
   page's log.
 - **Naming and adding.** On the Learning page each learned setting gets a name and names for its values ("was"/"set"
   become "on"/"off"), and one button adds it to the vehicle's file (`~/.config/icarus/vehicles/MAKE.toml`); the Module settings
-  and Tests pages then offer it, and a learned output test is named and added the same way. A learned routine is shown
+  and Tests pages then offer it, and a learned output test is named and added the same way. Each entry added (and each
+  one `icarus learn` prints) names the session it was learned in as its `source`. A learned routine is shown
   by its module, routine ID and parameters, named after what it does (a relearn, a reset) and added the same way, as an
   unchecked `[[service]]` entry that keeps the learner's conditions (engine off, parked, 30 s at most, the extended
   session, over a cable); the Tests page then offers it under Service routines. `icarus learn` lists each routine it
@@ -1618,6 +1619,29 @@ file in `crates/icarus-obd/vehicles/`, picked by the VIN. Built in: Toyota/Lexus
 Honda/Acura, Nissan, Hyundai/Kia, Mazda, VW/Audi, BMW/Mini, Mitsubishi, and a generic OBD-II profile. A file of the same name
 in `~/.config/icarus/vehicles/` replaces a built-in one, and a new name adds a make, so a module found on a vehicle can be
 written down without rebuilding. Addresses from public sources are marked "not yet checked" until seen on a real vehicle.
+
+Every `[[module]]`, `[[test]]`, `[[setting]]` and `[[service]]` can say where it came from with `source`: a document, a
+URL pinned to a version, or, for an entry learned on the Learning page or with `icarus learn`, "learned by watching
+another tool on DATE, session learning-DATE-TIME.md" (the session's file in the vehicle's Logs folder, filled in by
+itself). The Modules, Tests and Module settings pages show it beside whether the entry was checked on a vehicle. A maker's
+code in `[codes]` is its meaning as text, as before, or a meaning with the vehicles it fits and its own source, or several
+such meanings, of which the vehicle picks its own:
+
+```toml
+[codes]
+P1A00 = "brake light switch"
+P1A01 = [
+  { meaning = "fuel pump A circuit", engines = ["ICR-1"], source = "bulletin 00-001" },
+  { meaning = "fuel pump B circuit", engines = ["ICR-2"], years = [[2016, 2023]], models = ["Racer"] },
+]
+```
+
+`years` are model years (from the VIN, else from the vehicle's name in the garage), `models` and `engines` are matched as
+whole words in the name I gave the vehicle (`icarus garage VIN "2019 Kart Racer 1.0L ICR-2"`). A meaning with a limit
+fits only a vehicle known to be inside it: with the engine not named, no engine-limited meaning is taken, and the code is
+said to be the maker's own with no meaning rather than given another engine's. Where both a limited meaning and one for
+every vehicle fit, the limited one is taken. A profile without these fields loads as it did; a field Icarus does not
+know is refused, as before.
 
 ```sh
 icarus vin VIN       # where it was built, maker, model year, check digit

@@ -4,6 +4,13 @@
 //!
 //! A profile names the VIN prefixes (world manufacturer identifiers) it covers and where its modules answer. The standard
 //! OBD-II range (7E0-7E7) is in every profile.
+//!
+//! Every `[[module]]`, `[[test]]`, `[[setting]]` and `[[service]]` may say where it came from with `source` (ICA-177): a
+//! document, a URL pinned to a version, or "learned by watching another tool on DATE, session FILE", which a learned entry
+//! is given (`learning::source_of`). A maker's code in `[codes]` is its meaning as text, or one meaning or a list of them,
+//! each with the vehicles it fits (`years`, `models`, `engines`) and its own `source` (a TSB, a maker's document):
+//! `CodeMeaning`, chosen by the vehicle (`VehicleFit`). A profile without these fields reads as before; a field Icarus does
+//! not know is still refused.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -29,9 +36,10 @@ pub struct Profile {
     /// Ranges of module request IDs (`[[range]]` entries), asked like modules.
     #[serde(default, rename = "range")]
     pub ranges: Vec<ModuleRange>,
-    /// The maker's own trouble codes: code = meaning (`[codes]` table).
-    #[serde(default)]
-    pub codes: BTreeMap<String, String>,
+    /// The maker's own trouble codes (`[codes]` table): code = meaning, or one meaning or a list with what each fits
+    /// (`CodeMeaning`).
+    #[serde(default, deserialize_with = "codes_from")]
+    pub codes: BTreeMap<String, Vec<CodeMeaning>>,
     /// CAN IDs the maker's modules send on the bus without being asked (wheel speeds, the gear, the doors), by their hex
     /// ID: `[bus]` with `"0B4" = "wheel speeds"`; the Bus page shows the name beside the ID (`bus_names`).
     #[serde(default)]
@@ -51,6 +59,125 @@ pub struct Profile {
     /// Built in, or the user's file.
     #[serde(skip)]
     pub source: String,
+}
+
+/// One meaning of a maker's trouble code (ICA-177): the text, the vehicles it fits (each list empty: any), and where it
+/// came from. A code may have several, each for other vehicles (`[codes]` `P1234 = [{ meaning = "...", engines =
+/// ["2GR-FKS"] }, ...]`); `meaning_for` picks by the vehicle.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CodeMeaning {
+    pub meaning: String,
+    /// Model years, inclusive `[from, to]` pairs.
+    #[serde(default)]
+    pub years: Vec<[u16; 2]>,
+    /// Model names, matched as whole words in the vehicle's model ("Tacoma").
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Engines, matched as whole words in the vehicle's engine as named in the garage ("2GR-FKS", "3.5L").
+    #[serde(default)]
+    pub engines: Vec<String>,
+    /// Where the meaning came from: a TSB, a maker's document.
+    #[serde(default)]
+    pub source: String,
+}
+
+impl CodeMeaning {
+    /// Whether it is limited to some vehicles (a list of years, models or engines).
+    pub fn limited(&self) -> bool {
+        !(self.years.is_empty() && self.models.is_empty() && self.engines.is_empty())
+    }
+
+    /// Whether it fits the vehicle `v`. A limit the vehicle's year, model or engine is not known for never fits: an
+    /// unknown engine is no engine of a list.
+    pub fn fits(&self, v: &VehicleFit) -> bool {
+        let words = |list: &[String], of: &Option<String>| {
+            list.is_empty()
+                || of
+                    .as_deref()
+                    .is_some_and(|o| list.iter().any(|p| crate::moddata::model_fits(p, o)))
+        };
+        (self.years.is_empty()
+            || v.year
+                .is_some_and(|y| self.years.iter().any(|[a, b]| (*a..=*b).contains(&y))))
+            && words(&self.models, &v.model)
+            && words(&self.engines, &v.engine)
+    }
+}
+
+/// What a maker's code meaning is chosen by: the vehicle's model year, model and engine, each None when not known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VehicleFit {
+    pub year: Option<u16>,
+    pub model: Option<String>,
+    pub engine: Option<String>,
+}
+
+impl VehicleFit {
+    /// The vehicle with this VIN: its model year by the VIN (else as named in the garage), and its model and engine as
+    /// named in the garage (`garage::get`: "2017 Toyota Tacoma 3.5L V6").
+    pub fn of(vin: Option<&str>) -> VehicleFit {
+        let named = vin.and_then(crate::garage::get);
+        VehicleFit::with(vin, named.as_ref())
+    }
+
+    /// `of`, with the garage's description given (or None).
+    pub fn with(vin: Option<&str>, named: Option<&crate::garage::Described>) -> VehicleFit {
+        let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        VehicleFit {
+            year: vin
+                .and_then(|v| crate::vin::decode(v).ok())
+                .and_then(|d| d.year)
+                .or(named.and_then(|d| d.year)),
+            model: named.and_then(|d| some(&d.model)),
+            engine: named.and_then(|d| some(&d.rest)),
+        }
+    }
+}
+
+/// The meanings of `code` in profile `p` that fit the vehicle `v`: those limited to it where any is, else those for any
+/// vehicle. Empty when none fits (a code whose every meaning is limited, on a vehicle whose engine is not known).
+pub fn meaning_for<'p>(p: &'p Profile, code: &str, v: &VehicleFit) -> Vec<&'p CodeMeaning> {
+    let fit: Vec<&CodeMeaning> = p
+        .codes
+        .get(&code.trim().to_uppercase())
+        .into_iter()
+        .flatten()
+        .filter(|m| m.fits(v))
+        .collect();
+    if fit.iter().any(|m| m.limited()) {
+        fit.into_iter().filter(|m| m.limited()).collect()
+    } else {
+        fit
+    }
+}
+
+/// `[codes]` as written: each code's meaning as text, one table, or a list of tables (`CodeMeaning`); a field a meaning
+/// does not know is refused, with the code named.
+fn codes_from<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Vec<CodeMeaning>>, D::Error> {
+    use serde::de::Error;
+    let raw = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    let mut out = BTreeMap::new();
+    for (code, v) in raw {
+        let meanings = match v {
+            toml::Value::String(text) => vec![CodeMeaning {
+                meaning: text,
+                ..Default::default()
+            }],
+            toml::Value::Array(list) => list
+                .into_iter()
+                .map(|m| m.try_into::<CodeMeaning>())
+                .collect::<Result<_, _>>()
+                .map_err(|e| D::Error::custom(format!("[codes] {code}: {e}")))?,
+            table => vec![table
+                .try_into::<CodeMeaning>()
+                .map_err(|e| D::Error::custom(format!("[codes] {code}: {e}")))?],
+        };
+        out.insert(code, meanings);
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -76,6 +203,9 @@ pub struct ModuleAddr {
     /// True once Icarus has seen the module answer there on a real vehicle.
     #[serde(default)]
     pub checked: bool,
+    /// Where the entry came from (`Profile`'s rule for `source`).
+    #[serde(default)]
+    pub source: String,
 }
 
 /// ISO 15765-4's 29-bit physical request IDs (normal fixed addressing): 18DA, the module's address, the tester's (F1).
@@ -165,6 +295,7 @@ impl ModuleRange {
                 bus: None,
                 kind: String::new(),
                 checked: false,
+                source: String::new(),
             })
             .collect()
     }
@@ -252,6 +383,21 @@ pub fn parse(id: &str, source: &str, text: &str) -> Result<Profile, String> {
             return Err(format!(
                 "{source}: VIN prefix {w:?} should be 2 or 3 letters or digits"
             ));
+        }
+    }
+    for (code, meanings) in &p.codes {
+        for m in meanings {
+            if m.meaning.trim().is_empty() {
+                return Err(format!("{source}: [codes] {code}: a meaning with no text"));
+            }
+            if m.years.iter().any(|[a, b]| a > b) {
+                return Err(format!(
+                    "{source}: [codes] {code}: years run from the first to the last ([2016, 2023])"
+                ));
+            }
+        }
+        if meanings.is_empty() {
+            return Err(format!("{source}: [codes] {code}: no meaning"));
         }
     }
     p.wmi = p.wmi.iter().map(|w| w.to_uppercase()).collect();
@@ -945,6 +1091,7 @@ fn obd_range() -> Vec<ModuleAddr> {
             bus: None,
             kind: String::new(),
             checked: false,
+            source: String::new(),
         })
         .collect()
 }
@@ -972,6 +1119,7 @@ pub fn candidates_on(p: &Profile, protocol: crate::elm::Protocol) -> Vec<ModuleA
             bus: None,
             kind: String::new(),
             checked: false,
+            source: String::new(),
         })
         .collect();
     with_profile(obd, p)
@@ -1022,6 +1170,7 @@ mod tests {
             wired: true,
             warning: String::new(),
             checked: false,
+            source: String::new(),
         };
         let asked = std::cell::Cell::new(0);
         let folder = || {
@@ -1194,6 +1343,7 @@ mod tests {
             wired: true,
             warning: "Learned by watching another tool.".into(),
             checked: false,
+            source: String::new(),
         };
         // loosened on the way (by hand, or a later change): the entry is as cautious as the learner made it
         let loose = ServiceDef {
@@ -1715,6 +1865,141 @@ mod tests {
         ] {
             let e = parse("x", "test", &format!("name = \"X\"\n[bus]\n{bad}\n")).unwrap_err();
             assert!(e.contains("[bus]"), "{bad}: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sources {
+    use super::*;
+    use crate::garage::Described;
+
+    /// A made-up make's profile for these tests: one code with two meanings, each for its own engine and with its own
+    /// source, one with a meaning per span of model years, and one as plain text (the form every profile had before).
+    const KART: &str = r#"
+name = "Kart"
+wmi = ["KRT"]
+
+[[module]]
+tx = 0x7E0
+name = "engine"
+source = "a made-up service manual, 2026 edition"
+
+[codes]
+P1A00 = [
+  { meaning = "fuel pump A circuit", engines = ["ICR-1"], source = "made-up bulletin 00-001" },
+  { meaning = "fuel pump B circuit", engines = ["ICR-2"], source = "made-up bulletin 00-002" },
+]
+P1A01 = [
+  { meaning = "early cooling fan relay", years = [[2010, 2015]] },
+  { meaning = "late cooling fan relay", years = [[2016, 2030]], models = ["Racer"] },
+]
+P1A02 = "brake light switch"
+"#;
+
+    /// ICA-177: a code with two fits gives each made-up test VIN, as its garage names it, its own meaning and source, and
+    /// none to a vehicle whose engine is not known; a span of years is chosen by the VIN's model year, and a model limit
+    /// fits only a vehicle whose model is known and matches; a plain meaning fits every vehicle.
+    #[test]
+    fn a_code_with_two_fits_gives_each_vehicle_its_meaning() {
+        let p = parse("kart", "test", KART).unwrap();
+        // position 10 is the model year: F 2015, K 2019 (a letter in position 7)
+        let (early, late) = ("KRTICARUSFS000001", "KRTICARUSKS000002");
+        let fit = |vin: &str, named: &str| {
+            VehicleFit::with(
+                Some(vin),
+                (!named.is_empty())
+                    .then(|| Described::parse(named))
+                    .as_ref(),
+            )
+        };
+        let text = |code: &str, v: &VehicleFit| {
+            crate::dtc::explain_for(code, Some(&p), v)
+                .unwrap()
+                .text
+                .unwrap_or_default()
+        };
+        let one = fit(early, "Kart Racer 1.0L ICR-1");
+        let two = fit(late, "Kart Racer ICR-2");
+        let unknown = fit(late, "");
+        assert_eq!(
+            (
+                text("P1A00", &one),
+                text("P1A00", &two),
+                text("P1A00", &unknown)
+            ),
+            (
+                "fuel pump A circuit".to_string(),
+                "fuel pump B circuit".to_string(),
+                String::new()
+            )
+        );
+        let i = crate::dtc::explain_for("p1a00", Some(&p), &two).unwrap();
+        assert_eq!(i.reference.as_deref(), Some("made-up bulletin 00-002"));
+        assert_eq!(i.source, "Kart");
+        // an engine named otherwise, or only in part, is no engine of the list
+        assert_eq!(text("P1A00", &fit(late, "Kart Racer ICR")), "");
+        // by the VIN's model year; the later meaning also needs the model, which an unnamed vehicle does not give
+        assert_eq!(text("P1A01", &one), "early cooling fan relay");
+        assert_eq!(text("P1A01", &two), "late cooling fan relay");
+        assert_eq!(text("P1A01", &unknown), "");
+        assert_eq!(text("P1A01", &fit(late, "Kart Sprinter ICR-2")), "");
+        // the plain one everywhere, the unknown vehicle included; and `explain` (no vehicle) takes only that
+        assert_eq!(text("P1A02", &unknown), "brake light switch");
+        assert_eq!(
+            crate::dtc::explain("P1A02", Some(&p)).unwrap().reference,
+            None
+        );
+        assert_eq!(crate::dtc::explain("P1A00", Some(&p)).unwrap().text, None);
+        assert_eq!(
+            p.modules[0].source,
+            "a made-up service manual, 2026 edition"
+        );
+    }
+
+    /// ICA-177: a profile without the new fields loads as it did (every built-in one, and a user file in the old form);
+    /// the new fields read on every entry; a field Icarus does not know is still refused, in a code's meaning too, and a
+    /// meaning with no text, years backwards or no meaning at all is refused.
+    #[test]
+    fn profiles_with_and_without_sources_load_and_unknown_fields_are_refused() {
+        let old = "name = \"Old\"\n[[module]]\ntx = 0x7E0\nname = \"engine\"\nchecked = true\n\
+                   [[test]]\nname = \"Radiator fan\"\nmodule = 0x7E0\nprotocol = \"uds\"\nid = 0x1234\n\
+                   [codes]\nP1234 = \"a meaning\"\n";
+        let p = parse("old", "test", old).unwrap();
+        assert!(p.modules[0].source.is_empty() && p.tests[0].source.is_empty());
+        assert_eq!(p.codes["P1234"][0].meaning, "a meaning");
+        assert!(!p.codes["P1234"][0].limited());
+        let all = builtin();
+        let toyota = find(&all, "toyota").unwrap();
+        assert!(toyota.modules.iter().all(|m| !m.source.is_empty()));
+        assert_eq!(toyota.codes["C1241"][0].source, "public sources");
+        let honda = find(&all, "honda").unwrap();
+        assert!(honda.modules[0].source.contains("fl5-can-signals"));
+        let one = "name = \"One\"\n[codes]\nP1234 = { meaning = \"a meaning\", models = [\"Racer\"], source = \"x\" }\n";
+        assert!(parse("one", "test", one).unwrap().codes["P1234"][0].limited());
+        for (bad, says) in [
+            ("[[module]]\ntx = 0x7E0\nname = \"e\"\nsorce = \"x\"\n", "sorce"),
+            (
+                "[[test]]\nname = \"f\"\nmodule = 0x7E0\nprotocol = \"uds\"\nid = 0x1\nsorce = \"x\"\n",
+                "sorce",
+            ),
+            (
+                "[codes]\nP1234 = { meaning = \"m\", fits = [] }\n",
+                "[codes] P1234",
+            ),
+            (
+                "[codes]\nP1234 = [{ meaning = \"m\" }, { text = \"n\" }]\n",
+                "[codes] P1234",
+            ),
+            ("[codes]\nP1234 = { meaning = \"\" }\n", "no text"),
+            (
+                "[codes]\nP1234 = { meaning = \"m\", years = [[2020, 2010]] }\n",
+                "years",
+            ),
+            ("[codes]\nP1234 = []\n", "no meaning"),
+        ] {
+            let e = parse("x", "test", &format!("name = \"X\"\n{bad}")).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
         }
     }
 }

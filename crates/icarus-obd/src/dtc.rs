@@ -23,11 +23,25 @@ pub struct CodeInfo {
     pub hint: Option<&'static str>,
     /// Where the text came from ("standard" or the profile's name).
     pub source: String,
+    /// The maker's meaning's own source, where the profile gives one (a TSB, a maker's document; ICA-177).
+    pub reference: Option<String>,
     /// OBDex's entry, for standard codes it has.
     pub detail: Option<crate::obdex::Entry>,
 }
 
+/// What `code` means, with a maker's code read from `profile`'s `[codes]` as it is for any vehicle: a meaning limited to
+/// some years, models or engines is not taken (`explain_for` takes the vehicle).
 pub fn explain(code: &str, profile: Option<&Profile>) -> Result<CodeInfo, String> {
+    explain_for(code, profile, &crate::vehicles::VehicleFit::default())
+}
+
+/// What `code` means on the vehicle `fit`: of a maker's code with several meanings, those that fit it
+/// (`vehicles::meaning_for`), and none where every meaning is limited to vehicles it is not known to be.
+pub fn explain_for(
+    code: &str,
+    profile: Option<&Profile>,
+    fit: &crate::vehicles::VehicleFit,
+) -> Result<CodeInfo, String> {
     let c = code.trim().to_uppercase();
     let b = c.as_bytes();
     if b.len() != 5
@@ -62,7 +76,21 @@ pub fn explain(code: &str, profile: Option<&Profile>) -> Result<CodeInfo, String
         b'7' | b'8' | b'9' => "transmission",
         _ => "hybrid propulsion",
     });
-    let from_profile = profile.and_then(|p| p.codes.get(&c).map(|t| (t.clone(), p.name.clone())));
+    // several that fit are each said, with "or" between them
+    let meanings = profile.map(|p| crate::vehicles::meaning_for(p, &c, fit));
+    let from_profile = profile.zip(meanings.as_ref()).and_then(|(p, ms)| {
+        (!ms.is_empty()).then(|| {
+            let text: Vec<&str> = ms.iter().map(|m| m.meaning.as_str()).collect();
+            (text.join("; or: "), p.name.clone())
+        })
+    });
+    let reference = meanings
+        .iter()
+        .flatten()
+        .map(|m| m.source.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let reference = (!reference.is_empty()).then(|| reference.join("; "));
     let detail = if standard {
         crate::obdex::get(&c)
     } else {
@@ -88,6 +116,7 @@ pub fn explain(code: &str, profile: Option<&Profile>) -> Result<CodeInfo, String
         area,
         text,
         source,
+        reference,
     })
 }
 

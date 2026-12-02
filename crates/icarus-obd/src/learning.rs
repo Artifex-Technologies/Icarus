@@ -127,6 +127,43 @@ pub fn save(dir: &Path, text: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// The `source` of an entry learned in the session saved at `saved` (ICA-177): "learned by watching another tool on
+/// DATE, session FILE". The file's name only: it is in the vehicle's Logs folder, and its path would name the home. The
+/// date is the session's own, from its name (`save`), today's for a file named otherwise.
+pub fn source_of(saved: &Path) -> String {
+    let file = saved
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let date = file
+        .strip_prefix("learning-")
+        .and_then(|r| r.get(..10))
+        .filter(|d| d.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::report::now()[..10].to_string());
+    format!("learned by watching another tool on {date}, session {file}")
+}
+
+/// Names the session saved at `saved` as the `source` of every test, setting and service routine learned in it, before
+/// they are shown, added to a vehicle's file or printed.
+pub fn name_session(
+    saved: &Path,
+    tests: &mut [crate::actuator::TestDef],
+    settings: &mut [settings::SettingDef],
+    services: &mut [crate::service::ServiceDef],
+) {
+    let source = source_of(saved);
+    for t in tests {
+        t.source = source.clone();
+    }
+    for s in settings {
+        s.source = source.clone();
+    }
+    for s in services {
+        s.source = source.clone();
+    }
+}
+
 /// The learning sessions in `dir`, newest first.
 pub fn sessions(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -238,6 +275,7 @@ mod tests {
             bus: None,
             kind: String::new(),
             checked: false,
+            source: String::new(),
         };
         let t = session_text(&a, "the adapter sim:off", "Toyota", &[cluster]);
         assert!(
@@ -265,6 +303,73 @@ mod tests {
         );
         assert_eq!(sessions(&dir).len(), 2);
         assert!(sarina_question(&p1).contains(p1.file_name().unwrap().to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-177: a setting learned in a session names that session's file as its `source` once the session is saved
+    /// (`name_session`), and keeps it through the entry written for a vehicle's file and read back from one; so do a test
+    /// and a routine. The file's name only, never its folder.
+    #[test]
+    fn an_entry_learned_in_a_session_names_its_file() {
+        let mut a = Analyzer::default();
+        a.mark("Seat belt chime off", 0.5);
+        for (i, (id, d)) in [
+            (0x7C0u32, vec![0x03, 0x22, 0xA0, 0x01]),
+            (0x7C8, vec![0x04, 0x62, 0xA0, 0x01, 0x01]),
+            (0x7C0, vec![0x04, 0x2E, 0xA0, 0x01, 0x00]),
+            (0x7C8, vec![0x03, 0x6E, 0xA0, 0x01]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            a.add(&Frame {
+                id,
+                ext: false,
+                data: d,
+                at: 1.0 + i as f64,
+            });
+        }
+        a.finish();
+        assert_eq!(a.settings.len(), 1);
+        let dir = std::env::temp_dir().join(format!("icarus-learning-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved = save(
+            &dir,
+            &session_text(&a, "the adapter sim:off", "Toyota", &[]),
+        )
+        .unwrap();
+        let mut tests = crate::sim::tests();
+        let mut services = crate::sim::services();
+        name_session(&saved, &mut tests, &mut a.settings, &mut services);
+        let file = saved.file_name().unwrap().to_str().unwrap().to_string();
+        let source = format!(
+            "learned by watching another tool on {}, session {file}",
+            &file["learning-".len().."learning-".len() + 10]
+        );
+        assert_eq!(source_of(&saved), source);
+        assert!(!source.contains(&dir.display().to_string()));
+        let entries = format!(
+            "name = \"t\"\n{}\n{}\n{}",
+            settings::to_toml(&a.settings[0]),
+            bus::to_toml(&tests[0]),
+            crate::service::to_toml(&services[0])
+        );
+        let p = crate::vehicles::parse("t", "test", &entries).unwrap();
+        assert_eq!(
+            (
+                p.settings[0].source.as_str(),
+                p.tests[0].source.as_str(),
+                p.services[0].source.as_str()
+            ),
+            (source.as_str(), source.as_str(), source.as_str())
+        );
+        // a file named otherwise: today's date
+        let other = source_of(Path::new("elsewhere.md"));
+        assert!(
+            other.starts_with("learned by watching another tool on 20")
+                && other.ends_with(", session elsewhere.md"),
+            "{other}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

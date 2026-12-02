@@ -1117,6 +1117,7 @@ fn swept(
             bus: None,
             kind: String::new(),
             checked: false,
+            source: String::new(),
         })
         .collect()
 }
@@ -1944,6 +1945,7 @@ mod tests {
             bus: Some("ms-can".into()),
             checked: false,
             kind: String::new(),
+            source: String::new(),
         };
         let step = ScanGuard::new(&all).scan(&mut elm, &ms).unwrap();
         assert!(matches!(step, Step::Unreachable(_)), "{step:?}");
@@ -2089,6 +2091,7 @@ mod tests {
             bus: None,
             kind: String::new(),
             checked: false,
+            source: String::new(),
         };
         assert_eq!(vsa.rx(), 0x18DA_F128);
         let id = module_identity(&mut elm, vsa.tx, vsa.rx()).unwrap();
@@ -2171,6 +2174,7 @@ mod tests {
             bus: Some("ms-can".into()),
             kind: String::new(),
             checked: false,
+            source: String::new(),
         }
     }
 
