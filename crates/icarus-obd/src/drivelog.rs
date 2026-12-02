@@ -10,6 +10,7 @@ pub mod compare;
 pub mod experiment;
 pub mod limits;
 pub mod onmap;
+pub mod runs;
 pub mod speedo;
 pub mod trip;
 pub mod wot;
@@ -114,6 +115,9 @@ pub struct Summary {
     pub trims: bool,
     /// The trip figures (ICA-181): distance, fuel, idling, stops, speeds; None without the vehicle's speed.
     pub trip: Option<trip::Trip>,
+    /// Acceleration and braking times (ICA-121): 0-60, the rolling runs, 60-0, the 1/8 and 1/4 mile; None without a
+    /// speed.
+    pub runs: Option<runs::Runs>,
 }
 
 /// Below this coolant temperature (°C; 158 °F) the engine is still warming up: it runs richer on purpose and its trims have
@@ -562,8 +566,10 @@ pub fn summarize_with(text: &str, basis: &trip::Basis) -> Result<Summary, String
     let header = split(lines.next().ok_or("the file is empty")?);
     let c = cols(&header);
     let trims = c.stft1.is_some() || c.ltft1.is_some();
-    if !trims && c.speed.is_none() {
-        return Err("no fuel trim or vehicle speed columns in this log".into());
+    // a recording of GPS alone still has its acceleration and braking times (ICA-121)
+    let gps = find(&header, &["gps speed"]).is_some();
+    if !trims && c.speed.is_none() && !gps {
+        return Err("no fuel trim, vehicle speed or GPS speed columns in this log".into());
     }
     let rows: Vec<Vec<Option<f64>>> = lines
         .map(|l| {
@@ -687,9 +693,10 @@ pub fn summarize_with(text: &str, basis: &trip::Basis) -> Result<Summary, String
         s.ltft_start = (get(f, c.ltft1), get(f, c.ltft2));
         s.ltft_end = (get(l, c.ltft1), get(l, c.ltft2));
     }
-    s.trip = series(text)
-        .ok()
-        .and_then(|series| trip::of_series(&series, basis));
+    if let Ok(series) = series(text) {
+        s.trip = trip::of_series(&series, basis);
+        s.runs = runs::find(&series, basis);
+    }
     Ok(s)
 }
 
@@ -749,6 +756,12 @@ pub fn words(name: &str, s: &Summary) -> String {
     if let Some(t) = &s.trip {
         o.push_str("\n## Trip (estimates)\n\n");
         for l in trip::lines(t) {
+            o.push_str(&format!("- {l}\n"));
+        }
+    }
+    if let Some(r) = &s.runs {
+        o.push_str("\n## Acceleration and braking times\n\n");
+        for l in runs::lines(r) {
             o.push_str(&format!("- {l}\n"));
         }
     }

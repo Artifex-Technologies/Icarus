@@ -8,7 +8,8 @@
 //! drivelog::wot), and its derived values (ICA-119, icarus-obd's `derived`: manifold vacuum, AFR as lambda x 14.7, total
 //! fuel trims, the gear as the transmission reports it and by ratio from the ratios entered for its vehicle) are charted
 //! beside its own. Under the summary, the trip figures (ICA-181, drivelog::trip): distance, fuel, mpg, idling, stops, the
-//! speeds and the hardest acceleration and braking, each marked as the estimate it is.
+//! speeds and the hardest acceleration and braking, each marked as the estimate it is; and the acceleration and braking
+//! times (ICA-121, drivelog::runs): 0-60, 30-60, 40-70, 50-70, 60-0 with the stopping distance, the 1/8 and 1/4 mile.
 
 use eframe::egui::{self, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use icarus_obd::calibration;
@@ -895,6 +896,14 @@ fn trip_ui(ui: &mut egui::Ui, s: &Summary) {
         ui.add_space(10.0);
         ui.label(RichText::new("Trip (estimates)").strong());
         for l in drivelog::trip::lines(t) {
+            ui.label(RichText::new(l).small());
+        }
+    }
+    // acceleration and braking times (ICA-121): the best and the last of each, with the rows a second behind each
+    if let Some(r) = &s.runs {
+        ui.add_space(10.0);
+        ui.label(RichText::new("Acceleration and braking times").strong());
+        for l in drivelog::runs::lines(r) {
             ui.label(RichText::new(l).small());
         }
     }

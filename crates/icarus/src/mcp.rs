@@ -58,7 +58,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "drive_logs",
-            "description": "Recorded drives (icarus obd live --csv): without a file, the list and a summary of the newest; with one, that drive's summary: fuel trims for each bank by driving condition (idle, light, moderate, hard) and the gap between the banks, the rear oxygen sensors, coolant and voltage, sudden timing drops (at the rev limiter or a shift, or other), what limited the vehicle while the pedal was held open (what each stretch looks like: the speed limiter, the rev limit, the throttle held back; with its time, speed in mph, the readings that say so and the rules used; none found says how long one would have had to last to show), and for a drive recorded with GPS how far the speed the vehicle reports (PID 0D) is off over the whole drive (percent, lag, spread); and the trip figures, each marked as an estimate where it is one: miles (the vehicle's speed corrected for its saved tires, and the GPS distance beside it), gallons used (the engine's fuel rate, or mass air flow over the drive's blend's air/fuel ratio, corrected by the vehicle's fill-ups once a tank between two of them was wholly recorded, else said as not corrected and why), gallons idling, mpg, idle time and its share, stops and the longest, average and top mph, the hardest acceleration and braking. Offline: reads files only.",
+            "description": "Recorded drives (icarus obd live --csv): without a file, the list and a summary of the newest; with one, that drive's summary: fuel trims for each bank by driving condition (idle, light, moderate, hard) and the gap between the banks, the rear oxygen sensors, coolant and voltage, sudden timing drops (at the rev limiter or a shift, or other), what limited the vehicle while the pedal was held open (what each stretch looks like: the speed limiter, the rev limit, the throttle held back; with its time, speed in mph, the readings that say so and the rules used; none found says how long one would have had to last to show), and for a drive recorded with GPS how far the speed the vehicle reports (PID 0D) is off over the whole drive (percent, lag, spread); and the trip figures, each marked as an estimate where it is one: miles (the vehicle's speed corrected for its saved tires, and the GPS distance beside it), gallons used (the engine's fuel rate, or mass air flow over the drive's blend's air/fuel ratio, corrected by the vehicle's fill-ups once a tank between two of them was wholly recorded, else said as not corrected and why), gallons idling, mpg, idle time and its share, stops and the longest, average and top mph, the hardest acceleration and braking; and acceleration and braking times found by themselves (0-60, 30-60, 40-70 and 50-70 mph, 60-0 with the stopping distance, the 1/8 and 1/4 mile with the speed at the line), the best (never a split run: the speed dipped on the way) and the last of each, each to a tenth of a second with the rows a second behind it and their widest spacing, a run ended when the speed stops gaining, readings and times past what a vehicle does left out, a run read from too few rows never the best, timed on GPS speed when recorded else the tire-corrected speed, road grade not taken into account. Offline: reads files only.",
             "inputSchema": {"type": "object", "properties": {
                 "file": {"type": "string", "description": "optional: a recording's file name from the list, e.g. drive-2026-11-13_132432.csv"}
             }}
@@ -768,6 +768,14 @@ mod tests {
                 && one.contains("- Distance (estimate): 0.09 mi")
                 && one.contains("top 43 mph")
                 && one.contains("Idling: 10 s"),
+            "{one}"
+        );
+        // ICA-121: the times, here none (60 mph is never reached, and the drive is shorter than an eighth of a mile),
+        // said with the speed they would be timed on and the road grade
+        assert!(
+            one.contains("## Acceleration and braking times")
+                && one.contains("none found")
+                && one.contains("Road grade is not taken into account"),
             "{one}"
         );
         assert!(drive_logs_in(&dirs, Some("../x.csv")).is_err());

@@ -459,6 +459,52 @@ from its folder (`trip::basis_for`). The rules it keeps:
   folder locked like the fuel log; a counting tank stays after its recordings are gone, a tank of fill-ups no longer in
   a row goes, and a file that does not read is refused, never replaced, and said where the correction would be.
 
+## Acceleration and braking times (ICA-121)
+
+`crates/icarus-obd/src/drivelog/runs.rs`, in the summary (`drivelog::Summary::runs`, the Logs page, `drive_logs`):
+0-60, 30-60, 40-70 and 50-70 mph, 60-0 with the stopping distance, the 1/8 and 1/4 mile with the speed at the line, the
+best and the last of each. The rules it keeps:
+
+- **Found by themselves.** A launch is the speed leaving a stand (under 1 mph) that held for more than one row; a rolling
+  run starts where the speed rises through its lower mark; a stop from 60 starts where it falls through 60 and ends at
+  a stand of more than one row.
+- **A run, not a drive.** A run ends unfinished when the speed has gained less than 2 mph over the last 3 s (lost less,
+  on the way down), or when it runs past 30 s from a stand, or 20 s rolling or stopping. Without it, a pull-away to a
+  cruise that later picks up again read as a 0-60 of minutes, and any pull-away that covered a quarter mile as a
+  quarter-mile time. A trailing window, not a gain a second from the last gain, so a shift's pause of a second or more
+  does not end a run that goes on at 1.5 mph a second.
+- **A time a vehicle can make** (`runs::possible`). A run whose mean rate is past what a vehicle does is no run: over
+  1.2 g speeding up (0-60 under about 2.3 s), a 60-0 under about 1.8 s or shorter than v^2 / (2 x 1.5 g), about 80 ft,
+  a quarter mile under about 8.3 s from a stand at 1.2 g. Nor is one with fewer than two points strictly inside it. One
+  whose points are half its time apart or more is kept, marked as read from too few rows, and never the best.
+- **What a vehicle can do.** The trace goes through `trip::plausible`: readings that break from the ones around them
+  past 1.2 g speeding up or 1.5 g slowing down (one 1 km/h step allowed besides) are left out as a block and counted,
+  a spike, a dropout of several rows or a wrong first reading alike, since PID 0D reads wheelspin, a locked wheel or a
+  reading gone wrong as speed. A row whose time is not a number, or is not after the one before, is
+  left out and counted; a time that is not a number is never given.
+- **The speed that is right.** GPS speed when the recording has 30 fixes or more while moving, else the vehicle's speed
+  times its tire factor (`trip::Basis`), which is what corrects a reading off on tires or gears that are not stock. A
+  GPS fix, standing or moving, counts once, timed halfway between the row that first shows it and the next (as
+  `speedo` times one), and stands for the rows that show it; a fix held on while standing is not read again at each
+  row, which would time a launch late. A gap is one between rows, not between fixes.
+- **Crossings between rows.** A mark is read on a straight line between two points. A launch is where the line through
+  the first two rising points meets zero, kept between the last point at a stand and the first moving one; a stop the
+  same way round; a launch or stop already rolling under 1 mph is carried to zero along its own line. Distance from a
+  launch is the speed integrated along those lines, and a line is solved for the moment it reaches 660 or 1,320 ft. A
+  constant acceleration makes all of this exact, which the tests hold at two rows a second (0-60 within 0.05 s, the
+  quarter mile within 1 %), and at a GPS fix a second within 0.15 s.
+- **Split, and never the best.** A run whose speed fell back more than 1.5 mph on the way (rose, on the way down) is
+  timed and marked split: more than two of PID 0D's 1 km/h steps, so a shift's one-step blip is not a dip. The best is
+  the shortest of the runs neither split nor read from too few rows; with none, "no clean run" and the last. One that falls back under its lower mark,
+  or to a stand from a launch, is no run; nor is anything across rows more than 5 s apart.
+- **How rough each time is.** Each time is given to a tenth of a second, with the rows (or GPS fixes) a second behind
+  it and the widest spacing between two of the points its crossings were read from (not the stand before a launch or
+  after a stop: a GPS fix held while standing can be long): a crossing falls between two points, so the time is good to
+  about half that. A recording of GPS alone, with no vehicle speed or fuel trims, still has its runs.
+- **What it does not know.** Road grade, wind and load are not taken into account; every listing says so about the
+  grade. The live view does not time runs: the window's live page reads at its own pace for its gauges, and a time
+  belongs to a recording whose rows can be counted.
+
 ## A table looked up, and a drive on its axes (ICA-120)
 
 - **The lookup** (`crates/icarus-core/src/table.rs`). `Breakpoints` is an axis checked once: one breakpoint or more,

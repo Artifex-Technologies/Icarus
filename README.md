@@ -579,6 +579,33 @@ that would mean more than 1.2 g speeding up or 1.5 g slowing down from the one b
 and counted in a line of its own. Rows more than 5 s apart (the adapter dropped) are not read across, and the time left
 out is said; a row whose time is not a number or goes back is left out and counted.
 
+### Acceleration and braking times
+
+Also under a recording's summary on the Logs page and in `drive_logs`, found by themselves: 0-60, 30-60, 40-70 and
+50-70 mph, 60-0 with the stopping distance in feet, and the 1/8 and 1/4 mile from a stand with the speed at the line.
+For each, the best and the last ("1/4 mile: best 15.5 s at 104 mph (at 312 s; 2.0 rows a second, up to 0.55 s apart:
+good to about ±0.28 s)"):
+
+- A launch is the speed leaving a stand of more than one row, a rolling run the speed rising through its lower mark, a
+  stop from 60 the speed falling through 60 to a stand of more than one row.
+- A run ends unfinished when the speed gains less than 2 mph over the last 3 s (loses less, on the way down), which a
+  pause for a shift does not, and a run from a stand may take 30 s at most, a rolling run or a stop 20 s: a pull-away
+  that settles at a cruise is no 0-60 and no quarter mile.
+- A time a vehicle cannot make is no run: past 1.2 g on average speeding up, a 60-0 under about 1.8 s or in under about
+  80 ft (1.5 g), a quarter mile under about 8.3 s; nor is a run with fewer than two rows inside it. One whose rows are
+  half its time apart or more is listed as read from too few rows and never called the best.
+- A run whose speed fell back more than 1.5 mph on the way (more than two of the reading's 1 km/h steps, so a shift's
+  one-step blip is not it) is still timed and marked **split**, and never called the best: with only split runs the
+  line says "no clean run". One that falls back under its lower mark is no run. A recording of GPS alone has its runs
+  too.
+- The speed is GPS speed when the recording has it, else the vehicle's own corrected by its saved tire factor: a
+  vehicle's reading is off when its tires or gears are not stock. The vehicle's speed is read at the wheels, so
+  wheelspin and a locked wheel read in it: readings that break from the ones around them past 1.2 g speeding up or
+  1.5 g slowing down (one reading, or a dropout of several) are left out and counted.
+- Each crossing is read on a straight line between two rows, so each time is given to a tenth of a second with the
+  rows (or GPS fixes) a second behind it and the widest spacing between them: the time is good to about half that.
+- Road grade is not taken into account: a run uphill reads slow, downhill fast. For closed-course runs.
+
 ## The fuel log
 
 ```sh
