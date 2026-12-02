@@ -853,7 +853,12 @@ impl Definition {
         }
     }
 
-    fn axis_labels(&self, rom: &Rom, axis: &Axis, count: usize) -> Result<Vec<String>, DefError> {
+    pub(crate) fn axis_labels(
+        &self,
+        rom: &Rom,
+        axis: &Axis,
+        count: usize,
+    ) -> Result<Vec<String>, DefError> {
         Ok(match (self.axis_numbers(rom, axis)?, axis) {
             (Some((v, decimals)), _) => v.into_iter().map(|n| fmt_num(n, decimals)).collect(),
             (None, Axis::Labels(l)) => l.clone(),

@@ -4,6 +4,7 @@
 use eframe::egui::{self, Event, Key, RichText};
 use icarus_core::block::{Block, Line, Op};
 use icarus_core::def::{fmt_num, Definition, Kind};
+use icarus_core::mapunits::{self, Shown};
 use icarus_core::rom::Rom;
 use yggdrasil_ui::theme;
 
@@ -30,7 +31,8 @@ pub(crate) enum MapEdit {
 pub(crate) const BIG_STEP: i64 = 10;
 
 /// The row above a map: the chosen cells (one, or a rectangle) and a value to type, step, add, scale or set them to,
-/// interpolating and smoothing a rectangle, a switch, and undoing this map.
+/// interpolating and smoothing a rectangle, a switch, and undoing this map. Values are shown and typed in display units
+/// (ICA-142: `us`, the customary ones chosen), and the edits asked for are in them too (`MapEdit::Cells`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn edit_bar(
     ui: &mut egui::Ui,
@@ -43,6 +45,7 @@ pub(crate) fn edit_bar(
     value_text: &mut String,
     value_exact: &mut Option<f64>,
     edit: &mut Option<MapEdit>,
+    us: bool,
 ) {
     let span = match &e.kind {
         Kind::Table(t) => def.span(&t.z),
@@ -62,10 +65,12 @@ pub(crate) fn edit_bar(
                 }
             }
             Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => {
+                let sh = Shown::new(&d.units, us);
+                let dec = sh.decimals(d.decimals);
                 if matches!(e.kind, Kind::Constant(_)) && cell.is_none() {
                     *cell = Some((0, 0));
                     if let Ok(v) = def.values(rom, d) {
-                        show_value(value_text, value_exact, v[0][0], d.decimals);
+                        show_value(value_text, value_exact, sh.to_shown(v[0][0]), dec);
                     }
                 }
                 // a single value's only cell is chosen above, in this same frame
@@ -77,11 +82,8 @@ pub(crate) fn edit_bar(
                 let several = b.rows() * b.cols() > 1;
                 if let Kind::Table(t) = &e.kind {
                     // the cells by their axes' values (load / speed, say), as the table's edges show them
-                    let at = |r: usize, c: usize| {
-                        def.table(rom, t)
-                            .ok()
-                            .and_then(|v| Some(format!("{} / {}", v.y.get(r)?, v.x.get(c)?)))
-                    };
+                    let shown = mapunits::table(def, rom, t, us).ok();
+                    let at = |r: usize, c: usize| shown.as_ref().and_then(|v| v.at(r, c));
                     let label = if several {
                         at(b.top, b.left)
                             .zip(at(b.bottom, b.right))
@@ -101,9 +103,20 @@ pub(crate) fn edit_bar(
                         .id(value_box())
                         .desired_width(90.0),
                 );
-                ui.label(RichText::new(&d.units).weak());
+                ui.label(RichText::new(&sh.unit).weak()).on_hover_text(if sh.converts() {
+                    format!(
+                        "Shown and typed in {}; the image keeps {}, and each value is stored as the nearest one \
+                         the cell holds",
+                        sh.unit, d.units
+                    )
+                } else {
+                    "As the definition gives it".to_string()
+                });
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let typed = box_value(value_text, *value_exact, d.decimals);
+                let typed = box_value(value_text, *value_exact, &sh, d.decimals, false);
+                // an amount added is a difference (9 °F is 5 °C); a percentage has no unit
+                let added = box_value(value_text, *value_exact, &sh, d.decimals, true);
+                let percent = box_value(value_text, *value_exact, &Shown::new("", false), dec, false);
                 if ui
                     .button("Set")
                     .on_hover_text("every chosen cell to the value typed (Enter, or * with the box not in use)")
@@ -129,7 +142,7 @@ pub(crate) fn edit_bar(
                 {
                     *edit = Some(MapEdit::Cells(Op::Step(1)));
                 }
-                if let Some(v) = typed {
+                if let Some(v) = added {
                     if ui
                         .button("Add")
                         .on_hover_text("the value typed added to every chosen cell")
@@ -137,12 +150,14 @@ pub(crate) fn edit_bar(
                     {
                         *edit = Some(MapEdit::Cells(Op::Add(v)));
                     }
+                }
+                if let Some(p) = percent {
                     if ui
                         .button("Scale %")
                         .on_hover_text("every chosen cell times the value typed, in percent (110: a tenth more)")
                         .clicked()
                     {
-                        *edit = Some(MapEdit::Cells(Op::Scale(v)));
+                        *edit = Some(MapEdit::Cells(Op::Scale(p)));
                     }
                 }
                 if several {
@@ -163,7 +178,7 @@ pub(crate) fn edit_bar(
                             ui.label(
                                 RichText::new(format!(
                                     "was {}",
-                                    fmt_num(math.eval(was), d.decimals)
+                                    fmt_num(sh.to_shown(math.eval(was)), dec)
                                 ))
                                 .color(pal.amber),
                             );
@@ -184,13 +199,20 @@ pub(crate) fn show_value(text: &mut String, exact: &mut Option<f64>, v: f64, dec
     *exact = Some(v);
 }
 
-/// The number in the value box: the value put there in full (a cell's, as it is stored) while the box still shows it as
-/// it was put there, else the number typed. So Set, Enter or * with the box untouched never stores the shown, rounded
-/// text (10.75 shown as 11 stays 10.75).
-pub(crate) fn box_value(text: &str, exact: Option<f64>, decimals: u8) -> Option<f64> {
+/// The number in the value box, in display units (`sh`, ICA-142; `decimals` the definition's): the value put there in
+/// full (a cell's, as it is stored) while the box still shows it as it was put there, else the number typed, with or
+/// without a unit after it (`Shown::typed`; `delta` for an amount added). So Set, Enter or * with the box untouched
+/// never stores the shown, rounded text (10.75 shown as 11 stays 10.75).
+pub(crate) fn box_value(
+    text: &str,
+    exact: Option<f64>,
+    sh: &Shown,
+    decimals: u8,
+    delta: bool,
+) -> Option<f64> {
     match exact {
-        Some(x) if fmt_num(x, decimals) == text.trim() => Some(x),
-        _ => text.trim().parse::<f64>().ok(),
+        Some(x) if fmt_num(x, sh.decimals(decimals)) == text.trim() => Some(x),
+        _ => sh.typed(text, delta).ok(),
     }
 }
 

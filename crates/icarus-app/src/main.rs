@@ -21,7 +21,7 @@ mod worker;
 
 use crank::CrankCard;
 use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
-use icarus_core::def::{fmt_num, Kind};
+use icarus_core::def::Kind;
 use icarus_obd::garage::{self, Described};
 use icarus_obd::j1979;
 use icarus_obd::uds::Dialect;
@@ -879,9 +879,10 @@ impl App {
                 {
                     if let Kind::Table(t) = &def.elements[i].kind {
                         if let Ok(v) = def.values(rom, &t.z) {
-                            if let Some(n) = v.get(r).and_then(|row| row.get(c)) {
+                            // the value box is filled from the cell when the page is first drawn, in the units
+                            // the window's settings give (ICA-142)
+                            if v.get(r).and_then(|row| row.get(c)).is_some() {
                                 app.maps.cell = Some((r, c));
-                                app.maps.value_text = fmt_num(*n, t.z.decimals);
                             }
                         }
                     }

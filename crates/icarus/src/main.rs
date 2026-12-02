@@ -3,6 +3,7 @@
 
 use icarus_core::block::{Block, Line, Op};
 use icarus_core::def::{fmt_num, Definition, Kind};
+use icarus_core::mapunits::Shown;
 use icarus_core::rom::{self, Rom};
 use icarus_obd::elm::{Elm, Search};
 use icarus_obd::j1979::{self, DtcKind};
@@ -68,13 +69,17 @@ definition, whose bases are read from the same folder; a regular file of at most
                                              open check (TunerPro would let them be edited), stop it; --partial
                                              writes the XDF without them, listing each
   icarus show IMAGE.bin DEF NAME [--tsv [--rows A-B --cols C-D]]
-                                             one map or value from an image, in real units; --tsv: a table (or the rows
-                                             and columns given, from 0) as tab-separated text with its axes
+                                             one map or value from an image, in real units: mph, °F, psi where those are
+                                             the custom (ICARUS_UNITS=us|metric), else the definition's own; --tsv: a
+                                             table (or the rows and columns given, from 0) as tab-separated text with its
+                                             axes, always in the definition's own units
   icarus set IMAGE.bin DEF NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]
                                              change one value, table cell (from 0) or switch (on/off) and save a NEW file
                                              (never over one), its checksums corrected where they are known
                                              (<definition>.checksums.toml beside the definition, or --checksums); with
-                                             --version the change is kept as a named version of the image instead
+                                             --version the change is kept as a named version of the image instead. VALUE
+                                             is in the units show gives (70, or 70mph, 21C: either unit of the pair),
+                                             stored as the nearest value the cell holds; both units are said
   icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane
                                              the same for a block of a table (the whole table without --rows/--cols):
                                              VALUE in every cell, N added, P % of each value, smoothed, or interpolated
@@ -1066,10 +1071,12 @@ fn print_element(def: &Definition, rom: &Rom, e: &icarus_core::def::Element) -> 
     if !e.description.is_empty() {
         println!("{}", e.description);
     }
+    // in display units (ICA-142): the units setting, as for live values
+    let us = icarus_core::moddata::units::us_customary();
     match &e.kind {
         Kind::Constant(d) => {
             let v = def.values(rom, d).map_err(|x| x.to_string())?;
-            println!("{} {}", fmt_num(v[0][0], d.decimals), d.units);
+            println!("{}", Shown::new(&d.units, us).both(v[0][0], d.decimals));
         }
         Kind::Flag(f) => println!(
             "{}",
@@ -1080,15 +1087,25 @@ fn print_element(def: &Definition, rom: &Rom, e: &icarus_core::def::Element) -> 
             }
         ),
         Kind::Table(t) => {
-            let v = def.table(rom, t).map_err(|x| x.to_string())?;
-            if !t.z.units.is_empty() {
-                println!("values in {}", t.z.units);
+            let v = icarus_core::mapunits::table(def, rom, t, us).map_err(|x| x.to_string())?;
+            let dec = v.values.decimals(t.z.decimals);
+            if !v.values.unit.is_empty() {
+                if v.values.converts() {
+                    println!("values in {} (kept in {})", v.values.unit, t.z.units);
+                } else {
+                    println!("values in {}", v.values.unit);
+                }
+            }
+            for (what, unit) in [("columns", &v.x_unit), ("rows", &v.y_unit)] {
+                if !unit.is_empty() {
+                    println!("{what} in {unit}");
+                }
             }
             let w =
                 v.x.iter()
                     .chain(v.y.iter())
                     .map(|s| s.len())
-                    .chain(v.z.concat().iter().map(|n| fmt_num(*n, t.z.decimals).len()))
+                    .chain(v.z.concat().iter().map(|n| fmt_num(*n, dec).len()))
                     .max()
                     .unwrap_or(4)
                     .max(4)
@@ -1101,7 +1118,7 @@ fn print_element(def: &Definition, rom: &Rom, e: &icarus_core::def::Element) -> 
             for (r, row) in v.z.iter().enumerate() {
                 print!("{:>w$}", v.y.get(r).map(String::as_str).unwrap_or(""));
                 for n in row {
-                    print!("{:>w$}", fmt_num(*n, t.z.decimals));
+                    print!("{:>w$}", fmt_num(*n, dec));
                 }
                 println!();
             }
@@ -1167,8 +1184,9 @@ fn block_arg(args: &Args, d: &icarus_core::def::Data) -> Result<Block, String> {
 }
 
 /// The operation `icarus set` asks of a block: VALUE, or one of --add, --scale, --smooth, --interpolate. None for a
-/// single cell's VALUE (no block option given).
-fn block_op(args: &Args, value: Option<&String>) -> Result<Option<Op>, String> {
+/// single cell's VALUE (no block option given). VALUE and --add are in display units (`sh`, ICA-142), with or without a
+/// unit after them; --scale is a percentage, unitless.
+fn block_op(args: &Args, value: Option<&String>, sh: &Shown) -> Result<Option<Op>, String> {
     let number = |k: &str, v: &str| {
         v.trim()
             .trim_end_matches('%')
@@ -1178,7 +1196,9 @@ fn block_op(args: &Args, value: Option<&String>) -> Result<Option<Op>, String> {
     };
     let mut ops = Vec::new();
     if let Some(v) = args.opt("add") {
-        ops.push(Op::Add(number("add", v)?));
+        ops.push(Op::Add(
+            sh.typed(v, true).map_err(|x| format!("--add: {x}"))?,
+        ));
     }
     if let Some(v) = args.opt("scale") {
         ops.push(Op::Scale(number("scale", v)?));
@@ -1203,9 +1223,7 @@ fn block_op(args: &Args, value: Option<&String>) -> Result<Option<Op>, String> {
             Err("a VALUE, or --add, --scale, --smooth or --interpolate: one or the other".into())
         }
         (None, 1) => Ok(ops.pop()),
-        (Some(v), _) if block => Ok(Some(Op::Set(
-            v.parse().map_err(|_| format!("{v:?} is not a number"))?,
-        ))),
+        (Some(v), _) if block => Ok(Some(Op::Set(sh.typed(v, false)?))),
         _ => Ok(None),
     }
 }
@@ -1260,12 +1278,19 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let mut rom = Rom::new(load_image(image, Some(&def))?);
     let specs = load_checksums(defp, args.opt("checksums"), rom.len())?;
     let e = def.element(name).map_err(|e| e.to_string())?;
-    let op = block_op(&args, value)?;
+    // values typed and said in display units (ICA-142), as `icarus show` gives them
+    let sh = match &e.kind {
+        Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => {
+            Shown::new(&d.units, icarus_core::moddata::units::us_customary())
+        }
+        Kind::Flag(_) => Shown::new("", false),
+    };
+    let op = block_op(&args, value, &sh)?;
     if args.opt("from").is_some() && value.is_some() {
         return Err("--from puts the file's values where its axes say: no VALUE with it".into());
     }
     if args.opt("from").is_some() || op.is_some() {
-        if !set_block(&def, &mut rom, e, &args, op)? {
+        if !set_block(&def, &mut rom, e, &args, op, &sh)? {
             return Ok(());
         }
         return keep_edit(&rom, &def, &specs, image, &args);
@@ -1292,9 +1317,9 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             println!("{}: {}", e.title, if on { "on" } else { "off" });
         }
         Kind::Constant(d) | Kind::Table(icarus_core::def::Table { z: d, .. }) => {
-            let v: f64 = value
-                .parse()
-                .map_err(|_| format!("{value:?} is not a number"))?;
+            let typed = sh.typed(value, false)?;
+            // converted once into the definition's units; `set` stores the nearest value the cell holds
+            let v = sh.to_own(typed);
             let (row, col) = (num("row")?.unwrap_or(0), num("col")?.unwrap_or(0));
             if matches!(e.kind, Kind::Table(_))
                 && (args.opt("row").is_none() || args.opt("col").is_none())
@@ -1305,19 +1330,35 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
                 [row.min(d.rows.saturating_sub(1))][col.min(d.cols.saturating_sub(1))];
             let stored = def
                 .set(&mut rom, d, row, col, v)
-                .map_err(|e| e.to_string())?;
-            println!(
-                "{} [{row}, {col}]: {} -> {} {}",
-                e.title,
-                fmt_num(before, d.decimals),
-                fmt_num(stored, d.decimals),
-                d.units
-            );
-            if (stored - v).abs() > 1e-9 {
+                .map_err(|x| sh.refused(&Op::Set(typed), d, &x.to_string()))?;
+            if sh.converts() {
                 println!(
-                    "  (stored as {}: the nearest value the cell can hold)",
-                    fmt_num(stored, d.decimals)
+                    "{} [{row}, {col}]: {} -> {}",
+                    e.title,
+                    sh.both(before, d.decimals),
+                    sh.both(stored, d.decimals)
                 );
+            } else {
+                println!(
+                    "{} [{row}, {col}]: {} -> {} {}",
+                    e.title,
+                    fmt_num(before, d.decimals),
+                    fmt_num(stored, d.decimals),
+                    d.units
+                );
+            }
+            if (stored - v).abs() > 1e-9 {
+                // with both units: what was typed, and what it is in the definition's
+                let (as_stored, asked) = if sh.converts() {
+                    let asked = sh.describe(&Op::Set(typed), d);
+                    (
+                        sh.both(stored, d.decimals),
+                        format!(" to {}", asked.trim_start_matches("set to ")),
+                    )
+                } else {
+                    (fmt_num(stored, d.decimals), String::new())
+                };
+                println!("  (stored as {as_stored}: the nearest value the cell can hold{asked})");
             }
         }
     }
@@ -1326,12 +1367,15 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
 
 /// `icarus set` on a block (ICA-137): the operation asked (or the values of `--from`'s file, where its axes say) done to
 /// element `e` through `Definition::edit_cells`, every cell changed said. False when no cell changed (nothing to keep).
+/// `op` is in display units (`sh`, ICA-142), turned into the definition's once; a file's values are in the
+/// definition's units, as `show --tsv` writes them.
 fn set_block(
     def: &Definition,
     rom: &mut Rom,
     e: &icarus_core::def::Element,
     args: &Args,
     op: Option<Op>,
+    sh: &Shown,
 ) -> Result<bool, String> {
     if args.opt("row").is_some() || args.opt("col").is_some() {
         return Err("--row and --col choose one cell; a block is --rows A-B and --cols C-D".into());
@@ -1363,8 +1407,8 @@ fn set_block(
         }
     };
     let changes = def
-        .edit_cells(rom, e, block, &op)
-        .map_err(|x| x.to_string())?;
+        .edit_cells(rom, e, block, &sh.op(&op))
+        .map_err(|x| sh.refused(&op, d, &x.to_string()))?;
     let cells = block.rows() * block.cols();
     let others = if matches!(op, Op::Values(_)) {
         "already held the value pasted, as near as the cell stores it"
@@ -1378,19 +1422,29 @@ fn set_block(
         block.bottom,
         block.left,
         block.right,
-        op.describe(d),
+        sh.describe(&op, d),
         changes.len(),
         cells - changes.len()
     );
     for c in &changes {
-        println!(
-            "  [{}, {}]: {} -> {} {}",
-            c.row,
-            c.col,
-            fmt_num(c.old, d.decimals),
-            fmt_num(c.new, d.decimals),
-            d.units
-        );
+        if sh.converts() {
+            println!(
+                "  [{}, {}]: {} -> {}",
+                c.row,
+                c.col,
+                sh.both(c.old, d.decimals),
+                sh.both(c.new, d.decimals)
+            );
+        } else {
+            println!(
+                "  [{}, {}]: {} -> {} {}",
+                c.row,
+                c.col,
+                fmt_num(c.old, d.decimals),
+                fmt_num(c.new, d.decimals),
+                d.units
+            );
+        }
     }
     if changes.is_empty() {
         println!("Nothing changed: no file written.");

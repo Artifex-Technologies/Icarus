@@ -11,6 +11,7 @@ pub mod edit;
 pub mod expr;
 pub mod history;
 pub mod identity;
+pub mod mapunits;
 pub mod moddata;
 pub mod rom;
 pub mod romxml;

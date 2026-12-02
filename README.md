@@ -1350,6 +1350,21 @@ the breakpoints must be the map's, all or a run of them in order found in one pl
 breakpoint can hold a short run twice: give more of it); a file whose axes are not the map's is refused with both
 lists.
 
+**Units.** Map values follow the units setting, as live data does: the window's Imperial or Metric (gear page), and
+for the command `ICARUS_UNITS=us|metric`, else the system's custom. With Imperial, a map kept in °C, km/h, kPa or bar
+(and km, L/h, Nm) shows °F, mph or psi, and so do its stored axes. The unit comes from the definition's own text: "C",
+"°C", "degC", "deg C", "km/h", "kph", "kPa" and "bar" are known; any other unit is shown as it is. A value typed in
+those units is turned into the definition's once and stored as the nearest value the cell holds, through the same
+edit as always (the limits and refusals hold). A unit may follow the number, either one of the pair: `70mph`, `21C`.
+The edit history and the command say both units, as in "158 °F (70 °C)". Add takes a difference (9 °F adds 5 °C);
+Scale is a percentage and has no unit. The image, the history's cells and versions keep the definition's units, so
+nothing is converted twice. Copied text (Ctrl+C, `show --tsv`) is always in the definition's own units, and its
+first field names that unit: a copy pasted back changes nothing whatever the setting.
+
+```sh
+ICARUS_UNITS=us icarus set IMAGE.bin FILE.xdf "Speed limit" 70 --row 0 --col 3   # 70 mph, stored as the nearest km/h
+```
+
 Every edit is saved as a new file (`IMAGE-edited.bin` beside it, or in the vehicle's Custom tunes folder when the image is in
 its OEM tunes folder; `--out` to choose), never over a file. In the window, the Maps page does the same: click a cell, type a
 value (or step it with - and +), Undo this map / Undo all, Save. A table shows as its cells, as a 2D graph (a line per

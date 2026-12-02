@@ -82,12 +82,20 @@ fn axis_units<'a>(def: &'a Definition, e: &'a Element) -> Vec<&'a str> {
 }
 
 /// Whether the search `q` (lowercase) finds `e`: in its title, its description, or a unit its values or axes are in
-/// ("°f", "rpm"); the empty search finds every map.
-pub(crate) fn matches(def: &Definition, e: &Element, q: &str) -> bool {
+/// ("°f", "rpm"), as the definition gives it or, with the customary units chosen (ICA-142), as it is shown ("mph" for a
+/// map kept in "kph"); the empty search finds every map.
+pub(crate) fn matches(def: &Definition, e: &Element, q: &str, customary: bool) -> bool {
     q.is_empty()
         || e.title.to_lowercase().contains(q)
         || e.description.to_lowercase().contains(q)
-        || units(def, e).iter().any(|u| u.to_lowercase().contains(q))
+        || units(def, e).iter().any(|u| {
+            u.to_lowercase().contains(q)
+                || (customary
+                    && icarus_core::mapunits::Shown::new(u, true)
+                        .unit
+                        .to_lowercase()
+                        .contains(q))
+        })
 }
 
 /// A unit as two are compared: trimmed, in lowercase.
@@ -185,6 +193,8 @@ pub(crate) struct Filter<'a> {
     pub(crate) only_favorites: bool,
     /// The recording the "used in the last log" filter goes by, when it is on.
     pub(crate) last_log: Option<&'a LastLog>,
+    /// Map values shown in the customary units (ICA-142): the search finds a map by the unit it is shown in too.
+    pub(crate) customary: bool,
     /// The window's level for maps: Expert shows every map, Tuning those its definition gives a category.
     pub(crate) level: Level,
 }
@@ -203,7 +213,7 @@ pub(crate) fn shown(
         let passes = (!f.only_changed || changed.get(i).copied().unwrap_or(false))
             && (!f.only_favorites || is_favorite(favorites, e))
             && f.last_log.is_none_or(|l| l.uses(def, e))
-            && matches(def, e, f.query);
+            && matches(def, e, f.query, f.customary);
         if !passes {
             continue;
         }
@@ -424,6 +434,7 @@ mod tests {
             only_changed: false,
             only_favorites: false,
             last_log: None,
+            customary: false,
             level: Level::Tuning,
         };
         let (v, above) = shown(&d, &f, &[], &[]);
@@ -443,6 +454,7 @@ mod tests {
                 only_changed: false,
                 only_favorites: false,
                 last_log: None,
+                customary: false,
                 level: Level::Expert,
             };
             titles(&d, &shown(&d, &f, &[], &[]).0)
@@ -457,6 +469,7 @@ mod tests {
             only_changed: true,
             only_favorites: true,
             last_log: None,
+            customary: false,
             level: Level::Expert,
         };
         let changed = [true, true, false, false, true];
@@ -474,6 +487,49 @@ mod tests {
             titles(&d, &shown(&d, &f, &changed, &favorites).0),
             ["Fuel base"]
         );
+    }
+
+    /// ICA-142: with the customary units chosen, the search finds a map by the unit it is shown in as well as the one
+    /// the definition gives ("mph" and "kph" for a map kept in "kph", "°f" for an axis kept in "degC"); with metric
+    /// chosen, by the definition's alone. The last-log filter goes by the definition's units either way (a recording
+    /// keeps the units it was made in).
+    #[test]
+    fn the_search_finds_the_unit_a_map_is_shown_in() {
+        let d = icarus_core::def::parse_any(
+            br#"<XDFFORMAT version="1.70">
+  <XDFTABLE uniqueid="0x1">
+    <title>Speed limit</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" mmedcolcount="2" /><indexcount>2</indexcount><units>degC</units></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="2" /><units>kph</units></XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x2">
+    <title>Spark</title>
+    <XDFAXIS id="x" uniqueid="0x0"><indexcount>2</indexcount></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x20" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="2" /><units>deg</units></XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>"#,
+        )
+        .unwrap()
+        .definition;
+        let find = |q: &str, customary: bool| {
+            let f = Filter {
+                query: &q.to_lowercase(),
+                only_changed: false,
+                only_favorites: false,
+                last_log: None,
+                customary,
+                level: Level::Expert,
+            };
+            titles(&d, &shown(&d, &f, &[], &[]).0)
+        };
+        assert_eq!(find("mph", true), ["Speed limit"]);
+        assert_eq!(find("°F", true), ["Speed limit"]);
+        assert_eq!(find("kph", true), ["Speed limit"]);
+        assert!(find("mph", false).is_empty());
+        assert!(find("°F", false).is_empty());
+        assert_eq!(find("deg", true), ["Speed limit", "Spark"]);
     }
 
     /// The newest recording of all, with no vehicle folder, passes over one made on a stand-in (the simulated
@@ -535,6 +591,7 @@ mod tests {
             only_changed: false,
             only_favorites: false,
             last_log: Some(&log),
+            customary: false,
             level: Level::Expert,
         };
         assert_eq!(titles(&d, &shown(&d, &f, &[], &[]).0), ["Spark base"]);

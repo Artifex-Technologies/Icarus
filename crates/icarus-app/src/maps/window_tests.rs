@@ -74,13 +74,46 @@ const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
   </XDFTABLE>
 </XDFFORMAT>"#;
 
+/// ICA-142: a speed limit in "kph" at 0x26, one a step, its columns at coolant temperatures stored at 0x2A in "degC"
+/// (the stored number less 40); added to `DEF` only for the test of units (`with_speed_limit`), so the other tests'
+/// counts of maps stay as they are.
+const SPEED_LIMIT: &str = r#"  <XDFTABLE uniqueid="0x6">
+    <title>Speed limit</title>
+    <XDFAXIS id="x">
+      <EMBEDDEDDATA mmedaddress="0x2A" mmedelementsizebits="8" mmedcolcount="2" />
+      <indexcount>2</indexcount>
+      <units>degC</units>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X-40"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x26" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="2" />
+      <units>kph</units>
+      <decimalpl>0</decimalpl>
+    </XDFAXIS>
+  </XDFTABLE>
+"#;
+
 /// The fuel map as stored: 10 13 30 / 25 44 60 / 70 80 98.
 const FUEL: [u8; 9] = [10, 13, 30, 25, 44, 60, 70, 80, 98];
 
 /// The page on a scratch home's copy of `DEF` and a made-up image, opened with its own Open button.
 fn opened(home: &TestHome) -> Harness<'static, Maps> {
+    opened_with(home, DEF, &[])
+}
+
+/// `opened` with `SPEED_LIMIT` added to the definition and its bytes to the image (ICA-142).
+fn with_speed_limit(home: &TestHome) -> Harness<'static, Maps> {
+    let def = DEF.replace("</XDFFORMAT>", &format!("{SPEED_LIMIT}</XDFFORMAT>"));
+    // 100 and 112 km/h at 60 and 90 °C
+    opened_with(home, &def, &[(0x26, &[100, 112]), (0x2A, &[100, 130])])
+}
+
+/// The page on a scratch home's copy of `def` and the made-up image, `more` bytes written into it, opened.
+fn opened_with(home: &TestHome, def_text: &str, more: &[(usize, &[u8])]) -> Harness<'static, Maps> {
     let def = home.dir.join("test.xdf");
-    std::fs::write(&def, DEF).unwrap();
+    std::fs::write(&def, def_text).unwrap();
     let mut img = vec![0u8; 0x30];
     img[0x00] = 2;
     img[0x04..0x06].copy_from_slice(&[10, 20]);
@@ -88,6 +121,9 @@ fn opened(home: &TestHome) -> Harness<'static, Maps> {
     img[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]); // 10.0, 15.0, 20.0, 25.0 deg
     img[0x18..0x21].copy_from_slice(&FUEL);
     img[0x22..0x25].copy_from_slice(&[43, 43, 40]); // 10.75, 10.75, 10.0: shown as 11, 11, 10
+    for (at, bytes) in more {
+        img[*at..*at + bytes.len()].copy_from_slice(bytes);
+    }
     let image = home.dir.join("stock.bin");
     std::fs::write(&image, &img).unwrap();
     let mut maps = Maps::empty();
@@ -622,4 +658,71 @@ fn the_value_box_keeps_a_cells_value_in_full() {
     h.run();
     assert_eq!(trim(&h), [44, 44, 44], "all three are 11 now");
     h.get_by_label_contains("Pasted 3 cell(s) where their axes say: 3 changed, 0 already held");
+}
+
+/// ICA-142 on the page, Imperial chosen: a map kept in km/h ("kph") shows mph, its axis kept in °C ("degC") shows °F;
+/// 70 typed and Enter stores the nearest km/h the cell holds (113: 70 mph is 112.65 km/h), and the edit history says
+/// both units. Ctrl+C copies the definition's own units, and that text pasted back changes no cell. Metric chosen
+/// again, the cells and the value box are in km/h.
+#[test]
+fn map_values_are_shown_and_typed_in_the_units_chosen() {
+    let home = TestHome::new("maps-units");
+    let mut h = with_speed_limit(&home);
+    h.state_mut().customary = Some(true);
+    h.get_by_label("Speed limit").click();
+    h.run();
+    h.get_by_label("140");
+    h.get_by_label("194");
+    h.get_by_label("62.1");
+    h.get_by_label_contains("values in mph (kept in kph); columns in °F");
+    h.get_by_label("69.6").click();
+    h.run();
+    assert_eq!(h.state().value_text, "69.6");
+
+    let value = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("69.6"));
+    value.focus();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    value.type_text("70");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(stored(&h, 0x27), 113, "the nearest km/h the cell holds");
+    assert_eq!(h.state().value_text, "70.2");
+    h.get_by_label_contains(
+        "Speed limit: set to 70.0 mph (112.7 km/h), 1 cell(s): 69.6 mph (112 km/h) -> 70.2 mph (113 km/h)",
+    );
+    // the status line (ICA-138) counts maps and bytes: no values, so nothing in it to convert
+    h.get_by_label_contains(" · 1 map(s) edited, 1 byte(s) in 1 place(s) · ");
+
+    // copied in the definition's units and pasted back: no cell changes, nothing kept in the history
+    h.key_press(Key::Escape);
+    h.run();
+    choose(&mut h, "62.1", "70.2");
+    h.event(Event::Copy);
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, ["kph\t60\t90\n0\t100\t113\n"]);
+    h.run();
+    h.get_by_label_contains("in the definition's own units (kph)");
+    let before = h.state().rom.as_ref().unwrap().bytes().to_vec();
+    h.event(Event::Paste(copied[0].clone()));
+    h.run();
+    assert_eq!(h.state().rom.as_ref().unwrap().bytes(), &before[..]);
+    assert_eq!(h.state().history.entries().len(), 1);
+    h.get_by_label_contains("0 changed, 2 already held");
+
+    // Metric: the box is filled again in km/h, never left holding mph
+    h.state_mut().customary = Some(false);
+    h.run();
+    h.get_by_label("113");
+    h.get_by_label("60");
+    assert_eq!(h.state().value_text, "100");
 }

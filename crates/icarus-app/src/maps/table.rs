@@ -6,6 +6,7 @@ use super::{surface, Look, View};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Sense, Stroke};
 use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Kind};
+use icarus_core::mapunits::{self, Shown};
 use icarus_core::rom::Rom;
 use yggdrasil_ui::theme;
 
@@ -23,6 +24,7 @@ pub(crate) fn element_view(
     value_text: &mut String,
     value_exact: &mut Option<f64>,
     look: &mut Look,
+    us: bool,
 ) {
     ui.label(RichText::new(&e.title).size(18.0).strong());
     if !e.description.is_empty() {
@@ -48,22 +50,19 @@ pub(crate) fn element_view(
         }
         Kind::Constant(d) => match def.values(rom, d) {
             Ok(v) => {
+                let sh = Shown::new(&d.units, us);
                 let after = cmp
                     .and_then(|c| def.values(c, d).ok())
                     .map(|w| w[0][0])
                     .filter(|w| *w != v[0][0]);
-                ui.label(
-                    RichText::new(format!("{} {}", fmt_num(v[0][0], d.decimals), d.units))
-                        .size(22.0),
-                );
+                ui.label(RichText::new(sh.text(v[0][0], d.decimals)).size(22.0));
+                if sh.converts() {
+                    ui.label(RichText::new(format!("kept in {}", d.units)).weak());
+                }
                 if let Some(w) = after {
                     ui.label(
-                        RichText::new(format!(
-                            "second image: {} {}",
-                            fmt_num(w, d.decimals),
-                            d.units
-                        ))
-                        .color(pal.amber),
+                        RichText::new(format!("second image: {}", sh.text(w, d.decimals)))
+                            .color(pal.amber),
                     );
                 }
             }
@@ -72,16 +71,31 @@ pub(crate) fn element_view(
             }
         },
         Kind::Table(t) => {
-            let v = match def.table(rom, t) {
+            // in display units (ICA-142): the values and the breakpoints of axes in a unit that has another
+            let v = match mapunits::table(def, rom, t, us) {
                 Ok(v) => v,
                 Err(x) => {
                     ui.colored_label(pal.red, x.to_string());
                     return;
                 }
             };
-            let w = cmp.and_then(|c| def.table(c, t).ok());
-            if !t.z.units.is_empty() {
-                ui.label(RichText::new(format!("values in {}", t.z.units)).weak());
+            let w = cmp.and_then(|c| mapunits::table(def, c, t, us).ok());
+            let dec = v.values.decimals(t.z.decimals);
+            let mut units = Vec::new();
+            if !v.values.unit.is_empty() {
+                units.push(if v.values.converts() {
+                    format!("values in {} (kept in {})", v.values.unit, t.z.units)
+                } else {
+                    format!("values in {}", v.values.unit)
+                });
+            }
+            for (what, unit) in [("columns", &v.x_unit), ("rows", &v.y_unit)] {
+                if !unit.is_empty() {
+                    units.push(format!("{what} in {unit}"));
+                }
+            }
+            if !units.is_empty() {
+                ui.label(RichText::new(units.join("; ")).weak());
             }
             // the cells, or a picture of them: a line per row, or a surface for a map
             let can_3d = t.z.rows > 1 && t.z.cols > 1;
@@ -118,13 +132,13 @@ pub(crate) fn element_view(
                             "At {} / {}: {} {}",
                             v.y.get(r).map_or("-", String::as_str),
                             v.x.get(c).map_or("-", String::as_str),
-                            fmt_num(z[r][c], t.z.decimals),
-                            t.z.units
+                            fmt_num(z[r][c], dec),
+                            v.values.unit
                         ));
                         if clicked {
                             *cell = Some((r, c));
                             *sel_end = None;
-                            show_value(value_text, value_exact, v.z[r][c], t.z.decimals);
+                            show_value(value_text, value_exact, v.z[r][c], dec);
                         }
                     }
                     None => {
@@ -213,7 +227,7 @@ pub(crate) fn element_view(
                                     let resp = frame
                                         .show(ui, |ui| {
                                             ui.label(
-                                                RichText::new(fmt_num(shown, t.z.decimals))
+                                                RichText::new(fmt_num(shown, dec))
                                                     .color(Color32::WHITE)
                                                     .small(),
                                             )
@@ -227,7 +241,7 @@ pub(crate) fn element_view(
                                     } else if resp.clicked() || resp.drag_started() {
                                         *cell = Some((r, c));
                                         *sel_end = None;
-                                        show_value(value_text, value_exact, *n, t.z.decimals);
+                                        show_value(value_text, value_exact, *n, dec);
                                         *dragging = resp.drag_started();
                                     } else if *dragging
                                         && pointer.is_some_and(|p| resp.rect.contains(p))
@@ -237,8 +251,8 @@ pub(crate) fn element_view(
                                     if let Some(o) = other {
                                         let _ = resp.on_hover_text(format!(
                                             "first image {} -> second {}",
-                                            fmt_num(*n, t.z.decimals),
-                                            fmt_num(o, t.z.decimals)
+                                            fmt_num(*n, dec),
+                                            fmt_num(o, dec)
                                         ));
                                     }
                                 }

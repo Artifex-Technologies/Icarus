@@ -299,7 +299,7 @@ mod versions_row {
         let (Some(rom), Some(def)) = (m.rom.as_mut(), m.def.as_ref()) else {
             panic!("open")
         };
-        let said = crate::maps::put_back_text(def, "Undone", m.history.undo(rom).unwrap());
+        let said = crate::maps::put_back_text(def, "Undone", m.history.undo(rom).unwrap(), false);
         assert!(
             said.starts_with("Undone: the image: edit from version \"Tow\"")
                 && said.contains(
@@ -308,7 +308,7 @@ mod versions_row {
             "{said}"
         );
         assert_eq!(rom.bytes()[0x02], 2);
-        let said = crate::maps::put_back_text(def, "Redone", m.history.redo(rom).unwrap());
+        let said = crate::maps::put_back_text(def, "Redone", m.history.redo(rom).unwrap(), false);
         assert!(said.contains("Note: \"Fuel per pulse\""), "{said}");
         assert_eq!(rom.bytes()[0x02], 9, "applied as it was kept");
         rom.revert();

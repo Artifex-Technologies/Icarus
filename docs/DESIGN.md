@@ -202,6 +202,26 @@ same number). A value that rounds to zero is shown as 0, never -0 (`fmt_num`).
   edge the cells that do not exist are left out and the rest share the weight (a corner of a map: 4-2-2-1 over 9; a
   curve: 1-2-1 along it). No cell is kept as it was: the ends of the choice are smoothed too.
 
+**Map values in display units** (ICA-142, `crates/icarus-core/src/mapunits.rs`). The Maps page and `icarus show` and
+`set` show and take a map's values in the units setting's units: the window's (`logs::us_first`), the command's
+`ICARUS_UNITS` or the locale (`moddata::units::us_customary`). `mapunits::recognize` reads the definition's unit text
+("C", "°C", "degC", "deg C", "km/h", "kph", "kPa", "bar", and km, L/h, Nm); an angle ("°", "deg"), a percentage and
+every other unit are left as they are. The conversion is `moddata::units::shown`, the table the Live data page uses;
+its inverse is worked out from it, so no factor is written twice. `Shown::decimals` shows enough decimals that the
+value shown, typed back, is the same stored number (km/h at 0 decimals is mph at 1). An edit asked in display units
+is turned into the definition's once (`Shown::op`: a value set through the inverse, an amount added as a difference,
+a percentage, steps, interpolation and smoothing as they are) and then goes through `edit_cells`, `set` and `step`
+unchanged: the limits, ICA-199's refusals and `CHECKS_DONE` hold, and `set` finds the nearest value the cell holds. A
+refusal says what the value typed is in the definition's units, since its numbers are those. The history's cells,
+versions and the image stay in the definition's units and are converted only to be shown; the history's line and the
+command give both ("158 °F (70 °C)"). Stored and linked axes in a known unit are shown the same way. Copied text
+stays in the definition's units (raw is the safer choice: a file read back elsewhere, or by an older build, means
+what it says), and its first field names that unit, so text in °F is refused at a paste. When the setting changes,
+the window fills the value box again from the chosen cell, so a value typed in one unit is never stored as another.
+The Maps page's status line and edit summary (ICA-138) count maps and bytes and give no values, so they have nothing
+to convert; the search finds a map by the unit it is shown in too, while the last-log filter compares the
+definition's units with the recording's, both as kept.
+
 **Copying and pasting as text.** `Definition::tsv` writes a table, or a block of it, as tab-separated text with its
 axes: the first line the values' unit and then the column breakpoints, each line after it a row's breakpoint and then
 its values. Every value is written in full, as the shortest text that reads back as exactly that number, not at the
@@ -277,7 +297,8 @@ inside Tuning is Tuning when its definition gives it a category and Expert when 
 untagged map is for. The Level choice beside the list is the window's (`expert` in `window.toml`, only ever on with
 Tuning), and the maps above it are held back and counted; when that leaves nothing shown, the list says plainly how
 many maps have no category and to choose Expert to see them. The search looks in a map's title, its description and the
-units of its values and axes (lowercase, as a part: "°f", "rpm"). The filters: only what changed (with a second image),
+units of its values and axes (lowercase, as a part: "°f", "rpm"), and, with Imperial chosen, the unit each is shown in
+(ICA-142: "mph" finds a map kept in "kph"). The filters: only what changed (with a second image),
 favorites, and used in the last log: the maps with an axis whose unit, as the definition gives it, is the same (trimmed,
 capitals aside) as the unit in brackets at the end of a column's name in the vehicle's most recent recording (`[hex]`
 columns left out). That vehicle is the one whose garage folder holds the image, else the one connected; for a vehicle

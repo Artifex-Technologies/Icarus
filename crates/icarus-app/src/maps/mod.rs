@@ -18,6 +18,7 @@ use find::{Filter, LastLog, Level, Pick};
 use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Element, Kind};
 use icarus_core::history::{Entry, History};
+use icarus_core::mapunits::Shown;
 use icarus_core::rom::{self, Rom};
 use icarus_core::sidecar::Favorite;
 use table::element_view;
@@ -62,6 +63,12 @@ pub(crate) struct Maps {
     version_msg: String,
     /// The version whose deletion is asked and not yet confirmed (ICA-58).
     version_delete: Option<usize>,
+    /// Map values in the customary units (ICA-142: mph, °F, psi) or as the definition gives them; None follows the
+    /// window's units setting (`logs::us_first`). The tests set it.
+    pub(crate) customary: Option<bool>,
+    /// The units the value box was filled in (customary or not): when the setting changes, the box is filled again
+    /// from the chosen cell, so a value typed in one unit is never stored as the other.
+    box_units: Option<bool>,
     /// The VIN of the vehicle connected, set by the window: whose an image is, when it is not in a vehicle's folder.
     pub(crate) vin: Option<String>,
     /// What the image open says it is, and whose calibration it is (ICA-143), worked out when it was opened.
@@ -151,6 +158,8 @@ impl Maps {
             version_note: String::new(),
             version_msg: String::new(),
             version_delete: None,
+            customary: None,
+            box_units: None,
             vin: None,
             identity: None,
             expert: false,
@@ -454,6 +463,7 @@ impl Maps {
         ui.add_space(6.0);
         let mut edit: Option<MapEdit> = None;
         let mut vact: Option<VersionAct> = None;
+        let us = self.customary.unwrap_or_else(crate::logs::us_first);
         let Maps {
             def,
             rom,
@@ -485,12 +495,31 @@ impl Maps {
             version_msg,
             version_delete,
             edited,
+            box_units,
             ..
         } = self;
         let (Some(def), Some(rom_mut)) = (def.as_ref(), rom.as_mut()) else {
             return;
         };
         let rom: &Rom = rom_mut;
+        // the value box in the units shown: filled again from the chosen cell when they change (and for a cell chosen
+        // before the page was first drawn)
+        if *box_units != Some(us) {
+            if let Some(n) = selected
+                .and_then(|i| data_of(&def.elements[i]))
+                .and_then(|d| Some((d, (*cell)?)))
+                .and_then(|(d, (r, c))| Some((d, *def.values(rom, d).ok()?.get(r)?.get(c)?)))
+            {
+                let sh = Shown::new(&n.0.units, us);
+                show_value(
+                    value_text,
+                    value_exact,
+                    sh.to_shown(n.1),
+                    sh.decimals(n.0.decimals),
+                );
+            }
+            *box_units = Some(us);
+        }
         // what has been edited, and saving it
         let edits = &edited.changes;
         ui.horizontal(|ui| {
@@ -516,7 +545,7 @@ impl Maps {
                 }
             }
         });
-        history_rows(ui, def, history, &mut edit);
+        history_rows(ui, def, history, &mut edit, us);
         ui.label(RichText::new(specs_note.as_str()).small().weak());
         ui.horizontal(|ui| {
             ui.label("Save as");
@@ -642,6 +671,7 @@ impl Maps {
             only_changed: *only_changed,
             only_favorites: *only_favorites,
             last_log: last_log.as_ref().filter(|_| *only_last_log),
+            customary: us,
             level: if *expert {
                 Level::Expert
             } else {
@@ -765,6 +795,7 @@ impl Maps {
                     value_text,
                     value_exact,
                     &mut edit,
+                    us,
                 );
                 element_view(
                     ui,
@@ -779,6 +810,7 @@ impl Maps {
                     value_text,
                     value_exact,
                     look,
+                    us,
                 );
             });
         });
@@ -789,7 +821,15 @@ impl Maps {
             let cells = cell.is_some() && matches!(kind, Some(Kind::Table(_) | Kind::Constant(_)));
             let value = selected
                 .and_then(|i| data_of(&def.elements[i]))
-                .and_then(|d| box_value(value_text, *value_exact, d.decimals));
+                .and_then(|d| {
+                    box_value(
+                        value_text,
+                        *value_exact,
+                        &Shown::new(&d.units, us),
+                        d.decimals,
+                        false,
+                    )
+                });
             edit = map_keys(ui.ctx(), cells, table, value);
         }
         if let Some(a) = vact {
@@ -823,13 +863,18 @@ impl Maps {
             r.map(|_| String::new()).map_err(|x| x.to_string())
         };
         let result: Result<String, String> = match ed {
+            // typed in display units (ICA-142): turned into the definition's once, each cell then stored as the
+            // nearest value it holds; the history keeps what was asked in both units
             MapEdit::Cells(op) => match (e, block, e.and_then(data_of)) {
                 (Some(e), Some(b), Some(d)) => {
-                    kept(
-                        history.record(def, rom, Some(e), &op.describe(d), &time, |rom| {
-                            def.edit_cells(rom, e, b, &op).map(|_| ())
-                        }),
-                    )
+                    let sh = Shown::new(&d.units, us);
+                    let own = sh.op(&op);
+                    history
+                        .record(def, rom, Some(e), &sh.describe(&op, d), &time, |rom| {
+                            def.edit_cells(rom, e, b, &own).map(|_| ())
+                        })
+                        .map(|_| String::new())
+                        .map_err(|x| sh.refused(&op, d, &x.to_string()))
                 }
                 _ => Ok(String::new()),
             },
@@ -849,8 +894,14 @@ impl Maps {
                     .tsv(rom, t, b)
                     .map(|text| {
                         ctx.copy_text(text);
+                        // the text is always in the definition's own units (ICA-142), whatever is shown
+                        let own = if Shown::new(&t.z.units, us).converts() {
+                            format!(", in the definition's own units ({})", t.z.units)
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "Copied {} cell(s) with their axes, as tab-separated text",
+                            "Copied {} cell(s) with their axes, as tab-separated text{own}",
                             b.rows() * b.cols()
                         )
                     })
@@ -899,26 +950,32 @@ impl Maps {
             }
             MapEdit::Undo => history
                 .undo(rom)
-                .map(|x| put_back_text(def, "Undone", x))
+                .map(|x| put_back_text(def, "Undone", x, us))
                 .map_err(|x| x.to_string()),
             MapEdit::Redo => history
                 .redo(rom)
-                .map(|x| put_back_text(def, "Redone", x))
+                .map(|x| put_back_text(def, "Redone", x, us))
                 .map_err(|x| x.to_string()),
             MapEdit::Revert(k) => history
                 .revert(rom, k, &time)
-                .map(|x| put_back_text(def, "Done", x))
+                .map(|x| put_back_text(def, "Done", x, us))
                 .map_err(|x| x.to_string()),
         };
         *save_note = result.unwrap_or_else(|x| x);
-        // the value shown in the box follows the cell
+        // the value shown in the box follows the cell, in display units
         if let (Some((r, c)), Some(d)) = (*cell, e.and_then(data_of)) {
             if let Some(n) = def
                 .values(rom, d)
                 .ok()
                 .and_then(|v| v.get(r).and_then(|row| row.get(c)).copied())
             {
-                show_value(value_text, value_exact, n, d.decimals);
+                let sh = Shown::new(&d.units, us);
+                show_value(
+                    value_text,
+                    value_exact,
+                    sh.to_shown(n),
+                    sh.decimals(d.decimals),
+                );
             }
         }
     }
@@ -933,14 +990,16 @@ fn data_of(e: &Element) -> Option<&icarus_core::def::Data> {
 }
 
 /// An entry of the edit history in a line: the element, what was done, and the cells with their values before and
-/// after (the first few).
-fn entry_text(def: &Definition, en: &Entry) -> String {
-    let decimals = def
+/// after (the first few). The cells are kept in the definition's units; with values shown in others (ICA-142, `us`)
+/// each is given in both: "158 °F (70 °C) -> 160 °F (71 °C)".
+fn entry_text(def: &Definition, en: &Entry, us: bool) -> String {
+    let d = def
         .elements
         .iter()
         .find(|e| e.title == en.element)
-        .and_then(data_of)
-        .map_or(2, |d| d.decimals);
+        .and_then(data_of);
+    let decimals = d.map_or(2, |d| d.decimals);
+    let sh = Shown::new(d.map_or("", |d| d.units.as_str()), us);
     let mut s = format!("{}: {}", en.element, en.what);
     match en.cells.len() {
         0 => s += &format!(" ({} byte(s))", en.bytes()),
@@ -950,11 +1009,19 @@ fn entry_text(def: &Definition, en: &Entry) -> String {
                 .iter()
                 .take(3)
                 .map(|c| {
-                    format!(
-                        "{} -> {}",
-                        fmt_num(c.old, decimals),
-                        fmt_num(c.new, decimals)
-                    )
+                    if sh.converts() {
+                        format!(
+                            "{} -> {}",
+                            sh.both(c.old, decimals),
+                            sh.both(c.new, decimals)
+                        )
+                    } else {
+                        format!(
+                            "{} -> {}",
+                            fmt_num(c.old, decimals),
+                            fmt_num(c.new, decimals)
+                        )
+                    }
                 })
                 .collect();
             s += &format!(
@@ -970,13 +1037,13 @@ fn entry_text(def: &Definition, en: &Entry) -> String {
 /// What an undo, redo or take-back did (`said`, then the entry), and a note for each element its bytes touch that an
 /// edit would be refused for now: they are put back byte for byte, as a version is applied, and an entry of no one
 /// element (a version taken as the edits, every byte back to stock) can change such an element.
-pub(crate) fn put_back_text(def: &Definition, said: &str, en: &Entry) -> String {
+pub(crate) fn put_back_text(def: &Definition, said: &str, en: &Entry, us: bool) -> String {
     let notes: String = def
         .unchecked_notes(&en.ranges())
         .iter()
         .map(|l| format!("\nNote: {l}"))
         .collect();
-    format!("{said}: {}{notes}", entry_text(def, en))
+    format!("{said}: {}{notes}", entry_text(def, en, us))
 }
 
 /// The edit history under the edits row: Undo and Redo, and each edit (oldest first) with its time and a button to
@@ -986,6 +1053,7 @@ fn history_rows(
     def: &Definition,
     history: &History,
     edit: &mut Option<MapEdit>,
+    us: bool,
 ) {
     if history.entries().is_empty() && history.next_redo().is_none() {
         return;
@@ -1016,7 +1084,7 @@ fn history_rows(
                 ui.horizontal(|ui| {
                     let time = en.time.rsplit(' ').next().unwrap_or("");
                     ui.label(RichText::new(format!("#{} {time}", k + 1)).small().weak());
-                    ui.label(RichText::new(entry_text(def, en)).small());
+                    ui.label(RichText::new(entry_text(def, en, us)).small());
                     if ui
                         .small_button(format!("Revert #{}", k + 1))
                         .on_hover_text(
