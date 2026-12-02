@@ -2068,6 +2068,8 @@ pub(crate) mod tests {
     /// failed) as clean, with no code rows, and the engine's failed P0171 at 7E0 still as a code.
     #[test]
     fn the_modules_page_shows_a_module_listing_only_codes_it_can_set_as_clean() {
+        // a scan reads the profiles from the config folder: a home of the test's own
+        let _home = crate::TestHome::new("worker-ica207");
         /// The simulated adapter behind a port that keeps every line sent to it.
         struct Taped(
             icarus_obd::sim::SimCar,
@@ -2186,6 +2188,9 @@ pub(crate) mod tests {
     /// clear, the battery or another engine computer: its amber line never states a clear as a fact), miles first.
     #[test]
     fn the_vehicle_page_gets_the_standard_the_counters_and_a_recent_clear() {
+        // connecting writes the simulated vehicle's code history: into a home of the test's own, never into another
+        // test's (one holding its TestHome at the same moment)
+        let _home = crate::TestHome::new("worker-ica173");
         use icarus_obd::cleared::Verdict;
         use icarus_obd::sim::SimCar;
         let info = |car: SimCar| {
