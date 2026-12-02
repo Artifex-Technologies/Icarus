@@ -1083,6 +1083,18 @@ impl SimCar {
         self
     }
 
+    /// The same vehicle with a used engine computer not yet given its VIN (ICA-178): the engine answers 09 02 and 22 F190
+    /// with `donor` (a made-up VIN in the tests), at 7E0 and at its UDS side 700 alike, while the transmission's UDS
+    /// side, the cluster and the airbag module keep the vehicle's own.
+    pub fn with_donor_engine(self, donor: &str) -> SimCar {
+        let own = self.vin.clone();
+        let mut car = self.with_vin(donor).with_module_vin(0x700, donor);
+        for tx in [0x701, 0x7C0, 0x780] {
+            car = car.with_module_vin(tx, &own);
+        }
+        car
+    }
+
     /// The same vehicle with its engine counting since its codes were last cleared (ICA-174): `km` driven, `warm_ups`
     /// engine warm-ups and `minutes` of engine running, which it gives as 01 PIDs 31, 30 and 4E (and offers in its PID
     /// maps), with the check-engine light's own distance and time (21 and 4D: 40 km and 55 minutes with the light on).

@@ -142,83 +142,9 @@ pub fn masked(vin: &str) -> String {
         .collect()
 }
 
-/// How many of a module's stored VIN's last characters a flag shows (`stored_tail`).
-pub const STORED_SHOWN: usize = 4;
-
-/// A VIN a module keeps that is not the vehicle's, with all but its last `STORED_SHOWN` characters hidden
-/// ("*************4321").
-///
-/// Why it is masked, and masked this way: a VIN that differs from the vehicle's is another vehicle's (the module's donor),
-/// so it is someone else's, and a scan's output or a saved report is the kind of thing that gets pasted into a forum or
-/// handed to a shop. Its last few characters are what tells it from the vehicle's at a glance and what a seller's
-/// listing or the donor's papers can be checked against; the rest adds nothing to that. `masked` keeps the other end (the
-/// maker, model and plant) and hides the serial, which is the part that matters here.
-pub fn stored_tail(stored: &str) -> String {
-    let chars: Vec<char> = stored.trim().chars().collect();
-    let hide = chars.len().saturating_sub(STORED_SHOWN);
-    chars
-        .iter()
-        .enumerate()
-        .map(|(i, c)| if i < hide { '*' } else { *c })
-        .collect()
-}
-
-/// The flag for a module whose stored VIN (22 F190, as the identity read gave it) differs from the vehicle's (09 02):
-/// possibly from another vehicle, a swapped or used module (ICA-178). None when either is not a VIN that can name a
-/// vehicle (`garage::storable`: blank, all zeros or all F's, masked as a replayed capture's is, not 17 letters and
-/// digits), since a blank module (a new one, a bench ECU) or a masked one says nothing of another vehicle. Neither VIN is
-/// in the flag in full: the vehicle's is shown where it always is, the module's only as `stored_tail` leaves it.
-pub fn from_another_vehicle(vehicle: Option<&str>, stored: Option<&str>) -> Option<String> {
-    let (v, s) = (vehicle?.trim(), stored?.trim());
-    if !crate::garage::storable(v) || !crate::garage::storable(s) || v.eq_ignore_ascii_case(s) {
-        return None;
-    }
-    Some(format!(
-        "possibly from another vehicle (a swapped or used module): the VIN it keeps, {}, is not this vehicle's",
-        stored_tail(s)
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_module_keeping_another_vin_is_flagged_and_a_blank_or_masked_one_is_not() {
-        let vehicle = Some("5TFICARUSSIM00001");
-        let flag = from_another_vehicle(vehicle, Some("5TFICARUSSIM04321")).unwrap();
-        assert!(flag.contains("*************4321"), "{flag}");
-        assert!(!flag.contains("ICARUS"), "neither VIN in full: {flag}");
-        // the same VIN (in any case, padded), and no VIN to compare against
-        assert_eq!(
-            from_another_vehicle(vehicle, Some(" 5tficarussim00001 ")),
-            None
-        );
-        assert_eq!(from_another_vehicle(None, Some("5TFICARUSSIM04321")), None);
-        assert_eq!(from_another_vehicle(vehicle, None), None);
-        // blank, all zeros, all F's, masked (a replayed capture's, or in part), and no VIN at all
-        for blank in [
-            "",
-            "00000000000000000",
-            "FFFFFFFFFFFFFFFFF",
-            "*****************",
-            "5TFICARUSSI******",
-            "00 00 00 00",
-            "not a vin",
-        ] {
-            assert_eq!(
-                from_another_vehicle(vehicle, Some(blank)),
-                None,
-                "{blank:?}"
-            );
-        }
-        // a vehicle whose own VIN is masked (a replay) flags nothing either
-        assert_eq!(
-            from_another_vehicle(Some("*****************"), Some("5TFICARUSSIM04321")),
-            None
-        );
-        assert_eq!(stored_tail("ABC"), "ABC");
-    }
 
     #[test]
     fn a_vin_is_masked_after_position_11() {

@@ -1617,17 +1617,10 @@ fn obd_bench(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// A module as read (`uds::read_module`): where it answers, its identity and its trouble codes. `vehicle` is the VIN of
-/// the vehicle it is in, when read: a module keeping another vehicle's VIN is flagged, and that VIN shown only by its
-/// last characters (ICA-178, `uds::another_vehicle`).
-fn show_module(s: &uds::Scanned, vehicle: Option<&str>) {
-    for line in module_lines(s, vehicle) {
-        println!("{line}");
-    }
-}
-
-/// The lines `show_module` prints.
-fn module_lines(s: &uds::Scanned, vehicle: Option<&str>) -> Vec<String> {
+/// The lines `obd scan` and `obd module` print for a module as read (`uds::read_module`): where it answers, its identity
+/// and its trouble codes, beside `vins` (ICA-178, `vincheck`): a module keeping a VIN other than most modules' is flagged,
+/// and a stored VIN other than the vehicle's is shown masked.
+fn module_lines(s: &uds::Scanned, vins: &icarus_obd::vincheck::Check) -> Vec<String> {
     let m = &s.addr;
     let (tx, rx) = (m.tx, m.rx());
     let at = if m.rx.is_none_or(|r| r == tx + 8) {
@@ -1649,11 +1642,10 @@ fn module_lines(s: &uds::Scanned, vehicle: Option<&str>) -> Vec<String> {
             "     behind the gateway at {tx:03X}, address {a:02X} (read only)"
         ));
     }
-    let (another, identity) = uds::another_vehicle(&s.identity, vehicle);
-    if let Some(flag) = another {
+    if let Some(flag) = vins.flag((rx, m.ext)) {
         out.push(format!("     {flag}"));
     }
-    for (what, value) in &identity {
+    for (what, value) in &vins.identity_shown(&s.identity) {
         out.push(format!("     {what:<17} {value}"));
     }
     // what it refused or did not answer, and why: as useful as what it gave when finding out what a vehicle speaks
@@ -1715,9 +1707,27 @@ fn profiles() -> Vec<vehicles::Profile> {
 }
 
 fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
+    for line in scan_lines(elm, args)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `obd scan` prints: the profile, then every module found with its identity and codes, once every module is read,
+/// since whether one keeps another vehicle's VIN is told by what all of them keep (ICA-178, `vincheck`).
+fn scan_lines(elm: &mut dyn Link, args: &Args) -> Result<Vec<String>, String> {
     let all = profiles();
-    // the vehicle's VIN: it picks the profile, and a module keeping another is flagged (ICA-178)
-    let vin = j1979::vin(elm).map_err(e)?;
+    // the VIN each module answering 09 02 gives: the first picks the profile, all count toward the VIN check; with
+    // --make the scan goes on without them (a bench ECU, an older vehicle that does not answer)
+    let obd = match (j1979::vins(elm), args.opt("make")) {
+        (Ok(v), _) => v,
+        (Err(why), Some(_)) => {
+            eprintln!("note: the VIN (09 02) could not be read ({why}); scanning with --make all the same");
+            Vec::new()
+        }
+        (Err(why), None) => return Err(e(why)),
+    };
+    let vin = obd.first().map(|v| v.1.clone());
     let profile = match args.opt("make") {
         Some(m) => vehicles::find(&all, m)?.clone(),
         None => match vin.as_deref().and_then(|v| vehicles::for_vin(&all, v)) {
@@ -1733,19 +1743,21 @@ fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     } else {
         vehicles::candidates_on(&profile, elm.protocol())
     };
-    println!("Vehicle profile: {} ({})", profile.name, profile.source);
+    let mut out = vec![format!(
+        "Vehicle profile: {} ({})",
+        profile.name, profile.source
+    )];
     if !profile.notes.is_empty() {
-        println!(
-            "{}",
+        out.push(
             profile
                 .notes
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" "),
         );
     }
     eprintln!("looking at {} addresses...", list.len());
-    let (mut found, mut later) = (0, Vec::new());
+    let (mut found, mut later) = (Vec::new(), Vec::new());
     let mut guard = uds::ScanGuard::new(&all);
     for m in &list {
         if let Some(why) = m.unreachable(elm.reach()) {
@@ -1758,16 +1770,28 @@ fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             uds::Step::Unreachable(why) => later.push(format!("{:03X}  {}: {why}", m.tx, m.name)),
             uds::Step::Absent => {}
             uds::Step::Found(s) => {
-                found += 1;
-                show_module(&s, vin.as_deref());
+                eprintln!("found {:03X} {}", s.addr.tx, s.addr.name);
+                found.push(*s);
             }
         }
     }
-    println!("\n{found} module(s) answered. Codes: P powertrain, C chassis (ABS, steering), B body (airbags, lights), U network.");
-    if !later.is_empty() {
-        println!("Not reachable yet:\n  {}", later.join("\n  "));
+    let vins = icarus_obd::vincheck::of_scan(
+        &obd,
+        found
+            .iter()
+            .map(|s| (s.addr.rx(), s.addr.ext, s.identity.as_slice())),
+    );
+    for s in &found {
+        out.extend(module_lines(s, &vins));
     }
-    Ok(())
+    out.push(format!("\n{} module(s) answered. Codes: P powertrain, C chassis (ABS, steering), B body (airbags, lights), U network.", found.len()));
+    for n in &vins.notes {
+        out.push(format!("VINs: {n}."));
+    }
+    if !later.is_empty() {
+        out.push(format!("Not reachable yet:\n  {}", later.join("\n  ")));
+    }
+    Ok(out)
 }
 
 /// `icarus obd asbuilt MODULE`: the module's as-built block read whole (22 DE00 on) and saved in the vehicle's folder.
@@ -1978,7 +2002,21 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         return Err(format!("nothing answered at {id}"));
     }
     let read = uds::read_module(elm, &m).map_err(e)?;
-    show_module(&read, None);
+    // the VIN it keeps beside the vehicle's (09 02): one that is not the vehicle's is masked (ICA-178)
+    let obd = j1979::vins(elm).unwrap_or_else(|why| {
+        eprintln!("note: the VIN (09 02) could not be read ({why})");
+        Vec::new()
+    });
+    let vins = icarus_obd::vincheck::of_scan(
+        &obd,
+        [(read.addr.rx(), read.addr.ext, read.identity.as_slice())],
+    );
+    for line in module_lines(&read, &vins) {
+        println!("{line}");
+    }
+    for n in &vins.notes {
+        println!("VINs: {n}.");
+    }
     if args.opt("discover").is_some() {
         discover_module(elm, args, &read)?;
     }
@@ -4201,41 +4239,73 @@ mod tests {
         assert!(tree.writes().is_empty());
     }
 
-    /// ICA-178: `icarus obd scan` on the simulated vehicle with its cluster keeping another (made-up) VIN: the cluster is
-    /// flagged as possibly from another vehicle, its VIN shown only by its last characters; the engine, keeping the
-    /// vehicle's own, and the airbag module, keeping a blank one, are not flagged. The scan's own steps, as `obd_scan`
-    /// takes them.
+    /// ICA-178: `icarus obd scan` (its own path, `scan_lines`) on the simulated vehicle, made-up VINs throughout. A used
+    /// engine computer not yet given this vehicle's VIN answers 09 02 and F190 with its donor's: it is flagged (as
+    /// answering 09 02 with it) and so is its UDS side at 700, and not the modules keeping the vehicle's own. A used
+    /// cluster among modules keeping the vehicle's VIN is flagged, with --make too. Two modules that disagree accuse
+    /// nobody. No VIN other than the vehicle's is printed in full; a scan whose 09 02 gives nothing goes on with --make.
     #[test]
     fn obd_scan_flags_a_module_from_another_vehicle() {
-        use icarus_obd::sim::SimCar;
-        let car = SimCar::new()
-            .with_module_vin(0x7C0, "5TFICARUSSIM04321")
-            .with_module_vin(0x780, "FFFFFFFFFFFFFFFFF");
-        let mut elm = super::Elm::connect(Box::new(car)).unwrap();
-        let vin = super::j1979::vin(&mut elm).unwrap();
-        let all = super::vehicles::builtin();
-        let toyota = super::vehicles::find(&all, "toyota").unwrap();
-        let mut guard = super::uds::ScanGuard::new(&all);
-        let mut shown = std::collections::BTreeMap::new();
-        for m in super::vehicles::candidates_on(toyota, elm.protocol()) {
-            if let super::uds::Step::Found(s) = guard.scan(&mut elm, &m).unwrap() {
-                shown.insert(m.tx, super::module_lines(&s, vin.as_deref()).join("\n"));
-            }
-        }
-        let flag =
-            "     possibly from another vehicle (a swapped or used module): the VIN it keeps, \
-                    *************4321, is not this vehicle's";
-        assert!(shown[&0x7C0].contains(flag), "{}", shown[&0x7C0]);
-        assert!(shown[&0x7C0].contains("VIN               *************4321"));
-        assert!(shown.values().all(|t| !t.contains("5TFICARUSSIM04321")));
-        for clean in [0x7E0, 0x780] {
+        use icarus_obd::sim::{SimCar, VIN};
+        const DONOR: &str = "5TFICARUSSIM04321";
+        let scan = |car: SimCar, args: &[&str]| {
+            let mut elm = super::Elm::connect(Box::new(car)).unwrap();
+            let a: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+            let args = super::parse_args(&a, &["make"]).unwrap();
+            let text = super::scan_lines(&mut elm, &args).unwrap().join("\n");
             assert!(
-                !shown[&clean].contains("another vehicle"),
-                "{}",
-                shown[&clean]
+                !text.contains(DONOR),
+                "another vehicle's VIN in full:\n{text}"
+            );
+            text
+        };
+        let block = |text: &str, at: &str| -> String {
+            text.split("\n\n")
+                .find(|b| b.starts_with(&format!("{at}  ")))
+                .unwrap_or_else(|| panic!("{at} in\n{text}"))
+                .to_string()
+        };
+        let flagged = |b: &str| b.contains("possibly from another vehicle");
+        // the used engine computer
+        let t = scan(SimCar::new().with_donor_engine(DONOR), &[]);
+        let ecm = block(&t, "7E0");
+        assert!(
+            ecm.contains("it answers 09 02 (the VIN a scan tool reads) with 5TFICARUSSI******, not the VIN 3 of the 5")
+                && ecm.contains("VIN               5TFICARUSSI******"),
+            "{ecm}"
+        );
+        assert!(block(&t, "700").contains("it keeps 5TFICARUSSI******"));
+        for clean in ["701", "7C0", "780"] {
+            let b = block(&t, clean);
+            assert!(
+                !flagged(&b) && b.contains(&format!("VIN               {VIN}")),
+                "{b}"
             );
         }
-        assert!(shown[&0x7E0].contains("VIN               5TFICARUSSIM00001"));
+        assert!(
+            t.contains("VINs: the VIN this vehicle answers 09 02 with is not the one most"),
+            "{t}"
+        );
+        // a used cluster, with --make
+        let car = SimCar::new()
+            .with_module_vin(0x701, VIN)
+            .with_module_vin(0x780, VIN)
+            .with_module_vin(0x7C0, DONOR);
+        let t = scan(car, &["--make", "toyota"]);
+        assert!(
+            block(&t, "7C0").contains("it keeps 5TFICARUSSI******, not the VIN 3 of the 4"),
+            "{t}"
+        );
+        for clean in ["7E0", "701", "780"] {
+            assert!(!flagged(&block(&t, clean)), "{t}");
+        }
+        // two that disagree: said, nobody flagged, the cluster's VIN masked
+        let t = scan(SimCar::new().with_module_vin(0x7C0, DONOR), &[]);
+        assert!(!flagged(&t) && t.contains("cannot be told from two"), "{t}");
+        assert!(block(&t, "7C0").contains("VIN               5TFICARUSSI******"));
+        // no VIN from 09 02: with --make the scan goes on
+        let t = scan(SimCar::new().with_vins(&[""]), &["--make", "toyota"]);
+        assert!(t.contains("module(s) answered") && !flagged(&t), "{t}");
     }
 
     /// `--protocol`: hex 1 to C, "A" being J1939 (it was refused: the letter was stripped as a prefix), and the "A6" form.

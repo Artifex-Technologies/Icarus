@@ -74,6 +74,7 @@ pub mod units;
 pub mod vehicledata;
 pub mod vehicles;
 pub mod vin;
+pub mod vincheck;
 
 /// The environment variables Icarus's files are found by (HOME, XDG_CONFIG_HOME, XDG_STATE_HOME...): read from the
 /// environment, except in tests, so no test reads or writes the real home or config folder (ICA-225):

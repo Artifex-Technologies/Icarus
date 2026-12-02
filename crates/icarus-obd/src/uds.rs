@@ -609,26 +609,8 @@ pub fn stored_vin<'a>(identity: &'a [(&str, String)]) -> Option<&'a str> {
 }
 
 /// Whether an identity value's name (`IDENTITY`) is the VIN's (F190).
-fn is_vin_name(name: &str) -> bool {
+pub fn is_vin_name(name: &str) -> bool {
     IDENTITY.iter().any(|(d, n)| *d == 0xF190 && *n == name)
-}
-
-/// Whether a module looks like it came from another vehicle (`vin::from_another_vehicle`), from its identity as read and
-/// the VIN of the vehicle it is in, and its identity values as they are shown beside that: a stored VIN that is another
-/// vehicle's is shown only as `vin::stored_tail` leaves it (ICA-178).
-pub fn another_vehicle(
-    identity: &[(&'static str, String)],
-    vehicle: Option<&str>,
-) -> (Option<String>, Vec<(&'static str, String)>) {
-    let flag = crate::vin::from_another_vehicle(vehicle, stored_vin(identity));
-    let shown = identity
-        .iter()
-        .map(|(n, v)| match flag {
-            Some(_) if is_vin_name(n) => (*n, crate::vin::stored_tail(v)),
-            _ => (*n, v.clone()),
-        })
-        .collect();
-    (flag, shown)
 }
 
 /// Text when the value is printable, hex otherwise.

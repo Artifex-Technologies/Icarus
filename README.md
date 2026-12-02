@@ -1422,12 +1422,18 @@ icarus obd module 7C0 --discover --adapter A # and what it has: the codes it can
 icarus obd asbuilt 726 --adapter A           # a module's as-built configuration block, saved in the vehicle's folder
 ```
 
-A module that keeps a VIN (22 F190, read with its identity as every scan reads it) other than the vehicle's own (09 02)
-is flagged in `obd scan`, a report with `--scan` and the window's Modules page: "possibly from another vehicle (a swapped
-or used module)". A blank VIN (none, all zeros, all F's) or a masked one is not flagged: a new module or a bench ECU keeps
-nothing there. The other vehicle's VIN is someone else's, so it is shown only by its last four characters
-(`*************4321`), enough to check it against a seller's listing or the donor's papers; nothing more is asked of any
-module for it, the airbag and key modules included.
+Which VIN the modules keep is checked by all of them (`obd scan`, `obd module`, a report with `--scan`, the window's
+Modules page). The VIN a scan tool reads (09 02) is itself one module's, the engine computer's on most vehicles, so it is
+no reference: a used engine computer not yet given this vehicle's VIN answers with its donor's. So each module's 09 02
+answer and each module's stored VIN (22 F190, read with its identity as every scan reads it; nothing more is asked of any
+module, the airbag and key modules included) count alike, one vote a module, and the VIN more than half of them keep is
+the vehicle's. A module that keeps another is flagged "possibly from another vehicle (a swapped or used module)", with
+whether it answers 09 02 with it or keeps it, and how many modules keep the vehicle's. Two modules that disagree, or
+several VINs none of which most modules keep, are said as a disagreement, and no module is accused. When the modules'
+09 02 answers differ, or the 09 02 answer is not the VIN most modules keep (Icarus names the vehicle's folder by the 09 02
+answer), that is said too. A blank VIN (none, all zeros, all F's) or a masked one is no vote: a new module or a bench ECU
+keeps nothing there. A stored VIN that is not the vehicle's is someone else's, so it is shown masked as every VIN Icarus
+shows outside the Vehicle line is (`5TFICARUSSI******`, its serial hidden).
 
 Live values (`obd live`, Live data and Record in the window) go up to six to a request on CAN vehicles, as SAE J1979
 allows: one wait for the modules' answers instead of six, each answer split by the values' known lengths (one that does

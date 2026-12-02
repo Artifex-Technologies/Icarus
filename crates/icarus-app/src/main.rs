@@ -3383,6 +3383,10 @@ impl App {
             .and_then(|i| i.profile.as_ref())
             .map(|p| p.id.clone());
         let mut ask_clear: Option<(u16, u16, Dialect, String)> = None;
+        let vins = modules_vin_check(self.info.as_ref(), &self.modules);
+        for n in &vins.notes {
+            ui.colored_label(pal.amber, format!("VINs: {n}."));
+        }
         for m in &self.modules {
             let adv = self.levels.advanced;
             let title = module_title(&m.addr, adv);
@@ -3394,12 +3398,11 @@ impl App {
                             .weak(),
                     );
                 }
-                // a module keeping another vehicle's VIN (ICA-178): said, and that VIN never in full
-                let vin = self.info.as_ref().and_then(|i| i.vin.as_deref());
-                let (another, identity) = icarus_obd::uds::another_vehicle(&m.identity, vin);
-                if let Some(flag) = another {
-                    ui.colored_label(pal.amber, icarus_obd::report::capital(&flag));
+                // a module keeping a VIN other than most modules' (ICA-178): said, and that VIN never in full
+                if let Some(flag) = vins.flag((m.addr.rx(), m.addr.ext)) {
+                    ui.colored_label(pal.amber, icarus_obd::report::capital(flag));
                 }
+                let identity = vins.identity_shown(&m.identity);
                 egui::Grid::new(("id", m.addr.tx))
                     .num_columns(2)
                     .spacing(vec2(16.0, 4.0))
@@ -6758,6 +6761,17 @@ fn dot(ui: &mut egui::Ui, col: Color32, filled: bool) {
         ui.painter()
             .circle_stroke(rect.center(), 4.0, Stroke::new(1.5, col));
     }
+}
+
+/// Which VIN the scanned modules keep (ICA-178, `vincheck`): each module's 09 02 answer as the connection read it and each
+/// module's stored VIN as the scan read it.
+fn modules_vin_check(info: Option<&Info>, modules: &[ModuleView]) -> icarus_obd::vincheck::Check {
+    icarus_obd::vincheck::of_scan(
+        info.map(|i| i.vins.as_slice()).unwrap_or_default(),
+        modules
+            .iter()
+            .map(|m| (m.addr.rx(), m.addr.ext, m.identity.as_slice())),
+    )
 }
 
 /// " · from SOURCE" after an entry's checked state on the Tests and Module settings pages (ICA-177); nothing for an entry

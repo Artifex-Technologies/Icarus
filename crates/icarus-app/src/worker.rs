@@ -172,6 +172,8 @@ pub struct Info {
     pub voltage: Option<f64>,
     pub protocol: String,
     pub vin: Option<String>,
+    /// The VIN each module answering 09 02 gave, by its answer ID (`j1979::vins`; `vin` is the first).
+    pub vins: Vec<(String, String)>,
     pub vin_info: Option<VinInfo>,
     pub profile: Option<Profile>,
     /// The make writes follow (ICA-222): the VIN's, or the bench make named for this session where the VIN gives none;
@@ -1333,7 +1335,9 @@ fn write_profile<'a>(
 /// Everything the Vehicle page shows, read again (its connection left for the caller to say).
 fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
     let e = |x: ObdError| x.to_string();
-    let vin = j1979::vin(elm).map_err(e)?;
+    // each module's 09 02 answer: the first names the vehicle, all count toward the modules' VIN check (ICA-178)
+    let vins = j1979::vins(elm).map_err(e)?;
+    let vin = vins.first().map(|v| v.1.clone());
     let vin_info = vin.as_deref().and_then(|v| vin::decode(v).ok());
     let bench = elm.bench_make();
     let make = icarus_obd::benchmake::for_vin(profiles, Ok(vin.clone()), bench.as_deref());
@@ -1412,6 +1416,7 @@ fn gather(elm: &mut Elm, profiles: &[Profile]) -> Result<Info, String> {
         voltage: elm.voltage,
         protocol: elm.protocol.describe().to_string(),
         vin,
+        vins,
         vin_info,
         profile,
         make,

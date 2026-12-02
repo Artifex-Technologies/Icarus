@@ -1038,6 +1038,37 @@ fn text_items(answers: &[Answer], pid: u8, item_len: usize) -> PerModule<Vec<Str
         .collect()
 }
 
+/// The VIN each module answering service 09 PID 02 gives, by its answer ID ("7E8"), in the order they answered: on most
+/// vehicles the engine computer alone, which keeps it, so a used engine computer not yet given this vehicle's VIN answers
+/// with its donor's (ICA-178, `vincheck`). Each is read as `vin` reads the first: spaces dropped, the last 17 characters
+/// of a longer text. A capture played back gives the masked VIN once (`replay::MASKED_VIN`), as `vin` does.
+pub fn vins(elm: &mut dyn Link) -> Result<Vec<(String, String)>, ObdError> {
+    let asked = elm.request(&[0x09, 0x02]);
+    if elm.stand_in() == Some(crate::link::StandIn::Replay) {
+        return match asked {
+            Ok(_) | Err(ObdError::NoData) => {
+                Ok(vec![(String::new(), crate::replay::MASKED_VIN.into())])
+            }
+            Err(e) => Err(e),
+        };
+    }
+    let answers = match asked {
+        Ok(a) => a,
+        Err(ObdError::NoData) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text_items(&answers, 0x02, 64)
+        .into_iter()
+        .filter_map(|(from, _, items)| {
+            items
+                .into_iter()
+                .map(|s| s.replace(' ', ""))
+                .find(|s| s.len() >= 17)
+                .map(|s| (from, s[s.len() - 17..].to_string()))
+        })
+        .collect())
+}
+
 /// The vehicle identification number (service 09 PID 02). A capture played back gives the masked VIN
 /// (`replay::MASKED_VIN`) whatever its file holds, the request made all the same: a replay is known by its link, so
 /// nothing kept by VIN is kept for one even when the capture has no VIN in it.
