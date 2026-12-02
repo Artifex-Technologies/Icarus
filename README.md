@@ -90,13 +90,18 @@ icarus doctor --adapter /dev/ttyUSB0 --reset-protocol
                                     # sends ATSP00 and says exactly what the adapter answered
 ```
 
-Earlier builds of Icarus set the protocol with `ATSP n` for a bus watch and on the way back from Ford's MS-CAN, and the
-ELM327 data sheet says `SP h` saves the protocol "as the new default", with no automatic search after that (Icarus tries a
-protocol with `ATTP` there now, which makes no write of its own; but with the adapter's memory function on, `AT M1` or
-its pin 5 high at power-up, the data sheet says a tried protocol that proves valid is stored as the new default all the
-same, and so is a protocol the automatic search finds). Icarus never sends `ATM0` to turn that off: the ELM327 data sheet
-makes the setting last only until a reset, but the OBDLink reference does not say whether an OBDLink keeps it, and it
-must not stay behind for other programs. `ATSP00` is the data sheet's "erase the Stored Protocol": since the
+It is for after this build too, not only after older ones. Earlier builds set the protocol with `ATSP n` for a bus
+watch and on the way back from Ford's MS-CAN, and the ELM327 data sheet says `SP h` saves the protocol "as the new
+default", with no automatic search after that. Icarus now tries a protocol with `ATTP` instead, which makes no write of
+its own. But with the adapter's memory function on (`AT M1`, or its pin 5 high at power-up; an OBDLink has it on by
+default), the data sheet says a tried protocol that proves valid is stored as the new default all the same, and so is a
+protocol the automatic search finds. So today's `ATTP6` that gets an answer can leave protocol 6 stored: the search for
+a vehicle on OBD over UDS, the way back from MS-CAN, a bus watch and the bench check all try it. A program that does not
+set the protocol itself then finds the adapter fixed on 6, with no search for another (Icarus sends `ATSP0` at every
+connection, so it is not caught by it); `--reset-protocol` puts the search back.
+Icarus never sends `ATM0` to turn memory off: the ELM327 data sheet makes the setting last only until a reset, but the
+OBDLink reference does not say whether an OBDLink keeps it, and it must not stay behind for other programs. `ATSP00` is
+the data sheet's "erase the Stored Protocol": since the
 ELM327's v1.3, `SP 0` sets automatic without writing its memory, and "if you really want to change what is stored in the
 internal EEPROM, you must now use the new AT SP 00 command". It is an adapter setting, not a vehicle write: nothing goes
 to the vehicle, and none needs to be connected (an OBDLink EX or MX+ still takes its power from the OBD port). An answer

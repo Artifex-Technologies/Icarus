@@ -3125,8 +3125,9 @@ pub(crate) mod tests {
     }
 
     /// ICA-238: the adapter's memory function is never turned on or off (`MEMORY_COMMANDS`): not at a connection, a
-    /// search for OBD over UDS with its tries (ATTP6, ATTP7), a bus watch or a bench check. Whether an OBDLink keeps
-    /// ATM0 in its memory is not known, so it is not sent.
+    /// search for OBD over UDS with its tries (ATTP6, ATTP7), a bus watch, a bench check, the switch to Ford's MS-CAN and
+    /// back (`STN_UNVERIFIED.main_bus`, ATTP6), or the stored protocol set back (`icarus doctor --reset-protocol`,
+    /// ATSP00). Whether an OBDLink keeps ATM0 in its memory is not known, so it is not sent.
     #[test]
     fn the_memory_function_is_never_changed() {
         let never = |log: &std::sync::Mutex<Vec<String>>, what: &str| {
@@ -3152,6 +3153,24 @@ pub(crate) mod tests {
         Elm::bench(port).unwrap();
         assert_eq!(protocol_commands(&log), ["ATTP6"]);
         never(&log, "bench");
+        // an OBDLink on a Ford: to the medium-speed CAN and back to the main bus
+        let (port, log) = rigged(SimCar::ford(true), |_| None);
+        let mut elm = Elm::connect(port).unwrap();
+        elm.set_bus(Bus::MsCan).unwrap();
+        elm.set_bus(Bus::Main).unwrap();
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == STN_UNVERIFIED.ms_can));
+        assert_eq!(protocol_commands(&log), ["ATSP0", STN_UNVERIFIED.main_bus]);
+        never(&log, "MS-CAN and back");
+        // the stored protocol set back, as the doctor does it
+        let (port, log) = rigged(SimCar::new(), |_| None);
+        let r = erase_stored_protocol(adapter_on(port).unwrap(), None).unwrap();
+        assert!(r.taken());
+        assert_eq!(protocol_commands(&log), [ERASE_STORED_PROTOCOL]);
+        never(&log, "reset-protocol");
     }
 
     /// ICA-188: a vehicle that answers 01 00 connects as before, with nothing else sent onto the bus and OBD over UDS

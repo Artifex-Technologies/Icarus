@@ -420,7 +420,7 @@ pub struct SimCar {
     memory: bool,
     /// The protocol kept in the adapter's memory as its default (its EEPROM): "0", the automatic search, from the
     /// factory; a number set by `ATSP n` whatever the memory function says, or tried by `ATTP n` and found valid with it
-    /// on; "A" and a number when a search found that protocol with it on (the search stays on). `ATSP 0` (`A0`, `0A`)
+    /// on (an answer, on the protocol the simulated vehicle is on); "A" and a number when a search found that protocol with it on (the search stays on). `ATSP 0` (`A0`, `0A`)
     /// writes nothing; `ATSP 00` writes "0". A reset starts on it.
     stored: String,
     /// The protocol set or tried by its number, not by a search (None while searching): what a try found valid stores.
@@ -2811,12 +2811,17 @@ impl SimCar {
                 } else if lines != ["NO DATA"] && lines != ["?"] {
                     // an answer: the search found its protocol and keeps it
                     self.searching = false;
-                    // the protocol found valid: with the memory function on it becomes the default (ICA-238)
+                    // the protocol found valid: with the memory function on it becomes the default (ICA-238). A try
+                    // is found valid only on the protocol the simulated vehicle is on (the simulation answers on any,
+                    // which a real vehicle would not: a Honda tried on 6 stores nothing)
                     if std::mem::take(&mut self.unproven) && self.memory {
-                        self.stored = match &self.tried {
-                            Some(p) => p.clone(),
-                            None => format!("A{}", self.protocol_digit()),
-                        };
+                        match &self.tried {
+                            Some(p) if p.trim_matches('A') == self.protocol_digit() => {
+                                self.stored = p.clone()
+                            }
+                            Some(_) => {}
+                            None => self.stored = format!("A{}", self.protocol_digit()),
+                        }
                     }
                 }
                 lines
@@ -3201,6 +3206,13 @@ mod tests {
         // only the first answer after a try counts: memory turned on after it stores nothing
         send(&mut s, "ATSP00\rATM0\rATTP6\r0100\rATM1\r0100\r");
         assert_eq!(s.stored, "0");
+        // a try is found valid only on the vehicle's own protocol: the Honda is on 7 (29-bit CAN), so a try of 6 that
+        // the simulation answers all the same stores nothing, and a try of 7 is stored
+        let mut honda = SimCar::honda();
+        send(&mut honda, "ATTP6\r0100\r");
+        assert_eq!(honda.stored, "0", "not the vehicle's protocol");
+        send(&mut honda, "ATTP7\r0100\r");
+        assert_eq!(honda.stored, "7");
     }
 
     /// ICA-80: a second simulated adapter listening on the same bus sees another adapter's requests and their answers, and
