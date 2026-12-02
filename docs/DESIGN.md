@@ -552,6 +552,30 @@ the file is read) and each under the summary (`drivelog::notes`: the Logs page, 
   speed while GPS has it moving is a fault, not an error of 100 %. Positions serve only to tell one fix from the next.
   To time a fix better than a row, a recording would have to keep the fix's own time; it does not yet.
 
+## Events in a recording (ICA-179)
+
+`crates/icarus-obd/src/drivelog/events.rs`, `icarus logs events FILE`, under the summary (`drivelog::summarize_file`, as
+`drive_logs` gives it) and on the Logs page. Only the file is read. The rules it keeps:
+
+- **State-like, from how the value is written.** A recording carries no definition, but the recorder and `obd data`
+  write a module value with named states or on/off bits as its words, and a number with its unit in the column's name.
+  So a column is state-like when its name ends in no bracketed unit (the recorder writes every standard value with
+  one, the empty `[]` included, and a module's raw answers end in `[hex]`) and its readings are all words, or all
+  whole numbers that are not a counter, with at most 8 different ones. A counter is a value named for counting
+  ("count", "counter", "cycles") that only ever rises through three values or more; a gear that only upshifts in a
+  short drive stays a state.
+- **Flicker.** A state counts once it holds for two reads of that value in a row, the first state too, and a change is
+  listed at the first of them; a state read once between two of another (a read glitch, on the first read as much as
+  later), or on the recording's last read, is no event and is counted as passed over, which is said.
+- **Bounded.** The file is read once, row by row; a column keeps only its few states and, for each reading, its row
+  and which state, and is let go as soon as a reading rules it out. The Logs page works the events out beside the
+  window, once each time the file is read and one at a time: a file read again meanwhile waits for the one in flight.
+- **The moment.** Each event carries the speed (mph) and engine speed of that row when recorded, and every other
+  state-like value's last reading. A value read in turn (every few seconds) changes when it is read: its event's time
+  is that read's.
+- **Any recording.** A drive recording and an `icarus obd data --every --csv` file alike; a file of module values alone,
+  with no trims or speed to summarize, still gets its events in the summary.
+
 ## A drive's trip figures (ICA-181)
 
 `crates/icarus-obd/src/drivelog/trip.rs`, in the summary (`drivelog::Summary::trip`, the Logs page, `drive_logs`), which

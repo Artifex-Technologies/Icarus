@@ -211,6 +211,13 @@ pub struct Logs {
     /// What the summary says under the fuel trims (`drivelog::notes`: what limited the vehicle, the speedometer's error
     /// over a drive with GPS), worked out once when the recording is read.
     notes: Vec<String>,
+    /// Each change of the recording's state-like values (ICA-179: `drivelog::events`), in words: worked out beside the
+    /// window once each time the file is read (a recording being written is read again every couple of seconds), and
+    /// taken from `events_from` when it is done. One is worked out at a time: a file read again meanwhile waits in
+    /// `events_next` (the latest only) until the one in flight is done.
+    events: Vec<String>,
+    events_from: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    events_next: Option<String>,
     /// The time under the pointer, across the charts.
     hover: Option<f64>,
     /// When the chosen file was last changed (as read), and when that was last looked at: a recording still being written
@@ -443,6 +450,15 @@ impl Logs {
             self.stamp = changed(p);
             let text = std::fs::read_to_string(p).map_err(|e| e.to_string());
             self.tuning = None;
+            // the events beside the window, one working-out at a time: a read while one is in flight waits for it
+            match text.as_ref() {
+                Ok(t) if self.events_from.is_some() => self.events_next = Some(t.clone()),
+                Ok(t) => self.events_from = Some(events_beside(t.clone())),
+                Err(_) => {
+                    self.events.clear();
+                    self.events_next = None;
+                }
+            }
             self.loaded = Some(match text {
                 Ok(t) => {
                     // the gear from the ratios entered for the recording's own vehicle (ICA-119), never guessed
@@ -585,6 +601,13 @@ impl Logs {
             return;
         }
         self.load();
+        if let Some(lines) = self.events_from.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.events = lines;
+            self.events_from = self.events_next.take().map(events_beside);
+        } else if self.events_from.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         let Some((summary, series)) = &self.loaded else {
             return;
         };
@@ -610,6 +633,7 @@ impl Logs {
                     for line in &self.notes {
                         ui.label(RichText::new(line).small().color(pal.dim));
                     }
+                    events_ui(ui, pal, &self.events);
                     ui.add_space(10.0);
                     match series {
                         Ok(s) => {
@@ -624,6 +648,29 @@ impl Logs {
                     }
                 });
         });
+    }
+}
+
+/// The events of a recording's text worked out on a thread of their own (ICA-179); the lines come back on the receiver.
+fn events_beside(text: String) -> std::sync::mpsc::Receiver<Vec<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(drivelog::events::lines(&drivelog::events::find(&text)));
+    });
+    rx
+}
+
+/// The recording's events (ICA-179): the heading line and the rule, then each change; nothing for a recording without
+/// state-like values.
+fn events_ui(ui: &mut egui::Ui, pal: &theme::Palette, lines: &[String]) {
+    let Some((head, rest)) = lines.split_first() else {
+        return;
+    };
+    ui.add_space(10.0);
+    ui.label(RichText::new("Events").strong());
+    ui.label(RichText::new(head).small().color(pal.dim));
+    for l in rest {
+        ui.label(RichText::new(l).small());
     }
 }
 

@@ -285,6 +285,11 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              throttled), the throttle held back anywhere else. None found says how long
                                              one would have had to last to show at the recording's pace. Also in a
                                              drive's summary
+  icarus logs events FILE                    each change of a state-like value (a lock, a door, the gear, 4WD, cruise,
+                                             the A/C clutch: read as words, or a whole number with no unit, at most 8
+                                             values, not a counter) with its time, the speed, engine speed and the other
+                                             states then; a change counts once it holds for two reads. A drive
+                                             recording or an obd data --every --csv file. Also in a drive's summary
 
 Fuel (a vehicle's fill-ups, in fuel.toml in its folder; nothing is sent to a vehicle):
   icarus fuel add [--vin VIN] --grade 87 --ethanol 10 --gallons G [--odometer MI] [--date \"YYYY-MM-DD HH:MM\"]
@@ -3944,7 +3949,8 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits N] [--clamp]   (a recording on a table's own axes)
        icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]
        icarus logs speedo FILE   (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
-       icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)";
+       icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)
+       icarus logs events FILE   (each change of a lock, a door, the gear, 4WD...: its time and the other values then)";
 
 /// `icarus logs compare`: recorded drives side by side at matching conditions (ICA-210).
 fn cmd_logs(a: &[String]) -> Result<(), String> {
@@ -3981,6 +3987,26 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
     }
     // one recording read as columns: how far the vehicle's reported speed is off over the whole drive (ICA-116), what
     // limited the vehicle (ICA-115)
+    // each change of a lock, a door, the gear... with its time and the other values then (ICA-179)
+    if what == "events" {
+        let [file] = files else {
+            return Err(LOGS_USAGE.into());
+        };
+        let path = fuel::resolve(file, &drivelog::folders())?;
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let said = drivelog::events::lines(&drivelog::events::find(&text));
+        if said.is_empty() {
+            println!(
+                "No state-like values in this recording ({}).",
+                drivelog::events::rule()
+            );
+        }
+        for l in said {
+            println!("{l}");
+        }
+        return Ok(());
+    }
     if what == "speedo" || what == "limits" {
         let [file] = files else {
             return Err(LOGS_USAGE.into());

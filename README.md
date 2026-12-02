@@ -538,6 +538,25 @@ b = "87 E10"
 min_seconds = 60.0
 ```
 
+### Events: a lock, a door, the gear
+
+```sh
+icarus logs events drive-A.csv
+icarus logs events doors.csv            # an icarus obd data --every 500 --csv doors.csv recording
+```
+
+Each change of a state-like value in a recording, with its time, the speed in mph, engine speed and the other state-like
+values at that moment: "0:42 driver door: closed -> open (speed 0 mph, engine 700 rpm, door lock unlocked)". A value
+is state-like when its column names no unit and its readings are words (a module value with named states: locked,
+open, 4H, D) or whole numbers that are not a counter (a 0/1 A/C clutch bit, a gear number), at most 8 different ones. A
+counter is a value named for counting ("count", "counter", "cycles") that only ever rises through three values or more,
+such as a misfire count; a gear that only upshifts in a short drive is still a state. A column whose name ends in a unit
+in brackets is never one, the empty `[]` included: every standard value is written that way, so engine speed, a
+temperature or the warm-ups since the codes were cleared never are. A state counts only once it holds for two reads of
+that value in a row, the first state too, so a read glitch (closed, open, closed), even on the very first read, is no
+event; how many were passed over is said. The same list stands under a recording's summary on the Logs page and in `icarus mcp`'s `drive_logs`,
+also for a file of module values alone, which has no trims or speed to summarize.
+
 ### What limited the vehicle
 
 ```sh

@@ -7,6 +7,7 @@
 //! lambda reads well below 1 (0.48 on a Tacoma, ICA-86), which is not running rich. Offline: only the file is read.
 
 pub mod compare;
+pub mod events;
 pub mod experiment;
 pub mod limits;
 pub mod onmap;
@@ -859,10 +860,31 @@ pub fn summarize_file(path: &Path) -> Result<String, String> {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     let basis = trip::basis_for(Some(path), &text);
-    let mut out = words(&name, &summarize_with(&text, &basis)?);
-    let more = series(&text).map(|s| notes(&s)).unwrap_or_default();
-    if !more.is_empty() {
-        out = format!("{out}\n{}\n", more.join("\n"));
+    // the changes of its state-like values (ICA-179): also for a recording of module values alone (`obd data --csv`),
+    // which has no trims or speed to summarize
+    let happened = events::lines(&events::find(&text));
+    let mut out = match summarize_with(&text, &basis) {
+        Ok(s) => {
+            let mut out = words(&name, &s);
+            let more = series(&text).map(|s| notes(&s)).unwrap_or_default();
+            if !more.is_empty() {
+                out = format!("{out}\n{}\n", more.join("\n"));
+            }
+            out
+        }
+        Err(why) if !happened.is_empty() => {
+            let s = series(&text)?;
+            let seconds = s.t.last().zip(s.t.first()).map_or(0.0, |(b, a)| b - a);
+            format!(
+                "# Drive log {name}\n\n{} readings over {}.\nNo summary of trims or speeds: {why}.\n",
+                s.t.len(),
+                how_long(seconds)
+            )
+        }
+        Err(why) => return Err(why),
+    };
+    if !happened.is_empty() {
+        out = format!("{out}\n{}\n", happened.join("\n"));
     }
     if let Some(a) = adapter_of(&text) {
         out = format!("{out}\nRecorded through: {a}.");
