@@ -5,6 +5,11 @@
 //! open the adapter the window used last, by itself) both keep to it.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Counts the roles saved in this program (`Roles::save`), so a reader that keeps a device open (the window's worker)
+/// knows when to read them again without reading the file at every request.
+static SAVED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Roles {
@@ -59,7 +64,14 @@ impl Roles {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(p, self.text())
+        std::fs::write(p, self.text())?;
+        SAVED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// How many times the roles were saved in this program: a change says they may differ from those last read.
+    pub fn generation() -> u64 {
+        SAVED.load(Ordering::SeqCst)
     }
 
     /// Whether `spec` is set to listen only: as written, the same device with another speed or channel

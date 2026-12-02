@@ -368,6 +368,7 @@ pub fn run(
         Outside {
             open: &open,
             open_quiet: &open_quiet,
+            gate: &icarus_obd::devices::may_open_by_itself,
             floor: &icarus_obd::lock::session_allows_changes,
             pace: Pace::real(),
             desktop: Box::new(icarus_obd::notify::System),
@@ -426,6 +427,9 @@ pub(crate) struct Outside<'a> {
     pub open: &'a dyn Fn(&str) -> Result<Elm, String>,
     /// Opens it set up on a protocol (its number) with nothing sent, the vehicle not answering (ICA-237).
     pub open_quiet: &'a dyn Fn(&str, u8) -> Result<Elm, String>,
+    /// Whether the adapter may be opened again by the worker itself, without my say (ICA-233:
+    /// `devices::may_open_by_itself`).
+    pub gate: &'a dyn Fn(&str) -> Result<(), String>,
     /// The session floor (ICA-192).
     pub floor: Floor<'a>,
     /// The clock and pause the worker times itself by.
@@ -455,6 +459,7 @@ pub(crate) fn run_with(
             open_quiet: &|_, _| {
                 Err("this test opens its adapter only with the vehicle answering".into())
             },
+            gate: &|_| Ok(()),
             floor,
             pace: Pace::real(),
             desktop: Box::new(TestDesk::default()),
@@ -516,6 +521,7 @@ pub(crate) fn run_paced(
     let Outside {
         open,
         open_quiet: open_quietly,
+        gate,
         floor,
         pace,
         desktop,
@@ -586,8 +592,36 @@ pub(crate) fn run_paced(
     let mut reopens = icarus_obd::drive::Reopens::default();
     let mut protocol: Option<u8> = None;
     let mut quiet = false;
+    // failed openings in a row of the live values' adapter, with no recording (it is let go after a few, ICA-237
+    // review); and the device roles as last read (a device set to listen only is let go at once, ICA-80)
+    let mut reopen_failures = 0u32;
+    let mut roles_seen = icarus_obd::roles::Roles::generation();
     let mut last_kept = Instant::now();
     loop {
+        // ICA-80: a device set to listen only after it connected (the Settings page's device list) is talked through
+        // no more: let go at once, with the reason, whatever was reading through it
+        let roles_now = icarus_obd::roles::Roles::generation();
+        if roles_now != roles_seen {
+            roles_seen = roles_now;
+            if let Err(why) = crate::devices::Roles::load().may_talk(&spec) {
+                if elm.is_some() || lost {
+                    stop_recording(&mut recorder, &mut notifier, &send);
+                    elm = None;
+                    connection = None;
+                    lost = false;
+                    quiet = false;
+                    reopens = Default::default();
+                    vin = None;
+                    calibration = None;
+                    live.clear();
+                    if std::mem::take(&mut parked) {
+                        send(Event::Parked(false));
+                    }
+                    send(Event::Status(format!("The adapter is let go: {why}")));
+                    send(Event::Disconnected);
+                }
+            }
+        }
         // a module left out of a broadcast's answers is shown, never lost silently (each once a connection)
         for n in elm.as_mut().map(Elm::take_dropped).unwrap_or_default() {
             send(Event::Dropped(n));
@@ -744,6 +778,9 @@ pub(crate) fn run_paced(
                 live.clear();
                 reopens = Default::default();
                 quiet = false;
+                // a connection I make replaces the worker's own tries (a recording's goes on trying, as before)
+                lost = false;
+                reopen_failures = 0;
                 let bench = bench.take();
                 // a device set to listen only is never talked through, whoever asks (ICA-80)
                 if let Err(why) = crate::devices::Roles::load().may_talk(&spec) {
@@ -782,6 +819,8 @@ pub(crate) fn run_paced(
                         // ICA-113: the calibrations it runs, kept in its folder; a change since last time is said
                         let read = icarus_obd::calibration::read_and_keep(&mut e, vin.as_deref());
                         calibration = read.line;
+                        // a new adapter counts its answers from nothing: one more than it has now is an answer
+                        answers_seen = e.answered;
                         elm = Some(e);
                         lost = false;
                         // a new connection: the vehicle answered it, so it is not parked (ICA-180)
@@ -1336,7 +1375,8 @@ pub(crate) fn run_paced(
                     .or(live_silence.clone());
                 send(Event::Status(parked_words(battery, said.as_deref())));
             }
-            None if parked => {
+            // (parked with the adapter held for a charger being opened again: the arm above)
+            None if parked && !(elm.is_none() && lost) => {
                 let t = now();
                 let closed = recorder.as_mut().map(|r| r.idle(t, Stop::Silent));
                 if let Some(c) = closed {
@@ -1362,12 +1402,47 @@ pub(crate) fn run_paced(
                 }
                 looked = t;
                 let level = icarus_obd::charging::charging_level(battery);
+                let read = e.read_voltage();
+                let volts = read.as_ref().ok().copied().flatten();
+                // ICA-237 review: the adapter held for a charger is opened again as a connection when the battery rises
+                // over the charger's (the engine's charge), reaches the charging level from under it, or the backed-off
+                // wait is over, so an adapter stuck with the engine running is still reset
+                if quiet {
+                    let rose = volts.filter(|v| reopens.rose(*v));
+                    if let Some(v) = rose {
+                        send(Event::Status(format!(
+                            "The battery rose to {v:.1} V, the engine's charge rather than a charger's: opening the \
+                             adapter again."
+                        )));
+                    }
+                    if rose.is_some()
+                        || reopens.due(t)
+                        || volts.is_some_and(|v| v >= level && low_seen)
+                    {
+                        elm = None;
+                        quiet = false;
+                        lost = true;
+                        reopened = t - REOPEN.as_secs_f64();
+                        continue;
+                    }
+                }
+                // the engine speed request every PARKED_LOOK; every RECORDING_LOOK while a recording waits on the
+                // adapter held for a charger with the battery at the running level (an engine running behind a stuck
+                // CAN side is caught as soon as it answers)
+                let probe_every = if quiet
+                    && recorder.is_some()
+                    && volts.is_some_and(|v| v >= icarus_obd::drive::running_volts())
+                {
+                    RECORDING_LOOK
+                } else {
+                    PARKED_LOOK
+                };
                 // the battery, then (it not at the charging level, and the engine speed request due) one engine speed
                 // request: any answer to it ends the parking, since nothing answered before (the key on, the engine
                 // running or not)
                 // the battery at the charging level counts only as a rise from under it since parking: one held there
                 // from the start (a charger or maintainer, or the surface charge just after a drive) is no start
-                let look = match e.read_voltage() {
+                let look = match read {
                     Ok(Some(v)) if v >= level && low_seen => Look::Charging(v),
                     Ok(v) => {
                         look_failures = 0;
@@ -1385,7 +1460,7 @@ pub(crate) fn run_paced(
                             Some(_) => low_seen = true,
                             None => {}
                         }
-                        if t - probed < PARKED_LOOK {
+                        if t - probed < probe_every {
                             Look::Asleep
                         } else {
                             probed = t;
@@ -1430,6 +1505,7 @@ pub(crate) fn run_paced(
                         parked = false;
                         send(Event::Parked(false));
                         elm = None;
+                        quiet = false;
                         connection = None;
                         reopened = now();
                         if recorder.is_some() {
@@ -1482,7 +1558,8 @@ pub(crate) fn run_paced(
             // connection, so no earlier confirmation carries over)
             None if elm.is_none() && (lost || recorder.is_some()) => {
                 let t = now();
-                if recorder.is_some() {
+                // (parked, the adapter held for a charger is being opened again: its part was closed as silent)
+                if recorder.is_some() && !parked {
                     notifier.tick(t);
                     // the adapter is gone: a stop that lasts closes the recording's file (ICA-180)
                     let closed = recorder.as_mut().map(|r| r.idle(t, Stop::NoAdapter));
@@ -1499,13 +1576,19 @@ pub(crate) fn run_paced(
                 }
                 reopened = t;
                 // a device set to listen only since (the Settings page's device list) is not opened again to talk
-                // through, as `Cmd::Connect` would not open it (ICA-80)
-                if crate::devices::Roles::load().may_talk(&spec).is_err() {
-                    continue;
-                }
-                let charger_now = reopens.tried();
+                // through, as `Cmd::Connect` would not open it (ICA-80); and by itself only a device that names itself
+                // an OBD adapter, as the window's tries are (ICA-233: `devices::may_open_by_itself`)
+                let refused = crate::devices::Roles::load()
+                    .may_talk(&spec)
+                    .and_then(|()| gate(&spec))
+                    .err();
+                reopens.tried();
                 // a new connection: no bench make carries over (ICA-222)
-                match connect(open, &spec, &profiles, None) {
+                let opened = match &refused {
+                    Some(why) => Err(why.clone()),
+                    None => connect(open, &spec, &profiles, None),
+                };
+                match opened {
                     Ok((mut e, mut info)) => {
                         if recorder.as_ref().is_some_and(|r| r.vin != info.vin) {
                             stop_recording(&mut recorder, &mut notifier, &send);
@@ -1535,21 +1618,18 @@ pub(crate) fn run_paced(
                         let read = icarus_obd::calibration::read_and_keep(&mut e, vin.as_deref());
                         calibration = read.line;
                         glitches = 0;
-                        if charger_now {
-                            // ICA-237: connected, but the drive's reads still go unanswered: no answer with the
-                            // battery at the charging level is taken as the vehicle asleep from now on
-                            send(Event::Status(format!(
-                                "{}.",
-                                capitalized(&icarus_obd::drive::charger_words(
-                                    e.measure_voltage(),
-                                    recorder.as_ref().and_then(|r| r.silence())
-                                ))
-                            )));
-                        }
+                        // a connection made: the vehicle answered it, nothing counted toward a charger (ICA-237)
+                        reopens.answered();
+                        reopen_failures = 0;
+                        answers_seen = e.answered;
                         elm = Some(e);
+                        quiet = false;
                         lost = false;
                         answered = now();
                         reds.clear();
+                        if std::mem::take(&mut parked) {
+                            send(Event::Parked(false));
+                        }
                         send(Event::Connected(Box::new(info)));
                         if let Some(c) = read.said {
                             send(Event::Status(c));
@@ -1560,31 +1640,62 @@ pub(crate) fn run_paced(
                     // ICA-237: opened again and again with nothing answering, the battery at the charging level: a
                     // charger's, so the adapter is opened without the vehicle and held, and the window parks, rather
                     // than open it again every few seconds all night
-                    Err(_) if reopens.charger() => {
-                        let quietly = protocol
-                            .ok_or_else(|| "no protocol known".to_string())
-                            .and_then(|p| open_quietly(&spec, p));
-                        if let Ok(mut e) = quietly {
-                            let said = recorder
-                                .as_ref()
-                                .and_then(|r| r.silence().map(str::to_string))
-                                .or(live_silence.clone());
-                            send(Event::Status(format!(
-                                "{}: the window parks, holding the adapter.",
-                                capitalized(&icarus_obd::drive::charger_words(
-                                    e.measure_voltage(),
-                                    said.as_deref()
-                                ))
-                            )));
+                    Err(why) => {
+                        let quietly = if reopens.charger() && refused.is_none() {
+                            protocol
+                                .ok_or_else(|| "no protocol known".to_string())
+                                .and_then(|p| open_quietly(&spec, p))
+                                .ok()
+                        } else {
+                            None
+                        };
+                        if let Some(mut e) = quietly {
+                            let volts = e.measure_voltage();
+                            if reopens.held(now(), volts) {
+                                let said = recorder
+                                    .as_ref()
+                                    .and_then(|r| r.silence().map(str::to_string))
+                                    .or(live_silence.clone());
+                                send(Event::Status(format!(
+                                    "{}: the window parks, holding the adapter, and opens it again now and then (after \
+                                     {:.0} s, then twice as long each time up to {:.0} minutes) in case it is stuck.",
+                                    capitalized(&icarus_obd::drive::charger_words(volts, said.as_deref())),
+                                    icarus_obd::drive::HELD_FIRST.as_secs_f64(),
+                                    icarus_obd::drive::HELD_MOST.as_secs_f64() / 60.0
+                                )));
+                            }
+                            reopen_failures = 0;
                             answers_seen = e.answered;
                             elm = Some(e);
                             quiet = true;
                             lost = false;
-                            // parked at once: nothing has answered since the adapter was let go
-                            answered = now() - PARKED_AFTER;
+                            // parked at once (and still, after an opening of the adapter held): nothing has answered
+                            // since it was let go
+                            if !parked {
+                                answered = now() - PARKED_AFTER;
+                            }
+                        } else if recorder.is_none() {
+                            // ICA-237 review: the live values' adapter that does not come back is let go, so the
+                            // window's own tries, switching and unplug handling take over (ICA-233)
+                            reopen_failures += 1;
+                            if reopen_failures >= icarus_obd::drive::CHARGER_REOPENS {
+                                reopen_failures = 0;
+                                lost = false;
+                                quiet = false;
+                                reopens = Default::default();
+                                vin = None;
+                                calibration = None;
+                                live.clear();
+                                if std::mem::take(&mut parked) {
+                                    send(Event::Parked(false));
+                                }
+                                send(Event::Status(format!(
+                                    "The adapter did not open again ({why}): the window lets it go."
+                                )));
+                                send(Event::Disconnected);
+                            }
                         }
                     }
-                    Err(_) => {}
                 }
             }
             None if recorder.is_some() => {
@@ -2732,15 +2843,46 @@ pub(crate) mod tests {
         sent: std::sync::Arc<std::sync::Mutex<Vec<(f64, String)>>>,
         /// The desktop the worker's notices go to.
         desk: TestDesk,
-        /// The adapter opened with the vehicle answering (tried), and with nothing sent (ICA-237's `open_quiet`).
-        opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The adapter opened with the vehicle answering (tried: the clock each time), and with nothing sent (ICA-237's
+        /// `open_quiet`).
+        opens: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
         quiet_opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The adapter's CAN side stuck (ICA-237 review): once set, every request to the vehicle is answered CAN ERROR
+        /// through an adapter opened before this time on the clock, or opened with nothing sent; one opened as a
+        /// connection from then on answers.
+        heals: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
+        /// The worker's gate (`devices::may_open_by_itself`) refuses the adapter.
+        gate_refuses: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The vehicle falls asleep at the first request after the on-board tests' (service 06), and when on the clock.
+        sleep_after_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        in_tests: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        slept: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
     }
 
     struct Napping {
         car: icarus_obd::sim::SimCar,
         said: std::collections::VecDeque<u8>,
         nap: Nap,
+        /// When it was opened, on the clock, and whether with nothing sent.
+        born: f64,
+        quiet: bool,
+    }
+
+    impl Napping {
+        fn new(nap: &Nap, quiet: bool) -> Box<Napping> {
+            use std::sync::atomic::Ordering;
+            Box::new(Napping {
+                car: if nap.engine_off.load(Ordering::SeqCst) {
+                    icarus_obd::sim::SimCar::engine_off()
+                } else {
+                    icarus_obd::sim::SimCar::new()
+                },
+                said: Default::default(),
+                nap: nap.clone(),
+                born: *nap.clock.lock().unwrap(),
+                quiet,
+            })
+        }
     }
 
     impl icarus_obd::port::Port for Napping {
@@ -2758,8 +2900,20 @@ pub(crate) mod tests {
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>()
                 .to_uppercase();
-            let awake = n.awake.load(Ordering::SeqCst);
             let mut clock = n.clock.lock().unwrap();
+            if n.sleep_after_tests.load(Ordering::SeqCst)
+                && !line.starts_with("AT")
+                && !line.starts_with("ST")
+            {
+                if line.starts_with("06") {
+                    n.in_tests.store(true, Ordering::SeqCst);
+                } else if n.in_tests.load(Ordering::SeqCst) {
+                    n.sleep_after_tests.store(false, Ordering::SeqCst);
+                    n.awake.store(false, Ordering::SeqCst);
+                    *n.slept.lock().unwrap() = Some(*clock);
+                }
+            }
+            let awake = n.awake.load(Ordering::SeqCst);
             n.sent.lock().unwrap().push((*clock, line.clone()));
             if line == "ATRV" {
                 let v = *n.volts.lock().unwrap();
@@ -2770,7 +2924,12 @@ pub(crate) mod tests {
                 return self.car.send(d);
             }
             *clock += *n.step.lock().unwrap();
-            if !awake && n.can_error.load(Ordering::SeqCst) {
+            let stuck = n
+                .heals
+                .lock()
+                .unwrap()
+                .is_some_and(|h| self.quiet || self.born < h);
+            if stuck || (!awake && n.can_error.load(Ordering::SeqCst)) {
                 self.said.extend(b"CAN ERROR\r\r>".iter());
                 return Ok(());
             }
@@ -2832,17 +2991,9 @@ pub(crate) mod tests {
                     if n.dead.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err("the adapter is gone".into());
                     }
-                    n.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Elm::connect(Box::new(Napping {
-                        car: if n.engine_off.load(std::sync::atomic::Ordering::SeqCst) {
-                            icarus_obd::sim::SimCar::engine_off()
-                        } else {
-                            icarus_obd::sim::SimCar::new()
-                        },
-                        said: Default::default(),
-                        nap: n.clone(),
-                    }))
-                    .map_err(|e| e.to_string())
+                    let at = *n.clock.lock().unwrap();
+                    n.opens.lock().unwrap().push(at);
+                    Elm::connect(Napping::new(&n, false)).map_err(|e| e.to_string())
                 };
                 let q = nap.clone();
                 let open_quiet = move |_: &str, protocol: u8| -> Result<Elm, String> {
@@ -2851,15 +3002,14 @@ pub(crate) mod tests {
                     }
                     q.quiet_opens
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Elm::listen(
-                        Box::new(Napping {
-                            car: icarus_obd::sim::SimCar::new(),
-                            said: Default::default(),
-                            nap: q.clone(),
-                        }),
-                        protocol,
-                    )
-                    .map_err(|e| e.to_string())
+                    Elm::listen(Napping::new(&q, true), protocol).map_err(|e| e.to_string())
+                };
+                let g = nap.clone();
+                let gate = move |spec: &str| -> Result<(), String> {
+                    if g.gate_refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(format!("{spec} is now a made-up board, which does not name itself an OBD adapter"));
+                    }
+                    Ok(())
                 };
                 let pace = Pace {
                     now: Box::new(move || *c1.lock().unwrap()),
@@ -2876,6 +3026,7 @@ pub(crate) mod tests {
                     Outside {
                         open: &open,
                         open_quiet: &open_quiet,
+                        gate: &gate,
                         floor: &|| Ok(()),
                         pace,
                         desktop: Box::new(nap.desk.clone()),
@@ -3184,8 +3335,9 @@ pub(crate) mod tests {
     /// request. It is first taken for the engine running, as an adapter whose CAN side is stuck would be: the adapter is
     /// let go and opened again. After `CHARGER_REOPENS` openings with nothing answering it is taken as the vehicle asleep:
     /// the adapter is opened once more with nothing sent and held, the window parks and says a charger or maintainer is
-    /// the likely cause, and the adapter is opened no more however long the charger stays. Once the vehicle answers it is
-    /// connected to again, and the recording goes on in a second file.
+    /// the likely cause. Through an hour of the charger the adapter is opened again only after the backed-off waits (30 s,
+    /// then twice as long each time up to 5 minutes), and the window stays parked. Once the engine runs (the battery rising
+    /// over the charger's) it is connected to again, and the recording goes on in a second file.
     #[test]
     fn a_charger_with_can_error_parks_after_the_reopens() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -3198,7 +3350,8 @@ pub(crate) mod tests {
         until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
         ctx.send(record_start()).unwrap();
         let first = next_file(&erx);
-        let opened = nap.opens.load(SeqCst);
+        let opens = || nap.opens.lock().unwrap().clone();
+        let opened = opens().len();
         nap.set(false, 13.6);
         until(
             &erx,
@@ -3226,19 +3379,30 @@ pub(crate) mod tests {
             "{said:?}"
         );
         assert_eq!(
-            nap.opens.load(SeqCst) - opened,
+            opens().len() - opened,
             icarus_obd::drive::CHARGER_REOPENS as usize,
             "opened again that many times"
         );
         assert_eq!(nap.quiet_opens.load(SeqCst), 1);
-        // held, however long the charger stays: opened no more, nothing said of opening it
-        let t = *nap.clock.lock().unwrap();
-        clock_past(&nap, t + 120.0);
-        assert_eq!(
-            nap.opens.load(SeqCst) - opened,
-            icarus_obd::drive::CHARGER_REOPENS as usize
-        );
-        assert_eq!(nap.quiet_opens.load(SeqCst), 1);
+        // an hour of the charger: opened again only after the backed-off waits, held again each time, still parked
+        let held = *nap.clock.lock().unwrap();
+        *nap.pauses.lock().unwrap() = 40.0;
+        clock_past(&nap, held + 3600.0);
+        *nap.pauses.lock().unwrap() = 4.0;
+        let night: Vec<f64> =
+            opens()[opened + icarus_obd::drive::CHARGER_REOPENS as usize..].to_vec();
+        let mut at = held;
+        let mut wait = icarus_obd::drive::HELD_FIRST.as_secs_f64();
+        for t in &night {
+            assert!(
+                *t - at >= wait - 5.0 && *t - at <= wait + 25.0,
+                "{wait} s after {at}: {night:?}"
+            );
+            at = *t;
+            wait = (wait * 2.0).min(icarus_obd::drive::HELD_MOST.as_secs_f64());
+        }
+        assert!((11..=15).contains(&night.len()), "{night:?}");
+        assert_eq!(nap.quiet_opens.load(SeqCst), 1 + night.len());
         while let Ok(e) = erx.try_recv() {
             assert!(
                 !matches!(e, Event::Parked(false)),
@@ -3419,18 +3583,188 @@ pub(crate) mod tests {
         parks(&erx, false);
         clock_past(&nap, checks[1] + 2.0 * crate::codecheck::EVERY);
         assert!(asked(slept).is_empty(), "a check while parked");
-        // the adapter set to listen only (the Settings page) since it connected: read again, but no check
+        // the adapter set to listen only (the Settings page) since it connected: let go, nothing checked through it
+        let set = nap.mark();
         crate::devices::Roles {
             listen: vec!["sim".into()],
         }
         .save()
         .unwrap();
+        until(&erx, "let go", &|e| matches!(e, Event::Disconnected));
+        assert!(asked(set).is_empty(), "a check through a listening device");
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-237 review: an adapter whose CAN side sticks with the engine running (14.1 V, CAN ERROR to every request
+    /// through it, and through any connection made until it heals about 3 minutes later) is taken for a charger after the
+    /// openings and held, the window parked; but it is opened again as a connection after the backed-off waits, so the
+    /// first opening after it heals connects and the drive is recorded again, in a second file.
+    #[test]
+    fn a_stuck_adapter_is_still_opened_again_while_held() {
+        let _home = crate::TestHome::new("worker-stuck");
+        let nap = Nap::new();
+        *nap.pauses.lock().unwrap() = 4.0;
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(record_start()).unwrap();
+        let first = next_file(&erx);
+        nap.set(true, 14.1);
+        let heals = *nap.clock.lock().unwrap() + 180.0;
+        *nap.heals.lock().unwrap() = Some(heals);
+        let seen = until(&erx, "parked", &|e| matches!(e, Event::Parked(true)));
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, Event::Status(s) if s.contains("a battery charger or maintainer"))
+            ),
+            "taken for a charger"
+        );
+        until(&erx, "connected again", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        assert!(*nap.clock.lock().unwrap() >= heals);
+        let second = next_file(&erx);
+        ctx.send(Cmd::Record(None)).unwrap();
+        let seen = until(&erx, "the end", &|e| {
+            matches!(e, Event::Recording(Rec::Stopped { .. }))
+        });
+        let Some(Event::Recording(Rec::Stopped { paths, .. })) = seen.last() else {
+            unreachable!()
+        };
+        assert_eq!(paths, &vec![first, second], "recorded again once reset");
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-237 review: the live values' adapter, let go for the engine shown running, is opened again by the worker;
+    /// one that does not come back (gone) is let go after a few tries and the window told the connection is gone, so its
+    /// own tries, switching and unplug handling take over (ICA-233). And the worker opens it again only through the gate
+    /// (`devices::may_open_by_itself`): a port that holds a device not naming itself an adapter is not opened at all.
+    #[test]
+    fn a_live_adapter_that_does_not_come_back_is_let_go() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-live-gone");
+        let nap = Nap::new();
+        nap.can_error.store(true, SeqCst);
+        let (ctx, erx, worker) = nap.worker();
+        let reading = |erx: &mpsc::Receiver<Event>| {
+            ctx.send(Cmd::Connect("sim".into())).unwrap();
+            until(erx, "connection", &|e| matches!(e, Event::Connected(_)));
+            ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+            until(erx, "a value", &|e| matches!(e, Event::Reading { .. }));
+            nap.set(false, 14.1);
+            until(
+                erx,
+                "the adapter let go",
+                &|e| matches!(e, Event::Status(s) if s.contains("opening the adapter again")),
+            );
+        };
+        // gone: let go after the tries, the window told
+        reading(&erx);
+        nap.dead.store(true, SeqCst);
+        let seen = until(&erx, "the window told", &|e| {
+            matches!(e, Event::Disconnected)
+        });
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, Event::Status(s) if s.starts_with("The adapter did not open again"))
+            ),
+            "said why"
+        );
+        assert_eq!(nap.quiet_opens.load(SeqCst), 0);
+        // the gate: never opened again by the worker
+        nap.dead.store(false, SeqCst);
         nap.set(true, 12.6);
-        until(&erx, "read again", &|e| matches!(e, Event::Parked(false)));
-        let woke = nap.mark();
-        let t = *nap.clock.lock().unwrap();
-        clock_past(&nap, t + crate::codecheck::EVERY);
-        assert!(asked(woke).is_empty(), "a check through a listening device");
+        reading(&erx);
+        let opened = nap.opens.lock().unwrap().len();
+        nap.gate_refuses.store(true, SeqCst);
+        let seen = until(&erx, "the window told", &|e| {
+            matches!(e, Event::Disconnected)
+        });
+        assert!(
+            seen.iter().any(|e| matches!(e, Event::Status(s) if s.contains("does not name itself an OBD adapter"))),
+            "said why"
+        );
+        assert_eq!(nap.opens.lock().unwrap().len(), opened, "not opened");
+        assert_eq!(nap.quiet_opens.load(SeqCst), 0);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-80 (review): a device set to listen only after it connected is talked through no more: the worker lets go of
+    /// it at once (it was reading live values), says why, and sends nothing more through it.
+    #[test]
+    fn an_adapter_set_to_listen_only_is_let_go() {
+        let _home = crate::TestHome::new("worker-listen-later");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        until(&erx, "a value", &|e| matches!(e, Event::Reading { .. }));
+        crate::devices::Roles {
+            listen: vec!["sim".into()],
+        }
+        .save()
+        .unwrap();
+        let seen = until(&erx, "let go", &|e| matches!(e, Event::Disconnected));
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, Event::Status(s) if s.starts_with("The adapter is let go") && s.contains("listen only"))),
+            "said why"
+        );
+        let after = nap.mark();
+        // live values asked for again: nothing to read them through (the battery's answer shows the commands were taken)
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        ctx.send(Cmd::Battery).unwrap();
+        until(&erx, "the battery", &|e| matches!(e, Event::Battery(None)));
+        assert_eq!(nap.mark(), after, "nothing sent through it");
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-180 (a bug found in review): a new adapter counts its answers from nothing, so the worker hears a read I ask
+    /// for answered on it (the on-board test results, here longer than `PARKED_AFTER` on the clock) and a recording that
+    /// falls silent right after parks `PARKED_AFTER` after those answers, as on the first connection, not at once.
+    #[test]
+    fn answers_on_a_new_connection_are_heard() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _home = crate::TestHome::new("worker-answers-seen");
+        let nap = Nap::new();
+        let (ctx, erx, worker) = nap.worker();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "connection", &|e| matches!(e, Event::Connected(_)));
+        // many answers on the first adapter
+        ctx.send(Cmd::Live(vec![0x0C])).unwrap();
+        let count = std::cell::Cell::new(0);
+        until(&erx, "many values", &|e| {
+            if matches!(e, Event::Reading { .. }) {
+                count.set(count.get() + 1);
+            }
+            count.get() >= 400
+        });
+        // a second adapter, recording; the on-board tests read through it, and the vehicle silent after them
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "the second connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        ctx.send(record_start()).unwrap();
+        next_file(&erx);
+        *nap.step.lock().unwrap() = 4.0;
+        nap.sleep_after_tests.store(true, SeqCst);
+        ctx.send(Cmd::SelfTests).unwrap();
+        until(&erx, "the results", &|e| matches!(e, Event::SelfTests(_)));
+        parks(&erx, true);
+        let slept = nap.slept.lock().unwrap().expect("the tests read");
+        let sent = nap.sent.lock().unwrap();
+        let look = sent
+            .iter()
+            .find(|(t, l)| *t >= slept && l == "ATRV")
+            .map(|(t, _)| *t)
+            .expect("a look");
+        assert!(look - slept >= PARKED_AFTER - 1.0, "{slept} {look}");
+        drop(sent);
         drop(ctx);
         worker.join().unwrap();
     }
