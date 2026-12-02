@@ -925,10 +925,40 @@ fn change_to(
 
 /// Puts the setting back to what it was before its last change in `log` (with a mask, only its own bits: a setting
 /// packed into the same identifier and changed since keeps its value).
+///
+/// Only when the module still holds what that change left (its bits, compared as `same` does): a log names no VIN and
+/// no module's serial, and some logs are shared (a bench label's, the simulated vehicle's and replayed captures', which
+/// VIN-less and masked vehicles use too), so another module's value from before must never be written to this one
+/// (ICA-186 review). A log in the shared simulated or replay folder is never undone on a real link at all.
 pub fn undo(link: &mut dyn Link, s: &SettingDef, log: &Path) -> Result<Option<Change>, String> {
     let last = last_change(log, s)
         .ok_or_else(|| format!("no change of {} in {}", s.name, log.display()))?;
+    if let Some(why) = shared_log_refused(log, link.stand_in()) {
+        return Err(why);
+    }
+    let (now, _) = read(link, s)?;
+    if !s.same(&now, &last.after) {
+        return Err(format!(
+            "the module now holds {}, not the {} this change left: not undone",
+            s.show(&now),
+            s.show(&last.after)
+        ));
+    }
     change_to(link, s, &last.before, log, false)
+}
+
+/// Why an undo from `log` is refused on a link that is (`stand_in`) or is not a stand-in: a log in the folder the
+/// simulated vehicle and replayed captures share (`garage::shared_logs`) is never undone on a real vehicle, whose
+/// module it never came from.
+pub fn shared_log_refused(log: &Path, stand_in: Option<crate::link::StandIn>) -> Option<String> {
+    let whose = crate::garage::shared_logs(log)?;
+    stand_in.is_none().then(|| {
+        format!(
+            "not undone: {} is {whose} change log, shared by every vehicle without a VIN of its own, and this is a real \
+             vehicle",
+            log.display()
+        )
+    })
 }
 
 /// A `[[setting]]` entry for a vehicle profile.
@@ -1181,8 +1211,9 @@ mod tests {
                 ..lock.clone()
             },
         );
-        // two whole-value settings on A002 (as learned before ICA-102, or with no read before the write): A, then B, then
-        // undo A puts back A's value from before, not B's
+        // two whole-value settings on A002 (as learned before ICA-102, or with no read before the write): A, then B. Each
+        // line is A's or B's own; and since the module no longer holds what A's change left (B wrote over the whole
+        // byte), A is not undone until B is (ICA-186 review: an undo only over the value its change left)
         let whole = |name: &str| SettingDef {
             name: name.into(),
             mask: None,
@@ -1194,17 +1225,25 @@ mod tests {
         );
         change(&mut elm, &wa, &[0x01], &log).unwrap().unwrap();
         change(&mut elm, &wb, &[0x03], &log).unwrap().unwrap();
-        let u = undo(&mut elm, &wa, &log).unwrap().unwrap();
-        assert_eq!(
-            (u.setting.as_str(), u.before.clone(), u.after.clone()),
-            (wa.name.as_str(), vec![0x03], vec![0x09])
-        );
-        assert_eq!(raw(&mut elm), vec![0x09]);
         let b = last_change(&log, &wb).unwrap();
         assert_eq!(
             (b.setting.as_str(), b.before.clone(), b.after.clone()),
             (wb.name.as_str(), vec![0x01], vec![0x03])
         );
+        let why = undo(&mut elm, &wa, &log).unwrap_err();
+        assert!(
+            why.starts_with("the module now holds 03")
+                && why.ends_with("this change left: not undone"),
+            "{why}"
+        );
+        assert_eq!(raw(&mut elm), vec![0x03], "nothing written");
+        undo(&mut elm, &wb, &log).unwrap().unwrap();
+        let u = undo(&mut elm, &wa, &log).unwrap().unwrap();
+        assert_eq!(
+            (u.setting.as_str(), u.before.clone(), u.after.clone()),
+            (wa.name.as_str(), vec![0x01], vec![0x09])
+        );
+        assert_eq!(raw(&mut elm), vec![0x09]);
         never(&mut elm, &whole("Cluster: something else"));
         // the fade, never undone, still has its own change
         assert_eq!(last_change(&log, &fade).unwrap().after, vec![0x08]);
@@ -1800,6 +1839,79 @@ mod tests {
         assert!(!log.exists());
         let mut elm = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
         assert_eq!(read(&mut elm, &s).unwrap().0, vec![0x00, 0x64], "unchanged");
+    }
+
+    /// ICA-186 review: an undo writes the value from before only over the value its change left. A change log names no
+    /// VIN or serial, and some are shared, so cluster A's change log is never undone onto cluster B (which holds another
+    /// value), nor a hand-edited line whose "after" the module does not hold; a value-list setting and a numeric one
+    /// alike. A log in the shared simulated or replay folder is never undone on a real link, and is on a stand-in.
+    #[test]
+    fn an_undo_writes_only_over_what_its_change_left() {
+        crate::lock::switch_for_test(&[]);
+        let s = chime();
+        let dir = scratch("undo-guard");
+        let log = log_path(&dir);
+        // cluster A: on -> off, kept in the log
+        let mut a = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        change(&mut a, &s, &s.values["off"], &log).unwrap().unwrap();
+        // cluster B, on: its value is not the "off" A's change left
+        let mut b = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        b.take_sent();
+        let why = undo(&mut b, &s, &log).unwrap_err();
+        assert_eq!(
+            why,
+            "the module now holds on, not the off this change left: not undone"
+        );
+        assert!(
+            !sent(&mut b).iter().any(|d| d[0] == 0x2E),
+            "nothing written to B"
+        );
+        // A itself is undone
+        undo(&mut a, &s, &log).unwrap().unwrap();
+        assert_eq!(read(&mut a, &s).unwrap().1.as_deref(), Some("on"));
+        // a hand-edited line whose "after" the module does not hold: refused; a numeric setting the same
+        std::fs::write(
+            &log,
+            "2026-12-02 10:00\tCluster: seat belt chime\t7C0\tA001\t00\t02\n",
+        )
+        .unwrap();
+        assert!(undo(&mut a, &s, &log).unwrap_err().ends_with("not undone"));
+        let n = named("speed warning");
+        let mut c = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        change(&mut c, &n, &n.parse_value("45mph").unwrap(), &log)
+            .unwrap()
+            .unwrap();
+        let mut d = Elm::connect(Box::new(SimCar::engine_off())).unwrap();
+        let why = undo(&mut d, &n, &log).unwrap_err();
+        assert!(
+            why.starts_with("the module now holds") && why.contains("not undone"),
+            "{why}"
+        );
+        undo(&mut c, &n, &log).unwrap().unwrap();
+        // the shared folders: refused on a real link, taken on a stand-in; a vehicle's own folder is not shared
+        let shared = crate::garage::logs_dir(None)
+            .unwrap()
+            .join("settings-changes.tsv");
+        let why = shared_log_refused(&shared, None).unwrap();
+        assert!(
+            why.contains("the simulated vehicle's change log") && why.contains("real vehicle"),
+            "{why}"
+        );
+        let replayed = shared
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("replay/settings-changes.tsv");
+        assert!(shared_log_refused(&replayed, None)
+            .unwrap()
+            .contains("replayed captures'"));
+        assert_eq!(
+            shared_log_refused(&shared, Some(crate::link::StandIn::Sim)),
+            None
+        );
+        assert_eq!(shared_log_refused(&log, None), None, "a folder of its own");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-186 review, an existing bug: a setting's change in the extended session always asks for 10 01 afterward, and a

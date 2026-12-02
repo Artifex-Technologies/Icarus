@@ -395,6 +395,19 @@ pub fn logs_dir(vin: Option<&str>) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Whose shared Logs folder `path` is in, if it is in one (`logs_dir`): "the simulated vehicle's" (also every vehicle
+/// whose VIN could not be read or names none) or "replayed captures'". None for a vehicle's own folder or a bench label's.
+pub fn shared_logs(path: &Path) -> Option<&'static str> {
+    let state = crate::audit::path()?.parent()?.to_path_buf();
+    if path.starts_with(state.join("sim")) {
+        Some("the simulated vehicle's")
+    } else if path.starts_with(state.join("replay")) {
+        Some("replayed captures'")
+    } else {
+        None
+    }
+}
+
 /// The name of this vehicle's folder in `lib` when the vehicle has a name of its own (`name`), for a recording's
 /// `# vehicle:` line: "2017 Toyota Tacoma 3.5L V6". None for an unnamed vehicle, whose folder is its VIN (a recording does
 /// not carry the VIN), and for the simulated vehicle or a replayed capture.

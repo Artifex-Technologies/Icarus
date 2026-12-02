@@ -1136,6 +1136,10 @@ icarus obd setting-undo "seat belt chime" --adapter A          # back to what it
 
 An undo takes the setting's own last change from the log: the line with its name, module, identifier and mask, never a
 change of another setting on the same identifier. A setting never changed (or renamed since) has none: "no change of NAME".
+An undo goes ahead only while the module still holds what that change left (its own bits): a log names no VIN, and some
+are shared (a bench label's, and the simulated vehicle's and replayed captures', which a vehicle without a readable VIN
+uses too), so another module's old value is never written to this one ("the module now holds X, not the Y this change
+left: not undone"). A log in that shared folder is never undone on a real vehicle.
 
 The fence is in code (`crates/icarus-obd/src/settings.rs`): only reading and writing one data identifier goes out (UDS
 `22`/`2E`, KWP2000 `21`/`3B`, the session they need and tester present); never security access, routines or programming;
