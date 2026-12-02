@@ -198,6 +198,7 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
             Err(why) => skipped.push(format!("{name}: {why}")),
         }
     }
+    skipped.extend(def.drop_oversized());
     Ok(Parsed {
         definition: def,
         skipped,
@@ -1693,13 +1694,24 @@ ASAP2_VERSION 1 61
         );
     }
 
-    /// ICA-148's done: the test A2L written as an XDF and read back has the same elements at the same addresses and
-    /// sizes, the same formulas (the same value for every stored number tried), the same values on the test image, and
-    /// the same readings it rests on, so it is still not edited while ICA-55 is open.
+    /// ICA-148's done: while ICA-55 is open, no element of the test A2L is written as an XDF (each is refused by name:
+    /// TunerPro would let it be edited, ICA-148's review); with ICA-55 taken as done, the XDF read back has the same
+    /// elements at the same addresses and sizes, the same formulas (the same value for every stored number tried) and
+    /// the same values on the test image.
     #[test]
     fn an_a2l_written_as_an_xdf_reads_back_the_same() {
         let a = parse(TWIN_A2L).unwrap().definition;
-        let text = crate::xdf::write(&a).unwrap();
+        let err = crate::xdf::write(&a).unwrap_err().to_string();
+        for e in &a.elements {
+            assert!(
+                err.contains(&format!(
+                    "\"{}\": it is not edited in Icarus while check ICA-55 is open",
+                    e.title
+                )),
+                "{err}"
+            );
+        }
+        let text = crate::xdf::write_with_checks(&a, &["ICA-55"]).unwrap();
         let p = crate::xdf::parse(&text).unwrap();
         assert!(p.skipped.is_empty(), "{:?}", p.skipped);
         let x = p.definition;
@@ -1755,8 +1767,8 @@ ASAP2_VERSION 1 61
         for (ae, xe) in a.elements.iter().zip(&x.elements) {
             let name = ae.title.as_str();
             assert_eq!(
-                (&ae.title, &ae.description, &ae.categories, &ae.rests_on),
-                (&xe.title, &xe.description, &xe.categories, &xe.rests_on)
+                (&ae.title, &ae.description, &ae.categories),
+                (&xe.title, &xe.description, &xe.categories)
             );
             assert!(xe.id.is_some(), "{name}: given an id");
             match (&ae.kind, &xe.kind) {
@@ -1784,15 +1796,6 @@ ASAP2_VERSION 1 61
         }
         // the formulas as text, as TunerPro shows them
         assert!(text.contains("equation=\"0.5*X-10\""), "{text}");
-        let Kind::Constant(idle) = &x.element("IdleTarget").unwrap().kind else {
-            panic!()
-        };
-        let mut r = image();
-        assert!(x
-            .set(&mut r, idle, 0, 0, 900.0)
-            .unwrap_err()
-            .to_string()
-            .contains("ICA-55"));
         // and that XDF, written again, reads back equal
         let again = crate::xdf::parse(&crate::xdf::write(&x).unwrap()).unwrap();
         assert_eq!(again.definition, x);

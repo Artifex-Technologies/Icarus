@@ -158,7 +158,7 @@ impl Unchecked {
         }
     }
 
-    fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Unchecked::LinkedFormula => {
                 "its values are worked out from another value (a TunerPro VAR of type link or address), and Icarus's \
@@ -846,13 +846,72 @@ impl Definition {
         })
     }
 
-    /// A table's axes and values.
+    /// A table's axes and values. The values come first: reading them checks that the last cell lies in the image, so
+    /// an axis of positions is never numbered past what the image holds (a count of 10^12 made 10^12 labels first).
     pub fn table(&self, rom: &Rom, t: &Table) -> Result<TableValues, DefError> {
+        let z = self.values(rom, &t.z)?;
         Ok(TableValues {
             x: self.axis_labels(rom, &t.x, t.z.cols)?,
             y: self.axis_labels(rom, &t.y, t.z.rows)?,
-            z: self.values(rom, &t.z)?,
+            z,
         })
+    }
+
+    /// The elements whose numbers could not fit in any image Icarus opens (`identity::MAX_BYTES`), each with the
+    /// reason: values or stored breakpoints of more rows times columns than that. Readers leave them out at load, so a
+    /// count from a file never sizes anything before an image is read.
+    pub fn oversized(&self) -> Vec<(usize, String)> {
+        let limit = crate::identity::MAX_BYTES as u128;
+        let fits = |d: &Data, what: &str| -> Result<(), String> {
+            let bytes = (d.rows as u128) * (d.cols as u128) * d.cell.bytes() as u128;
+            if bytes > limit {
+                Err(format!(
+                    "{what} are {} x {} cells, more than any image Icarus opens ({} MiB) holds",
+                    d.rows,
+                    d.cols,
+                    limit >> 20
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let mut out = Vec::new();
+        for (i, e) in self.elements.iter().enumerate() {
+            let r = match &e.kind {
+                Kind::Constant(d) => fits(d, "its values"),
+                Kind::Table(t) => fits(&t.z, "its values").and_then(|_| {
+                    for (a, name) in [
+                        (&t.x, "its column axis's breakpoints"),
+                        (&t.y, "its row axis's breakpoints"),
+                    ] {
+                        if let Axis::Stored(d) = a {
+                            fits(d, name)?;
+                        }
+                    }
+                    Ok(())
+                }),
+                Kind::Flag(_) => Ok(()),
+            };
+            if let Err(why) = r {
+                out.push((i, why));
+            }
+        }
+        out
+    }
+
+    /// Takes out the elements `oversized` names; returns a line for each ("title: why").
+    pub(crate) fn drop_oversized(&mut self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .oversized()
+            .into_iter()
+            .rev()
+            .map(|(i, why)| {
+                let t = self.elements.remove(i).title;
+                format!("{}: {why}", if t.is_empty() { "(untitled)" } else { &t })
+            })
+            .collect();
+        out.reverse();
+        out
     }
 
     /// A table as numbers to look up in (`table::Map`): each axis's breakpoints and the values, in real units as `rom`

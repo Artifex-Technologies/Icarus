@@ -68,51 +68,86 @@ ASAP2_VERSION 1 61
 /end PROJECT
 "#;
 
-/// ICA-148: `def export` writes an A2L as an XDF that `def` reads, never over the definition read, and not while
-/// elements Icarus did not read would be missing from it unless --partial says so.
+/// A map and a value, as a TunerPro definition written for this test.
+const XDF: &str = r#"<!-- Written by hand for Icarus's tests -->
+<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Test ECU</deftitle></XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>Spark</title>
+    <XDFAXIS id="x"><indexcount>2</indexcount></XDFAXIS>
+    <XDFAXIS id="y"><indexcount>2</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="2" />
+      <MATH equation="0.5*X-10"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x2">
+    <title>Limit</title>
+    <EMBEDDEDDATA mmedaddress="0x20" mmedelementsizebits="8" />
+  </XDFCONSTANT>
+</XDFFORMAT>"#;
+
+/// ICA-148 and its review: `def export` writes an XDF that `def` reads; never over the definition read, a symbolic
+/// link, or another file without --force; and not while elements would be missing from it unless --partial says so,
+/// those resting on an open check never written (every element of an A2L rests on ICA-55, so nothing is).
 #[test]
 fn def_export_writes_an_xdf_and_refuses_what_it_would_lose() {
     let home = Home::new("a2l");
     let defs = home.path().join("defs");
     std::fs::write(defs.join("test.a2l"), A2L).unwrap();
 
-    // "Mode" was not read: refused, nothing written
-    let (ok, out, err) = home.run(&["def", "export", "test.a2l", "--xdf", "test.xdf"]);
+    // "Mode" was not read, and "Spark" and "Limit" rest on ICA-55: refused, nothing written
+    let (ok, out, err) = home.run(&["def", "export", "test.a2l", "--xdf", "out.xdf"]);
     assert!(!ok, "{out}{err}");
     assert!(
-        err.contains("1 element(s) of test.a2l were not read by Icarus") && err.contains("Mode:"),
+        err.contains("3 element(s) of test.a2l would be missing from out.xdf")
+            && err.contains("Mode:")
+            && err.contains("(not read by Icarus)")
+            && err.contains("Spark: it is not edited in Icarus while check ICA-55 is open")
+            && err.contains("Limit: it is not edited in Icarus while check ICA-55 is open"),
         "{err}"
     );
     assert!(err.contains("--partial"), "{err}");
-    assert!(!defs.join("test.xdf").exists());
+    let (ok, _, err) = home.run(&["def", "export", "test.a2l", "--xdf", "out.xdf", "--partial"]);
+    assert!(!ok);
+    assert!(
+        err.contains("every element of test.a2l would be missing"),
+        "{err}"
+    );
+    assert!(!defs.join("out.xdf").exists());
 
-    let (ok, out, err) = home.run(&[
-        "def",
-        "export",
-        "test.a2l",
-        "--xdf",
-        "test.xdf",
-        "--partial",
-    ]);
+    std::fs::write(defs.join("test.xdf"), XDF).unwrap();
+    let (ok, out, err) = home.run(&["def", "export", "test.xdf", "--xdf", "out.xdf"]);
     assert!(ok, "{out}{err}");
-    assert!(out.contains("Wrote test.xdf: 2 element(s)"), "{out}");
-    assert!(err.contains("without 1 element(s)"), "{err}");
-    let xdf = std::fs::read_to_string(defs.join("test.xdf")).unwrap();
+    assert!(out.contains("Wrote out.xdf: 2 element(s)"), "{out}");
+    let xdf = std::fs::read_to_string(defs.join("out.xdf")).unwrap();
     assert!(xdf.contains("<XDFFORMAT version=\"1.70\">"), "{xdf}");
-    let (ok, out, err) = home.run(&["def", "test.xdf"]);
+    let (ok, out, err) = home.run(&["def", "out.xdf"]);
     assert!(ok, "{out}{err}");
     assert!(out.contains("1 maps, 0 curves, 1 values"), "{out}");
 
-    // never over the definition read, however its name is written
-    for same in ["test.xdf", "./test.xdf", "../defs/test.xdf"] {
-        let (ok, _, err) = home.run(&["def", "export", "test.xdf", "--xdf", same]);
+    // never over the definition read, however its name is written, --force or not
+    for same in ["out.xdf", "./out.xdf", "../defs/out.xdf"] {
+        let (ok, _, err) = home.run(&["def", "export", "out.xdf", "--xdf", same, "--force"]);
         assert!(!ok);
         assert!(err.contains("is the definition being read"), "{err}");
     }
-    assert_eq!(std::fs::read_to_string(defs.join("test.xdf")).unwrap(), xdf);
+    // another file only with --force; a symbolic link never
+    let (ok, _, err) = home.run(&["def", "export", "test.xdf", "--xdf", "out.xdf"]);
+    assert!(!ok);
+    assert!(err.contains("is already there: pass --force"), "{err}");
+    std::os::unix::fs::symlink("elsewhere.xdf", defs.join("link.xdf")).unwrap();
+    let (ok, _, err) = home.run(&["def", "export", "test.xdf", "--xdf", "link.xdf", "--force"]);
+    assert!(!ok);
+    assert!(err.contains("is a symbolic link"), "{err}");
+    std::fs::remove_file(defs.join("link.xdf")).unwrap();
+    std::fs::write(defs.join("out.xdf"), "an older export").unwrap();
+    let (ok, out, err) = home.run(&["def", "export", "test.xdf", "--xdf", "out.xdf", "--force"]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(std::fs::read_to_string(defs.join("out.xdf")).unwrap(), xdf);
 
     // an XDF exported again is the same text
-    let (ok, out, err) = home.run(&["def", "export", "test.xdf", "--xdf", "again.xdf"]);
+    let (ok, out, err) = home.run(&["def", "export", "out.xdf", "--xdf", "again.xdf"]);
     assert!(ok, "{out}{err}");
     assert_eq!(
         std::fs::read_to_string(defs.join("again.xdf")).unwrap(),
@@ -125,7 +160,7 @@ fn def_export_writes_an_xdf_and_refuses_what_it_would_lose() {
     names.sort();
     assert_eq!(
         names,
-        ["again.xdf", "test.a2l", "test.xdf"],
+        ["again.xdf", "out.xdf", "test.a2l", "test.xdf"],
         "nothing else left"
     );
 
@@ -161,7 +196,7 @@ const ECUFLASH_ROM: &str = r#"<!-- Written by hand for Icarus's tests -->
 
 /// ICA-147 through the command: `show` and `set` read an EcuFlash definition by its path (its base from the same
 /// folder), a map whose order of values is not yet checked is refused for edits with the check named, and `def
-/// export` writes it as an XDF that shows the same.
+/// export` never writes that map (ICA-148's review): --partial writes the rest, which shows the same.
 #[test]
 fn show_set_and_export_read_an_ecuflash_definition() {
     let home = Home::new("ecuflash");
@@ -219,9 +254,30 @@ fn show_set_and_export_read_an_ecuflash_definition() {
         &28800u16.to_be_bytes()
     );
 
+    // the map resting on ICA-147 is never written; --partial writes the rest, naming it
     let (ok, out, err) = home.run(&["def", "export", "TESTROM1.xml", "--xdf", "TESTROM1.xdf"]);
+    assert!(!ok, "{out}");
+    assert!(
+        err.contains("Base Timing: it is not edited in Icarus while check ICA-147 is open"),
+        "{err}"
+    );
+    assert!(!defs.join("TESTROM1.xdf").exists());
+    let (ok, out, err) = home.run(&[
+        "def",
+        "export",
+        "TESTROM1.xml",
+        "--xdf",
+        "TESTROM1.xdf",
+        "--partial",
+    ]);
     assert!(ok, "{out}{err}");
-    let (ok, again, err) = home.run(&["show", "image.bin", "TESTROM1.xdf", "Base Timing"]);
+    assert!(out.contains("Wrote TESTROM1.xdf: 1 element(s)"), "{out}");
+    assert!(err.contains("Base Timing: it is not edited"), "{err}");
+    let (ok, _, _) = home.run(&["show", "image.bin", "TESTROM1.xdf", "Base Timing"]);
+    assert!(!ok, "not in the XDF");
+    let (ok, rev, err) = home.run(&["show", "image.bin", "TESTROM1.xml", "Rev Limit"]);
+    assert!(ok, "{rev}{err}");
+    let (ok, again, err) = home.run(&["show", "image.bin", "TESTROM1.xdf", "Rev Limit"]);
     assert!(ok, "{again}{err}");
-    assert_eq!(again, shown, "the XDF shows the same");
+    assert_eq!(again, rev, "the XDF shows the same");
 }

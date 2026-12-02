@@ -1664,9 +1664,11 @@ format), and `1D`, `2D` and `3D` tables with stored and static axes. An expressi
 named values or a table that does not say its byte order is left out by name; the rest loads. A RomRaider file of
 many ROMs is refused, since which ROM is meant is not guessed.
 
-`icarus def export DEF --xdf OUT.xdf` writes any definition Icarus reads as a TunerPro XDF, so an A2L's maps open in
-TunerPro and a definition I fixed can be saved. It never writes over DEF and writes the file whole or not at all. An
-element the XDF cannot hold is named and nothing is written. If Icarus left elements of DEF out when it read it, the
+`icarus def export DEF --xdf OUT.xdf` writes a definition Icarus reads as a TunerPro XDF, so a definition I fixed can be
+saved. It never writes over DEF or a file DEF was built from, nor over any other file without `--force`, and it
+writes the file whole or not at all. An element the XDF cannot hold is named and nothing is written. An element Icarus
+shows but does not edit while a check is open is never written, since TunerPro would let it be edited: while ICA-55 is
+open, that is every element of an A2L. If elements would be missing (not read, or resting on an open check), the
 export stops and lists them; `--partial` writes the XDF without them.
 
 **Vehicle**, through an OBD-II adapter:

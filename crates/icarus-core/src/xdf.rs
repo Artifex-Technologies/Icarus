@@ -13,9 +13,15 @@
 //! other; formulas that use each other in a loop, or a link to an element that is missing or not a single value, leave
 //! the element out with the reason.
 //!
-//! `write` (ICA-148) writes a definition back as this format, refusing by name whatever it cannot hold; `save` writes it
-//! to a file whole or not at all, never over the definition read. An element Icarus wrote keeps the readings it rests on
-//! that are not checked (ICA-199) as `icarus_unchecked` children, which `parse` reads back.
+//! `write` (ICA-148) writes a definition back as this format, refusing by name whatever it cannot hold, an element
+//! resting on a check that is open included (TunerPro would let it be edited); `save` writes it to a file whole or not
+//! at all, never over a file it was read from. `parse` still reads the `icarus_unchecked` children the first writer
+//! wrote, so such an element keeps its gate in Icarus.
+//!
+//! Every number is read as written or refused (ICA-148's review): a fraction where a whole number belongs, a number
+//! past what its place holds, a word, or a stride backward leaves that element out with the reason (the header's
+//! numbers, the whole file); before, they were cut or dropped. A table whose count is past any image is left out too
+//! (`Definition::oversized`).
 
 pub use crate::def::Parsed;
 use crate::def::{
@@ -77,27 +83,28 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
         lsb_first: false,
         float: false,
     };
+    // the header's numbers are the whole file's: one that does not read refuses the file
     if let Some(h) = child(root, "XDFHEADER") {
         def.title = text_of(h, "deftitle");
         def.description = text_of(h, "description");
         if let Some(b) = child(h, "BASEOFFSET") {
-            def.base_offset = attr_num(b, "offset").unwrap_or(0) as u64;
-            def.base_subtract = attr_num(b, "subtract").unwrap_or(0) != 0;
+            def.base_offset = int::<u64>(b, "offset")?.unwrap_or(0);
+            def.base_subtract = int::<i64>(b, "subtract")?.unwrap_or(0) != 0;
         }
         if let Some(d) = child(h, "DEFAULTS") {
             defaults = Defaults {
-                bits: attr_num(d, "datasizeinbits").unwrap_or(8) as u8,
-                signed: attr_num(d, "signed").unwrap_or(0) != 0,
-                lsb_first: attr_num(d, "lsbfirst").unwrap_or(0) != 0,
-                float: attr_num(d, "float").unwrap_or(0) != 0,
+                bits: int::<u8>(d, "datasizeinbits")?.unwrap_or(8),
+                signed: int::<i64>(d, "signed")?.unwrap_or(0) != 0,
+                lsb_first: int::<i64>(d, "lsbfirst")?.unwrap_or(0) != 0,
+                float: int::<i64>(d, "float")?.unwrap_or(0) != 0,
             };
         }
         if let Some(r) = child(h, "REGION") {
-            def.image_size = attr_num(r, "size").map(|s| s as usize);
+            def.image_size = int::<usize>(r, "size")?;
         }
         for c in h.children().filter(|n| n.has_tag_name("CATEGORY")) {
-            if let (Some(i), Some(name)) = (attr_num(c, "index"), c.attribute("name")) {
-                categories.insert(i as u32, name.to_string());
+            if let (Some(i), Some(name)) = (int::<u32>(c, "index")?, c.attribute("name")) {
+                categories.insert(i, name.to_string());
             }
         }
     }
@@ -110,20 +117,26 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
             _ => continue,
         };
         let title = text_of(n, "title");
-        match kind.and_then(|k| Ok((k, rests_on(n)?))) {
-            Ok((kind, rests_on)) => def.elements.push(Element {
-                id: attr_num(n, "uniqueid").map(|v| v as u32),
-                title,
+        let element = (|| -> Result<Element, DefError> {
+            let mut cats = Vec::new();
+            for c in n.children().filter(|c| c.has_tag_name("CATEGORYMEM")) {
+                if let Some(k) = int::<u32>(c, "category")? {
+                    if let Some(name) = categories.get(&k.wrapping_sub(1)) {
+                        cats.push(name.clone());
+                    }
+                }
+            }
+            Ok(Element {
+                id: int::<u32>(n, "uniqueid")?,
+                title: title.clone(),
                 description: text_of(n, "description"),
-                categories: n
-                    .children()
-                    .filter(|c| c.has_tag_name("CATEGORYMEM"))
-                    .filter_map(|c| attr_num(c, "category"))
-                    .filter_map(|k| categories.get(&((k as u32).wrapping_sub(1))).cloned())
-                    .collect(),
-                kind,
-                rests_on,
-            }),
+                categories: cats,
+                kind: kind?,
+                rests_on: rests_on(n)?,
+            })
+        })();
+        match element {
+            Ok(e) => def.elements.push(e),
             Err(e) => skipped.push(format!("{}: {e}", shown_title(title))),
         }
     }
@@ -142,15 +155,16 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
         out.reverse();
         skipped.extend(out);
     }
+    skipped.extend(def.drop_oversized());
     Ok(Parsed {
         definition: def,
         skipped,
     })
 }
 
-/// What an element Icarus wrote rests on that has not been checked (`UNCHECKED` children, ICA-148): an A2L's reading
-/// keeps its open checks through an export, so it is still not edited while they are open. A name this Icarus does not
-/// know leaves the element out: it rests on something that cannot be weighed.
+/// What an element Icarus wrote rests on that has not been checked (`UNCHECKED` children; ICA-148's first writer wrote
+/// them): it is still not edited while they are open. A name this Icarus does not know leaves the element out: it rests
+/// on something that cannot be weighed.
 fn rests_on(n: Node) -> Result<Vec<Unchecked>, DefError> {
     n.children()
         .filter(|c| c.has_tag_name(UNCHECKED))
@@ -185,17 +199,81 @@ fn text_of(n: Node, tag: &str) -> String {
         .to_string()
 }
 
-/// "0x5B5C", "23" or "12.000000" as a number.
-fn num(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return u64::from_str_radix(h, 16).ok().map(|v| v as f64);
-    }
-    s.parse::<f64>().ok()
+/// A whole number as definition files write it: "0x5B5C", "23" or "12.000000". A fraction, a word, or a number past
+/// what 64 bits hold is an error naming `what`, never a number guessed from it (ICA-148's review: "12.5" had been read
+/// as 12, a size of 272 bits as 16).
+fn whole(s: &str, what: &str) -> Result<i64, DefError> {
+    let t = s.trim();
+    let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16)
+            .ok()
+            .and_then(|v| i64::try_from(v).ok())
+    } else if let Ok(v) = t.parse::<i64>() {
+        Some(v)
+    } else {
+        t.parse::<f64>()
+            .ok()
+            .filter(|f| f.fract() == 0.0 && f.abs() <= EXACT as f64)
+            .map(|f| f as i64)
+    };
+    v.ok_or_else(|| {
+        DefError::Bad(format!(
+            "{what} is \"{t}\", not a whole number Icarus reads"
+        ))
+    })
 }
 
-fn attr_num(n: Node, a: &str) -> Option<i64> {
-    n.attribute(a).and_then(num).map(|v| v as i64)
+/// `v` as the type a place holds, or an error naming the place.
+fn fit<T: TryFrom<i64>>(v: i64, what: &str) -> Result<T, DefError> {
+    T::try_from(v).map_err(|_| DefError::Bad(format!("{what} is {v}, past what it can be")))
+}
+
+/// Attribute `a` of `n` as a whole number of type `T` (None when it is not there).
+fn int<T: TryFrom<i64>>(n: Node, a: &str) -> Result<Option<T>, DefError> {
+    let Some(s) = n.attribute(a) else {
+        return Ok(None);
+    };
+    let what = format!("{a} of <{}>", n.tag_name().name());
+    fit(whole(s, &what)?, &what).map(Some)
+}
+
+/// The text of child `tag` of `n` as a whole number of type `T` (None when there is none or it is empty).
+fn int_text<T: TryFrom<i64>>(n: Node, tag: &str) -> Result<Option<T>, DefError> {
+    let s = text_of(n, tag);
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let what = format!("<{tag}>");
+    fit(whole(&s, &what)?, &what).map(Some)
+}
+
+/// The text of child `tag` of `n` as a number (None when there is none or it is empty); a word, or a number that is not
+/// finite, is an error.
+fn real_text(n: Node, tag: &str) -> Result<Option<f64>, DefError> {
+    let s = text_of(n, tag);
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let v = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok().map(|v| v as f64)
+    } else {
+        s.parse::<f64>().ok()
+    };
+    v.filter(|v| v.is_finite())
+        .map(Some)
+        .ok_or_else(|| DefError::Bad(format!("<{tag}> is \"{s}\", not a number Icarus reads")))
+}
+
+/// A cell's flags (`mmedtypeflags`, a `VAR`'s `flags`) over the header's defaults.
+fn cell_of(bits: Option<u8>, flags: Option<u32>, d: Defaults) -> Result<Cell, DefError> {
+    let cell = Cell {
+        bits: bits.unwrap_or(d.bits),
+        signed: flags.map_or(d.signed, |f| f & FLAG_SIGNED != 0),
+        little_endian: flags.map_or(d.lsb_first, |f| f & FLAG_LSB_FIRST != 0),
+        float: flags.map_or(d.float, |f| f & FLAG_FLOAT != 0),
+    };
+    cell.check()?;
+    Ok(cell)
 }
 
 /// A node's formula and its variables besides X (see the top of this file).
@@ -218,31 +296,17 @@ fn math(n: Node, d: Defaults) -> Result<(Expr, Vec<Var>), DefError> {
             .trim()
             .to_ascii_lowercase();
         let source = match kind.as_str() {
-            "link" => Source::Element(
-                attr_num(v, "linkid")
-                    .filter(|l| (0..=u32::MAX as i64).contains(l))
-                    .ok_or_else(|| {
-                        DefError::Bad(format!(
-                            "formula variable {id} links to no element (no linkid)"
-                        ))
-                    })? as u32,
-            ),
+            "link" => Source::Element(int::<u32>(v, "linkid")?.ok_or_else(|| {
+                DefError::Bad(format!(
+                    "formula variable {id} links to no element (no linkid)"
+                ))
+            })?),
             "address" => {
-                let address = attr_num(v, "address").filter(|a| *a >= 0).ok_or_else(|| {
+                let address = int::<u64>(v, "address")?.ok_or_else(|| {
                     DefError::Bad(format!("formula variable {id} has no address"))
                 })?;
-                let flags = attr_num(v, "flags").map(|f| f as u32);
-                let cell = Cell {
-                    bits: attr_num(v, "sizeinbits").map_or(d.bits, |b| b as u8),
-                    signed: flags.map_or(d.signed, |f| f & FLAG_SIGNED != 0),
-                    little_endian: flags.map_or(d.lsb_first, |f| f & FLAG_LSB_FIRST != 0),
-                    float: flags.map_or(d.float, |f| f & FLAG_FLOAT != 0),
-                };
-                cell.check()?;
-                Source::Address {
-                    address: address as u64,
-                    cell,
-                }
+                let cell = cell_of(int::<u8>(v, "sizeinbits")?, int::<u32>(v, "flags")?, d)?;
+                Source::Address { address, cell }
             }
             "" => {
                 return Err(DefError::Bad(format!(
@@ -274,57 +338,53 @@ fn embedded(
 ) -> Result<Data, DefError> {
     let e = child(n, "EMBEDDEDDATA").ok_or_else(|| DefError::Missing("no EMBEDDEDDATA".into()))?;
     let address =
-        attr_num(e, "mmedaddress").ok_or_else(|| DefError::Missing("no address".into()))?;
-    if address < 0 {
-        return Err(DefError::Bad("negative address".into()));
-    }
-    let flags = attr_num(e, "mmedtypeflags").map(|f| f as u32);
-    let float = flags.map_or(d.float, |f| f & FLAG_FLOAT != 0);
-    let cell = Cell {
-        bits: attr_num(e, "mmedelementsizebits").map_or(d.bits, |b| b as u8),
-        signed: flags.map_or(d.signed, |f| f & FLAG_SIGNED != 0),
-        little_endian: flags.map_or(d.lsb_first, |f| f & FLAG_LSB_FIRST != 0),
-        float,
+        int::<u64>(e, "mmedaddress")?.ok_or_else(|| DefError::Missing("no address".into()))?;
+    let flags = int::<u32>(e, "mmedtypeflags")?;
+    let cell = cell_of(int::<u8>(e, "mmedelementsizebits")?, flags, d)?;
+    // a count of 0 is a count not given; a negative one is an error
+    let count = |a: &str, default: usize| -> Result<usize, DefError> {
+        Ok(int::<usize>(e, a)?.filter(|v| *v > 0).unwrap_or(default))
     };
-    cell.check()?;
-    let count = |a: &str, default: usize| {
-        attr_num(e, a)
-            .filter(|v| *v > 0)
-            .map_or(default, |v| v as usize)
+    // a stride backward is not read as packed: it is refused
+    let stride = |a: &str| -> Result<i64, DefError> {
+        match int::<i64>(e, a)? {
+            Some(s) if s < 0 => Err(DefError::Bad(format!(
+                "{a} is {s}: a stride backward, which Icarus does not read"
+            ))),
+            s => Ok(s.unwrap_or(0)),
+        }
     };
-    let float_of = |tag: &str| child(n, tag).and_then(|c| c.text()).and_then(num);
     let (math, vars) = math(n, d)?;
     Ok(Data {
-        address: address as u64,
+        address,
         cell,
-        rows: count("mmedrowcount", rows_default),
-        cols: count("mmedcolcount", cols_default),
+        rows: count("mmedrowcount", rows_default)?,
+        cols: count("mmedcolcount", cols_default)?,
         column_major: flags.is_some_and(|f| f & FLAG_COLUMN_MAJOR != 0),
-        minor_stride_bits: attr_num(e, "mmedminorstridebits").unwrap_or(0).max(0),
-        major_stride_bits: attr_num(e, "mmedmajorstridebits").unwrap_or(0).max(0),
+        minor_stride_bits: stride("mmedminorstridebits")?,
+        major_stride_bits: stride("mmedmajorstridebits")?,
         math,
         vars,
         units: text_of(n, "units"),
-        decimals: float_of("decimalpl").map_or(2, |v| v.clamp(0.0, 9.0) as u8),
-        min: float_of("min"),
-        max: float_of("max"),
+        decimals: real_text(n, "decimalpl")?.map_or(2, |v| v.clamp(0.0, 9.0) as u8),
+        min: real_text(n, "min")?,
+        max: real_text(n, "max")?,
     })
 }
 
 fn axis(n: Node, d: Defaults) -> Result<Axis, DefError> {
-    let said = text_of(n, "indexcount")
-        .parse::<usize>()
-        .ok()
-        .filter(|c| *c > 0);
+    let said = int_text::<usize>(n, "indexcount")?.filter(|c| *c > 0);
     let count = said.unwrap_or(1);
-    if let Some(link) = child(n, "embedinfo").and_then(|e| attr_num(e, "linkobjid")) {
-        let (math, vars) = math(n, d)?;
-        return Ok(Axis::Link {
-            id: link as u32,
-            math,
-            vars,
-            units: text_of(n, "units"),
-        });
+    if let Some(e) = child(n, "embedinfo") {
+        if let Some(link) = int::<u32>(e, "linkobjid")? {
+            let (math, vars) = math(n, d)?;
+            return Ok(Axis::Link {
+                id: link,
+                math,
+                vars,
+                units: text_of(n, "units"),
+            });
+        }
     }
     if child(n, "EMBEDDEDDATA").is_some_and(|e| e.attribute("mmedaddress").is_some()) {
         let mut stored = embedded(n, d, 1, count)?;
@@ -335,11 +395,15 @@ fn axis(n: Node, d: Defaults) -> Result<Axis, DefError> {
         }
         return Ok(Axis::Stored(stored));
     }
-    let mut labels: Vec<(i64, String)> = n
-        .children()
-        .filter(|c| c.has_tag_name("LABEL"))
-        .filter_map(|c| Some((attr_num(c, "index")?, c.attribute("value")?.to_string())))
-        .collect();
+    let mut labels: Vec<(i64, String)> = Vec::new();
+    for c in n.children().filter(|c| c.has_tag_name("LABEL")) {
+        let index = int::<i64>(c, "index")?
+            .ok_or_else(|| DefError::Bad("an axis LABEL has no index".into()))?;
+        let value = c
+            .attribute("value")
+            .ok_or_else(|| DefError::Bad(format!("the axis LABEL {index} has no value")))?;
+        labels.push((index, value.to_string()));
+    }
     if !labels.is_empty() {
         labels.sort_by_key(|l| l.0);
         return Ok(Axis::Labels(labels.into_iter().map(|l| l.1).collect()));
@@ -371,10 +435,7 @@ fn table(n: Node, d: Defaults) -> Result<Kind, DefError> {
 
 fn flag(n: Node, d: Defaults) -> Result<Kind, DefError> {
     let data = embedded(n, d, 1, 1)?;
-    let mask = child(n, "mask")
-        .and_then(|m| m.text())
-        .and_then(num)
-        .map_or(1, |m| m as u64);
+    let mask = int_text::<u64>(n, "mask")?.unwrap_or(1);
     if mask == 0 {
         return Err(DefError::Bad("flag mask is 0".into()));
     }
@@ -387,24 +448,53 @@ fn flag(n: Node, d: Defaults) -> Result<Kind, DefError> {
 
 // ---- writing (ICA-148)
 
-/// The child an element Icarus writes names each open check with (`<icarus_unchecked reading="ImageBase" />`). TunerPro
-/// passes over elements it does not know; Icarus reads them back (`rests_on`).
+/// The child ICA-148's first writer named each open check with (`<icarus_unchecked reading="ImageBase" />`). The reader
+/// still reads it back (`rests_on`); the writer no longer writes it: an element resting on an open check is not written
+/// at all, since TunerPro would let it be edited (ICA-148's review).
 const UNCHECKED: &str = "icarus_unchecked";
 
-/// The largest number an attribute is read back exactly (`num` reads through an f64).
+/// The largest number an attribute is read back exactly (`whole` reads a decimal with a point through an f64).
 const EXACT: u64 = 1 << 53;
 
 /// A definition as a TunerPro XML definition (XDFFORMAT 1.70): the header (title, description, base offset, image size,
 /// categories), constants, tables with their axes (positions, labels, stored breakpoints, links to another element),
-/// switches, formulas with their variables, units, decimals and limits, and what each element rests on that has not been
-/// checked. Reading the text back (`parse`) gives the same definition, except that an element with no id is given the
-/// next one free (TunerPro links elements by id) and a stored axis written as a column is read as a row of the same
-/// breakpoints.
+/// switches, formulas with their variables, units, decimals and limits. Reading the text back (`parse`) gives the same
+/// definition, except that an element with no id is given one not in use (TunerPro links elements by id) and a stored
+/// axis written as a column is read as a row of the same breakpoints.
 ///
 /// Whatever the file cannot hold is refused, never left out: the error names each element and why, so a definition is
-/// written whole or not at all. The text is ASCII (other characters as character references), so its encoding is never
-/// in doubt.
+/// written whole or not at all. That includes an element whose reading rests on a check that is open (`Unchecked`): in
+/// Icarus it is shown but not edited, and nothing in an XDF would stop TunerPro editing it, so it is not written
+/// (`leave_out` takes such elements out, for `def export --partial`). The text is ASCII (other characters as
+/// character references), so its encoding is never in doubt.
 pub fn write(def: &Definition) -> Result<String, DefError> {
+    write_with_checks(def, crate::def::CHECKS_DONE)
+}
+
+/// The open checks `e` rests on (`done` taken as the checks done), each with its reason.
+fn open_gates(e: &Element, done: &[&str]) -> Vec<Unchecked> {
+    let mut v: Vec<Unchecked> = e
+        .rests_on
+        .iter()
+        .copied()
+        .filter(|u| !done.contains(&u.check()))
+        .collect();
+    v.dedup();
+    v
+}
+
+/// Why `e` is not written while its checks are open.
+fn gate_reason(gates: &[Unchecked]) -> String {
+    let u = gates[0];
+    format!(
+        "it is not edited in Icarus while check {} is open ({}), and an XDF cannot stop TunerPro editing it",
+        u.check(),
+        u.reason()
+    )
+}
+
+/// `write` with `done` as the checks done.
+pub(crate) fn write_with_checks(def: &Definition, done: &[&str]) -> Result<String, DefError> {
     let mut problems: Vec<String> = Vec::new();
     if def.ends != crate::table::Ends::default() {
         problems.push(
@@ -467,30 +557,43 @@ pub fn write(def: &Definition) -> Result<String, DefError> {
     }
     w.line(1, "</XDFHEADER>");
 
-    // ids: each element's own, and the next free for one with none
-    let mut next = def
-        .elements
+    // ids: each element's own, and for one with none an id no element has (the one after the highest first)
+    let mut used: std::collections::HashSet<u32> =
+        def.elements.iter().filter_map(|e| e.id).collect();
+    let mut next = used
         .iter()
-        .filter_map(|e| e.id)
         .max()
-        .map_or(1, |m| m.saturating_add(1));
+        .map_or(1, |m| m.checked_add(1).unwrap_or(1));
     for e in &def.elements {
-        let id = e.id.unwrap_or_else(|| {
-            let id = next;
-            next = next.saturating_add(1);
-            id
-        });
+        let name = if e.title.is_empty() {
+            "(untitled)"
+        } else {
+            &e.title
+        };
+        let id = match e.id {
+            Some(id) => id,
+            None => match free_id(&used, next) {
+                Some(id) => {
+                    used.insert(id);
+                    next = id.wrapping_add(1);
+                    id
+                }
+                None => {
+                    problems.push(format!("\"{name}\": no id is left to give it"));
+                    continue;
+                }
+            },
+        };
         let mut why = Vec::new();
+        let gates = open_gates(e, done);
+        if !gates.is_empty() {
+            why.push(gate_reason(&gates));
+        }
         let mut el = Writer::default();
         el.element(e, id, &cats, &mut why);
         if why.is_empty() {
             w.out.push_str(&el.out);
         } else {
-            let name = if e.title.is_empty() {
-                "(untitled)"
-            } else {
-                &e.title
-            };
             problems.push(format!("\"{name}\": {}", why.join("; ")));
         }
     }
@@ -509,24 +612,185 @@ pub fn write(def: &Definition) -> Result<String, DefError> {
     Ok(w.out)
 }
 
-/// Writes `def` as an XDF to `out` (`write`), whole or not at all (a new file in the same folder, then renamed over
-/// `out`). Refused: `out` the same file as `input` (the definition read: a fix is saved as a new file, the one it came
-/// from kept), and anything `write` refuses, before any file is made.
+/// The first id from `from` on (going round past u32::MAX to 0) that is not in `used`; None when every id is.
+fn free_id(used: &std::collections::HashSet<u32>, from: u32) -> Option<u32> {
+    let mut id = from;
+    // at most `used.len()` ids are taken, so one more try than that finds a free one if there is any
+    for _ in 0..=used.len() {
+        if !used.contains(&id) {
+            return Some(id);
+        }
+        id = id.wrapping_add(1);
+    }
+    None
+}
+
+/// `def` without the elements `write` would refuse for resting on a check that is open, and without the elements that
+/// then use one of them (a linked axis, a formula's linked value), for `icarus def export --partial`. Returns the rest
+/// and a line for each element taken out ("title: why").
+pub fn leave_out(def: &Definition) -> (Definition, Vec<String>) {
+    leave_out_with_checks(def, crate::def::CHECKS_DONE)
+}
+
+pub(crate) fn leave_out_with_checks(def: &Definition, done: &[&str]) -> (Definition, Vec<String>) {
+    let shown = |e: &Element| {
+        if e.title.is_empty() {
+            "(untitled)".to_string()
+        } else {
+            e.title.clone()
+        }
+    };
+    let mut out = def.clone();
+    let mut why = Vec::new();
+    let mut gone: Vec<u32> = Vec::new();
+    out.elements.retain(|e| {
+        let gates = open_gates(e, done);
+        if gates.is_empty() {
+            return true;
+        }
+        why.push(format!("{}: {}", shown(e), gate_reason(&gates)));
+        gone.extend(e.id);
+        false
+    });
+    // what used an element taken out has lost its axis or a value of its formula: out too, until nothing more goes
+    loop {
+        let uses_gone = |e: &Element| -> Option<u32> {
+            let mut ids: Vec<u32> = Vec::new();
+            let vars: Vec<&Var> = match &e.kind {
+                Kind::Constant(d) => d.vars.iter().collect(),
+                Kind::Table(t) => {
+                    let mut v: Vec<&Var> = t.z.vars.iter().collect();
+                    for a in [&t.x, &t.y] {
+                        match a {
+                            Axis::Stored(d) => v.extend(&d.vars),
+                            Axis::Link { id, vars, .. } => {
+                                ids.push(*id);
+                                v.extend(vars);
+                            }
+                            _ => {}
+                        }
+                    }
+                    v
+                }
+                Kind::Flag(_) => vec![],
+            };
+            ids.extend(vars.iter().filter_map(|v| match v.source {
+                Source::Element(id) => Some(id),
+                Source::Address { .. } => None,
+            }));
+            ids.into_iter().find(|id| gone.contains(id))
+        };
+        let Some(i) = out.elements.iter().position(|e| uses_gone(e).is_some()) else {
+            break;
+        };
+        let e = out.elements.remove(i);
+        let used = uses_gone(&e).unwrap_or(0);
+        let name = def
+            .by_id(used)
+            .map_or(format!("0x{used:X}"), |u| format!("\"{}\"", u.title));
+        why.push(format!("{}: it uses {name}, which is left out", shown(&e)));
+        gone.extend(e.id);
+    }
+    (out, why)
+}
+
+/// Writes `def` as an XDF to `out` (`write`), whole or not at all. Refused before any file is made: anything `write`
+/// refuses; `out` the same file as one of `sources` (the definition read and every base it was built from: a fix is
+/// saved as a new file, the ones it came from kept); `out` a symbolic link, or anything but a regular file; and `out`
+/// already there unless `replace` (a replaced file keeps its permissions). A new file is never put over one that
+/// appeared meanwhile: it is linked into place, which fails if the name is taken.
 pub fn save(
     def: &Definition,
-    input: Option<&std::path::Path>,
+    sources: &[&std::path::Path],
     out: &std::path::Path,
+    replace: bool,
 ) -> Result<(), String> {
-    if let Some(input) = input {
-        if same_file(input, out) {
+    let shown = out.display();
+    for s in sources {
+        if same_file(s, out) {
             return Err(format!(
-                "{} is the definition being read: give the new XDF another name",
-                out.display()
+                "{shown} is {}: give the new XDF another name",
+                if sources.first() == Some(s) {
+                    "the definition being read".to_string()
+                } else {
+                    format!("a file the definition is built from ({})", s.display())
+                }
             ));
         }
     }
+    let there = match std::fs::symlink_metadata(out) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "{shown} is a symbolic link: give the new XDF's own path"
+            ))
+        }
+        Ok(m) if !m.is_file() => return Err(format!("{shown} is there and is not a regular file")),
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{shown}: {e}")),
+    };
+    if there.is_some() && !replace {
+        return Err(format!(
+            "{shown} is already there: pass --force to replace it"
+        ));
+    }
     let text = write(def).map_err(|e| e.to_string())?;
-    crate::sidecar::write_whole(out, &text).map_err(|e| format!("{}: {e}", out.display()))
+    put(out, &text, there.map(|m| m.permissions())).map_err(|e| format!("{shown}: {e}"))
+}
+
+/// Writes `text` to `out` through a new file in the same folder, flushed with its folder. With `replace` (the
+/// permissions of the file there) the new file takes them and is renamed over it; without, it is linked into place (the
+/// link fails when the name is taken, so nothing that appeared meanwhile is replaced). The new file is taken away on any
+/// error.
+fn put(
+    out: &std::path::Path,
+    text: &str,
+    replace: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = out.with_file_name(format!(".{name}.new-{}", std::process::id()));
+    let sync_folder = || match out.parent().map(|p| {
+        std::fs::File::open(if p.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            p
+        })
+    }) {
+        Some(Ok(d)) => d.sync_all(),
+        _ => Ok(()),
+    };
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp);
+    let mut f = made?;
+    let written = (|| {
+        f.write_all(text.as_bytes())?;
+        if let Some(p) = &replace {
+            f.set_permissions(p.clone())?;
+        }
+        f.sync_all()?;
+        sync_folder()?;
+        match replace {
+            Some(_) => std::fs::rename(&tmp, out),
+            None => match std::fs::hard_link(&tmp, out) {
+                Ok(()) => std::fs::remove_file(&tmp),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+                // a filesystem without hard links: the name checked once more, then the rename
+                Err(_) if std::fs::symlink_metadata(out).is_err() => std::fs::rename(&tmp, out),
+                Err(e) => Err(e),
+            },
+        }
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_folder()
 }
 
 /// Whether `a` and `b` name one file (the same path written two ways, or two links to one file).
@@ -627,9 +891,6 @@ impl Writer {
                 2,
                 &format!("<CATEGORYMEM index=\"{i}\" category=\"{k}\" />"),
             );
-        }
-        for u in &e.rests_on {
-            self.line(2, &format!("<{UNCHECKED} reading=\"{}\" />", u.name()));
         }
         match &e.kind {
             Kind::Constant(d) => {
@@ -1456,8 +1717,6 @@ second line</description>
     <description>exhaust gas recirculation duty by gear</description>
     <CATEGORYMEM index="0" category="2" />
     <CATEGORYMEM index="1" category="3" />
-    <icarus_unchecked reading="ValueOrder" />
-    <icarus_unchecked reading="ImageStart" />
     <XDFAXIS id="x"><indexcount>2</indexcount><LABEL index="0" value="first &amp; second" /><LABEL index="1" value="third" /></XDFAXIS>
     <XDFAXIS id="y"><indexcount>2</indexcount><embedinfo type="3" linkobjid="0x1" /><units>rpm</units><MATH equation="X/2"><VAR id="X" /></MATH></XDFAXIS>
     <XDFAXIS id="z">
@@ -1515,12 +1774,10 @@ second line</description>
         let def = parse(ROUND).unwrap().definition;
         assert_eq!(def.description, "Made up: 20 °C <cold>\nsecond line");
         let back = parse(&write(&def).unwrap()).unwrap().definition;
-        // what ICA-135 classifies by (the title, the description, the categories) is kept, and so is what an element
-        // rests on (ICA-199)
+        // what ICA-135 classifies by (the title, the description, the categories) is kept
         let egr = back.element("EGR duty").unwrap();
         assert_eq!(egr.categories, ["EGR", "Emissions"]);
         assert_eq!(egr.description, "exhaust gas recirculation duty by gear");
-        assert_eq!(egr.rests_on, [Unchecked::ValueOrder, Unchecked::ImageStart]);
         assert_eq!(
             back.element("Fuel map").unwrap().categories,
             ["Fuel \"base\""]
@@ -1550,8 +1807,38 @@ second line</description>
         }
     }
 
-    /// An element whose id is missing gets the next one free; a stored axis kept as a column is written as a row of the
-    /// same breakpoints.
+    /// ICA-148's review: an element that Icarus shows but does not edit while a check is open is not written (TunerPro
+    /// would edit it): refused by name with the check, written once the check is done (without the gate, which then
+    /// has no use); `leave_out` takes it out and what uses it, naming each.
+    #[test]
+    fn an_element_resting_on_an_open_check_is_not_written() {
+        let mut def = parse(ROUND).unwrap().definition;
+        def.elements[0].rests_on = vec![Unchecked::ValueOrder, Unchecked::ImageStart];
+        let err = write(&def).unwrap_err().to_string();
+        assert!(
+            err.contains("\"Fuel map\": it is not edited in Icarus while check ICA-55 is open")
+                && err.contains("cannot stop TunerPro editing it"),
+            "{err}"
+        );
+        assert!(err.contains("cannot hold one part"), "{err}");
+        let text = write_with_checks(&def, &["ICA-55"]).unwrap();
+        assert!(!text.contains(UNCHECKED));
+        assert!(parse(&text).unwrap().definition.element("Fuel map").is_ok());
+
+        // the map whose row axis is linked to it goes with it
+        let (rest, why) = leave_out(&def);
+        let titles: Vec<&str> = rest.elements.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Gain", "Trim", "Fan switch"]);
+        assert_eq!(why.len(), 2, "{why:?}");
+        assert!(why[0].starts_with("Fuel map: it is not edited in Icarus while check ICA-55"));
+        assert_eq!(why[1], "EGR duty: it uses \"Fuel map\", which is left out");
+        let back = parse(&write(&rest).unwrap()).unwrap().definition;
+        assert_eq!(back, rest);
+        assert_eq!(leave_out(&rest).1, Vec::<String>::new());
+    }
+
+    /// An element whose id is missing gets one not in use (the one after the highest, or from the start when the
+    /// highest is the last there is); a stored axis kept as a column is written as a row of the same breakpoints.
     #[test]
     fn ids_are_given_and_a_column_axis_is_written_as_a_row() {
         let mut def = parse(ROUND).unwrap().definition;
@@ -1573,6 +1860,23 @@ second line</description>
         };
         assert_eq!(def.table(&rom, a).unwrap().x, ["4", "8", "12"]);
         assert_eq!(back.table(&rom, b).unwrap().x, ["4", "8", "12"]);
+
+        // the highest id is u32::MAX: two elements with none get two ids no element has (before, both got u32::MAX)
+        let mut def = parse(ROUND).unwrap().definition;
+        def.elements[2].id = Some(u32::MAX);
+        def.elements[3].id = None;
+        def.elements[4].id = None;
+        let ids: Vec<Option<u32>> = parse(&write(&def).unwrap())
+            .unwrap()
+            .definition
+            .elements
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, [Some(1), Some(2), Some(u32::MAX), Some(3), Some(4)]);
+        let used: std::collections::HashSet<u32> = [1, 2, 3].into();
+        assert_eq!(free_id(&used, 1), Some(4));
+        assert_eq!(free_id(&used, u32::MAX), Some(u32::MAX));
     }
 
     /// What an XDF cannot hold is refused by the element's name, all of them at once, and no file is made.
@@ -1616,51 +1920,92 @@ second line</description>
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("out.xdf");
-        assert!(save(&def, None, &out).is_err());
+        assert!(save(&def, &[], &out, false).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no file made");
 
-        // a reading a newer Icarus wrote leaves that element out, with the reason
-        let newer = ROUND.replace("reading=\"ImageStart\"", "reading=\"SomethingNew\"");
-        let p = parse(&newer).unwrap();
-        assert!(p.definition.element("EGR duty").is_err());
-        assert!(
-            p.skipped[0].starts_with("EGR duty: it rests on a reading this Icarus does not know"),
-            "{:?}",
-            p.skipped
-        );
+        // a reading a newer Icarus wrote leaves that element out, with the reason; one this Icarus knows is read
+        for (reading, kept) in [("SomethingNew", false), ("ImageStart", true)] {
+            let text = ROUND.replace(
+                "<title>EGR duty</title>",
+                &format!("<title>EGR duty</title><icarus_unchecked reading=\"{reading}\" />"),
+            );
+            let p = parse(&text).unwrap();
+            assert_eq!(p.definition.element("EGR duty").is_ok(), kept);
+            if kept {
+                assert_eq!(
+                    p.definition.element("EGR duty").unwrap().rests_on,
+                    [Unchecked::ImageStart]
+                );
+            } else {
+                assert!(
+                    p.skipped[0]
+                        .starts_with("EGR duty: it rests on a reading this Icarus does not know"),
+                    "{:?}",
+                    p.skipped
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `save` never writes over the definition read (however its path is written) and leaves only the new file.
+    /// `save` never writes over a file the definition was read from (however its path is written, a base included),
+    /// a symbolic link, or a file already there without `replace`; with it, the file is replaced whole and keeps its
+    /// permissions; only the new file is left.
     #[test]
-    fn save_keeps_the_definition_read_and_writes_whole() {
+    fn save_keeps_what_it_should_and_writes_whole() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("icarus-xdf-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let input = dir.join("in.xdf");
+        let base = dir.join("base.xml");
         std::fs::write(&input, ROUND).unwrap();
+        std::fs::write(&base, "a base").unwrap();
         let def = parse(ROUND).unwrap().definition;
         for same in [
             input.clone(),
             dir.join("sub/../in.xdf"),
             dir.join("./in.xdf"),
         ] {
-            let err = save(&def, Some(&input), &same).unwrap_err();
-            assert!(err.contains("is the definition being read"), "{err}");
+            for replace in [false, true] {
+                let err = save(&def, &[&input, &base], &same, replace).unwrap_err();
+                assert!(err.contains("is the definition being read"), "{err}");
+            }
         }
+        let err = save(&def, &[&input, &base], &base, true).unwrap_err();
+        assert!(err.contains("a file the definition is built from"), "{err}");
         std::fs::hard_link(&input, dir.join("link.xdf")).unwrap();
-        assert!(save(&def, Some(&input), &dir.join("link.xdf")).is_err());
+        assert!(save(&def, &[&input], &dir.join("link.xdf"), true).is_err());
+        std::os::unix::fs::symlink(dir.join("elsewhere.xdf"), dir.join("sym.xdf")).unwrap();
+        let err = save(&def, &[&input], &dir.join("sym.xdf"), true).unwrap_err();
+        assert!(err.contains("is a symbolic link"), "{err}");
+        assert!(!dir.join("elsewhere.xdf").exists());
         assert_eq!(std::fs::read_to_string(&input).unwrap(), ROUND, "untouched");
+        assert_eq!(
+            std::fs::read_to_string(&base).unwrap(),
+            "a base",
+            "untouched"
+        );
 
         let out = dir.join("out.xdf");
         std::fs::write(&out, "an older export").unwrap();
-        save(&def, Some(&input), &out).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = save(&def, &[&input], &out, false).unwrap_err();
+        assert!(err.contains("is already there: pass --force"), "{err}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "an older export");
+        save(&def, &[&input], &out, true).unwrap();
         assert_eq!(
             parse(&std::fs::read_to_string(&out).unwrap())
                 .unwrap()
                 .definition,
             def
         );
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the replaced file's permissions kept"
+        );
+        save(&def, &[&input], &dir.join("new.xdf"), false).unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1668,9 +2013,98 @@ second line</description>
         names.sort();
         assert_eq!(
             names,
-            ["in.xdf", "link.xdf", "out.xdf", "sub"],
+            ["base.xml", "in.xdf", "link.xdf", "new.xdf", "out.xdf", "sub", "sym.xdf"],
             "no temporary file left"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-148's review (bugs in the reader before it): numbers are read as written or refused, never cut to fit. A
+    /// size of 272 bits (was read as 16), an id past 32 bits (was cut), a fraction for an address (was 16 for 16.5), a
+    /// word for a limit (was dropped, so no limit), and a stride backward (was read as packed) each leave their element
+    /// out with the reason; "12.000000" is still 12.
+    #[test]
+    fn numbers_are_read_as_written_or_refused() {
+        let one = |embedded: &str, extra: &str| {
+            format!(
+                r#"<XDFFORMAT version="1.70"><XDFHEADER /><XDFCONSTANT uniqueid="0x1"><title>V</title>
+                <EMBEDDEDDATA {embedded} />{extra}</XDFCONSTANT></XDFFORMAT>"#
+            )
+        };
+        let why = |text: String| {
+            let p = parse(&text).unwrap();
+            assert!(p.definition.elements.is_empty(), "{text}");
+            p.skipped[0].clone()
+        };
+        let w = why(one(r#"mmedaddress="0x10" mmedelementsizebits="272""#, ""));
+        assert!(
+            w.contains("mmedelementsizebits of <EMBEDDEDDATA> is 272, past what it can be"),
+            "{w}"
+        );
+        let w = why(one(r#"mmedaddress="16.5""#, ""));
+        assert!(
+            w.contains("mmedaddress of <EMBEDDEDDATA> is \"16.5\", not a whole number"),
+            "{w}"
+        );
+        let w = why(one(r#"mmedaddress="0x10""#, "<max>lots</max>"));
+        assert!(w.contains("<max> is \"lots\""), "{w}");
+        let w = why(one(r#"mmedaddress="0x10" mmedminorstridebits="-8""#, ""));
+        assert!(w.contains("a stride backward"), "{w}");
+        let w = why(one(r#"mmedaddress="0x10""#, "")
+            .replace("uniqueid=\"0x1\"", "uniqueid=\"0x100000000\""));
+        assert!(
+            w.contains("uniqueid of <XDFCONSTANT> is 4294967296, past what it can be"),
+            "{w}"
+        );
+        let p = parse(&one(
+            r#"mmedaddress="12.000000" mmedelementsizebits="16""#,
+            "",
+        ))
+        .unwrap();
+        let Kind::Constant(d) = &p.definition.elements[0].kind else {
+            panic!()
+        };
+        assert_eq!((d.address, d.cell.bits), (12, 16));
+        // a header number that does not read refuses the file
+        assert!(parse(
+            r#"<XDFFORMAT><XDFHEADER><BASEOFFSET offset="-1" /></XDFHEADER></XDFFORMAT>"#
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("offset of <BASEOFFSET> is -1"));
+    }
+
+    /// ICA-148's review (a bug in the reader before it): a table whose count is past any image is left out at load,
+    /// by name, and a table read from an image numbers its axes only after its values are read, so a huge count never
+    /// makes that many labels.
+    #[test]
+    fn a_table_past_any_image_is_left_out() {
+        let text = r#"<XDFFORMAT version="1.70"><XDFHEADER />
+  <XDFTABLE uniqueid="0x1"><title>Huge</title>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x0" mmedelementsizebits="8" mmedrowcount="1000000000000" mmedcolcount="1" /></XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x2"><title>Small</title>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x0" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="1" /></XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>"#;
+        let p = parse(text).unwrap();
+        assert_eq!(p.definition.elements.len(), 1);
+        assert!(
+            p.skipped[0]
+                .starts_with("Huge: its values are 1000000000000 x 1 cells, more than any image"),
+            "{:?}",
+            p.skipped
+        );
+        // built by hand, past the readers' check: the image is too small, and no label is made first
+        let mut def = p.definition;
+        let Kind::Table(t) = &mut def.elements[0].kind else {
+            panic!()
+        };
+        t.z.rows = 1_000_000_000_000;
+        t.y = Axis::Index(1_000_000_000_000);
+        let t = t.clone();
+        let started = std::time::Instant::now();
+        assert!(def.table(&Rom::new(vec![0; 16]), &t).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

@@ -58,11 +58,14 @@ const HELP: &str = "icarus: vehicle tuning, learning and diagnostics
 Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf, an ASAM .a2l or an EcuFlash or RomRaider .xml
 definition, whose bases are read from the same folder):
   icarus def DEF [--find TEXT]               what a definition describes (with --find: the matching maps)
-  icarus def export DEF --xdf OUT.xdf [--partial]
-                                             the definition written as a TunerPro XDF (an A2L's opens in TunerPro; a
-                                             fixed definition saved). Never over DEF; written whole or not at all;
-                                             an element the XDF cannot hold is named and nothing is written; elements
-                                             Icarus did not read from DEF stop it unless --partial
+  icarus def export DEF --xdf OUT.xdf [--partial] [--force]
+                                             the definition written as a TunerPro XDF (a fixed definition saved; an
+                                             A2L's opens in TunerPro once its checks are done). Never over DEF or a
+                                             file it was built from, nor over another file without --force; written
+                                             whole or not at all; an element the XDF cannot hold is named and nothing
+                                             is written. Elements Icarus did not read, and elements resting on an
+                                             open check (TunerPro would let them be edited), stop it; --partial
+                                             writes the XDF without them, listing each
   icarus show IMAGE.bin DEF NAME [--tsv [--rows A-B --cols C-D]]
                                              one map or value from an image, in real units; --tsv: a table (or the rows
                                              and columns given, from 0) as tab-separated text with its axes
@@ -865,6 +868,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--tsv",
             "--smooth",
             "--partial",
+            "--force",
         ]
         .contains(&a[i].as_str())
         {
@@ -930,39 +934,55 @@ fn kind_name(k: &Kind) -> &'static str {
     }
 }
 
-/// `icarus def export DEF --xdf OUT.xdf [--partial]` (ICA-148): a definition written as a TunerPro XDF. Refused: an
-/// element the XDF cannot hold (each named, no file made), OUT the definition read, and, without --partial, a
-/// definition of which Icarus left elements out when it read it (the XDF would lack them).
+/// `icarus def export DEF --xdf OUT.xdf [--partial] [--force]` (ICA-148): a definition written as a TunerPro XDF.
+/// Refused: an element the XDF cannot hold (each named, no file made); OUT one of the files the definition was read
+/// from, a symbolic link, or already there without --force; and, without --partial, a definition of which some
+/// elements would be missing from the XDF: those Icarus did not read, and those resting on a check that is open (an
+/// XDF cannot stop TunerPro editing them). --partial writes the XDF without them, listing each; it never writes one of
+/// the second kind.
 fn cmd_def_export(a: &[String]) -> Result<(), String> {
     let args = parse_args(a, &["xdf"])?;
-    let usage = "usage: icarus def export DEF.xdf|.a2l --xdf OUT.xdf [--partial]";
+    let usage = "usage: icarus def export DEF.xdf|.a2l|.xml --xdf OUT.xdf [--partial] [--force]";
     let ([path], Some(out)) = (args.pos.as_slice(), args.opt("xdf")) else {
         return Err(usage.into());
     };
     let p =
         icarus_core::def::load(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-    if !p.skipped.is_empty() {
-        let list: String = p.skipped.iter().map(|s| format!("\n  {s}")).collect();
+    let (def, gated) = icarus_core::xdf::leave_out(&p.definition);
+    let mut missing: Vec<String> = p
+        .skipped
+        .iter()
+        .map(|s| format!("{s} (not read by Icarus)"))
+        .collect();
+    missing.extend(gated);
+    if !missing.is_empty() {
+        let list: String = missing.iter().map(|s| format!("\n  {s}")).collect();
         if args.opt("partial").is_none() {
             return Err(format!(
-                "{} element(s) of {path} were not read by Icarus, so {out} would lack them:{list}\nNothing was written. \
-                 Pass --partial to write the XDF without them.",
-                p.skipped.len()
+                "{} element(s) of {path} would be missing from {out}:{list}\nNothing was written. Pass --partial to \
+                 write the XDF without them.",
+                missing.len()
+            ));
+        }
+        if def.elements.is_empty() {
+            return Err(format!(
+                "every element of {path} would be missing from {out}:{list}\nNothing was written."
             ));
         }
         eprintln!(
-            "note: {out} is written without {} element(s) Icarus did not read from {path}:{list}",
-            p.skipped.len()
+            "note: {out} is written without {} element(s) of {path}:{list}",
+            missing.len()
         );
     }
     icarus_core::xdf::save(
-        &p.definition,
-        Some(std::path::Path::new(path)),
+        &def,
+        &[std::path::Path::new(path)],
         std::path::Path::new(out),
+        args.opt("force").is_some(),
     )?;
     println!(
         "Wrote {out}: {} element(s) of {path} as a TunerPro definition.",
-        p.definition.elements.len()
+        def.elements.len()
     );
     Ok(())
 }

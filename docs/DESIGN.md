@@ -1432,37 +1432,49 @@ simulated vehicle on it, a stand-in like every `sim:` form, and the tests run th
 ## A definition written as an XDF (ICA-148)
 
 `xdf::write` in icarus-core writes a `Definition` as a TunerPro XML definition (XDFFORMAT 1.70), and `icarus def export
-DEF --xdf OUT.xdf` uses it. So a definition read from an A2L can be opened in TunerPro, and a definition I fixed can be
-saved. The rules:
+DEF --xdf OUT.xdf` uses it. So a definition I fixed can be saved, and an A2L's maps can be opened in TunerPro once the
+checks they rest on are done. The rules:
 
 1. **Whole or refused.** It writes the header (title, description, base offset, image size, categories), values,
    tables with every kind of axis (positions, labels, stored breakpoints, a link to another element), switches,
    formulas with their other values (`VAR` of type `link` or `address`), units, decimals and limits. Anything an XDF
    cannot hold is refused by the element's name, all of them in one message, and no file is made: a stored axis that
    is a block rather than one line, a number that is not finite, a character XML cannot hold, more than 9 decimals, an
-   address past 2^53 (the reader reads numbers through a 64-bit float), lookups past a table's ends that are not the
-   default. Nothing is left out quietly.
+   address past 2^53, lookups past a table's ends that are not the default. Nothing is left out quietly.
 2. **Reads back equal.** Reading a written XDF, writing it and reading it again gives an equal `Definition` and the same
-   text. An element with no id (an A2L's) is given the next id free, since TunerPro links elements by id. A stored
-   axis kept as a column is written as a row of the same cells. A formula is written with only the parentheses it
-   needs; `a + (-10)` is written `a-10`, the same value.
-3. **Open checks travel with the element.** What an element rests on that is not checked (ICA-199: an A2L's
-   `ImageBase`, `ValueOrder` and so on) is written as `<icarus_unchecked reading="..." />` children, and the reader
-   reads them back. So an A2L's element is still not edited from its XDF while ICA-55 is open. A name the reader does
-   not know leaves that element out, with the reason. TunerPro is expected to pass over these children (not yet
-   checked in TunerPro), and a file TunerPro saves again may lose them.
+   text. An element with no id (an A2L's) is given an id no element has (the one after the highest, or the first free
+   one from the start when the highest is the last there is; refused when none is free), since TunerPro links elements
+   by id. A stored axis kept as a column is written as a row of the same cells. A formula is written with only the
+   parentheses it needs; `a + (-10)` is written `a-10`, the same value.
+3. **No element that rests on an open check.** Icarus shows such an element but does not edit it (ICA-199: an A2L's
+   `ImageBase`, `ValueOrder`, an EcuFlash map's `RomTableOrder`). Nothing in an XDF would stop TunerPro editing it, and
+   the image could then be flashed. So `write` refuses it by name, with the check, and `--partial` writes the XDF
+   without it (and without anything that uses it: a linked axis, a formula's linked value), listing each. While ICA-55
+   is open, no A2L element is exported. Once a check is listed in `CHECKS_DONE`, its elements are written. The reader
+   still reads the `icarus_unchecked` children the first writer wrote, so such a file keeps its gate in Icarus.
 4. **Emissions words kept.** ICA-135 is not built yet, so a `Definition` carries no emissions class. What it will
    classify by (each element's title, description and categories, which hold an A2L's `FUNCTION`s) is written
    unchanged and read back the same, so a re-export cannot drop a class.
-5. **Never over the definition read.** `xdf::save` refuses an output that is the input file, however the path is
-   written (the same file by device and inode, or the same name in the same folder). It writes through the sidecar's
-   whole-or-nothing write (a new file in the same folder, flushed, renamed over the output).
-6. **What the reader left out stops the export.** When Icarus did not read some elements of DEF, `def export` lists
-   them and writes nothing, unless `--partial` says to write the XDF without them.
+5. **Never over a file it came from, nor over another by surprise.** `xdf::save` refuses an output that is one of the
+   files the definition was read from (the definition and each base it was built from), however the path is written
+   (the same file by device and inode, or the same name in the same folder). It refuses a symbolic link, anything but
+   a regular file, and a file already there unless `--force`. A new file is written in the same folder, flushed, and
+   linked into place, which fails if the name was taken meanwhile; with `--force` it is renamed over the old file and
+   keeps the old file's permissions.
+6. **What would be missing stops the export.** When Icarus did not read some elements of DEF, or some rest on an open
+   check, `def export` lists them and writes nothing, unless `--partial` says to write the XDF without them. With
+   nothing left to write, it writes nothing.
 
 The text is ASCII: every other character is written as a character reference, so the file's encoding is never in
 doubt. The sidecar is keyed to a definition's bytes, so an exported XDF starts with no sidecar of its own (favorites
 included).
+
+**The XDF reader reads numbers as written** (ICA-148's review). Before, it read every number through a 64-bit float and
+cut it to fit: a size of 272 bits was read as 16, an id past 32 bits was cut, an address of 16.5 was 16, a word where a
+limit belongs dropped the limit, and a stride backward was read as packed. Now each is refused with the reason: in an
+element, that element is left out; in the header, the file. "12.000000" is still 12. A table whose count is past any
+image Icarus opens (`Definition::oversized`, 32 MiB) is left out at load by name, in every format. `Definition::table`
+reads the values before it numbers the axes, so a huge count is refused by the image's size before any label is made.
 
 ## EcuFlash and RomRaider definitions (ICA-147)
 
