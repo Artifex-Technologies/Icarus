@@ -160,7 +160,7 @@ impl Definition {
             )));
         }
         let before = self.values(rom, d)?;
-        let targets = self.targets(rom, table, d, &before, block, op)?;
+        let targets = self.targets(rom, table, &before, block, op)?;
         // the bytes of every cell, to put back if one is refused
         let mut kept = Vec::new();
         for &((r, c), _) in &targets {
@@ -213,7 +213,6 @@ impl Definition {
         &self,
         rom: &Rom,
         table: Option<&Table>,
-        d: &Data,
         before: &[Vec<f64>],
         block: Block,
         op: &Op,
@@ -237,18 +236,11 @@ impl Definition {
                         block.cols()
                     )));
                 }
-                // a cell pasted as it is now, or as the map shows it (its decimals), is left as it is: text copied
-                // at the shown decimals changes no cell nobody touched
-                let unchanged = |p: f64, now: f64| {
-                    p == now
-                        || fmt_num(now, d.decimals)
-                            .parse::<f64>()
-                            .is_ok_and(|s| s == p)
-                };
+                // a cell pasted as exactly what it holds is left as it is (a copy pasted back writes nothing)
                 block
                     .cells()
                     .map(|(r, c)| ((r, c), v[r - block.top][c - block.left]))
-                    .filter(|&((r, c), p)| !unchanged(p, before[r][c]))
+                    .filter(|&((r, c), p)| p != before[r][c])
                     .map(|(rc, p)| (rc, Target::Value(p)))
                     .collect()
             }
@@ -355,10 +347,10 @@ impl Definition {
             .collect())
     }
 
-    /// An axis of `count` positions as text and as numbers: each breakpoint as the shortest text that reads back as
-    /// exactly the number (stored or linked breakpoints, labels that are all numbers, positions 0, 1, 2...), with the
-    /// numbers; labels that are not all numbers as they are written, with none. A list of numbers of another length
-    /// than `count` is none.
+    /// An axis of `count` positions as text and as numbers: each breakpoint as the shortest decimal that is the same
+    /// breakpoint (`same_point`: 0.3 for a stored 0.30000000000000004), for stored or linked breakpoints, labels that are
+    /// all numbers, positions 0, 1, 2..., with the numbers; labels that are not all numbers as they are written, with
+    /// none. A list of numbers of another length than `count` is none.
     fn axis_points(
         &self,
         rom: &Rom,
@@ -366,7 +358,7 @@ impl Definition {
         count: usize,
     ) -> Result<(Vec<String>, Option<Vec<f64>>), DefError> {
         let numbers = |v: Vec<f64>| {
-            let text = v.iter().map(|n| n.to_string()).collect();
+            let text = v.iter().map(|n| point_text(*n)).collect();
             (text, Some(v).filter(|v| v.len() == count))
         };
         Ok(match (self.axis_numbers(rom, axis)?, axis) {
@@ -496,7 +488,7 @@ fn place(
     what: &str,
 ) -> Result<usize, DefError> {
     let same = |g: &str, i: usize| match numbers {
-        Some(n) => g.trim().parse::<f64>().is_ok_and(|g| g == n[i]),
+        Some(n) => g.trim().parse::<f64>().is_ok_and(|g| same_point(g, n[i])),
         None => g.trim() == text[i].trim(),
     };
     let starts: Vec<usize> = if given.len() > text.len() {
@@ -522,6 +514,22 @@ fn place(
             more.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")
         ))),
     }
+}
+
+/// Whether two breakpoints are the same: equal to within a millionth of a millionth of their size, what a number loses
+/// written to fifteen digits (a spreadsheet's) and read back, so 0.3 is a stored 0.30000000000000004 and 0.3 is not a
+/// stored 1/3.
+fn same_point(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
+}
+
+/// A breakpoint as the shortest decimal that is the same breakpoint (`same_point`).
+fn point_text(n: f64) -> String {
+    (0..17)
+        .filter_map(|digits| format!("{n:.digits$e}").parse::<f64>().ok())
+        .find(|v| same_point(*v, n))
+        .unwrap_or(n)
+        .to_string()
 }
 
 /// A list of breakpoints for a message: the first eight, then how many in all.
@@ -899,8 +907,7 @@ mod tests {
             .starts_with("line 3 has 2 values"));
     }
 
-    /// A map of 3 x 3 hundredths shown at one decimal (X/100): copied and pasted back as it is, not one byte changes,
-    /// nor when the text has the shown values (0.1 for 0.07, a spreadsheet's copy of the window's cells).
+    /// A map of 3 x 3 hundredths shown at one decimal (X/100): copied and pasted back as it is, not one byte changes.
     #[test]
     fn a_copy_pasted_back_changes_nothing() {
         let mut d = data(0, 3, 3);
@@ -931,22 +938,71 @@ mod tests {
         let (b, v) = def.from_tsv(&rom, t, &text).unwrap();
         assert_eq!(run(&def, &mut rom, b, Op::Values(v)).unwrap(), vec![]);
         assert!(rom.changes().is_empty(), "not one byte changed");
-        let shown: String = def
-            .values(&rom, &t.z)
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(r, row)| {
-                let cells: Vec<String> = row.iter().map(|n| fmt_num(*n, 1)).collect();
-                format!("{r}\t{}\n", cells.join("\t"))
-            })
-            .collect();
-        let (b, v) = def
-            .from_tsv(&rom, t, &format!("\t1000\t2000\t4000\n{shown}"))
+    }
+
+    /// A paste writes what it says: 11, 11, 11 over a quarter-step map shown at no decimals (10.75, 10.75, 10.0, all
+    /// shown as 11 or 10) changes all three, not only the one whose shown value differs.
+    #[test]
+    fn a_paste_writes_cells_that_only_look_the_same() {
+        let mut d = data(0, 1, 3);
+        d.math = Expr::parse("X/4").unwrap();
+        d.decimals = 0;
+        let def = Definition {
+            elements: vec![el(
+                "Quarter",
+                Kind::Table(Table {
+                    x: Axis::Index(3),
+                    y: Axis::Index(1),
+                    z: d,
+                }),
+            )],
+            ..Default::default()
+        };
+        let mut rom = Rom::new(vec![43, 43, 40, 0]);
+        let Kind::Table(t) = &def.elements[0].kind else {
+            panic!()
+        };
+        let (b, v) = def.from_tsv(&rom, t, "\t0\t1\t2\n0\t11\t11\t11\n").unwrap();
+        assert_eq!(run(&def, &mut rom, b, Op::Values(v)).unwrap().len(), 3);
+        assert_eq!(&rom.bytes()[..3], &[44, 44, 44]);
+    }
+
+    /// A breakpoint survives a spreadsheet: a tenth-a-step axis's 0.30000000000000004 is written as 0.3, and the same
+    /// text with fifteen digits (0.300000000000000) still names that column; 0.31 does not.
+    #[test]
+    fn breakpoints_match_through_a_spreadsheet() {
+        let mut axis = data(0x0C, 1, 3);
+        axis.math = Expr::parse("X*0.1").unwrap();
+        let def = Definition {
+            elements: vec![el(
+                "Spark",
+                Kind::Table(Table {
+                    x: Axis::Stored(axis),
+                    y: Axis::Index(3),
+                    z: data(0, 3, 3),
+                }),
+            )],
+            ..Default::default()
+        };
+        let mut img = vec![0u8; 0x10];
+        img[..9].copy_from_slice(&[20, 40, 80, 30, 50, 70, 40, 60, 100]);
+        img[0x0C..0x0F].copy_from_slice(&[1, 2, 3]);
+        let rom = Rom::new(img);
+        let Kind::Table(t) = &def.elements[0].kind else {
+            panic!()
+        };
+        assert_eq!(0.1 * 3.0, 0.30000000000000004);
+        let text = def.tsv(&rom, t, Block::new((0, 2), (0, 2))).unwrap();
+        assert_eq!(text, "deg\t0.3\n0\t40\n");
+        let (b, _) = def
+            .from_tsv(
+                &rom,
+                t,
+                "deg\t0.200000000000000\t0.300000000000000\n0\t20\t40\n",
+            )
             .unwrap();
-        assert_eq!(v[0], vec![0.1, 0.1, 1.0], "as the map shows them");
-        assert_eq!(run(&def, &mut rom, b, Op::Values(v)).unwrap(), vec![]);
-        assert!(rom.changes().is_empty());
+        assert_eq!(b, Block::new((0, 1), (0, 2)));
+        assert!(def.from_tsv(&rom, t, "deg\t0.31\n0\t40\n").is_err());
     }
 
     /// An axis that repeats a breakpoint (4000, 4000, 4000; an all-zero stored axis) holds a shorter run in more than one
@@ -997,12 +1053,17 @@ mod tests {
             .contains("in 2 places"));
         assert!(get(&def, &rom, "deg\t0\t0.3\n1\t25\t35\n")
             .unwrap_err()
-            .contains("are not the map's (0, 0, 0.3333333333333333)"));
+            .contains("are not the map's (0, 0, 0.33333333333"));
         let Kind::Table(t) = &def.elements[0].kind else {
             panic!()
         };
         let text = def.tsv(&rom, t, Block::new((1, 1), (1, 2))).unwrap();
-        assert_eq!(text, "deg\t0\t0.3333333333333333\n1\t25\t35\n");
+        let third = point_text(1.0 / 3.0);
+        assert!(
+            third.len() < 16 && same_point(third.parse().unwrap(), 1.0 / 3.0),
+            "{third}"
+        );
+        assert_eq!(text, format!("deg\t0\t{third}\n1\t25\t35\n"));
         assert_eq!(
             get(&def, &rom, &text).unwrap().0,
             Block::new((1, 1), (1, 2))

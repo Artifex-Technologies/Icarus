@@ -164,14 +164,24 @@ the cells that changed with their values before and after, is one entry in the e
 
 **Only what a cell can hold** (`Definition::set`, so a single cell on the command line and in the window, and every cell
 of a block). NaN and infinity are refused (typed as `nan` or `inf`, pasted, or the result of an operation). A
-floating-point cell refuses a stored number that is not finite or, for 32 bits, past the largest 32-bit float (it would
-be stored as infinity). An integer cell's stored number comes from the formula turned around and kept to the type's
-range; it is refused unless the value lies within half a step of what that number shows, the step taken toward the value
-(to the stored number one more or one less, whichever shows a value on the value's side): so a value past the type's
-end is refused, not held at the end (300 in a byte of half degrees: the nearest it holds is 127.5), and so is one past
-the turn of a formula that turns ((X-10)^2 below 0) or where the step toward it gives no number (1000/X above 1000, X =
-0 next). Before this, `set` held such a value at the type's end and said so, and NaN or infinity typed for a
-floating-point cell was stored as it was (7F C0 00 00 for NaN).
+floating-point cell refuses a stored number that is not finite or, for 32 bits, one that rounds to infinity as a 32-bit
+float (3.4028235e38, the largest as it is usually written, rounds to it and is stored). An integer cell's stored number
+comes from the formula turned around and kept to the type's range; it is refused unless the value lies within half a
+step of what that number shows, the step taken toward the value (to the stored number one more or one less, whichever
+shows a value on the value's side), give or take only the arithmetic's own error (four times the double's epsilon of
+the value: a 32-bit cell near its top refuses 4294967299, not stores 4294967295). So a value past the type's end is
+refused, not held at the end (300 in a byte of half degrees: the nearest it holds is 127.5), and so is one past the turn
+of a formula that turns ((X-10)^2 below 0) or where the step toward it gives no number (1000/X above 1000, X = 0 next).
+Only the stored numbers next to the nearest are looked at: for a formula that turns, a value just past a turn is refused
+even where a stored number on the formula's other side would show it. That is my choice: such formulas are rare in a
+definition, and a refusal there says to look at the map rather than store a number far from the one shown. Before
+this, `set` held such a value at the type's end and said so, and NaN or infinity typed for a floating-point cell was
+stored as it was (7F C0 00 00 for NaN).
+
+`step` (the - and + of the window, and every cell of a block stepped) refuses a step that changes nothing: past the
+end of an integer cell's type, through a formula that shows the same value, and (since ICA-137) a step finer than a
+floating-point cell holds at its size (1e8 in a 32-bit float moves by 8, so a step of 1 is refused, not stored as the
+same number). A value that rounds to zero is shown as 0, never -0 (`fmt_num`).
 
 - **Interpolate horizontally**: in each chosen row, the first and last chosen cells are kept and each cell between
   them becomes `first + (last - first) * w`, where `w` is how far along its column is: by the column axis's
@@ -191,16 +201,19 @@ floating-point cell was stored as it was (7F C0 00 00 for NaN).
 
 **Copying and pasting as text.** `Definition::tsv` writes a table, or a block of it, as tab-separated text with its
 axes: the first line the values' unit and then the column breakpoints, each line after it a row's breakpoint and then
-its values. Every number (value and breakpoint) is written in full, as the shortest text that reads back as exactly that
-number, not at the decimals the map is shown with: a map of hundredths shown at one decimal, copied and pasted back,
-changes no byte. `Definition::from_tsv` reads that back. The first field, the unit, must be empty or the map's. The
+its values. Every value is written in full, as the shortest text that reads back as exactly that number, not at the
+decimals the map is shown with: a map of hundredths shown at one decimal, copied and pasted back, changes no byte.
+Every numeric breakpoint is written as the shortest decimal that is the same breakpoint (below): 0.3 for a stored
+0.30000000000000004. `Definition::from_tsv` reads that back. The first field, the unit, must be empty or the map's. The
 column and row breakpoints must be the table's, all of them or a run of them in order, and found in one place only: an
 axis that repeats a breakpoint (4000, 4000, 4000, or an unwritten axis of zeros) holds a shorter run in several places,
 and that is refused, naming them, rather than pasted at the first. Breakpoints that are numbers are compared as numbers
-in full (2000.0 is 2000; 0.3 is not a stored third shown as 0.3); labels that are not numbers as written. The block they
-name is where the values go, as one paste through `edit_cells`, and a pasted value equal to the cell's, or to the
-cell's as the map shows it (its decimals), leaves that cell as it is: text copied from the window's cells, or kept at
-fewer decimals by a spreadsheet, changes only the cells whose numbers were changed. Breakpoints that do not match are
+within a millionth of a millionth of their size, what a number loses written to fifteen digits (a spreadsheet's) and
+read back: 2000.0 is 2000, 0.300000000000000 is a stored 0.30000000000000004, and 0.3 is not a stored third. Labels that
+are not numbers are compared as written. The block they name is where the values go, as one paste through
+`edit_cells`; a pasted value exactly equal to what the cell holds is not written (so a copy pasted back writes nothing),
+and every other value is, even one that the map shows the same (11 over a stored 10.75 shown at no decimals is 11). The
+window and the command say how many cells changed and how many already held the value pasted. Breakpoints that do not match are
 refused, naming both lists (the first eight of a long one), and so are a row with too few or too many values and a
 value that is not a number a cell can hold (NaN, infinity), each with its line in the text.
 
@@ -240,7 +253,9 @@ ten (`BIG_STEP`), a key of their own rather than Shift with a character; H and V
 their axes as tab-separated text and Ctrl+V pastes such text where its axes say (the window turns these two into copy
 and paste events, the clipboard's text with the paste); Ctrl+Z undoes and Ctrl+Shift+Z redoes. A click chooses a cell,
 Shift with a click the rectangle from it to another, and a drag the rectangle it crosses. The value box with Enter
-(or Set), Add and Scale % act on every chosen cell too.
+(or Set), Add and Scale % act on every chosen cell too. The box keeps the value put in it (a cell's, as stored) in full
+behind its text, and uses it while the text is still the one shown (`edit::box_value`): with a quarter-step map shown
+at no decimals, * or Enter with the box untouched stores the first cell's 10.75, not the 11 the box shows.
 
 **The Maps page is tested as I use it** (ICA-136, `crates/icarus-app/src/maps/window_tests.rs`). egui_kittest (egui's
 own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process

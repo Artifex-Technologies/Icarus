@@ -128,6 +128,21 @@ fn a_block_copied_as_text_goes_back_where_its_axes_say() {
     let mut want = MAP;
     want[5] = 72;
     assert_eq!(h.set("pasted.bin", &["--from", &tsv]), want);
+    // what it says: one cell written, the other three already holding what was pasted
+    let (ok, said, _) = h.run(&[
+        "set",
+        &img,
+        &def,
+        "Spark",
+        "--from",
+        &tsv,
+        "--out",
+        &h.path("said.bin"),
+    ]);
+    assert!(
+        ok && said.contains("paste (1 cell(s) changed, 3 already held the value pasted"),
+        "{said}"
+    );
     let (ok, all, _) = h.run(&["show", &h.path("pasted.bin"), &def, "Spark", "--tsv"]);
     assert!(ok);
     assert_eq!(

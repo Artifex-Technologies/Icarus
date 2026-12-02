@@ -15,7 +15,7 @@ use yggdrasil_ui::theme;
 
 /// A definition written for these tests: a 2 x 2 spark map (half a degree a step, 0 to 40), a boost map whose column
 /// axis's formula uses another value (an edit of it is refused while ICA-54 is open), and a 3 x 3 fuel map (the stored
-/// number as it is, axes by position only).
+/// number as it is, axes by position only), and a quarter-step trim shown at no decimals.
 const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
 <XDFFORMAT version="1.70">
   <XDFHEADER>
@@ -62,6 +62,16 @@ const DEF: &str = r#"<!-- Written by hand for Icarus's tests -->
       <decimalpl>0</decimalpl>
     </XDFAXIS>
   </XDFTABLE>
+  <XDFTABLE uniqueid="0x5">
+    <title>Trim</title>
+    <XDFAXIS id="x" uniqueid="0x0"><indexcount>3</indexcount></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x22" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="3" />
+      <decimalpl>0</decimalpl>
+      <MATH equation="X/4"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
 </XDFFORMAT>"#;
 
 /// The fuel map as stored: 10 13 30 / 25 44 60 / 70 80 98.
@@ -77,6 +87,7 @@ fn opened(home: &TestHome) -> Harness<'static, Maps> {
     img[0x08..0x0A].copy_from_slice(&[7, 9]);
     img[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]); // 10.0, 15.0, 20.0, 25.0 deg
     img[0x18..0x21].copy_from_slice(&FUEL);
+    img[0x22..0x25].copy_from_slice(&[43, 43, 40]); // 10.75, 10.75, 10.0: shown as 11, 11, 10
     let image = home.dir.join("stock.bin");
     std::fs::write(&image, &img).unwrap();
     let mut maps = Maps::empty();
@@ -393,4 +404,60 @@ fn a_rectangle_is_chosen_by_dragging() {
     assert_eq!(h.state().value_text, "13");
     typed(&mut h, Modifiers::NONE, "-");
     assert_eq!(fuel(&h), [10, 12, 29, 25, 43, 59, 70, 79, 97]);
+}
+
+/// The value box keeps a cell's value in full behind its rounded text (a quarter-step trim shown at no decimals: 10.75,
+/// 10.75, 10.0 shown as 11, 11, 10): * copies the first cell's 10.75, not 11, leaving that cell as it is; Enter on the
+/// box untouched changes nothing; typing -5 into the box types, it does not step the cells; and a paste of 11, 11, 11
+/// writes all three, saying how many changed.
+#[test]
+fn the_value_box_keeps_a_cells_value_in_full() {
+    let home = TestHome::new("maps-exact");
+    let mut h = opened(&home);
+    h.get_by_label("Trim").click();
+    h.run();
+    let trim = |h: &Harness<'_, Maps>| -> [u8; 3] {
+        h.state().rom.as_ref().unwrap().bytes()[0x22..0x25]
+            .try_into()
+            .unwrap()
+    };
+    h.get_all_by_label("11").next().unwrap().click();
+    h.run();
+    h.get_by_label("10").click_modifiers(Modifiers::SHIFT);
+    h.run();
+    assert_eq!(
+        (h.state().cell, h.state().sel_end),
+        (Some((0, 0)), Some((0, 2)))
+    );
+    assert_eq!(h.state().value_text, "11");
+    typed(&mut h, Modifiers::SHIFT, "*");
+    assert_eq!(
+        trim(&h),
+        [43, 43, 43],
+        "10.75 copied, the first cell as it was"
+    );
+    assert_eq!(h.state().history.entries().len(), 1);
+
+    let value = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("11"));
+    value.focus();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(trim(&h), [43, 43, 43], "Enter on the box untouched");
+    assert_eq!(h.state().history.entries().len(), 1, "nothing to keep");
+
+    let value = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("11"));
+    value.focus();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    value.type_text("-5");
+    h.run();
+    assert_eq!(h.state().value_text, "-5");
+    assert_eq!(trim(&h), [43, 43, 43], "typed into the box, not stepped");
+    // out of the box again (Escape): the page's keys and paste are the page's
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.event(Event::Paste("\t0\t1\t2\n0\t11\t11\t11\n".into()));
+    h.run();
+    assert_eq!(trim(&h), [44, 44, 44], "all three are 11 now");
+    h.get_by_label_contains("Pasted 3 cell(s) where their axes say: 3 changed, 0 already held");
 }

@@ -41,6 +41,7 @@ pub(crate) fn edit_bar(
     cell: &mut Option<(usize, usize)>,
     sel_end: Option<(usize, usize)>,
     value_text: &mut String,
+    value_exact: &mut Option<f64>,
     edit: &mut Option<MapEdit>,
 ) {
     let span = match &e.kind {
@@ -64,7 +65,7 @@ pub(crate) fn edit_bar(
                 if matches!(e.kind, Kind::Constant(_)) && cell.is_none() {
                     *cell = Some((0, 0));
                     if let Ok(v) = def.values(rom, d) {
-                        *value_text = fmt_num(v[0][0], d.decimals);
+                        show_value(value_text, value_exact, v[0][0], d.decimals);
                     }
                 }
                 // a single value's only cell is chosen above, in this same frame
@@ -102,7 +103,7 @@ pub(crate) fn edit_bar(
                 );
                 ui.label(RichText::new(&d.units).weak());
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let typed = value_text.trim().parse::<f64>().ok();
+                let typed = box_value(value_text, *value_exact, d.decimals);
                 if ui
                     .button("Set")
                     .on_hover_text("every chosen cell to the value typed (Enter, or * with the box not in use)")
@@ -177,13 +178,30 @@ pub(crate) fn edit_bar(
     });
 }
 
+/// Shows `v` in the value box at the map's decimals, kept in full behind the text (`box_value`).
+pub(crate) fn show_value(text: &mut String, exact: &mut Option<f64>, v: f64, decimals: u8) {
+    *text = fmt_num(v, decimals);
+    *exact = Some(v);
+}
+
+/// The number in the value box: the value put there in full (a cell's, as it is stored) while the box still shows it as
+/// it was put there, else the number typed. So Set, Enter or * with the box untouched never stores the shown, rounded
+/// text (10.75 shown as 11 stays 10.75).
+pub(crate) fn box_value(text: &str, exact: Option<f64>, decimals: u8) -> Option<f64> {
+    match exact {
+        Some(x) if fmt_num(x, decimals) == text.trim() => Some(x),
+        _ => text.trim().parse::<f64>().ok(),
+    }
+}
+
 /// The value box's id: `*` takes its value, and its focus keeps the map's keys out of the way of typing.
 fn value_box() -> egui::Id {
     egui::Id::new("maps value box")
 }
 
 /// The Maps page's keys, while no text box has the keyboard. Steps and `*` are read as the characters typed, whatever
-/// the keyboard's layout and Shift: + or = one step up, - one step down, * every chosen cell to the value in the box;
+/// the keyboard's layout and Shift: + or = one step up, - one step down, * every chosen cell to `value`, the box's
+/// (`box_value`);
 /// Page Up and Page Down `BIG_STEP` steps. H and V interpolate along rows and columns, Ctrl+I the plane, Ctrl+C and
 /// Ctrl+V copy and paste the cells as tab-separated text with axes, Ctrl+Z and Ctrl+Shift+Z undo and redo. `cells`: a
 /// map or value with cells chosen; `table`: it is a table. The window turns Ctrl+C and Ctrl+V into copy and paste
@@ -192,7 +210,7 @@ pub(crate) fn map_keys(
     ctx: &egui::Context,
     cells: bool,
     table: bool,
-    value_text: &str,
+    value: Option<f64>,
 ) -> Option<MapEdit> {
     if ctx.egui_wants_keyboard_input() {
         return None;
@@ -204,11 +222,7 @@ pub(crate) fn map_keys(
             Event::Text(t) if cells => match t.as_str() {
                 "+" | "=" => Some(MapEdit::Cells(Op::Step(1))),
                 "-" => Some(MapEdit::Cells(Op::Step(-1))),
-                "*" => value_text
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .map(|v| MapEdit::Cells(Op::Set(v))),
+                "*" => value.map(|v| MapEdit::Cells(Op::Set(v))),
                 _ => None,
             },
             Event::Key {

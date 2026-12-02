@@ -1338,8 +1338,9 @@ nothing is written. `--interpolate` keeps the ends (`h`: each row's first and la
 the four corners) and spaces the rest by the axis's breakpoints (by position when the axis has none); `--smooth` makes
 each cell the 1-2-1 weighted mean of itself and the cells around it, as they were before. The text file is what `show
 --tsv` writes: the values' unit and the column breakpoints on the first line, then a line per row with its breakpoint
-first, tab-separated (a spreadsheet opens and saves it as it is). Numbers are written in full, so pasting a copy back
-changes nothing; a value equal to the cell's as the map shows it is left alone too. The unit is empty or the map's, and
+first, tab-separated (a spreadsheet opens and saves it as it is). Values are written in full, so pasting a copy back
+changes nothing; a value pasted is written as it is, even where the map shows the cell the same, and the command says
+how many cells changed. Breakpoints match to within what fifteen digits keep. The unit is empty or the map's, and
 the breakpoints must be the map's, all or a run of them in order found in one place only (an axis that repeats a
 breakpoint can hold a short run twice: give more of it); a file whose axes are not the map's is refused with both
 lists.
@@ -1358,7 +1359,7 @@ of it, and the keys work on the cells chosen while the value box is not being ty
 |---|---|
 | `+` or `=` / `-` | one step up / down (the smallest change the cell can store), read as the character typed: Shift and the keyboard's layout do not matter |
 | Page Up / Page Down | ten steps up / down |
-| `*` | every chosen cell to the value in the box (the first cell's, unless I typed another) |
+| `*` | every chosen cell to the value in the box: the first cell's as it is stored (not as rounded in the box), unless I typed another |
 | `H` / `V` | interpolate along each row / column: its first and last chosen cells kept |
 | Ctrl+I | interpolate the plane: the four corners kept |
 | Ctrl+C | copy the chosen cells with their axes, tab-separated |

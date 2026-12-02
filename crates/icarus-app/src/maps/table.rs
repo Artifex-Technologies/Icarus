@@ -1,6 +1,7 @@
 //! A map on the Maps page: a value, a switch, or a table's cells (colored by value, with edits, the second image's
 //! changes and the cells chosen outlined; chosen by a click, Shift-click or drag), 2D graph or 3D surface.
 
+use super::edit::show_value;
 use super::{surface, Look, View};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Sense, Stroke};
 use icarus_core::block::Block;
@@ -20,6 +21,7 @@ pub(crate) fn element_view(
     sel_end: &mut Option<(usize, usize)>,
     dragging: &mut bool,
     value_text: &mut String,
+    value_exact: &mut Option<f64>,
     look: &mut Look,
 ) {
     ui.label(RichText::new(&e.title).size(18.0).strong());
@@ -122,7 +124,7 @@ pub(crate) fn element_view(
                         if clicked {
                             *cell = Some((r, c));
                             *sel_end = None;
-                            *value_text = fmt_num(v.z[r][c], t.z.decimals);
+                            show_value(value_text, value_exact, v.z[r][c], t.z.decimals);
                         }
                     }
                     None => {
@@ -225,7 +227,7 @@ pub(crate) fn element_view(
                                     } else if resp.clicked() || resp.drag_started() {
                                         *cell = Some((r, c));
                                         *sel_end = None;
-                                        *value_text = fmt_num(*n, t.z.decimals);
+                                        show_value(value_text, value_exact, *n, t.z.decimals);
                                         *dragging = resp.drag_started();
                                     } else if *dragging
                                         && pointer.is_some_and(|p| resp.rect.contains(p))

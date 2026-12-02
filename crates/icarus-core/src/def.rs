@@ -514,12 +514,8 @@ impl Definition {
         let math = self.math(rom, d)?;
         let raw = if d.cell.float {
             let raw = math.invert_float(value)?;
-            let most = if d.cell.bits == 32 {
-                f32::MAX as f64
-            } else {
-                f64::MAX
-            };
-            if !raw.is_finite() || raw.abs() > most {
+            // a 32-bit cell holds the nearest 32-bit float: f32::MAX as usually written (3.4028235e38) is one
+            if !raw.is_finite() || (d.cell.bits == 32 && !(raw as f32).is_finite()) {
                 return Err(DefError::Bad(format!(
                     "{value} is past what the cell can store (a {}-bit floating-point number)",
                     d.cell.bits
@@ -571,7 +567,20 @@ impl Definition {
         let raw = rom.read(at, d.cell)?;
         let math = self.math(rom, d)?;
         let up = math.eval(raw + 1.0) >= math.eval(raw);
-        let new = raw + if up { n as f64 } else { -n as f64 };
+        let mut new = raw + if up { n as f64 } else { -n as f64 };
+        if d.cell.float {
+            // what the cell will hold: a 32-bit float rounds the sum to its own precision
+            if d.cell.bits == 32 {
+                new = new as f32 as f64;
+            }
+            if new == raw || !new.is_finite() {
+                return Err(DefError::Bad(format!(
+                    "a step of {n} is finer than a {}-bit floating-point number holds at {raw}, so it changes \
+                     nothing",
+                    d.cell.bits
+                )));
+            }
+        }
         let (lo, hi) = d.cell.range();
         if !d.cell.float && (new < lo as f64 || new > hi as f64) {
             return Err(DefError::Bad(format!(
@@ -890,7 +899,9 @@ impl Definition {
 fn nearest(math: &Expr, raw: f64, value: f64) -> bool {
     let got = math.eval(raw);
     let off = value - got;
-    if off.abs() <= 1e-9 * got.abs().max(1e-300) {
+    // the error of the arithmetic alone, so the half step decides everything else (a 32-bit cell near its top too)
+    let slack = 4.0 * f64::EPSILON * got.abs();
+    if off.abs() <= slack {
         return true;
     }
     [raw + 1.0, raw - 1.0]
@@ -898,11 +909,16 @@ fn nearest(math: &Expr, raw: f64, value: f64) -> bool {
         .map(|r| math.eval(*r) - got)
         .filter(|step| step.signum() == off.signum() && *step != 0.0)
         .reduce(|a, b| if a.abs() <= b.abs() { a } else { b })
-        .is_some_and(|step| step.is_finite() && off.abs() <= step.abs() / 2.0 * (1.0 + 1e-9))
+        .is_some_and(|step| step.is_finite() && off.abs() <= step.abs() / 2.0 + slack)
 }
 
+/// `n` with `decimals` decimals; a value that rounds to zero is shown as 0, never -0.
 pub fn fmt_num(n: f64, decimals: u8) -> String {
-    format!("{:.*}", decimals as usize, n)
+    let s = format!("{:.*}", decimals as usize, n);
+    match s.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+        _ => s,
+    }
 }
 
 /// Each formula's other variables in an element: its values', its stored axes' and its linked axes'.
@@ -1221,6 +1237,43 @@ mod tests {
             .to_string();
         assert!(err.contains("the nearest value it holds is 0.0"), "{err}");
         assert_eq!(rom.bytes()[0], 2, "nothing stored");
+    }
+
+    /// The edges of what a cell holds: a 32-bit integer cell near its top (4294967299 is not 4294967295: the tolerance is
+    /// the arithmetic's error only), the largest 32-bit float as it is usually written, a step too fine for a 32-bit
+    /// float at 1e8 (refused, nothing stored), and -0 never shown.
+    #[test]
+    fn the_edges_of_what_a_cell_holds() {
+        let def = Definition::default();
+        let mut wide = data(0, 1, 1, "X");
+        wide.cell.bits = 32;
+        let mut rom = Rom::new(vec![0; 4]);
+        assert_eq!(
+            def.set(&mut rom, &wide, 0, 0, 4294967295.0).unwrap(),
+            4294967295.0
+        );
+        assert!(def.set(&mut rom, &wide, 0, 0, 4294967299.0).is_err());
+        assert!(def.set(&mut rom, &wide, 0, 0, 4294967295.6).is_err());
+        assert_eq!(rom.bytes(), &[0xFF; 4]);
+
+        let mut float = wide.clone();
+        float.cell.float = true;
+        let mut rom = Rom::new(vec![0; 4]);
+        def.set(&mut rom, &float, 0, 0, 3.4028235e38).unwrap();
+        assert_eq!(rom.bytes(), &f32::MAX.to_be_bytes());
+        assert!(def.set(&mut rom, &float, 0, 0, 3.5e38).is_err());
+        def.set(&mut rom, &float, 0, 0, 1e8).unwrap();
+        let err = def.step(&mut rom, &float, 0, 0, 1).unwrap_err().to_string();
+        assert!(
+            err.contains("finer than a 32-bit floating-point number holds"),
+            "{err}"
+        );
+        assert_eq!(rom.bytes(), &1e8f32.to_be_bytes(), "nothing stored");
+        assert_eq!(def.step(&mut rom, &float, 0, 0, 8).unwrap(), 100000008.0);
+
+        assert_eq!(fmt_num(-0.0, 0), "0");
+        assert_eq!(fmt_num(-0.04, 1), "0.0");
+        assert_eq!(fmt_num(-0.06, 1), "-0.1");
     }
 
     /// ICA-199: a step returns the value as stored, and a step that would change nothing is refused with the reason: one

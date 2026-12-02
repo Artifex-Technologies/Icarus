@@ -1186,15 +1186,22 @@ fn set_block(
     let changes = def
         .edit_cells(rom, e, block, &op)
         .map_err(|x| x.to_string())?;
+    let cells = block.rows() * block.cols();
+    let others = if matches!(op, Op::Values(_)) {
+        "already held the value pasted, as near as the cell stores it"
+    } else {
+        "unchanged"
+    };
     println!(
-        "{}, rows {}-{}, columns {}-{}: {} ({} cell(s) changed)",
+        "{}, rows {}-{}, columns {}-{}: {} ({} cell(s) changed, {} {others})",
         e.title,
         block.top,
         block.bottom,
         block.left,
         block.right,
         op.describe(d),
-        changes.len()
+        changes.len(),
+        cells - changes.len()
     );
     for c in &changes {
         println!(
@@ -1207,7 +1214,7 @@ fn set_block(
         );
     }
     if changes.is_empty() {
-        println!("Nothing changed (each cell already holds what was asked): no file written.");
+        println!("Nothing changed: no file written.");
     }
     Ok(!changes.is_empty())
 }

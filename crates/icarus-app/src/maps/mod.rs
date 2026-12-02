@@ -11,7 +11,7 @@ mod versions;
 #[cfg(test)]
 mod window_tests;
 
-use edit::{edit_bar, map_keys, MapEdit};
+use edit::{box_value, edit_bar, map_keys, show_value, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
 use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Element, Kind};
@@ -43,6 +43,8 @@ pub(crate) struct Maps {
     /// The image's edits this session (ICA-137), in memory only: undone, redone, one taken back alone.
     pub(crate) history: History,
     pub(crate) value_text: String,
+    /// The value put in the box in full (a cell's as stored), while the box shows it rounded (`edit::box_value`).
+    value_exact: Option<f64>,
     /// Checksum descriptions for this definition (<definition>.checksums.toml), and what loading them said.
     specs: Vec<icarus_core::checksum::Spec>,
     specs_note: String,
@@ -79,6 +81,7 @@ impl Maps {
             dragging: false,
             history: History::default(),
             value_text: String::new(),
+            value_exact: None,
             specs: Vec::new(),
             specs_note: String::new(),
             save_path: String::new(),
@@ -132,12 +135,14 @@ fn choose_map(
     cell: &mut Option<(usize, usize)>,
     sel_end: &mut Option<(usize, usize)>,
     value_text: &mut String,
+    value_exact: &mut Option<f64>,
     i: usize,
 ) {
     if *selected != Some(i) {
         *cell = None;
         *sel_end = None;
         value_text.clear();
+        *value_exact = None;
     }
     *selected = Some(i);
 }
@@ -187,6 +192,7 @@ impl Maps {
             dragging,
             history,
             value_text,
+            value_exact,
             specs,
             specs_note,
             save_path,
@@ -422,7 +428,7 @@ impl Maps {
                                 col,
                             );
                             if resp.clicked() {
-                                choose_map(selected, cell, sel_end, value_text, i);
+                                choose_map(selected, cell, sel_end, value_text, value_exact, i);
                             }
                         }
                     });
@@ -434,7 +440,18 @@ impl Maps {
                     return;
                 };
                 let e = &def.elements[i];
-                edit_bar(ui, pal, def, rom, e, cell, *sel_end, value_text, &mut edit);
+                edit_bar(
+                    ui,
+                    pal,
+                    def,
+                    rom,
+                    e,
+                    cell,
+                    *sel_end,
+                    value_text,
+                    value_exact,
+                    &mut edit,
+                );
                 element_view(
                     ui,
                     pal,
@@ -446,6 +463,7 @@ impl Maps {
                     sel_end,
                     dragging,
                     value_text,
+                    value_exact,
                     look,
                 );
             });
@@ -455,7 +473,10 @@ impl Maps {
             let kind = selected.map(|i| &def.elements[i].kind);
             let table = matches!(kind, Some(Kind::Table(_)));
             let cells = cell.is_some() && matches!(kind, Some(Kind::Table(_) | Kind::Constant(_)));
-            edit = map_keys(ui.ctx(), cells, table, value_text);
+            let value = selected
+                .and_then(|i| data_of(&def.elements[i]))
+                .and_then(|d| box_value(value_text, *value_exact, d.decimals));
+            edit = map_keys(ui.ctx(), cells, table, value);
         }
         if let Some(a) = vact {
             self.version_msg = version_act(self, a).unwrap_or_else(|e| e);
@@ -471,6 +492,7 @@ impl Maps {
             cell,
             sel_end,
             value_text,
+            value_exact,
             save_note,
             history,
             ..
@@ -522,15 +544,22 @@ impl Maps {
                 Some((e, Kind::Table(t))) => def
                     .from_tsv(rom, t, &text)
                     .and_then(|(b, v)| {
-                        history.record(def, rom, Some(e), "paste", &time, |rom| {
+                        let kept = history.record(def, rom, Some(e), "paste", &time, |rom| {
                             def.edit_cells(rom, e, b, &icarus_core::block::Op::Values(v))
                                 .map(|_| ())
                         })?;
                         *cell = Some((b.top, b.left));
                         *sel_end = Some((b.bottom, b.right));
+                        let cells = b.rows() * b.cols();
+                        let changed = history
+                            .entries()
+                            .last()
+                            .filter(|_| kept)
+                            .map_or(0, |x| x.cells.len());
                         Ok(format!(
-                            "Pasted {} cell(s) where their axes say",
-                            b.rows() * b.cols()
+                            "Pasted {cells} cell(s) where their axes say: {changed} changed, {} already held the \
+                             value pasted (as near as the cell stores it)",
+                            cells - changed
                         ))
                     })
                     .map_err(|x| format!("Not pasted: {x}")),
@@ -572,7 +601,7 @@ impl Maps {
                 .ok()
                 .and_then(|v| v.get(r).and_then(|row| row.get(c)).copied())
             {
-                *value_text = fmt_num(n, d.decimals);
+                show_value(value_text, value_exact, n, d.decimals);
             }
         }
     }
@@ -701,6 +730,7 @@ mod tests {
                 &mut m.cell,
                 &mut m.sel_end,
                 &mut m.value_text,
+                &mut m.value_exact,
                 i,
             )
         };
