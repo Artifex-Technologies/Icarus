@@ -30,9 +30,19 @@ pub struct ThisComputer;
 
 impl Look for ThisComputer {
     fn usb(&mut self) -> Vec<Candidate> {
-        autoconn::usb_candidates(&icarus_obd::devices::scan(std::path::Path::new(
-            "/sys/bus/usb/devices",
-        )))
+        // each port's stable name: the /dev/serial/by-id link that leads to it (udev's, with its maker, product and
+        // serial number), so an adapter is remembered as that device and not as whatever takes its port after a replug
+        let by_id = |port: &str| -> Option<String> {
+            let dir = std::path::Path::new("/dev/serial/by-id");
+            std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+                let to = std::fs::canonicalize(e.path()).ok()?;
+                (to.file_name()? == port).then(|| e.path().display().to_string())
+            })
+        };
+        autoconn::usb_candidates(
+            &icarus_obd::devices::scan(std::path::Path::new("/sys/bus/usb/devices")),
+            &by_id,
+        )
     }
 
     fn paired(&mut self) -> Vec<Candidate> {

@@ -7,8 +7,12 @@
 # Silent (no sounds or notices):  the same, with Environment=ICARUS_QUIET=1
 # What it did:                    journalctl --user -u icarus-record
 #
-# While it holds the adapter, the window cannot have it (one program per adapter): stop the service first
-# (systemctl --user stop icarus-record), or record from here and watch the Logs page.
+# While it holds the adapter, the window cannot have it (one program per adapter); while it records a drive (from the
+# recording's start to the drive's end, through adapter drops) it holds the recording lock, and the window connects to
+# no other real adapter either, saying so, until the drive ends. While it only waits for the adapter or the engine, the
+# window is free. To use the adapter in the window during a drive: stop the service first
+# (systemctl --user stop icarus-record), or watch the drive on the Logs page.
+# The remembered adapter is opened only while the device at it names itself an OBD adapter (its USB product string).
 
 [Unit]
 Description=Icarus: record each drive by itself

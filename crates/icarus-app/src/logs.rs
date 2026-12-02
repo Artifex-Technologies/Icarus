@@ -424,10 +424,6 @@ fn changed(p: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// A recording being written right now (`icarus obd live --csv` in the background, say): it has the adapter, so the window
-/// doesn't try for it meanwhile.
-pub use icarus_obd::drivelog::recording_now;
-
 impl Logs {
     pub fn refresh(&mut self) {
         self.list = drivelog::list(&drivelog::folders());

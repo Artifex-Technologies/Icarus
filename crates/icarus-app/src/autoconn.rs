@@ -21,20 +21,8 @@ pub const RETRY: Duration = Duration::from_secs(10);
 /// moment to read why, never at once on the heels of a failure.
 pub const SWITCH_WAIT: Duration = Duration::from_secs(2);
 
-/// Words that name an OBD adapter, as an adapter names itself over Bluetooth or in its USB product string: matched as
-/// whole words of the name (letters and digits), so "obd" finds "OBD-II" and "OBDLink" finds "OBDLink MX+", and no word
-/// is found inside another ("icar" is not in "Ricardo").
-const OBD_WORDS: [&str; 14] = [
-    "obd", "obd2", "obdii", "obdlink", "elm327", "vlinker", "vlink", "veepeak", "vgate", "bafx",
-    "carista", "konnwei", "icar", "stn1110",
-];
-
-/// Whether `name` names an OBD adapter (`OBD_WORDS`, as whole words).
-pub fn obd_name(name: &str) -> bool {
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .any(|w| OBD_WORDS.contains(&w.to_ascii_lowercase().as_str()))
-}
+/// Whether a name names an OBD adapter, as whole words (`devices::obd_name`, the same rule `icarus record` keeps).
+pub use icarus_obd::devices::obd_name;
 
 /// An adapter this computer can see: as `--adapter` takes it, in words, and whether it may be connected to by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,13 +58,20 @@ pub fn same_port(a: &str, b: &str, resolve: &dyn Fn(&Path) -> Option<PathBuf>) -
 }
 
 /// The USB-serial devices plugged in that an OBD adapter can be on (`Found::adapter`: an OBD cable's chip with a serial
-/// port), each at its kind's speed and named by what it says it is; `sure` when that names an OBD adapter.
-pub fn usb_candidates(found: &[Found]) -> Vec<Candidate> {
+/// port), each at its kind's speed and named by what it says it is; `sure` when its USB product string names an OBD
+/// adapter (`Found::names_obd_adapter`). Each is written by its stable name where it has one (`by_id`: the
+/// `/dev/serial/by-id/...` link to its port, which carries its maker, product and serial number), so the adapter
+/// remembered is that device and not whatever takes its port after a replug.
+pub fn usb_candidates(found: &[Found], by_id: &dyn Fn(&str) -> Option<String>) -> Vec<Candidate> {
     found
         .iter()
         .filter_map(|f| {
-            let spec = f.adapter()?;
+            let at_port = f.adapter()?;
             let port = f.ports.first()?;
+            let spec = match (by_id(port), at_port.rsplit_once('@')) {
+                (Some(link), Some((_, speed))) => format!("{link}@{speed}"),
+                _ => at_port,
+            };
             let what = if f.product_name.is_empty() {
                 f.known.name.to_string()
             } else {
@@ -84,7 +79,7 @@ pub fn usb_candidates(found: &[Found]) -> Vec<Candidate> {
             };
             Some(Candidate {
                 label: format!("{what} on {port}"),
-                sure: obd_name(&f.label),
+                sure: f.names_obd_adapter(),
                 spec,
             })
         })
@@ -128,9 +123,10 @@ pub fn remembered() -> Option<String> {
     icarus_obd::drive::remembered_adapter()
 }
 
-/// Keeps `spec` as the adapter to start with (never the simulated vehicle or a replayed file). The window calls it only
-/// for an adapter I named, typed or picked, or the first one ever connected: never one taken in another's place, since
-/// the `icarus-record` service reads the same file.
+/// Keeps `spec` as the adapter to start with (never a stand-in, `port::stands_in`). The window calls it only once an
+/// adapter I named, typed or picked has connected (or the first one ever connected), and only one that names itself an
+/// OBD adapter, by its stable name: never one taken in another's place, nor a bare USB-serial chip, since the
+/// `icarus-record` service reads the same file and opens it by itself.
 pub fn remember(spec: &str) {
     let spec = spec.trim();
     if spec.is_empty() || icarus_obd::port::stands_in(spec) || spec.contains('\n') {
@@ -446,18 +442,28 @@ mod tests {
     }
 
     /// ICA-233: the USB-serial devices plugged in (a made-up sysfs tree in the temporary folder), each at its kind's
-    /// speed and named by what it says it is: sure only when that names an OBD adapter; a tuner is none.
+    /// speed, named by what it says it is and written by its stable `/dev/serial/by-id/...` name where it has one: sure
+    /// only when its product string names an OBD adapter (the OBDLink EX's manufacturer string is "ScanTool.net LLC",
+    /// which names none: the product decides); a tuner is none.
     #[test]
     fn usb_adapters_are_the_obd_cables_plugged_in() {
         let root = std::env::temp_dir().join(format!("icarus-app-usb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for (dev, vendor, product, name, port) in [
-            ("1-1", "0403", "6015", "OBDLink EX", Some("ttyUSB0")),
-            ("1-2", "5059", "4040", "SCT MB103", None),
+        for (dev, vendor, product, maker, name, port) in [
+            (
+                "1-1",
+                "0403",
+                "6015",
+                "ScanTool.net LLC",
+                "OBDLink EX",
+                Some("ttyUSB0"),
+            ),
+            ("1-2", "5059", "4040", "SCT LLC", "SCT MB103", None),
             (
                 "1-3",
                 "10c4",
                 "ea60",
+                "Silicon Labs",
                 "CP2102 USB to UART Bridge Controller",
                 Some("ttyUSB1"),
             ),
@@ -467,6 +473,7 @@ mod tests {
             for (f, v) in [
                 ("idVendor", vendor),
                 ("idProduct", product),
+                ("manufacturer", maker),
                 ("product", name),
                 ("busnum", "1"),
                 ("devnum", "2"),
@@ -477,11 +484,21 @@ mod tests {
                 std::fs::create_dir_all(root.join(format!("{dev}:1.0/{p}"))).unwrap();
             }
         }
-        let c = usb_candidates(&icarus_obd::devices::scan(&root));
+        let by_id = |port: &str| {
+            (port == "ttyUSB0").then(|| {
+                "/dev/serial/by-id/usb-ScanTool.net_LLC_OBDLink_EX_MADEUP0-if00-port0".to_string()
+            })
+        };
+        let c = usb_candidates(&icarus_obd::devices::scan(&root), &by_id);
         assert_eq!(
             c,
             [
-                usb("ttyUSB0", "OBDLink EX"),
+                Candidate {
+                    spec: "/dev/serial/by-id/usb-ScanTool.net_LLC_OBDLink_EX_MADEUP0-if00-port0@115200"
+                        .into(),
+                    label: "OBDLink EX on ttyUSB0".into(),
+                    sure: true
+                },
                 Candidate {
                     spec: "/dev/ttyUSB1@38400".into(),
                     label: "CP2102 USB to UART Bridge Controller on ttyUSB1".into(),

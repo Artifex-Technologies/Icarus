@@ -1322,13 +1322,23 @@ connection (a recording instead goes on when it is back, as through any adapter 
 off the window's own thread, and `bluetoothctl` is ended when it has not answered in a few seconds (it waits for ever
 when the Bluetooth service is not running).
 
-One Icarus program on the vehicle at a time: the window while it is connected or recording, and `icarus record` while it
-has its adapter open, hold a lock (`$XDG_RUNTIME_DIR/icarus/vehicle.lock`) that says who holds it. While `icarus record`
-(or its service) has the vehicle, the window does not connect by itself to any adapter and says who has it, and an
-adapter I pick is refused with the reason; while the window has it, `icarus record` waits. A recording another program
-is writing (`icarus obd live --csv`) keeps the window waiting the same way. An adapter another program holds (a serial
-port's lock, or a Bluetooth adapter that refuses the connection because another program or a phone app is connected to
-it) is said to be in use, and the window takes no other adapter in its place.
+A drive being recorded in the background keeps the window off the vehicle: `icarus record` (by hand or as the service)
+holds a recording lock (`~/.local/state/icarus/recording.lock`) from the start of a recording to the drive's end,
+through adapter drops and reopens, and not while it only waits for the adapter or the engine. While it is held, the
+window connects to no real adapter by itself ("A drive is being recorded in the background (icarus record): the window
+connects when it ends"), and an adapter I pick is refused with that reason (stop the recording first); the simulated
+vehicle and a replay are never kept from it. The window never takes the lock, so a window left open on the simulator
+never keeps a drive from being recorded. An adapter another program holds (a serial port's lock, or a Bluetooth adapter
+that refuses the connection because another program or a phone app is connected to it) is said to be in use, and the
+window takes no other adapter in its place.
+
+By itself (at start, on the tries again, going back to the remembered adapter, and in `icarus record --auto`), Icarus
+opens a USB port only while the device on it names itself an OBD adapter in its USB product string: a remembered port
+path can hold another device after a replug (a J2534 flasher or a microcontroller board on the same chip taking
+`/dev/ttyUSB0` while the adapter is unplugged), so what is there now decides. A USB adapter is remembered by its stable
+name (`/dev/serial/by-id/...`, which carries its maker, product and serial number), only once it has connected, and
+only when it names itself an OBD adapter: a bare USB-serial cable I pick is used for that session only. A stand-in (the
+simulated vehicle in any form, a replay, an adapter emulator on this computer) is never remembered.
 
 Every connect attempt and how it ended goes in `~/.local/state/icarus/connections.log` (64 KiB at most, the older half
 dropped past that; the same line again, a sleeping adapter's every try, is one line with a count; no VIN; nothing written
@@ -1414,9 +1424,9 @@ whether it had a fix as the part began, that it did not open, that the settings 
 waits for the adapter (`--adapter`, `ICARUS_ADAPTER`, else the one the window connected to last), starts once the engine
 runs, and ends the drive once the engine has been off, or the adapter gone, for `--off-after` seconds (120); an engine
 started again within that time goes into a part file of the same drive. The adapter is held by one program at a time,
-and the vehicle by one Icarus program at a time: while the service has its adapter open, the window connects to no
-adapter and says who has the vehicle; while the window is connected, the service waits ("Which adapter the window
-connects to"). A glitch does not end a recording: a failed sweep is tried again,
+and while a drive is being recorded the window connects to no real adapter by itself and says so ("Which adapter the
+window connects to"); the service opens the remembered adapter only while the device there names itself an OBD
+adapter. A glitch does not end a recording: a failed sweep is tried again,
 and after a few the adapter is opened again and the same file goes on. A tone and a desktop notification say when a
 recording starts, stalls (no rows for 10 s), resumes and stops (with its row count); `--quiet` or `ICARUS_QUIET=1` silences
 them for `icarus record`, and the window's Settings for the window. `sim:drive` is a simulated drive (engine off, running,
@@ -1426,15 +1436,16 @@ then off) for trying it.
 are read every sweep, so knock, a shift or wheel slip can be tied to a moment. The lists are named and kept with the
 GPS setting (`~/.config/icarus/recording.toml`), and one is marked for every recording:
 
-| List | Every sweep | About every 2 s |
+| List | Every sweep | More slowly |
 | --- | --- | --- |
 | everyday | knock feedback, the gear, lock-up, the shift lever's switches, sport mode and sport shift | the all-cylinders misfire count |
 | hills | everyday's | everyday's, and the transmission fluid temperature |
 | snow | everyday's, and the four wheel speeds | everyday's, and the four-wheel-drive state |
 
 Every value read every sweep slows the others on the list: the requests carrying them take turns, two a sweep, and each
-costs the rows a second a little. So the slower entries (a line `slow: NAME` in a list) are read about every 2 s in
-the place of the value read in turn instead: no request more in a sweep, so knock and the gear keep their pace and the
+costs the rows a second a little. So the slower entries (a line `slow: NAME` in a list) are read one every 2 s or so, in
+turn among them (each about every 2 s times their number: 4 s for hills' two), in the place of the value read in turn
+instead: no request more in a sweep, so knock and the gear keep their pace and the
 rows a second are unchanged; the other values read in turn come a little less often (where one in turn goes every other
 row at about 3 rows a second, about one turn in three goes to a slow entry). Snow's four wheel speeds are read every
 sweep and so share the two a sweep with knock and the gear.

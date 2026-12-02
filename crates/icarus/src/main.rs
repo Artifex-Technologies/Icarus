@@ -71,7 +71,11 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              --auto waits for the adapter and for the engine to run, and ends each
                                              drive once the engine has been off
                                              or the adapter gone for SECS (120). The adapter is held by this program
-                                             alone; adapter glitches do not end it; an engine started again goes into a
+                                             alone, and while a drive is recorded (through adapter drops, not while
+                                             it waits for the engine) the recording lock keeps the window off every
+                                             other real adapter. Without --adapter or ICARUS_ADAPTER, the remembered
+                                             adapter is opened only while the device there names itself an OBD
+                                             adapter. Adapter glitches do not end it; an engine started again goes into a
                                              part file. A sound and a desktop notification when it starts, stalls (no
                                              rows for 10 s), resumes and stops, unless --quiet or ICARUS_QUIET=1. GPS
                                              positions, elevation and speed as the window's GPS setting says;

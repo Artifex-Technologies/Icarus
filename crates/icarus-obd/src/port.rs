@@ -102,11 +102,25 @@ pub enum Target {
     SimReplay(std::path::PathBuf),
 }
 
-/// Whether `spec`, an adapter as written, is a stand-in for one (`sim` and every `sim:` form, `replay:FILE`): never
-/// the adapter to remember for next time, or to connect to again by itself.
+/// Whether `spec`, an adapter as written, is a stand-in for one: every simulated vehicle (`sim` and each `sim:` form:
+/// `sim:off`, `sim:drive`, `sim:engine`, `sim:j1939`, `sim:listen`, `sim:j2534`, `sim:replay=FILE`), a capture played back
+/// (`replay:FILE`), or an adapter emulator on this computer (`tcp:` to a loopback address or `localhost`). Never the
+/// adapter to remember for next time, or to connect to again by itself; never kept from the window by a recording.
 pub fn stands_in(spec: &str) -> bool {
     let s = spec.trim();
-    s == "sim" || s.starts_with("sim:") || s.starts_with("replay:")
+    s == "sim" || s.starts_with("sim:") || s.starts_with("replay:") || loopback_tcp(s)
+}
+
+/// Whether `s` is `tcp:HOST:PORT` with HOST this computer (`localhost`, 127.0.0.0/8, `[::1]`).
+fn loopback_tcp(s: &str) -> bool {
+    let Some((host, _)) = s.strip_prefix("tcp:").and_then(|r| r.rsplit_once(':')) else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|a| a.is_loopback())
 }
 
 /// The J2534 devices Icarus has a driver for.
@@ -1526,19 +1540,27 @@ pub(crate) mod tests {
             assert!(stands_in(spec));
         }
         assert!(stands_in("sim") && stands_in(" replay:x "));
-        for sim in [
+        // ICA-233 review: every simulated vehicle and an emulator on this computer, never a real adapter
+        for spec in [
             "sim:off",
             "sim:drive",
             "sim:engine",
             "sim:revving",
+            "sim:j1939",
+            "sim:listen",
             "sim:j2534",
+            "tcp:127.0.0.1:35000",
+            "tcp:localhost:35000",
+            "tcp:[::1]:35000",
         ] {
-            assert!(stands_in(sim), "{sim}");
+            assert!(stands_in(spec), "{spec}");
         }
         assert!(
-            !stands_in("/dev/ttyUSB0")
-                && !stands_in("bt:AA:BB:CC:DD:EE:FF")
+            !stands_in("simulated")
                 && !stands_in("simulator")
+                && !stands_in("/dev/ttyUSB0")
+                && !stands_in("bt:AA:BB:CC:DD:EE:FF")
+                && !stands_in("tcp:192.0.2.10:35000")
         );
     }
 

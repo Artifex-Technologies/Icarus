@@ -400,16 +400,13 @@ pub fn track(s: &Series) -> Option<Vec<(f64, f64, Option<f64>)>> {
     )
 }
 
-/// A recording being written right now (the newest drive file changed in the last few seconds): its writer has the adapter
-/// (a Bluetooth adapter takes one connection), so nothing else should try for it meanwhile.
+/// A drive being recorded in the background by `icarus record` (it holds the recording lock, `reclock`, from its first row
+/// to the drive's end, through adapter drops): its newest recording. Nothing else should try for the vehicle meanwhile.
 pub fn recording_now() -> Option<PathBuf> {
-    let newest = list(&folders()).into_iter().next()?;
-    let age = std::fs::metadata(&newest)
-        .and_then(|m| m.modified())
-        .ok()?
-        .elapsed()
-        .ok()?;
-    (age < std::time::Duration::from_secs(5)).then_some(newest)
+    if !crate::reclock::held() {
+        return None;
+    }
+    list(&folders()).into_iter().next()
 }
 
 /// A recording's first line: the adapter it was made through, as the adapter names itself (`ATI`, and an STN chip's

@@ -31,10 +31,14 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     icarus_obd::guest::writes("a recording")?;
     let auto = args.opt("auto").is_some();
     // the adapter named, else ICARUS_ADAPTER, else the one the window used last
-    let spec = args
-        .opt("adapter")
-        .map(str::to_string)
-        .or_else(|| std::env::var("ICARUS_ADAPTER").ok().filter(|s| !s.trim().is_empty()))
+    let named = args.opt("adapter").map(str::to_string).or_else(|| {
+        std::env::var("ICARUS_ADAPTER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    // the remembered adapter is opened by itself, so only while the device there names itself an OBD adapter
+    let by_itself = named.is_none();
+    let spec = named
         .or_else(drive::remembered_adapter)
         .ok_or(
             "which adapter? --adapter /dev/ttyUSB0@115200 | bt:AA:BB:CC:DD:EE:FF | sim:drive ... (or set ICARUS_ADAPTER; \
@@ -43,6 +47,8 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     let target = Target::parse(&spec)?;
     let mut cfg = Config {
         auto,
+        // the recording lock (ICA-233 review): held while a drive is recorded, so the window keeps off the vehicle
+        lock: icarus_obd::reclock::path(),
         ..Config::default()
     };
     if let Some(s) = args.opt("off-after") {
@@ -86,7 +92,8 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         dir,
         pending: Vec::new(),
         how: None,
-        lock: None,
+        by_itself,
+        gate: icarus_obd::devices::may_open_by_itself,
     };
     let mut n = Notifier::system(quiet);
     cli.say(&format!(
@@ -129,8 +136,10 @@ struct Cli {
     pending: Vec<icarus_obd::record::Outcome>,
     /// The VIN, adapter and protocol they were asked through.
     how: Option<(String, String, String)>,
-    /// The vehicle lock (`vlock`), held while the adapter is open.
-    lock: Option<icarus_obd::vlock::Held>,
+    /// The adapter is the remembered one, opened by itself (`gate` asked before each open: the device at a remembered
+    /// port must name itself an OBD adapter, `devices::may_open_by_itself`), not one named for this run.
+    by_itself: bool,
+    gate: fn(&str) -> Result<(), String>,
 }
 
 impl Cli {
@@ -177,8 +186,9 @@ fn watch_of(args: &Args, lists: &WatchSettings) -> Result<(WatchList, String), S
         );
         if !l.slow.is_empty() {
             said.push_str(&format!(
-                "; more slowly (about every {} s): {}",
+                "; more slowly (one every {} s or so, in turn among them, so each about every {} s): {}",
                 drive::SLOW_EVERY.as_secs(),
+                drive::SLOW_EVERY.as_secs() * l.slow.len() as u64,
                 l.slow.join(", ")
             ));
         }
@@ -231,19 +241,16 @@ impl Driver for Cli {
     fn open(&mut self) -> Result<Box<dyn Link>, String> {
         // a device set to listen only (the window's Settings) is never talked through, whoever opens it (ICA-80)
         icarus_obd::roles::Roles::load().may_talk(&self.spec)?;
-        // one Icarus program on the vehicle at a time (ICA-233 review): while the window is connected, this waits
-        self.lock = None;
-        let lock = icarus_obd::vlock::take("icarus record")?;
+        // ICA-233 review: the remembered adapter is a port path that another device can take after a replug (a J2534
+        // flasher, a microcontroller board): opened by itself only while the device there names itself an OBD adapter
+        if self.by_itself {
+            (self.gate)(&self.spec)?;
+        }
         let (link, note) = open_link(&self.spec, &self.target)?;
         if let Some(n) = note {
             self.say(&format!("Note: {n}"));
         }
-        self.lock = Some(lock);
         Ok(link)
-    }
-
-    fn let_go(&mut self) {
-        self.lock = None;
     }
 
     fn plan(&mut self, link: &mut dyn Link) -> Result<Plan, String> {
@@ -384,11 +391,16 @@ fn redecode(args: &Args) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// ICA-233 review: one Icarus program on the vehicle at a time. While the window holds the vehicle lock, a recording
-    /// does not open its adapter (it waits, saying why); once the window lets go it opens it and holds the lock while the
-    /// adapter is open, letting go with it.
+    /// ICA-233 review: the service's remembered adapter is opened only while the device at it names itself an OBD
+    /// adapter (`gate`, here one of the test's own refusing what it is asked); an adapter named for the run is opened
+    /// whatever it is.
     #[test]
-    fn a_recording_waits_while_the_window_has_the_vehicle() {
+    fn the_remembered_adapter_is_opened_only_when_it_is_an_obd_adapter() {
+        fn bare_chip(spec: &str) -> Result<(), String> {
+            Err(format!(
+                "{spec} is now CP2102 USB to UART Bridge Controller, which does not name itself an OBD adapter"
+            ))
+        }
         let mut cli = Cli {
             spec: "sim".into(),
             target: Target::parse("sim").unwrap(),
@@ -400,20 +412,13 @@ mod tests {
             dir: std::env::temp_dir(),
             pending: vec![],
             how: None,
-            lock: None,
+            by_itself: true,
+            gate: bare_chip,
         };
-        let window = icarus_obd::vlock::take("the Icarus window").unwrap();
         let e = cli.open().err().unwrap();
-        assert!(
-            e.starts_with("the Icarus window (process") && e.contains("waits until it lets go"),
-            "{e}"
-        );
-        drop(window);
-        let link = cli.open().unwrap();
-        assert!(icarus_obd::vlock::holder().is_some_and(|h| h.starts_with("icarus record")));
-        cli.let_go();
-        drop(link);
-        assert_eq!(icarus_obd::vlock::holder(), None);
+        assert!(e.contains("does not name itself an OBD adapter"), "{e}");
+        cli.by_itself = false;
+        assert!(cli.open().is_ok(), "named for the run: opened");
     }
 
     /// ICA-211: a recording by itself follows the vehicle's fuel log (the simulated vehicle has none, so no line).
@@ -430,7 +435,8 @@ mod tests {
             dir: std::env::temp_dir(),
             pending: vec![],
             how: None,
-            lock: None,
+            by_itself: false,
+            gate: icarus_obd::devices::may_open_by_itself,
         };
         let mut link =
             icarus_obd::elm::Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).unwrap();
@@ -497,7 +503,10 @@ mod tests {
             "{said}"
         );
         assert!(
-            said.ends_with("; more slowly (about every 2 s): all cylinders misfire count."),
+            said.ends_with(
+                "; more slowly (one every 2 s or so, in turn among them, so each about every 2 s): all cylinders \
+                 misfire count."
+            ),
             "{said}"
         );
         lists.set_default(recsettings::HILLS).unwrap();

@@ -156,7 +156,8 @@ pub const WATCH_SLOWEST_EVERY: f64 = 60.0;
 /// second, and the start says whether there is one. Never longer: a missing fix never holds a drive up.
 pub const GPS_FIX_WAIT: Duration = Duration::from_secs(2);
 
-/// About how often a slower watched request is read (`Modules::watching_slow`), in the place of the request read in turn.
+/// About how often one of the slower watched requests is read (`Modules::watching_slow`), in the place of the request
+/// read in turn: they take turns, so each comes about this often times their number.
 pub const SLOW_EVERY: Duration = Duration::from_secs(2);
 
 /// The rows-per-second line comes once the recording has run this long (seconds).
@@ -481,11 +482,12 @@ impl Modules {
             ));
         }
         if !self.slow.is_empty() {
+            let n = self.slow.len();
             out.push(format!(
-                "Module data watched more slowly, one about every {} s in the place of the request read in turn ({} \
-                 request(s)): {}.",
+                "Module data watched more slowly, in the place of the request read in turn: one every {} s or so, in \
+                 turn among these {n}, so each about every {} s: {}.",
                 SLOW_EVERY.as_secs(),
-                self.slow.len(),
+                SLOW_EVERY.as_secs() * n as u64,
                 self.slow_watching.join("; ")
             ));
         }
@@ -524,11 +526,8 @@ impl Modules {
         let paced;
         let r = if self.priority.contains(&i) || self.slow.contains(&i) {
             let mut w = def.clone();
-            w.every = Some(if self.slow.contains(&i) {
-                SLOW_EVERY.as_secs_f64()
-            } else {
-                moddata::MIN_EVERY.as_secs_f64()
-            });
+            // (a slower one is spaced by `slow_step`, one every SLOW_EVERY among them: the pacer only keeps its floor)
+            w.every = Some(moddata::MIN_EVERY.as_secs_f64());
             paced = w;
             &paced
         } else {
@@ -1461,6 +1460,9 @@ pub struct Config {
     pub glitches: u32,
     /// The value-pruning watch (`prune::WATCH_S`; shorter in tests).
     pub prune_after: f64,
+    /// The recording lock to hold while a drive is recorded (`reclock::path()` for `icarus record`; a test's own; None:
+    /// none).
+    pub lock: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -1472,6 +1474,7 @@ impl Default for Config {
             idle_every: Duration::from_secs(1),
             glitches: 3,
             prune_after: prune::WATCH_S,
+            lock: None,
         }
     }
 }
@@ -1488,9 +1491,6 @@ pub trait Driver {
     fn say(&mut self, line: &str);
     /// What the modules did with each request since the last call (the vehicle's record, ICA-70).
     fn outcomes(&mut self, _vin: Option<&str>, _link: &dyn Link, _o: Vec<crate::record::Outcome>) {}
-    /// The loop let go of the link `open` gave (the adapter stopped answering): what was held with it can go too
-    /// (`icarus record`'s vehicle lock, `vlock`).
-    fn let_go(&mut self) {}
 }
 
 /// Records until `d.stop()` says to end (and, with `auto`, drive after drive); every file written, oldest first. The
@@ -1500,6 +1500,8 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
     let secs = || clock.elapsed().as_secs_f64();
     let mut link: Option<Box<dyn Link>> = None;
     let mut rec: Option<Recorder> = None;
+    // the recording lock (`reclock`), held from a recording's start to the drive's end, through adapter drops
+    let mut lock: Option<crate::reclock::Held> = None;
     let mut written: Vec<PathBuf> = Vec::new();
     let mut last_try: Option<Instant> = None;
     let mut last_err: Option<String> = None;
@@ -1543,6 +1545,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     cfg.off_after.as_secs()
                 ));
                 finish(rec.take(), d, n, &mut written)?;
+                drop(lock.take());
             }
         }
         let Some(l) = link.as_mut() else {
@@ -1560,6 +1563,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                                         now_vin.as_deref().unwrap_or("no VIN")
                                     ));
                                     finish(rec.take(), d, n, &mut written)?;
+                                    drop(lock.take());
                                 }
                             }
                         }
@@ -1612,7 +1616,6 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         if glitches >= cfg.glitches {
                             d.say(&format!("The adapter stopped answering ({e})."));
                             link = None;
-                            d.let_go();
                         }
                         continue;
                     }
@@ -1624,6 +1627,12 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
             {
                 Ok(r) => {
                     alive = secs();
+                    if let Some(p) = &cfg.lock {
+                        match crate::reclock::take_in(p) {
+                            Ok(h) => lock = Some(h),
+                            Err(e) => d.say(&format!("Note: {e}: recording anyway.")),
+                        }
+                    }
                     n.started(alive, &r.name());
                     d.say(&format!(
                         "Recording {} values to {}.",
@@ -1655,7 +1664,6 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         return Err(e);
                     }
                     link = None;
-                    d.let_go();
                     last_try = Some(Instant::now());
                 }
             }
@@ -1701,7 +1709,6 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                         "The adapter stopped answering ({e}): the recording goes on when it is back."
                     ));
                     link = None;
-                    d.let_go();
                 } else {
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -1718,6 +1725,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
         }
     }
     finish(rec.take(), d, n, &mut written)?;
+    drop(lock.take());
     Ok(written)
 }
 
@@ -1729,14 +1737,21 @@ pub fn catch_stop_signals() {
     crate::actuator::catch_hangup();
 }
 
-/// The adapter used last (`~/.config/icarus/adapter`, kept by the window), when there is one: `icarus record --auto`'s
+/// The adapter remembered (`~/.config/icarus/adapter`, kept by the window), when there is one: `icarus record --auto`'s
 /// known adapter when none is named.
 pub fn remembered_adapter() -> Option<String> {
     let base = crate::env("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    let t = std::fs::read_to_string(base.join("icarus/adapter")).ok()?;
+    remembered_in(&base.join("icarus/adapter"))
+}
+
+/// The adapter remembered in the file at `p`: its first line, never a stand-in (ICA-233 review: a simulated vehicle or an
+/// emulator found there, from an older Icarus or written by hand, is not opened by itself, so `sim:drive` never writes
+/// simulated drives into my logs).
+fn remembered_in(p: &Path) -> Option<String> {
+    let t = std::fs::read_to_string(p).ok()?;
     let a = t.lines().next()?.trim().to_string();
     (!a.is_empty() && !crate::port::stands_in(&a)).then_some(a)
 }
@@ -2158,10 +2173,15 @@ mod tests {
         gps: Option<String>,
         stop_at: Instant,
         said: Arc<Mutex<Vec<String>>>,
+        /// The recording lock the run holds (`Config::lock`), and whether it was held at each try to open the adapter.
+        lock_seen: Option<(PathBuf, Arc<Mutex<Vec<bool>>>)>,
     }
 
     impl Driver for Bench {
         fn open(&mut self) -> Result<Box<dyn Link>, String> {
+            if let Some((p, seen)) = &self.lock_seen {
+                seen.lock().unwrap().push(crate::reclock::held_in(p));
+            }
             if self.refuse.load(Ordering::SeqCst) {
                 return Err("no adapter".into());
             }
@@ -2200,6 +2220,7 @@ mod tests {
             idle_every: Duration::from_millis(100),
             glitches: 3,
             prune_after: 60.0,
+            lock: None,
         }
     }
 
@@ -2221,6 +2242,7 @@ mod tests {
             gps: None,
             stop_at: Instant::now() + Duration::from_secs(8),
             said: said.clone(),
+            lock_seen: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -2288,6 +2310,7 @@ mod tests {
             gps: None,
             stop_at: Instant::now() + Duration::from_secs(3),
             said: Default::default(),
+            lock_seen: None,
         };
         let mut n = Notifier::new(true, Box::new(StandIn::every()));
         let e = engine.clone();
@@ -2336,6 +2359,7 @@ mod tests {
             gps: None,
             stop_at: Instant::now() + Duration::from_secs(6),
             said: said.clone(),
+            lock_seen: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -2385,6 +2409,108 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The recording lock (ICA-233's second review): held from the recording's start through an adapter drop (every try
+    /// to open the adapter again finds it held, so the window does not take the vehicle meanwhile) and let go when the
+    /// drive ends.
+    #[test]
+    fn a_recording_keeps_the_lock_through_an_adapter_drop() {
+        let dir = scratch("lockdrop");
+        let lock = dir.join("state/icarus/recording.lock");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let refuse = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicU32::new(0));
+        let mut bench = Bench {
+            engine: Arc::new(AtomicBool::new(true)),
+            dir: dir.clone(),
+            opens: opens.clone(),
+            refuse: refuse.clone(),
+            die_after: Some(120),
+            later_vin: None,
+            gps: None,
+            stop_at: Instant::now() + Duration::from_secs(5),
+            said: Default::default(),
+            lock_seen: Some((lock.clone(), seen.clone())),
+        };
+        let (r2, o2) = (refuse.clone(), opens.clone());
+        let watcher = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < end {
+                if o2.load(Ordering::SeqCst) == 1 {
+                    r2.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1500));
+                    r2.store(false, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut cfg = quick(false);
+        cfg.lock = Some(lock.clone());
+        let mut n = Notifier::new(true, Box::new(StandIn::every()));
+        let files = run(&cfg, &mut bench, &mut n).unwrap();
+        watcher.join().unwrap();
+        assert_eq!(files.len(), 1, "the same recording");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "opened again after the drop: {seen:?}");
+        assert!(!seen[0], "not held before the recording started");
+        assert!(
+            seen[1..].iter().all(|h| *h),
+            "held at every reopen: {seen:?}"
+        );
+        assert!(
+            !crate::reclock::held_in(&lock),
+            "let go when the drive ended"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The recording lock is not held while `icarus record --auto` only waits for the engine (the window may connect
+    /// meanwhile), and is once the engine runs and the drive is recorded.
+    #[test]
+    fn waiting_for_the_engine_holds_no_lock() {
+        let dir = scratch("lockwait");
+        let lock = dir.join("state/icarus/recording.lock");
+        let engine = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicU32::new(0));
+        let mut bench = Bench {
+            engine: engine.clone(),
+            dir: dir.clone(),
+            opens: opens.clone(),
+            refuse: Default::default(),
+            die_after: None,
+            later_vin: None,
+            gps: None,
+            stop_at: Instant::now() + Duration::from_secs(6),
+            said: Default::default(),
+            lock_seen: None,
+        };
+        let (l2, o2, e2) = (lock.clone(), opens.clone(), engine.clone());
+        let watcher = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while o2.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // connected and waiting for the engine for a while: no lock
+            std::thread::sleep(Duration::from_millis(500));
+            let waiting = crate::reclock::held_in(&l2);
+            e2.store(true, Ordering::SeqCst);
+            let mut recording = false;
+            while !recording && Instant::now() < end {
+                recording = crate::reclock::held_in(&l2);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (waiting, recording)
+        });
+        let mut cfg = quick(true);
+        cfg.lock = Some(lock.clone());
+        let mut n = Notifier::new(true, Box::new(StandIn::every()));
+        run(&cfg, &mut bench, &mut n).unwrap();
+        let (waiting, recording) = watcher.join().unwrap();
+        assert!(!waiting, "waiting for the engine holds no lock");
+        assert!(recording, "a drive being recorded does");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Review of ICA-208: the adapter comes back on another vehicle (its VIN differs) after dropping mid-recording: the
     /// recording ends there, and the next one (a file of its own) is that vehicle's.
     #[test]
@@ -2401,6 +2527,7 @@ mod tests {
             gps: None,
             stop_at: Instant::now() + Duration::from_secs(3),
             said: said.clone(),
+            lock_seen: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -2437,6 +2564,7 @@ mod tests {
             gps: Some("/nonexistent-icarus-test/ttyGPS".into()),
             stop_at: Instant::now() + Duration::from_millis(1500),
             said: said.clone(),
+            lock_seen: None,
         };
         let desk = StandIn::every();
         let mut n = Notifier::new(false, Box::new(desk.clone()));
@@ -3081,12 +3209,34 @@ mod tests {
         assert_eq!((slow.len(), fast.len()), (1, 1));
         let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
         let mut notes = Vec::new();
-        let asked: Vec<usize> = m.phase(&mut elm, &mut notes).iter().map(|x| x.0).collect();
+        let mut sweep = |m: &mut Modules| -> Vec<usize> {
+            m.phase(&mut elm, &mut notes).iter().map(|x| x.0).collect()
+        };
+        let asked = sweep(&mut m);
         assert_eq!(
             asked,
             [slow[0], fast[0]],
             "the slow one in the turn's place, then the watched one"
         );
+        // not due again until SLOW_EVERY has gone by (its last read moved past now, so no clock is waited on): the turns
+        // in between go to the requests read in turn again
+        m.slow_last = Some(Instant::now() + Duration::from_secs(3600));
+        let mut in_turn = Vec::new();
+        for _ in 0..4 {
+            in_turn.extend(sweep(&mut m));
+        }
+        assert!(!in_turn.contains(&slow[0]), "{in_turn:?}");
+        assert!(
+            in_turn.iter().any(|i| *i != slow[0] && *i != fast[0]),
+            "the turn's requests come back: {in_turn:?}"
+        );
+        // once SLOW_EVERY has gone by, the next turn is the slow one's again
+        m.slow_last = Some(Instant::now() - SLOW_EVERY);
+        let mut later = Vec::new();
+        for _ in 0..2 {
+            later.extend(sweep(&mut m));
+        }
+        assert!(later.contains(&slow[0]), "{later:?}");
     }
 
     /// Review of ICA-218: two sweeps in quick succession (a fast adapter) do not send a watched request twice within the
@@ -3109,6 +3259,28 @@ mod tests {
             .phase(&mut elm, &mut notes)
             .iter()
             .any(|x| x.0 == watched[0]));
+    }
+
+    /// ICA-233 review: a stand-in found in the remembered adapter's file is never taken (the service would open it).
+    #[test]
+    fn a_remembered_stand_in_is_never_taken() {
+        let dir = scratch("remembered");
+        let p = dir.join("adapter");
+        for spec in [
+            "sim",
+            "sim:drive",
+            "sim:off",
+            "sim:j2534",
+            "replay:/x",
+            "tcp:127.0.0.1:35000",
+        ] {
+            std::fs::write(&p, format!("{spec}\n")).unwrap();
+            assert_eq!(remembered_in(&p), None, "{spec}");
+        }
+        std::fs::write(&p, "bt:AA:BB:CC:DD:EE:01\n").unwrap();
+        assert_eq!(remembered_in(&p).as_deref(), Some("bt:AA:BB:CC:DD:EE:01"));
+        assert_eq!(remembered_in(&dir.join("none")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The window's file from before watch lists: a name a line, a line beginning with # a comment (a # inside a name

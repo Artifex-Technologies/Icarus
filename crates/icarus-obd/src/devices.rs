@@ -253,7 +253,81 @@ pub fn udev_rule_covers(vendor: u16, product: u16, product_name: &str) -> bool {
 /// What a serial port's owner group gives: on Arch and Labyrinth OS, the uucp group owns /dev/ttyUSB* and /dev/ttyACM*.
 pub const UUCP: &str = "join the uucp group (sudo usermod -aG uucp $USER), then log in again";
 
+/// Words that name an OBD adapter, as an adapter names itself over Bluetooth or in its USB product string: matched as
+/// whole words of the name (letters and digits), so "obd" finds "OBD-II" and "OBDLink" finds "OBDLink MX+", and no word
+/// is found inside another ("icar" is not in "Ricardo").
+const OBD_WORDS: [&str; 14] = [
+    "obd", "obd2", "obdii", "obdlink", "elm327", "vlinker", "vlink", "veepeak", "vgate", "bafx",
+    "carista", "konnwei", "icar", "stn1110",
+];
+
+/// Whether `name` names an OBD adapter (`OBD_WORDS`, as whole words).
+pub fn obd_name(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| OBD_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+/// Whether the adapter `spec` may be opened by itself (ICA-233 review: the window's automatic connects and `icarus
+/// record` with the remembered adapter), reading `/sys/bus/usb/devices` and the port's links.
+pub fn may_open_by_itself(spec: &str) -> Result<(), String> {
+    may_open_by_itself_in(
+        &crate::systree::ThisSystem,
+        Path::new("/sys/bus/usb/devices"),
+        spec,
+    )
+}
+
+/// `may_open_by_itself` through `tree`, the USB devices at `usb_root`: a serial port only when the device on it now names
+/// itself an OBD adapter in its USB product string (`Found::names_obd_adapter`). A remembered port path can be any device
+/// after a replug (a J2534 flasher or a microcontroller board on the same USB-serial chip takes `/dev/ttyUSB0` while the
+/// adapter is unplugged), so what is there now decides, never the path. A port with nothing at it is let through (the
+/// open fails, opening nothing); one with a device Icarus does not recognize as an OBD adapter's is not. Anything that is
+/// not a serial port (Bluetooth, Wi-Fi, a stand-in) is let through.
+pub fn may_open_by_itself_in(
+    tree: &dyn SystemTree,
+    usb_root: &Path,
+    spec: &str,
+) -> Result<(), String> {
+    let spec = spec.trim();
+    if !spec.starts_with('/') {
+        return Ok(());
+    }
+    let path = spec.split('@').next().unwrap_or(spec);
+    let Some(real) = tree.resolve(Path::new(path)) else {
+        return Ok(());
+    };
+    let tty = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match scan_in(tree, usb_root)
+        .into_iter()
+        .find(|f| f.ports.contains(&tty))
+    {
+        Some(f) if f.names_obd_adapter() => Ok(()),
+        Some(f) => Err(format!(
+            "{path} is now {}, which does not name itself an OBD adapter: Icarus opens it only when picked or named",
+            if f.product_name.is_empty() {
+                f.known.name.to_string()
+            } else {
+                f.product_name.clone()
+            }
+        )),
+        None => Err(format!(
+            "{path} is not an OBD adapter Icarus recognizes on USB: Icarus opens it only when picked or named"
+        )),
+    }
+}
+
 impl Found {
+    /// Whether its USB product string names an OBD adapter (`obd_name`): "OBDLink EX" does; a bare "CP2102 USB to UART
+    /// Bridge Controller" or "FT232R USB UART" does not. The manufacturer string does not count (OBDLink's cables say
+    /// "ScanTool.net LLC").
+    pub fn names_obd_adapter(&self) -> bool {
+        obd_name(&self.product_name)
+    }
+
     /// The adapter as Icarus opens it (`/dev/ttyUSB0@115200`: `Target::parse`'s form), when this device is an OBD
     /// adapter's USB-serial chip (`Known::speed`) with a serial port: its first port, at the speed its kind is set to out
     /// of the box. None for anything else (a tuner, a J2534 cable, a chip Linux's driver has not taken yet).
@@ -480,6 +554,70 @@ mod tests {
         // ICA-233: an OBD cable's chip is an adapter, at its kind's speed; a tuner is not
         assert_eq!(cp.adapter().as_deref(), Some("/dev/ttyUSB0@38400"));
         assert_eq!(sct.adapter(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ICA-233's second review: by itself, a port is opened only while the device on it names itself an OBD adapter in
+    /// its USB product string (the OBDLink EX's manufacturer string is "ScanTool.net LLC": the product decides), also
+    /// through a `/dev/serial/by-id/...` link; a bare chip or an unknown device at the remembered port is not; a port
+    /// with nothing at it, Bluetooth and a stand-in are let through. A made-up sysfs tree and /dev in the temporary
+    /// folder.
+    #[test]
+    fn only_an_obd_adapter_is_opened_by_itself() {
+        let root = std::env::temp_dir().join(format!("icarus-usb-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sys = root.join("sys");
+        usb(
+            &sys,
+            "1-1",
+            "0403",
+            "6015",
+            ("ScanTool.net LLC", "OBDLink EX"),
+            1,
+            2,
+        );
+        usb(
+            &sys,
+            "1-2",
+            "10c4",
+            "ea60",
+            ("Silicon Labs", "CP2102 USB to UART Bridge Controller"),
+            1,
+            3,
+        );
+        for (dev, port) in [("1-1", "ttyUSB0"), ("1-2", "ttyUSB1")] {
+            std::fs::create_dir_all(sys.join(format!("{dev}:1.0/{port}"))).unwrap();
+        }
+        let dev = root.join("dev");
+        std::fs::create_dir_all(dev.join("serial/by-id")).unwrap();
+        for t in ["ttyUSB0", "ttyUSB1", "ttyUSB2"] {
+            std::fs::write(dev.join(t), "").unwrap();
+        }
+        let by_id = dev.join("serial/by-id/usb-ScanTool.net_LLC_OBDLink_EX_MADEUP0-if00-port0");
+        std::os::unix::fs::symlink(dev.join("ttyUSB0"), &by_id).unwrap();
+        let tree = crate::systree::ThisSystem;
+        let gate = |spec: String| may_open_by_itself_in(&tree, &sys, &spec);
+        let ex = scan(&sys).into_iter().find(|f| f.vendor == 0x0403).unwrap();
+        assert!(ex.names_obd_adapter() && ex.label == "ScanTool.net LLC OBDLink EX");
+        assert!(gate(format!("{}@115200", dev.join("ttyUSB0").display())).is_ok());
+        assert!(gate(format!("{}@115200", by_id.display())).is_ok());
+        let chip = gate(format!("{}@38400", dev.join("ttyUSB1").display())).unwrap_err();
+        assert!(
+            chip.contains("is now CP2102 USB to UART Bridge Controller, which does not name itself an OBD adapter"),
+            "{chip}"
+        );
+        let unknown = gate(dev.join("ttyUSB2").display().to_string()).unwrap_err();
+        assert!(
+            unknown.contains("not an OBD adapter Icarus recognizes"),
+            "{unknown}"
+        );
+        for spec in [
+            dev.join("ttyUSB9").display().to_string(),
+            "bt:AA:BB:CC:DD:EE:01".into(),
+            "sim".into(),
+        ] {
+            assert!(gate(spec.clone()).is_ok(), "{spec}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
