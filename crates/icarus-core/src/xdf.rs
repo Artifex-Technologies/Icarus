@@ -96,6 +96,7 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
                     .filter_map(|k| categories.get(&((k as u32).wrapping_sub(1))).cloned())
                     .collect(),
                 kind,
+                rests_on: Vec::new(),
             }),
             Err(e) => skipped.push(format!("{}: {e}", shown_title(title))),
         }
@@ -659,8 +660,20 @@ mod tests {
             "worked out after the values it uses, in their order"
         );
 
-        // stored from a shown value with the linked values as they are: 33 mg / 2.2 = 15
-        assert_eq!(def.set(&mut rom, &map.z, 0, 0, 33.0).unwrap(), 33.0);
+        // refused while ICA-54 is open (ICA-199); then, with that check taken as done, stored from a shown value with the
+        // linked values as they are: 33 mg / 2.2 = 15
+        let err = def
+            .set(&mut rom, &map.z, 0, 0, 33.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ICA-54"), "{err}");
+        assert!(rom.changes().is_empty());
+        let done = &["ICA-54"];
+        assert_eq!(
+            def.set_with_checks(&mut rom, &map.z, 0, 0, 33.0, done)
+                .unwrap(),
+            33.0
+        );
         assert_eq!(rom.bytes()[0x10], 15);
         // a change to the value at the start of the chain changes what the others show, not what they store
         let Kind::Constant(inj) = &def.element("Injector size").unwrap().kind else {
@@ -685,9 +698,160 @@ mod tests {
             panic!()
         };
         assert_eq!(def.values(&rom, zero).unwrap(), vec![vec![0.0]]);
-        let err = def.set(&mut rom, zero, 0, 0, 3.0).unwrap_err().to_string();
+        let err = def
+            .set_with_checks(&mut rom, zero, 0, 0, 3.0, done)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("same value whatever is stored"), "{err}");
         assert_eq!(rom.bytes()[7], 5, "nothing stored");
+    }
+
+    /// ICA-199: formulas that use other values, written for this test: a map whose column axis's formula uses another
+    /// element's value (a link-formula axis), a map whose axis is linked to an element with such a formula, and two
+    /// elements with none.
+    const LINK_AXIS: &str = r#"<!-- Written by hand for Icarus's tests -->
+<XDFFORMAT version="1.70">
+  <XDFHEADER>
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" />
+  </XDFHEADER>
+  <XDFCONSTANT uniqueid="0x300">
+    <title>Load scale</title>
+    <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" />
+    <decimalpl>0</decimalpl>
+  </XDFCONSTANT>
+  <XDFTABLE uniqueid="0x301">
+    <title>Boost target</title>
+    <XDFAXIS id="x">
+      <EMBEDDEDDATA mmedaddress="0x04" mmedelementsizebits="8" mmedcolcount="2" />
+      <indexcount>2</indexcount>
+      <decimalpl>0</decimalpl>
+      <MATH equation="X*Y"><VAR id="X" /><VAR id="Y" type="link" linkid="0x300" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="2" />
+      <decimalpl>0</decimalpl>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x302">
+    <title>Load breakpoints</title>
+    <XDFAXIS id="x"><indexcount>2</indexcount></XDFAXIS>
+    <XDFAXIS id="y"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="2" />
+      <MATH equation="X+Y"><VAR id="X" /><VAR id="Y" type="address" address="0x01" sizeinbits="8" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x303">
+    <title>Wastegate duty</title>
+    <XDFAXIS id="x"><indexcount>2</indexcount><embedinfo type="3" linkobjid="0x302" /></XDFAXIS>
+    <XDFAXIS id="y"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x14" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="2" />
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x304">
+    <title>Rev limit</title>
+    <EMBEDDEDDATA mmedaddress="0x18" mmedelementsizebits="8" />
+    <MATH equation="X*50"><VAR id="X" /></MATH>
+  </XDFCONSTANT>
+</XDFFORMAT>"#;
+
+    /// ICA-199: while ICA-54 is open, an edit of an element whose values come from a formula that uses another value (its
+    /// own, an axis's, or a linked axis's element's) is refused with the reason and the check named, and nothing is
+    /// stored; an edit of an element with no such formula goes ahead; with ICA-54 taken as done, the same edit goes ahead.
+    #[test]
+    fn an_edit_resting_on_a_link_formula_is_refused_until_ica_54_is_done() {
+        let p = parse(LINK_AXIS).unwrap();
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        let def = &p.definition;
+        let mut img = vec![0u8; 0x20];
+        img[0x00] = 2; // the scale the boost axis uses
+        img[0x04..0x06].copy_from_slice(&[10, 20]); // the boost axis: 20, 40
+        img[0x08..0x0A].copy_from_slice(&[5, 6]);
+        img[0x10..0x12].copy_from_slice(&[30, 60]);
+        img[0x14..0x16].copy_from_slice(&[7, 8]);
+        img[0x18] = 120; // 6000 rpm
+        let mut rom = Rom::new(img);
+        let table = |t: &str| match &def.element(t).unwrap().kind {
+            Kind::Table(t) => t.clone(),
+            _ => panic!("{t} is a table"),
+        };
+        let boost = table("Boost target");
+        let Axis::Stored(axis) = &boost.x else {
+            panic!("a stored axis")
+        };
+        assert_eq!(
+            def.table(&rom, &boost).unwrap().x,
+            ["20", "40"],
+            "the axis is shown through its formula"
+        );
+
+        // the link-formula axis's breakpoints, the map on that axis, and a map on an axis linked to such an element
+        let err = def.set(&mut rom, axis, 0, 0, 30.0).unwrap_err().to_string();
+        assert!(
+            err.contains("\"Boost target\" is not edited while check ICA-54 is open")
+                && err.contains("VAR of type link or address"),
+            "{err}"
+        );
+        assert!(def
+            .set(&mut rom, &boost.z, 0, 1, 9.0)
+            .unwrap_err()
+            .to_string()
+            .contains("ICA-54"));
+        assert!(def
+            .step(&mut rom, &boost.z, 0, 1, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("ICA-54"));
+        let duty = table("Wastegate duty");
+        let err = def
+            .set(&mut rom, &duty.z, 0, 0, 9.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"Wastegate duty\"") && err.contains("ICA-54"),
+            "{err}"
+        );
+        assert!(rom.changes().is_empty(), "nothing stored");
+
+        // elsewhere: a value with no such formula, even one another formula uses
+        let Kind::Constant(rev) = &def.element("Rev limit").unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(def.set(&mut rom, rev, 0, 0, 6500.0).unwrap(), 6500.0);
+        assert_eq!(def.step(&mut rom, rev, 0, 0, 1).unwrap(), 6550.0);
+        let Kind::Constant(scale) = &def.element("Load scale").unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(def.set(&mut rom, scale, 0, 0, 3.0).unwrap(), 3.0);
+        assert_eq!(rom.changes(), vec![0x00..0x01, 0x18..0x19]);
+
+        // bytes put back as a version kept them, not through an edit: each element an edit would be refused for is named
+        let notes = def.unchecked_notes(&[0x08..0x09, 0x15..0x16, 0x18..0x19]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].starts_with("\"Boost target\" is not edited while check ICA-54 is open")
+                && notes[1].starts_with("\"Wastegate duty\"")
+                && notes[1].contains("this version changes it as it was kept"),
+            "{notes:?}"
+        );
+        assert!(
+            def.unchecked_notes(&rom.changes()).is_empty(),
+            "the scale and the rev limit may be edited"
+        );
+
+        // with ICA-54 marked done, the same edit goes ahead: 30 at a scale of 3 is stored as 10
+        assert_eq!(
+            def.set_with_checks(&mut rom, axis, 0, 0, 30.0, &["ICA-54"])
+                .unwrap(),
+            30.0
+        );
+        assert_eq!(rom.bytes()[0x04], 10);
+        // a check done that is not this element's lifts nothing
+        assert!(def
+            .set_with_checks(&mut rom, axis, 0, 0, 30.0, &["ICA-55"])
+            .is_err());
     }
 
     #[test]

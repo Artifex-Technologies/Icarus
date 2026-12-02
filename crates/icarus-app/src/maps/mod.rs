@@ -445,23 +445,10 @@ impl App {
             (
                 MapEdit::Step(n),
                 Kind::Table(icarus_core::def::Table { z: d, .. }) | Kind::Constant(d),
-            ) => (|| {
-                let at = def.cell_offset(d, row, col).map_err(|x| x.to_string())?;
-                let raw = rom.read(at, d.cell).map_err(|x| x.to_string())?;
-                // the formula with the values it uses as they are in this image
-                let math = def.math(rom, d).map_err(|x| x.to_string())?;
-                // one step of the stored number, in the direction the real value goes
-                let up = math.eval(raw + 1.0) >= math.eval(raw);
-                let new = raw + if up { n as f64 } else { -n as f64 };
-                let real = math.eval(new);
-                if d.min.is_some_and(|m| real < m) || d.max.is_some_and(|m| real > m) {
-                    return Err(format!(
-                        "{} is outside the definition's limits",
-                        fmt_num(real, d.decimals)
-                    ));
-                }
-                rom.write(at, d.cell, new).map_err(|x| x.to_string())
-            })(),
+            ) => def
+                .step(rom, d, row, col, n)
+                .map(|_| ())
+                .map_err(|x| x.to_string()),
             _ => Ok(()),
         };
         match result {

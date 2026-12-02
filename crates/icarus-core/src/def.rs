@@ -65,7 +65,71 @@ pub struct Element {
     pub description: String,
     pub categories: Vec<String>,
     pub kind: Kind,
+    /// What the reader assumed of this element that the model does not show and that has not been checked (an A2L's
+    /// vendor-guide assumptions). Formulas that use other values are seen in the model itself, so they are not listed.
+    pub rests_on: Vec<Unchecked>,
 }
+
+/// Something Icarus's reading of an element rests on that has not yet been checked against the program its format comes
+/// from. Each is lifted by a check I make by hand, named by its backlog row (`check`); until that check is in
+/// `CHECKS_DONE`, an element resting on it is shown but not edited (ICA-199): a value shown wrong could be stored wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unchecked {
+    /// An XDF formula that uses another value (a `VAR` of type `link` or `address`), its own or an axis's, or a linked
+    /// axis that takes its breakpoints from an element with one.
+    LinkedFormula,
+    /// An A2L map's order of values (`ROW_DIR` / `COLUMN_DIR`), read as a vendor guide describes it.
+    ValueOrder,
+    /// An A2L fixed axis (`FIX_AXIS_PAR`, `FIX_AXIS_PAR_DIST`, `FIX_AXIS_PAR_LIST`), its points converted by the axis's
+    /// conversion as a vendor guide describes it.
+    FixedAxis,
+    /// An A2L address, placed in the image with the image taken to begin at the lowest memory segment that is not RAM.
+    ImageBase,
+    /// An A2L address taken as a file offset, the image taken to begin at address 0 (the A2L gives no memory segment).
+    ImageStart,
+}
+
+impl Unchecked {
+    /// The check (backlog row) that lifts it.
+    pub fn check(self) -> &'static str {
+        match self {
+            Unchecked::LinkedFormula => "ICA-54",
+            Unchecked::ValueOrder
+            | Unchecked::FixedAxis
+            | Unchecked::ImageBase
+            | Unchecked::ImageStart => "ICA-55",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Unchecked::LinkedFormula => {
+                "its values are worked out from another value (a TunerPro VAR of type link or address), and Icarus's \
+                 reading of those has not been checked against TunerPro"
+            }
+            Unchecked::ValueOrder => {
+                "the order of its values (the A2L's ROW_DIR or COLUMN_DIR) is read as a vendor guide describes it, \
+                 not yet checked against a maker's tool"
+            }
+            Unchecked::FixedAxis => {
+                "its fixed axis (the A2L's FIX_AXIS_PAR, FIX_AXIS_PAR_DIST or FIX_AXIS_PAR_LIST) is converted as a \
+                 vendor guide describes it, not yet checked against a maker's tool"
+            }
+            Unchecked::ImageBase => {
+                "its place in the image rests on the image beginning at the A2L's lowest memory segment that is not \
+                 RAM, not yet checked against a maker's tool"
+            }
+            Unchecked::ImageStart => {
+                "its place in the image rests on the image beginning at address 0 (the A2L gives no memory \
+                 segment), not yet checked against a maker's tool"
+            }
+        }
+    }
+}
+
+/// The checks done (backlog rows). A check is lifted by listing it here; an edit resting on a check not listed is refused
+/// (`Definition::set`, `step`, `set_flag`).
+pub const CHECKS_DONE: &[&str] = &[];
 
 // Elements are built once per definition and matched by reference (`Constant(d) | Table(Table { z: d, .. })`); boxing Table saves little.
 #[allow(clippy::large_enum_variant)]
@@ -411,7 +475,7 @@ impl Definition {
     /// Stores `value` (real units) in cell (row, col) of `d`; returns the value as stored (after rounding to the cell). A
     /// formula that uses other values is turned around with those values as they are in `rom` (a later change to one of
     /// them changes what this cell shows, not what it stores); where the formula then does not depend on the stored number,
-    /// the edit is refused.
+    /// the edit is refused. So is an edit of a cell whose value Icarus may show wrong (`refusal`).
     pub fn set(
         &self,
         rom: &mut Rom,
@@ -420,6 +484,21 @@ impl Definition {
         col: usize,
         value: f64,
     ) -> Result<f64, DefError> {
+        self.set_with_checks(rom, d, row, col, value, CHECKS_DONE)
+    }
+
+    /// `set` with `done` as the checks done.
+    pub(crate) fn set_with_checks(
+        &self,
+        rom: &mut Rom,
+        d: &Data,
+        row: usize,
+        col: usize,
+        value: f64,
+        done: &[&str],
+    ) -> Result<f64, DefError> {
+        let at = self.cell_offset(d, row, col)?;
+        self.refusal(Some(d), at..at + d.cell.bytes(), done)?;
         if d.min.is_some_and(|m| value < m) || d.max.is_some_and(|m| value > m) {
             return Err(DefError::Bad(format!(
                 "{value} is outside the definition's limits ({} to {})",
@@ -427,7 +506,6 @@ impl Definition {
                 d.max.map_or("-".into(), |m| m.to_string())
             )));
         }
-        let at = self.cell_offset(d, row, col)?;
         let math = self.math(rom, d)?;
         let raw = if d.cell.float {
             math.invert_float(value)?
@@ -437,6 +515,169 @@ impl Definition {
         };
         rom.write(at, d.cell, raw)?;
         Ok(math.eval(rom.read(at, d.cell)?))
+    }
+
+    /// Moves the stored number of cell (row, col) of `d` by `n` steps, in the direction its real value goes up (a formula
+    /// with the values it uses as they are in `rom`); returns the value as stored. Refused: a step past the end of the
+    /// cell's type or one the formula does not show (either changes nothing), a value past the definition's limits, and
+    /// a cell whose value Icarus may show wrong (`refusal`).
+    pub fn step(
+        &self,
+        rom: &mut Rom,
+        d: &Data,
+        row: usize,
+        col: usize,
+        n: i64,
+    ) -> Result<f64, DefError> {
+        self.step_with_checks(rom, d, row, col, n, CHECKS_DONE)
+    }
+
+    /// `step` with `done` as the checks done.
+    pub(crate) fn step_with_checks(
+        &self,
+        rom: &mut Rom,
+        d: &Data,
+        row: usize,
+        col: usize,
+        n: i64,
+        done: &[&str],
+    ) -> Result<f64, DefError> {
+        let at = self.cell_offset(d, row, col)?;
+        self.refusal(Some(d), at..at + d.cell.bytes(), done)?;
+        let raw = rom.read(at, d.cell)?;
+        let math = self.math(rom, d)?;
+        let up = math.eval(raw + 1.0) >= math.eval(raw);
+        let new = raw + if up { n as f64 } else { -n as f64 };
+        let (lo, hi) = d.cell.range();
+        if !d.cell.float && (new < lo as f64 || new > hi as f64) {
+            return Err(DefError::Bad(format!(
+                "the cell already holds its type's {} number ({raw}), so a step that way changes nothing",
+                if new < lo as f64 { "lowest" } else { "highest" }
+            )));
+        }
+        let real = math.eval(new);
+        if real == math.eval(raw) {
+            return Err(DefError::Bad(
+                "the formula gives the same value whatever is stored here (with the values it uses as they are), so \
+                 a step changes nothing that shows"
+                    .into(),
+            ));
+        }
+        if d.min.is_some_and(|m| real < m) || d.max.is_some_and(|m| real > m) {
+            return Err(DefError::Bad(format!(
+                "{} is outside the definition's limits",
+                fmt_num(real, d.decimals)
+            )));
+        }
+        rom.write(at, d.cell, new)?;
+        Ok(math.eval(rom.read(at, d.cell)?))
+    }
+
+    /// For bytes changed other than through `set`, `step` and `set_flag` (a version's bytes put back as they were kept),
+    /// a line for each element whose own bytes they touch that an edit would be refused for now (`refusal`), naming it
+    /// and the open check.
+    pub fn unchecked_notes(&self, changes: &[std::ops::Range<usize>]) -> Vec<String> {
+        self.elements
+            .iter()
+            .filter(|e| {
+                self.own_spans(e)
+                    .iter()
+                    .any(|s| changes.iter().any(|c| s.start < c.end && c.start < s.end))
+            })
+            .filter_map(|e| {
+                let mut rests = Vec::new();
+                self.rests_on(e, &mut rests, &mut Vec::new());
+                let u = rests
+                    .into_iter()
+                    .find(|u| !CHECKS_DONE.contains(&u.check()))?;
+                Some(format!(
+                    "\"{}\" is not edited while check {} is open ({}); this version changes it as it was kept",
+                    e.title,
+                    u.check(),
+                    u.reason()
+                ))
+            })
+            .collect()
+    }
+
+    /// Why an edit of the bytes `at` (of `d`, when it is a cell's) is refused, if it is: while a check is open
+    /// (`CHECKS_DONE` with `done` in its place), no element resting on it is edited, the edited cell's own formula and
+    /// every element whose own bytes (its values, its stored axes, a switch's byte) include `at` counted. A value Icarus
+    /// may show wrong is itself a risk to the module the image goes to, so this errs toward refusing.
+    fn refusal(
+        &self,
+        d: Option<&Data>,
+        at: std::ops::Range<usize>,
+        done: &[&str],
+    ) -> Result<(), DefError> {
+        let mut found: Vec<(Option<&str>, Unchecked)> = Vec::new();
+        for e in &self.elements {
+            if self
+                .own_spans(e)
+                .iter()
+                .any(|s| s.start < at.end && at.start < s.end)
+            {
+                let mut rests = Vec::new();
+                self.rests_on(e, &mut rests, &mut Vec::new());
+                found.extend(rests.into_iter().map(|u| (Some(e.title.as_str()), u)));
+            }
+        }
+        // a cell no element is known to hold still has its own formula
+        if d.is_some_and(|d| !d.vars.is_empty()) {
+            found.push((None, Unchecked::LinkedFormula));
+        }
+        match found.into_iter().find(|(_, u)| !done.contains(&u.check())) {
+            None => Ok(()),
+            Some((title, u)) => Err(DefError::Bad(format!(
+                "{} is not edited while check {} is open: {}, so a value shown could be wrong",
+                title.map_or("This cell".to_string(), |t| format!("\"{t}\"")),
+                u.check(),
+                u.reason()
+            ))),
+        }
+    }
+
+    /// What `e`'s reading rests on that has not been checked: what its reader listed, a formula of its own that uses other
+    /// values, and what a linked axis's element rests on (`seen` stops loops).
+    fn rests_on(&self, e: &Element, out: &mut Vec<Unchecked>, seen: &mut Vec<u32>) {
+        out.extend(&e.rests_on);
+        if var_lists(e).iter().any(|v| !v.is_empty()) {
+            out.push(Unchecked::LinkedFormula);
+        }
+        if let Kind::Table(t) = &e.kind {
+            for a in [&t.x, &t.y] {
+                if let Axis::Link { id, .. } = a {
+                    if !seen.contains(id) {
+                        seen.push(*id);
+                        if let Some(l) = self.by_id(*id) {
+                            self.rests_on(l, out, seen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bytes an element itself stores: its values, its stored axes' breakpoints, a switch's cell.
+    fn own_spans(&self, e: &Element) -> Vec<std::ops::Range<usize>> {
+        match &e.kind {
+            Kind::Constant(d) => self.span(d).into_iter().collect(),
+            Kind::Table(t) => {
+                let mut v: Vec<_> = self.span(&t.z).into_iter().collect();
+                for a in [&t.x, &t.y] {
+                    if let Axis::Stored(d) = a {
+                        v.extend(self.span(d));
+                    }
+                }
+                v
+            }
+            Kind::Flag(f) => self
+                .offset(f.address)
+                .ok()
+                .map(|o| o..o + f.cell.bytes())
+                .into_iter()
+                .collect(),
+        }
     }
 
     /// An axis's breakpoints in real units and the decimals they are shown with; None for an axis that has none
@@ -537,9 +778,11 @@ impl Definition {
         Ok(raw & f.mask != 0)
     }
 
-    /// Switches a flag on or off (only its mask's bits change).
+    /// Switches a flag on or off (only its mask's bits change); refused where an element on its byte may be shown wrong
+    /// (`refusal`).
     pub fn set_flag(&self, rom: &mut Rom, f: &Flag, on: bool) -> Result<(), DefError> {
         let at = self.offset(f.address)?;
+        self.refusal(None, at..at + f.cell.bytes(), CHECKS_DONE)?;
         let raw = rom.read(at, f.cell)? as i64 as u64;
         let new = if on { raw | f.mask } else { raw & !f.mask };
         rom.write(at, f.cell, new as f64)?;
@@ -663,6 +906,7 @@ mod tests {
             description: String::new(),
             categories: vec![],
             kind,
+            rests_on: vec![],
         }
     }
 
@@ -879,6 +1123,42 @@ mod tests {
             "above the definition's maximum"
         );
         assert_eq!(rom.changes(), vec![1..2]);
+    }
+
+    /// ICA-199: a step returns the value as stored, and a step that would change nothing is refused with the reason: one
+    /// past the end of the cell's type, and one through a formula that gives the same value whatever is stored (a value
+    /// it uses of 0 in X*Y, with ICA-54 taken as done so the formula's own refusal does not come first).
+    #[test]
+    fn a_step_that_changes_nothing_is_refused() {
+        let def = Definition::default();
+        let d = data(0, 1, 1, "X/2");
+        let mut rom = Rom::new(vec![254, 0]);
+        assert_eq!(def.step(&mut rom, &d, 0, 0, 1).unwrap(), 127.5);
+        let err = def.step(&mut rom, &d, 0, 0, 1).unwrap_err().to_string();
+        assert!(err.contains("type's highest number (255)"), "{err}");
+        assert_eq!(rom.bytes()[0], 255, "nothing stored past it");
+        rom = Rom::new(vec![0, 0]);
+        let err = def.step(&mut rom, &d, 0, 0, -1).unwrap_err().to_string();
+        assert!(err.contains("type's lowest number (0)"), "{err}");
+
+        let mut flat = data(0, 1, 1, "X");
+        flat.math = Expr::parse_with("X*Y", &["Y"]).unwrap();
+        flat.vars = vec![Var {
+            name: "Y".into(),
+            source: Source::Address {
+                address: 1,
+                cell: Cell::U8,
+            },
+        }];
+        let mut rom = Rom::new(vec![5, 0]);
+        let err = def.step(&mut rom, &flat, 0, 0, 1).unwrap_err().to_string();
+        assert!(err.contains("ICA-54"), "{err}");
+        let err = def
+            .step_with_checks(&mut rom, &flat, 0, 0, 1, &["ICA-54"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("same value whatever is stored"), "{err}");
+        assert!(rom.changes().is_empty(), "nothing stored");
     }
 
     #[test]

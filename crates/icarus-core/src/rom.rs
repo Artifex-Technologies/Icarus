@@ -131,8 +131,9 @@ impl Rom {
         read_from(&self.original, self.span(address, cell.bytes())?, cell)
     }
 
-    /// Stores a raw number (rounded and kept inside the cell's range for an integer cell).
-    pub fn write(&mut self, address: usize, cell: Cell, raw: f64) -> Result<(), RomError> {
+    /// Stores a raw number (rounded and kept inside the cell's range for an integer cell). Only within icarus-core: a
+    /// value is written through `Definition::set`, `step` or `set_flag`, which refuse what may be shown wrong (ICA-199).
+    pub(crate) fn write(&mut self, address: usize, cell: Cell, raw: f64) -> Result<(), RomError> {
         cell.check()?;
         let r = self.span(address, cell.bytes())?;
         let n = cell.bytes();

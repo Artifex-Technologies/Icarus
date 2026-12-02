@@ -23,11 +23,18 @@
 //! - addresses: the image is taken to begin at the lowest `MEMORY_SEGMENT` of `MOD_PAR` that is not RAM, a register or
 //!   outside the ECU (a dump of the ECU's memory from there); with no segments, addresses are file offsets.
 //!
+//! Three of these have not been checked against a maker's tool (ICA-55): the order `ROW_DIR` / `COLUMN_DIR` gives a map's
+//! values and fixed axes converted by the axis's conversion (as a vendor guide describes them), and where the image
+//! begins (the lowest memory segment, or address 0 with none), which every element rests on. Each element says what it
+//! rests on (`Element::rests_on`, `assumptions`), and is not edited while that check is open.
+//!
 //! Anything else an element needs (other characteristic types, conversion tables and formulas, bit masks, axis point
 //! counts stored in the image, rescale axes, keywords not listed here) leaves that element out with the reason: nothing is
 //! guessed. Measurements (live values) are not maps and are not read.
 
-use crate::def::{fmt_num, Axis, Data, DefError, Definition, Element, Kind, Parsed, Table};
+use crate::def::{
+    fmt_num, Axis, Data, DefError, Definition, Element, Kind, Parsed, Table, Unchecked,
+};
 use crate::expr::{Expr, Op};
 use crate::rom::Cell;
 use std::collections::HashMap;
@@ -103,6 +110,8 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
             }
         }
     }
+    // whether addresses rest on the image base taken from the memory segments
+    let mut based = false;
     if let Some(mp) = module.block("MOD_PAR") {
         let segs: Vec<(u64, u64)> = mp
             .blocks("MEMORY_SEGMENT")
@@ -117,6 +126,7 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
         if let Some(lo) = segs.iter().map(|s| s.0).min() {
             def.base_offset = lo;
             def.base_subtract = true;
+            based = true;
             if let [one] = segs.as_slice() {
                 def.image_size = usize::try_from(one.1).ok();
             }
@@ -181,6 +191,7 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
                     title: name,
                     description: long_of(b),
                     categories,
+                    rests_on: assumptions(&kind, based),
                     kind,
                 });
             }
@@ -191,6 +202,28 @@ pub fn parse(text: &str) -> Result<Parsed, DefError> {
         definition: def,
         skipped,
     })
+}
+
+/// What an element read from an A2L rests on that a maker's tool has not confirmed (ICA-55), the most particular first:
+/// the order of a map's values when it has more than one row and column (one line of values reads the same either way),
+/// a fixed axis (in an A2L, an axis of labels comes only from a `FIX_AXIS`), and where the image begins, which every
+/// element rests on: the lowest memory segment when the segments gave it (`based`), else address 0.
+fn assumptions(kind: &Kind, based: bool) -> Vec<Unchecked> {
+    let mut v = Vec::new();
+    if let Kind::Table(t) = kind {
+        if t.z.rows > 1 && t.z.cols > 1 {
+            v.push(Unchecked::ValueOrder);
+        }
+        if [&t.x, &t.y].iter().any(|a| matches!(a, Axis::Labels(_))) {
+            v.push(Unchecked::FixedAxis);
+        }
+    }
+    v.push(if based {
+        Unchecked::ImageBase
+    } else {
+        Unchecked::ImageStart
+    });
+    v
 }
 
 // ---- reading the text: words, strings, blocks
@@ -1620,14 +1653,34 @@ ASAP2_VERSION 1 61
         let Kind::Table(xign) = &xd.element("IgnBase").unwrap().kind else {
             panic!()
         };
-        assert_eq!(ad.set(&mut r1, &ign.z, 2, 3, -6.0).unwrap(), -6.0);
+        // ICA-199: every element of this A2L rests on the image base its memory segment gives, so while ICA-55 is open
+        // none is edited; the twin XDF's is
+        let err = ad.set(&mut r1, ai, 0, 0, 900.0).unwrap_err().to_string();
+        assert!(
+            err.contains("\"IdleTarget\" is not edited while check ICA-55 is open")
+                && err.contains("lowest memory segment"),
+            "{err}"
+        );
+        assert!(r1.changes().is_empty());
+        let done = &["ICA-55"];
+        assert_eq!(
+            ad.set_with_checks(&mut r1, &ign.z, 2, 3, -6.0, done)
+                .unwrap(),
+            -6.0
+        );
         assert_eq!(xd.set(&mut r2, &xign.z, 2, 3, -6.0).unwrap(), -6.0);
         assert_eq!(r1.changes(), vec![0x1B..0x1C]);
         assert_eq!(r1.bytes(), r2.bytes());
-        assert_eq!(ad.set(&mut r1, ai, 0, 0, 900.0).unwrap(), 900.0);
+        assert_eq!(
+            ad.set_with_checks(&mut r1, ai, 0, 0, 900.0, done).unwrap(),
+            900.0
+        );
         assert_eq!(&r1.bytes()[0x40..0x42], &9400u16.to_be_bytes());
         assert!(
-            ad.set(&mut r1, ai, 0, 0, 2500.0).is_err(),
+            ad.set_with_checks(&mut r1, ai, 0, 0, 2500.0, done)
+                .unwrap_err()
+                .to_string()
+                .contains("outside the definition's limits"),
             "above the upper limit"
         );
         assert_eq!(
@@ -1638,6 +1691,95 @@ ASAP2_VERSION 1 61
             vec!["RpmPoints", "IgnBase"],
             "a changed breakpoint shows in the map that uses it"
         );
+    }
+
+    /// ICA-199: an A2L written for this test, with no memory segments (addresses are file offsets, the image taken to
+    /// begin at address 0): a curve on a FIX_AXIS_PAR axis, a two-by-two block whose order ROW_DIR gives, and a single
+    /// value.
+    const FIXED: &str = r#"/* Written by hand for Icarus's tests */
+ASAP2_VERSION 1 61
+/begin PROJECT Fixed "fixed axes"
+  /begin MODULE M ""
+    /begin MOD_COMMON "" BYTE_ORDER MSB_LAST /end MOD_COMMON
+    /begin COMPU_METHOD CM_load "load" IDENTICAL "%4.0" "%" /end COMPU_METHOD
+    /begin RECORD_LAYOUT RL_u8 FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT
+    /begin CHARACTERISTIC Enrich "enrichment by load" CURVE 0x10 RL_u8 0 NO_COMPU_METHOD 0 255
+      /begin AXIS_DESCR FIX_AXIS rl CM_load 4 0 100
+        FIX_AXIS_PAR 0 4 4
+      /end AXIS_DESCR
+    /end CHARACTERISTIC
+    /begin CHARACTERISTIC Grid "two by two" VAL_BLK 0x20 RL_u8 0 NO_COMPU_METHOD 0 255 MATRIX_DIM 2 2 /end CHARACTERISTIC
+    /begin CHARACTERISTIC Idle "idle speed" VALUE 0x30 RL_u8 0 NO_COMPU_METHOD 0 255 /end CHARACTERISTIC
+  /end MODULE
+/end PROJECT
+"#;
+
+    /// ICA-199: while ICA-55 is open, an edit of an A2L element is refused with the reason and the check named, the most
+    /// particular reason first (a FIX_AXIS_PAR axis, the order ROW_DIR gives a block's values), and a single value for
+    /// the image taken to begin at address 0; with ICA-55 taken as done, the same edits go ahead.
+    #[test]
+    fn an_edit_resting_on_a_vendor_guide_assumption_is_refused_until_ica_55_is_done() {
+        let p = parse(FIXED).unwrap();
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        let def = &p.definition;
+        assert_eq!(def.base_offset, 0, "no image base");
+        let mut rom = Rom::new(vec![0u8; 0x40]);
+        let data = |name: &str| match &def.element(name).unwrap().kind {
+            Kind::Table(Table { z, .. }) | Kind::Constant(z) => z.clone(),
+            Kind::Flag(_) => panic!("{name} holds values"),
+        };
+        let Kind::Table(curve) = &def.element("Enrich").unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(
+            def.table(&rom, curve).unwrap().y,
+            ["0", "16", "32", "48"],
+            "the fixed axis's points"
+        );
+        let err = def
+            .set(&mut rom, &data("Enrich"), 1, 0, 40.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"Enrich\" is not edited while check ICA-55 is open")
+                && err.contains("FIX_AXIS_PAR"),
+            "{err}"
+        );
+        let err = def
+            .step(&mut rom, &data("Grid"), 1, 0, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ICA-55") && err.contains("ROW_DIR or COLUMN_DIR"),
+            "{err}"
+        );
+        // a single value, at a file offset: the image taken to begin at address 0 is an assumption too
+        let err = def
+            .set(&mut rom, &data("Idle"), 0, 0, 80.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"Idle\" is not edited while check ICA-55 is open")
+                && err.contains("address 0"),
+            "{err}"
+        );
+        assert!(rom.changes().is_empty(), "nothing stored");
+        // with ICA-55 marked done, the same edits go ahead
+        assert_eq!(
+            def.set_with_checks(&mut rom, &data("Idle"), 0, 0, 80.0, &["ICA-55"])
+                .unwrap(),
+            80.0
+        );
+        assert_eq!(rom.changes(), vec![0x30..0x31]);
+        assert_eq!(
+            def.set_with_checks(&mut rom, &data("Enrich"), 1, 0, 40.0, &["ICA-55"])
+                .unwrap(),
+            40.0
+        );
+        assert_eq!(rom.bytes()[0x11], 40);
+        assert!(def
+            .set_with_checks(&mut rom, &data("Enrich"), 1, 0, 41.0, &["ICA-54"])
+            .is_err());
     }
 
     #[test]

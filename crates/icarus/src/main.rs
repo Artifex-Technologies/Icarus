@@ -1226,6 +1226,13 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
             let v = version::load(Path::new(vpath))?;
             let mut rom = Rom::new(ob.clone());
             rom.load_edits(&v.apply(&ob)?).map_err(|e| e.to_string())?;
+            // a version's bytes go in as they were kept, not through an edit: say which of them an edit would be refused
+            // for now (ICA-199)
+            if let Some(d) = args.opt("def") {
+                for n in load_def(d)?.unchecked_notes(&rom.changes()) {
+                    println!("Note: {n}");
+                }
+            }
             let specs = match (args.opt("checksums"), args.opt("def")) {
                 (Some(c), _) => load_checksums("", Some(c), rom.len())?,
                 (None, Some(d)) => load_checksums(d, None, rom.len())?,

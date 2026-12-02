@@ -122,6 +122,36 @@ Editing in a table (Maps page: click a cell, type or step; undo a map or all) an
 (`icarus set`), saved as new files only (`icarus-core` edit.rs), checksums corrected from a per-definition description
 that must match the stock image first (`checksum.rs`: sums, XOR, CRC-16/CCITT, CRC-32; `icarus checksums`).
 
+**No edit of a value Icarus may show wrong** (ICA-199). A value shown wrong is itself a risk to the module the image goes
+to: it is edited by what it shows. So `Definition::set`, `step` (the Maps page's - and +) and `set_flag`, in icarus-core
+where every caller goes through them, refuse an edit resting on something its reader assumed and nobody has checked
+(`def::Unchecked`), with the reason and the open check named:
+
+- `LinkedFormula` (check ICA-54): an XDF formula that uses another value (`VAR` of type `link` or `address`), the
+  element's own, a stored axis's, or that of the element a linked axis takes its breakpoints from. Seen in the model
+  itself (`Data::vars`), so a definition built any way is covered.
+- `ValueOrder`, `FixedAxis`, `ImageBase`, `ImageStart` (check ICA-55): what the A2L reader assumed, listed on each
+  element it read, the most particular first (`Element::rests_on`, `a2l::assumptions`): `ROW_DIR`/`COLUMN_DIR` for a map
+  of more than one row and column and a `FIX_AXIS` axis (a vendor guide's description), and where the image begins for
+  every element: the lowest memory segment, or address 0 when the A2L gives none. So no A2L element is edited while
+  ICA-55 is open.
+
+The edited bytes decide which elements count: every element whose own bytes (its values, its stored axes, a switch's
+byte) include them, and the edited cell's own formula; any one of them resting on an open check refuses the edit. An
+element that only uses the edited value in its formula adds no refusal: the edited value itself is shown right, and what
+that element shows changes as with any linked value. `step` also refuses a step that changes nothing: past the end of
+the cell's type, or through a formula that gives the same value whatever is stored (as `set` does). `Rom::write` is
+icarus-core's own, so these three are the only way a value is written into an image.
+
+The mark that a check is done is `def::CHECKS_DONE` in icarus-core, a list of backlog rows, empty today: a check is lifted
+by listing it there, which lifts every refusal naming it, the window's and the command line's together. The tests take a
+check as done through `set_with_checks` and `step_with_checks` instead.
+
+A version is applied as it was kept, byte for byte (`Version::apply`, `Rom::load_edits`), not through an edit, so the
+refusals do not stop it; `Definition::unchecked_notes` names each element it changes that an edit would be refused for
+now, with the open check, and the Maps page (when a version is shown, and when "Edit from it" takes it as the edits) and
+`icarus version image ... --def DEF` say them.
+
 ## Never brick a module (the rules every write follows)
 
 A module is bricked when a write stops halfway or puts the wrong thing in. Icarus's writes follow these, in code:

@@ -1287,6 +1287,26 @@ tune that changes it shows every map that uses it as changed. Formulas that use 
 element that is missing or not a single value, are left out with the reason; a cell whose formula no longer depends on the
 stored number (a linked value of 0 in `X*Y`) is refused.
 
+**Edits refused while a check is open.** A value shown wrong would be stored wrong, so an element whose reading rests on
+something not yet checked against the program its format comes from is shown but not edited: `icarus set` and the Maps
+page (Set, - and +, a switch) refuse it, saying why and naming the check. Two such checks are open:
+
+- **ICA-54**, an XDF element whose values come from a formula that uses another value (a `VAR` of type `link` or
+  `address`): its own values, one of its stored axes, or a linked axis whose element has such a formula. I have not yet
+  compared those values with TunerPro's on the same image.
+- **ICA-55**, any A2L element: each rests on what a maker's tool has not confirmed. The order `ROW_DIR` or
+  `COLUMN_DIR` gives a map's values (a map of more than one row and column) and a fixed axis (`FIX_AXIS_PAR`,
+  `FIX_AXIS_PAR_DIST`, `FIX_AXIS_PAR_LIST`) are read as a vendor guide describes them, and where the image begins (the
+  lowest memory segment, or address 0 when the A2L gives none) is Icarus's own reading. The refusal names the most
+  particular of these.
+
+An XDF element with neither (a value whose formula is in X alone, even one another formula uses) is edited as before. A
+check is lifted by listing it in `icarus_core::def::CHECKS_DONE`.
+
+A version is applied as it was kept, byte for byte, not through an edit, so these refusals do not stop it: showing a
+version on the Maps page (before "Edit from it" takes it as the edits) and taking it as the edits, and `icarus version
+image ... --def DEF`, name each element it changes that an edit would be refused for now, with the open check.
+
 Checksums: an ECU checks its calibration against numbers kept in the image, so an edited image needs them corrected. How each
 family computes them is its own; a definition's checksums are described in `<definition>.checksums.toml` beside it (sums of
 bytes, 16- or 32-bit words, XOR, CRC-16/CCITT, CRC-32; stored as the value or as the complement that makes the sum come out
@@ -1430,7 +1450,8 @@ icarus diff ORIGINAL.bin TUNED.bin --def DEF      # what a tune changed, map by 
 map that changed and shows each cell's old and new value.
 
 A definition (DEF) is a TunerPro `.xdf` or an ASAM MCD-2 MC `.a2l` (ASAP2, what calibration tools use); Icarus tells them
-apart by their contents, and both work the same everywhere (`def`, `show`, `set`, `diff`, the Maps page). From an A2L it
+apart by their contents, and both work the same everywhere (`def`, `show`, `set`, `diff`, the Maps page), except as the
+edits refused while a check is open say (under Editing maps and checksums). From an A2L it
 reads `CHARACTERISTIC`s of type `VALUE`, `CURVE`, `MAP` and `VAL_BLK` (a block of values, `NUMBER` or a two-dimensional
 `MATRIX_DIM`, shown as a table with numbered rows and columns) with their record layouts (`FNC_VALUES` row or column order,
 `AXIS_PTS_X/Y`, alignment, byte order), `COMPU_METHOD` `IDENTICAL`, `LINEAR`, `RAT_FUNC` (the form with one real value

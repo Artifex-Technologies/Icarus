@@ -19,6 +19,12 @@ pub(crate) enum VersionAct {
     Delete(usize),
 }
 
+/// `Definition::unchecked_notes` as lines after a message: a version's bytes are applied as they were kept, and these
+/// name what an edit would be refused for now.
+fn notes(lines: Vec<String>) -> String {
+    lines.iter().map(|l| format!("\nNote: {l}")).collect()
+}
+
 /// Does what the Maps page's versions row asked for; returns what to say about it.
 pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String> {
     let Maps {
@@ -59,6 +65,8 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
             let bytes = v.apply(rom.original())?;
             *changed = changed_elements(def, rom.original(), &bytes);
             let n = changed.iter().filter(|c| **c).count();
+            // said before "Edit from it" takes them as the edits (ICA-199)
+            let notes = notes(def.unchecked_notes(&icarus_core::rom::diff(rom.original(), &bytes)));
             *cmp = Some(Rom::new(bytes));
             *cmp_path = p.display().to_string();
             *version_shown = Some(k);
@@ -68,7 +76,7 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
                 *cell = None;
             }
             Ok(format!(
-                "Version \"{}\" against stock: {} byte(s) in {} place(s); {n} element(s) changed, outlined in their tables",
+                "Version \"{}\" against stock: {} byte(s) in {} place(s); {n} element(s) changed, outlined in their tables{notes}",
                 v.name,
                 v.changed_bytes(),
                 v.changes.len()
@@ -82,9 +90,10 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
             rom.load_edits(&v.apply(rom.original())?)
                 .map_err(|e| e.to_string())?;
             let name = v.name.clone();
+            let notes = notes(def.unchecked_notes(&rom.changes()));
             to_stock(cmp, cmp_path);
             Ok(format!(
-                "Editing from version \"{name}\": its changes are the edits now (stock stays as it is); keep them as a new version or save an image"
+                "Editing from version \"{name}\": its changes are the edits now (stock stays as it is); keep them as a new version or save an image{notes}"
             ))
         }
         VersionAct::Rename(k) => {
@@ -217,5 +226,67 @@ mod versions_row {
         );
         assert_eq!(std::fs::read(&image).unwrap(), stock, "stock untouched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-199: a version is applied as it was kept, not through an edit; showing it, and taking it as the edits, name
+    /// each element it changes that an edit would be refused for now, and the open check. A version that changes only
+    /// what may be edited has no note.
+    #[test]
+    fn a_version_names_what_an_edit_would_be_refused_for() {
+        const LINKED: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Test</deftitle></XDFHEADER>
+  <XDFCONSTANT uniqueid="0x1">
+    <title>Fuel per pulse</title>
+    <EMBEDDEDDATA mmedaddress="0x02" mmedelementsizebits="8" />
+    <MATH equation="X*Y"><VAR id="X" /><VAR id="Y" type="address" address="0x00" sizeinbits="8" /></MATH>
+  </XDFCONSTANT>
+  <XDFCONSTANT uniqueid="0x2">
+    <title>Rev limit</title>
+    <EMBEDDEDDATA mmedaddress="0x04" mmedelementsizebits="8" />
+  </XDFCONSTANT>
+</XDFFORMAT>"#;
+        let def = icarus_core::def::parse_any(LINKED.as_bytes())
+            .unwrap()
+            .definition;
+        let stock = vec![2u8; 0x08];
+        let version = |at: usize| {
+            let mut tune = stock.clone();
+            tune[at] = 9;
+            icarus_core::version::Version::between(
+                "Tow",
+                "",
+                "stock.bin",
+                &stock,
+                &tune,
+                Some(&def),
+            )
+            .unwrap()
+        };
+        let mut m = Maps::empty();
+        m.versions = vec![
+            ("one.version.toml".into(), version(0x02)),
+            ("two.version.toml".into(), version(0x04)),
+        ];
+        m.changed = vec![false; def.elements.len()];
+        m.def = Some(def);
+        m.rom = Some(Rom::new(stock.clone()));
+        let said = version_act(&mut m, VersionAct::Show(0)).unwrap();
+        assert!(
+            said.contains("\nNote: \"Fuel per pulse\" is not edited while check ICA-54 is open")
+                && said.contains("this version changes it as it was kept"),
+            "{said}"
+        );
+        let said = version_act(&mut m, VersionAct::Edit(0)).unwrap();
+        assert!(
+            said.starts_with("Editing from version \"Tow\"")
+                && said.contains("Note: \"Fuel per pulse\"")
+                && said.contains("ICA-54"),
+            "{said}"
+        );
+        let rom = m.rom.as_mut().unwrap();
+        assert_eq!(rom.bytes()[0x02], 9, "applied as it was kept");
+        rom.revert();
+        let said = version_act(&mut m, VersionAct::Show(1)).unwrap();
+        assert!(!said.contains("Note:"), "{said}");
     }
 }
