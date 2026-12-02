@@ -300,6 +300,12 @@ pub struct SimCar {
     brake_reads: u32,
     /// Modules in the extended diagnostic session (10 03), which UDS output control needs.
     extended: std::collections::HashSet<u32>,
+    /// (module, session) a module refuses with 7F 10 22 (`refusing_session`, ICA-189).
+    session_refused: Vec<(u32, u8)>,
+    /// (module, identifier) a module refuses with 7F 22 31 inside the extended session (`refusing_in_session`).
+    refused_in_session: Vec<(u32, u16)>,
+    /// Modules whose data reads fail at the adapter (BUFFER FULL) once in the extended session (`failing_in_session`).
+    failing_in_session: Vec<u32>,
     /// Outputs driven by a test: (module, identifier) -> control state.
     driven: std::collections::HashMap<(u32, u16), Vec<u8>>,
     /// Modules whose codes were cleared (OBD-II 04 clears the engine and transmission; UDS/KWP 14 one module).
@@ -749,6 +755,9 @@ impl SimCar {
             dies_in: None,
             brake_reads: 0,
             extended: Default::default(),
+            session_refused: Vec::new(),
+            refused_in_session: Vec::new(),
+            failing_in_session: Vec::new(),
             driven: Default::default(),
             cleared: Default::default(),
             monitoring: None,
@@ -1424,6 +1433,26 @@ impl SimCar {
         }))
     }
 
+    /// The same vehicle with module `tx` refusing the diagnostic session `session` (10 01 or 10 03) with 7F 10 22
+    /// (ICA-189: a module that will not open the extended session, or will not go back to the default one).
+    pub fn refusing_session(mut self, tx: u32, session: u8) -> SimCar {
+        self.session_refused.push((tx, session));
+        self
+    }
+
+    /// The same vehicle with module `tx` refusing `22 ident` with 7F 22 31 inside the extended session.
+    pub fn refusing_in_session(mut self, tx: u32, ident: u16) -> SimCar {
+        self.refused_in_session.push((tx, ident));
+        self
+    }
+
+    /// The same vehicle behind an adapter that answers BUFFER FULL to every data read (22) to module `tx` once that
+    /// module is in the extended session: an error in the middle of session reads.
+    pub fn failing_in_session(mut self, tx: u32) -> SimCar {
+        self.failing_in_session.push(tx);
+        self
+    }
+
     /// The cluster answers the next write to A002 as taken (6E), but keeps the value with `flip`'s bits flipped; later
     /// writes are kept as sent.
     pub fn keeping_a002_flipped(self, flip: u8) -> SimCar {
@@ -1776,6 +1805,12 @@ impl SimCar {
 
     fn answer(&mut self, req: &[u8]) -> Vec<String> {
         self.tick += 1;
+        if req.first() == Some(&0x22)
+            && self.failing_in_session.contains(&self.header)
+            && self.extended.contains(&self.header)
+        {
+            return vec!["BUFFER FULL".into()];
+        }
         if self.header == 0x750 && self.make == Make::Toyota {
             // the gateway: only a frame with a module's address byte reaches a module behind it
             let Some(a) = self.cea else {
@@ -2005,6 +2040,9 @@ impl SimCar {
             // another group of codes than all of them
             ([0x14, ..], true) => refuse(0x31),
             ([0x10, s @ (0x01 | 0x03)], true) => {
+                if self.session_refused.contains(&(tx, *s)) {
+                    return refuse(0x22);
+                }
                 if *s == 0x03 {
                     self.extended.insert(tx);
                 } else {
@@ -2256,6 +2294,20 @@ impl SimCar {
                 self.brake_reads += 1;
                 let pressed = matches!(self.brake_reads, 30..=59 | 90..=119);
                 Some(vec![0x62, 0x1F, 0x07, 0x00, 0x40 | pressed as u8, 0x10])
+            }
+            // identifiers behind the extended session (ICA-189; the sim set's 1F05 says needs_session = "10 03"): refused
+            // in the default session with 7F 22 7F, as a European module does, and answered inside it
+            ([0x22, 0x1F, lo @ (0x05 | 0x0B)], true) if tx == 0x700 => {
+                if !self.extended.contains(&tx) {
+                    return refuse(0x7F);
+                }
+                if self
+                    .refused_in_session
+                    .contains(&(tx, u16::from_be_bytes([0x1F, *lo])))
+                {
+                    return refuse(0x31);
+                }
+                Some(vec![0x62, 0x1F, *lo, 0x2A])
             }
             ([0x22, 0x1F, 0x02], true) if tx == 0x700 => {
                 if self.data_busy {

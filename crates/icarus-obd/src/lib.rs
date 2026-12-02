@@ -69,6 +69,7 @@ pub mod replay;
 pub mod report;
 pub mod roles;
 pub mod service;
+pub mod sessionread;
 pub mod settings;
 pub mod sim;
 pub mod simecu;

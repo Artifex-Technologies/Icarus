@@ -443,6 +443,9 @@ Vehicles:
                                              codes is kept in its folder, Logs/codes-history.tsv)
   icarus garage read-only VIN on|off         a vehicle's Read-Only switch: on, Icarus clears, tests and changes nothing
                                              on it (the same switch as on the Garage page)
+  icarus garage session-reads VIN on|off     on, icarus obd data reads the module data that needs the extended session
+                                             (10 03) inside it, then puts the module back (10 01); never the programming
+                                             session, never on a Read-Only vehicle or in a guest session; off by default
   icarus garage service [VIN] add KIND [--miles N] [--date YYYY-MM-DD[ HH:MM]] [--note TEXT]
                                              log a service in the vehicle's maintenance.toml (KIND: oil, spark-plugs,
                                              air-filter, fluids, brakes, tire-rotation, sensor, fuel, other with a note);
@@ -4673,15 +4676,19 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
         [] => {
             let all = garage::load();
             let locked = lock::read_only();
+            let sessions = icarus_obd::sessionread::switched_on();
             if all.is_empty() && locked.is_empty() {
                 println!("No vehicles named yet: icarus garage VIN \"2017 Toyota Tacoma 3.5L V6\"");
             }
             for (vin, name) in &all {
-                let tag = if locked.contains(vin) {
-                    "  (Read-Only)"
+                let mut tag = if locked.contains(vin) {
+                    "  (Read-Only)".to_string()
                 } else {
-                    ""
+                    String::new()
                 };
+                if sessions.contains(vin) {
+                    tag += "  (session reads on)";
+                }
                 println!("{vin}  {name}{tag}");
             }
             for vin in locked.iter().filter(|v| !all.contains_key(*v)) {
@@ -4744,6 +4751,27 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
         [what, rest @ ..] if what == "service" => maintenance::cmd_service(rest),
         [what, rest @ ..] if what == "gears" => tuning::cmd_gears(rest),
         [what, rest @ ..] if what == "calibrations" => tuning::cmd_calibrations(rest),
+        [what, v, on] if what == "session-reads" && (on == "on" || on == "off") => {
+            let i = vin::decode(v)?;
+            icarus_obd::sessionread::set(&i.vin, on == "on")?;
+            println!(
+                "{}",
+                if on == "on" {
+                    format!(
+                        "{}: session reads on. icarus obd data reads the requests that need the extended session (10 03) \
+                         inside it, and puts each module back in its default session after. Never on a Read-Only \
+                         vehicle or in a guest session.",
+                        i.vin
+                    )
+                } else {
+                    format!(
+                        "{}: session reads off (no diagnostic session is opened for module data).",
+                        i.vin
+                    )
+                }
+            );
+            Ok(())
+        }
         [what, v, on] if what == "read-only" && (on == "on" || on == "off") => {
             let i = vin::decode(v)?;
             lock::set(&i.vin, on == "on")?;
@@ -5712,6 +5740,11 @@ mod tests {
         guest(
             cmd_garage(&line(&["read-only", sim::VIN, "on"])),
             "the Read-Only list",
+        );
+        // ICA-189: nor the session reads switch
+        guest(
+            cmd_garage(&line(&["session-reads", sim::VIN, "on"])),
+            "the session reads list",
         );
         // the reads go on a friend's vehicle, nothing of it kept
         let mut link = Elm::connect(Box::new(sim::SimCar::new().with_vin(FRIEND))).unwrap();

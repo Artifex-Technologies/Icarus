@@ -6,7 +6,7 @@ use super::{connect, e, parse_args, profiles, Args};
 use icarus_core::moddata::{self as md, capture, obdb, units, ModuleDef, Shown, ValueDef};
 use icarus_obd::link::Link;
 use icarus_obd::moddata::{self, Loaded, Outcome, Pacer, Scope, State};
-use icarus_obd::{actuator, garage, j1979, naming, report, uds, vehicles, vin};
+use icarus_obd::{actuator, garage, j1979, naming, report, sessionread, uds, vehicles, vin};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -631,7 +631,12 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
                 about.push(format!("unverified {}", years(&r.unverified)));
             }
             if let Some(n) = &r.needs_session {
-                about.push(format!("needs session {n}: never sent"));
+                about.push(match sessionread::opens(n) {
+                    Ok(()) => format!(
+                        "needs session {n}: sent only inside it, for a vehicle with session reads on"
+                    ),
+                    Err(_) => format!("needs session {n}: never sent"),
+                });
             }
             println!("  {}  {}", r.label(), about.join("; "));
             for v in &vals {
@@ -1009,10 +1014,10 @@ fn data_check(args: &Args, all: &[vehicles::Profile]) -> Result<(), String> {
             "  would send {} to {:03X}{}: {} value(s), {} data byte(s) expected",
             bytes.join(" "),
             m.module.tx,
-            if r.needs_session.is_some() {
-                " (no: it needs a session)"
-            } else {
-                ""
+            match r.needs_session.as_deref().map(sessionread::opens) {
+                Some(Ok(())) => " (only inside its session, for a vehicle with session reads on)",
+                Some(Err(_)) => " (no: it needs a session Icarus never opens)",
+                None => "",
             },
             r.values.len(),
             r.min_len.unwrap_or(0)
@@ -1138,6 +1143,9 @@ struct Watch<'a> {
     today: String,
     /// The set was chosen for this vehicle just now: the state is saved even if nothing else changes.
     new_set: bool,
+    /// Session reads are switched on for this vehicle (ICA-189): requests that need the extended session are read inside
+    /// it on the first pass (`sessionread`, which checks again before anything is sent).
+    session_reads: bool,
     /// `--csv` with `--every` (ICA-180): the rows go to part files, the first the file named; one is closed once no
     /// module has answered for `drive::STOPPED_CLOSE` (the vehicle asleep), and the next begins when one answers again.
     /// None: the rows go to the `csv` given to `run`, one file.
@@ -1267,7 +1275,7 @@ impl Watch<'_> {
                     stopped = Some(why);
                     break 'passes;
                 }
-                let got = moddata::read_module(
+                let mut got = moddata::read_module(
                     link,
                     pacer,
                     &self.set.gates,
@@ -1275,6 +1283,27 @@ impl Watch<'_> {
                     &self.scope,
                     Some(self.only),
                 );
+                // ICA-189: with session reads switched on for this vehicle, the requests that need the extended session
+                // are read inside it, on the first pass only (one session a module a run), the module put back after
+                let mut notes = Vec::new();
+                if first
+                    && self.session_reads
+                    && m.requests.iter().any(|r| r.needs_session.is_some())
+                {
+                    let s = sessionread::read_module(
+                        link,
+                        pacer,
+                        &self.set.gates,
+                        m,
+                        &self.scope,
+                        Some(self.only),
+                    );
+                    if !s.got.is_empty() {
+                        got.retain(|(r, _)| r.needs_session.is_none());
+                        got.extend(s.got);
+                    }
+                    notes = s.notes;
+                }
                 if first {
                     println!("\n{}  {}", m.module.label(), m.module.name);
                     if m.requests.is_empty() {
@@ -1308,6 +1337,13 @@ impl Watch<'_> {
                         Outcome::Skipped(_) if first && !self.show_refused => {}
                         other if first => println!("   {}: {}", r.label(), other.describe()),
                         _ => {}
+                    }
+                }
+                for n in &notes {
+                    if n.starts_with("WARNING") {
+                        eprintln!("{n}");
+                    } else {
+                        println!("   note: {n}");
                     }
                 }
             }
@@ -1828,7 +1864,7 @@ fn show_found(sessions: &[naming::Session]) {
 pub fn obd_data(args: &Args) -> Result<(), String> {
     let Opened {
         mut elm,
-        vin: _,
+        vin,
         year,
         state_path,
         mut state,
@@ -1883,6 +1919,18 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         year.map(|y| format!(", model year {y}"))
             .unwrap_or_default()
     );
+    // ICA-189: switched on for this vehicle (icarus garage session-reads VIN on), never in a read-only or guest session
+    let session_reads = vin.as_deref().is_some_and(sessionread::on_for)
+        && !icarus_obd::lock::session_read_only()
+        && chosen
+            .iter()
+            .any(|m| m.requests.iter().any(|r| r.needs_session.is_some()));
+    if session_reads {
+        println!(
+            "Session reads are on for this vehicle: requests that need the extended session (10 03) are read inside it \
+             on the first pass, and each module is put back in its default session (10 01) after."
+        );
+    }
     let find = args.opt("find").map(str::to_lowercase);
     let only = |v: &ValueDef| match &find {
         Some(f) => [&v.id, &v.name, &v.path]
@@ -1933,6 +1981,7 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         show_refused: args.opt("refused").is_some(),
         today: today(),
         new_set,
+        session_reads,
         parts,
     };
     let stand_in = icarus_obd::link::Link::stand_in(&elm).is_some();
@@ -2332,6 +2381,7 @@ mod tests {
             show_refused: false,
             today: "2026-11-14".into(),
             new_set: true,
+            session_reads: false,
             parts: None,
         }
     }

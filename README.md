@@ -302,7 +302,8 @@ whose VIN cannot be read, or is blank (filler such as 17 zeros), is refused too.
 change a switched vehicle, whichever part of Icarus sends it: only reads (OBD-II 01-0A, KWP2000 and UDS 18, 19, 1A, 21,
 22), tester present and the requests that hand control back (the default session, an output returned to its module) go,
 so a test already running can always be ended. The Vehicle page's Writes line shows the connected vehicle's switch. The list is
-`~/.config/icarus/read-only.toml`, on this computer only.
+`~/.config/icarus/read-only.toml`, on this computer only. The extended session that session reads open (`10 03`, below
+under module data) counts as a change here, so a switched vehicle never gets one, whatever asks for it.
 
 The switch follows the VIN, and a spare ECM on the bench gives its donor's VIN, not mine. For that, and for a friend's
 vehicle, there is a read-only session: `--read-only` on any command (`icarus obd info --adapter /dev/ttyUSB0 --read-only`),
@@ -1242,7 +1243,14 @@ modules identity only, and so immobilizer, smart-key and certification modules (
 address a vehicle profile or another set's file gives that kind, 29-bit IDs included), and on a make whose profile names
 no airbag module (GM, Nissan, Stellantis, BMW... today; Honda's names only its 29-bit one), a module of unknown kind
 gets nothing either, and on 29-bit CAN or K-line a module of unknown kind gets nothing on any make;
-nothing that needs a diagnostic session is sent (Icarus opens none); at least 50 ms between any two sends, a busy module
+a request that needs a diagnostic session is sent only inside the extended session (`10 03`), which Icarus opens only for
+these reads, only when I have switched session reads on for that vehicle (`icarus garage session-reads VIN on`, off by
+default), and never on a Read-Only vehicle or in a guest session; never the programming session (`10 02`) or any other.
+The VIN on the port is checked first, tester present keeps the module in the session while it is read, the module is put
+back in its default session (`10 01`) afterward and on any error (if that fails, Icarus says so: the module leaves the
+session by itself a few seconds later), a module that refuses `10 03` has those reads skipped with a note, and every
+session is in the action log. `icarus obd data` does this on its first pass; the window, recordings and `icarus mcp`
+open no session. At least 50 ms between any two sends, a busy module
 slowed, a refused request, one that keeps failing or a silent module dropped. Modules behind a gateway that answer
 with their own address byte first (Toyota's 750: tire pressure 2A, as OBDb's Tacoma set has it) are read through the
 adapter's extended addressing; a gateway whose answers carry another byte (BMW's), 29-bit IDs and K-line are listed as

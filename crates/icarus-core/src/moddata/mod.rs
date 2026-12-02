@@ -328,7 +328,8 @@ pub struct RequestDef {
     /// Years the source marks as not yet verified.
     #[serde(default)]
     pub unverified: Years,
-    /// The source says the request needs a diagnostic session; Icarus opens none, so it is never sent.
+    /// The source says the request needs a diagnostic session ("10 03"). Icarus sends it only inside the extended session,
+    /// for a vehicle with session reads switched on (`icarus_obd::sessionread`, ICA-189); one needing another is never sent.
     #[serde(default)]
     pub needs_session: Option<String>,
     /// A sample positive answer in hex (`62 1F 01 ...`), decoded offline by `icarus data --sample`.

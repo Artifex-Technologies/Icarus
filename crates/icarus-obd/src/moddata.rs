@@ -39,7 +39,9 @@
 //!    identity only, unless their own module file lists identifiers of the sweep, which are then the only ones read. A
 //!    module file's own requests are listed by definition, so module data reads them as before;
 //! 4. reachable: 11-bit CAN, no extended address, the main bus;
-//! 5. no request that needs a diagnostic session is sent (Icarus opens none);
+//! 5. no request that needs a diagnostic session is sent here; since ICA-189, `sessionread` reads those that need the
+//!    extended session (10 03), and only those, inside it, for a vehicle with session reads switched on, behind its own
+//!    checks and allow-list (never the programming session, never on a Read-Only vehicle or in a guest session);
 //! 6. the request's model years include the vehicle's;
 //! 7. paced (`Pacer`): at least 50 ms between requests (counted from the end of the last one, and between the resends of
 //!    one request too: `uds::read_data` waits through the pacer's clock), each no more often than its `every`, a busy
@@ -1534,7 +1536,21 @@ pub fn fetch_request(
     r: &RequestDef,
     scope: &Scope,
 ) -> Result<Vec<u8>, Outcome> {
-    may_send(gates, m, r, scope)?;
+    fetch_request_in(link, pacer, gates, m, r, scope, false)
+}
+
+/// `fetch_request`, with `in_session` when the module was put in the extended session for this request
+/// (`sessionread`, ICA-189): a request that needs that session then passes the gates; one that needs another never does.
+pub(crate) fn fetch_request_in(
+    link: &mut dyn Link,
+    pacer: &mut Pacer,
+    gates: &Gates,
+    m: &ModuleDef,
+    r: &RequestDef,
+    scope: &Scope,
+    in_session: bool,
+) -> Result<Vec<u8>, Outcome> {
+    may_send_in(gates, m, r, scope, in_session)?;
     let k = key(m, r);
     pacer.before(k, r.every)?;
     // `reachable` and the gates hold both to 11 bits
@@ -1581,16 +1597,32 @@ pub fn may_send(
     r: &RequestDef,
     scope: &Scope,
 ) -> Result<(), Outcome> {
+    may_send_in(gates, m, r, scope, false)
+}
+
+/// `may_send`; with `in_session` (the module is in the extended session, opened by `sessionread` for these reads), a
+/// request that needs the extended session passes, and one that needs any other session is refused all the same.
+pub(crate) fn may_send_in(
+    gates: &Gates,
+    m: &ModuleDef,
+    r: &RequestDef,
+    scope: &Scope,
+    in_session: bool,
+) -> Result<(), Outcome> {
     if let Err(why) = reachable(m) {
         return Err(Outcome::Skipped(why.into()));
     }
     if let Some(why) = gates.request_refused(m, r) {
         return Err(Outcome::Skipped(why));
     }
-    if r.needs_session.is_some() {
-        return Err(Outcome::Skipped(
-            "needs a diagnostic session (Icarus does not open one)".into(),
-        ));
+    if let Some(s) = &r.needs_session {
+        if !in_session {
+            return Err(Outcome::Skipped(
+                "needs a diagnostic session (Icarus opens one only for a vehicle with session reads switched on)"
+                    .into(),
+            ));
+        }
+        crate::sessionread::opens(s).map_err(Outcome::Skipped)?;
     }
     if !r.years.is_empty() {
         match scope.year {
@@ -1885,7 +1917,7 @@ impl Pacer {
                 self.dropped.insert(
                     k,
                     format!(
-                        "refused this session (7F {c:02X}: {}; Icarus opens no session and unlocks nothing)",
+                        "refused this session (7F {c:02X}: {}; Icarus unlocks nothing, and opens a session only for session reads)",
                         uds::nrc(*c)
                     ),
                 );
