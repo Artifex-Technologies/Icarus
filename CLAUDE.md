@@ -27,7 +27,7 @@ it with HOME/XDG_STATE_HOME pointed at a scratch folder. There is no CI workflow
   address, and **no VIN, ECU image, calibration or log from a real vehicle** (they stay outside the repository; `.gitignore`
   keeps `*.bin` and `/private` out). The repository is public, which is why nothing from a real vehicle may ever be committed.
   Write docs in the first person as the owner, and "Sarina", not "her".
-- Land lands through pull requests: one per finished item, on a branch named after its ID, merged with a merge commit once CI is green (`gh pr merge --merge --delete-branch`); small doc fixes may go straight to main. Stage files by explicit path; `git pull --rebase` first.
+- Work lands through pull requests: one per finished item, on a branch named after its ID, merged with a merge commit once CI is green (`gh pr merge --merge --delete-branch`); small doc fixes may go straight to main. Stage files by explicit path; `git pull --rebase` first.
 - **Clean-room:** the reference projects (LibreTune, FoxTune, ZedSuite, Denso ECU Toolkit, ecutools, HyperTuner: GPL; Atlas:
   proprietary) are for ideas and file formats only, never code. Third-party definition files and ECU images are never
   committed; tests use small files written for them.
