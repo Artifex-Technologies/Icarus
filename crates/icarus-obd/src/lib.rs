@@ -41,6 +41,7 @@ pub mod gps;
 pub mod guest;
 pub mod health;
 pub mod history;
+pub mod ifacelock;
 pub mod imageid;
 pub mod j1939;
 pub mod j1979;

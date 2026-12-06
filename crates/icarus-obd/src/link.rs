@@ -139,6 +139,11 @@ pub trait Link {
     fn take_dropped(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// The requests sent onto the bus since the last call (ICA-80's comparison with a listening device; ICA-241 for a CAN
+    /// link): (when, request ID, bytes), oldest first. None where the link keeps none.
+    fn take_sent(&mut self) -> Vec<(std::time::Instant, u32, Vec<u8>)> {
+        Vec::new()
+    }
     /// What each request to one module brought back since the last call, for the vehicle's record (ICA-70); none where the
     /// link does not keep them.
     fn take_outcomes(&mut self) -> Vec<crate::record::Outcome> {
@@ -224,6 +229,9 @@ impl<L: Link + ?Sized> Link for Box<L> {
     fn take_dropped(&mut self) -> Vec<String> {
         (**self).take_dropped()
     }
+    fn take_sent(&mut self) -> Vec<(std::time::Instant, u32, Vec<u8>)> {
+        (**self).take_sent()
+    }
     fn take_outcomes(&mut self) -> Vec<crate::record::Outcome> {
         (**self).take_outcomes()
     }
@@ -300,6 +308,9 @@ impl Link for Elm {
     }
     fn take_dropped(&mut self) -> Vec<String> {
         Elm::take_dropped(self)
+    }
+    fn take_sent(&mut self) -> Vec<(std::time::Instant, u32, Vec<u8>)> {
+        Elm::take_sent(self)
     }
     fn take_outcomes(&mut self) -> Vec<crate::record::Outcome> {
         Elm::take_outcomes(self)

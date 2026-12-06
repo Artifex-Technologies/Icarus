@@ -1060,6 +1060,43 @@ pub fn may_open_by_itself_in(
     }
 }
 
+/// Why the serial port `path` is not opened as an SLCAN adapter (ICA-241), reading `/sys/bus/usb/devices` and the port's
+/// links: the device on it is one Icarus recognizes as an ELM327/STN adapter or a J2534 cable, and writing an SLCAN
+/// channel setup (`C`, `S6`, `L`) to those would be talking to a different kind of device in its own language. None for
+/// anything else (a CANable, a bare chip, a port with nothing at it: the open fails by itself).
+pub fn slcan_refusal(path: &str) -> Option<String> {
+    slcan_refusal_in(
+        &crate::systree::ThisSystem,
+        Path::new("/sys/bus/usb/devices"),
+        path,
+    )
+}
+
+/// `slcan_refusal` through `tree`, the USB devices at `usb_root`.
+pub fn slcan_refusal_in(tree: &dyn SystemTree, usb_root: &Path, path: &str) -> Option<String> {
+    let real = tree.resolve(Path::new(path))?;
+    let tty = real.file_name()?.to_string_lossy().into_owned();
+    let found = scan_in(tree, usb_root)
+        .into_iter()
+        .find(|f| f.ports.contains(&tty))?;
+    let cap = found.capability()?;
+    // (what the device says it is first: the chip's name alone says little)
+    let what = if found.product_name.is_empty() {
+        format!("{} {}", found.known.maker, found.known.name)
+    } else {
+        found.product_name.clone()
+    };
+    let kind = if cap.j2534 {
+        "a J2534 cable"
+    } else {
+        "an ELM327/STN adapter"
+    };
+    Some(format!(
+        "{what}, {kind}, is not an SLCAN adapter: Icarus does not send an SLCAN setup to it (it would be \
+         talking to it in a language it does not speak). Connect to it as an adapter instead"
+    ))
+}
+
 impl Found {
     /// Whether its USB product string names an OBD adapter (`obd_name`): "OBDLink EX" does; a bare "CP2102 USB to UART
     /// Bridge Controller" or "FT232R USB UART" does not. The manufacturer string does not count (OBDLink's cables say
@@ -1737,6 +1774,71 @@ mod tests {
         assert!(gate(format!("mongoose:{acm0}")).is_err());
         assert!(gate(format!("slcan:{acm0}@115200#500k")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ICA-241: the Bus page's SLCAN watch refuses a serial port whose device is an ELM327/STN adapter or a J2534 cable
+    /// (it would be sent SLCAN's channel setup), and lets a device that is neither, and a port with nothing at it, through.
+    #[test]
+    fn an_slcan_watch_refuses_an_obd_adapter_or_a_j2534_cable() {
+        let mut t = crate::systree::MadeUp::new();
+        let usb = "/sys/bus/usb/devices";
+        for (dev, vendor, product, maker, name, port) in [
+            (
+                "1-1",
+                "0403",
+                "6015",
+                "ScanTool.net LLC",
+                "OBDLink EX",
+                "ttyUSB0",
+            ),
+            (
+                "1-2",
+                "0403",
+                "cc4d",
+                "Tactrix Inc.",
+                "OpenPort 2.0",
+                "ttyUSB1",
+            ),
+            (
+                "1-3",
+                "10c4",
+                "ea60",
+                "Silicon Labs",
+                "CP2102 USB to UART Bridge Controller",
+                "ttyUSB2",
+            ),
+        ] {
+            for (f, v) in [
+                ("idVendor", vendor),
+                ("idProduct", product),
+                ("manufacturer", maker),
+                ("product", name),
+                ("busnum", "1"),
+                ("devnum", "4"),
+            ] {
+                t.file(&format!("{usb}/{dev}/{f}"), &format!("{v}\n"));
+            }
+            t.dir(&format!("{usb}/{dev}:1.0/{port}"));
+            t.file(&format!("/dev/{port}"), "");
+        }
+        let root = Path::new(usb);
+        let elm = slcan_refusal_in(&t, root, "/dev/ttyUSB0").unwrap();
+        assert!(
+            elm.contains("OBDLink EX") && elm.contains("ELM327/STN"),
+            "{elm}"
+        );
+        let j = slcan_refusal_in(&t, root, "/dev/ttyUSB1").unwrap();
+        assert!(j.contains("J2534"), "{j}");
+        assert_eq!(
+            slcan_refusal_in(&t, root, "/dev/ttyUSB2"),
+            None,
+            "a bare chip"
+        );
+        assert_eq!(
+            slcan_refusal_in(&t, root, "/dev/ttyUSB9"),
+            None,
+            "nothing there"
+        );
     }
 
     /// ICA-67: a Linux CAN interface is never opened by itself, however it is written: only when picked or named.

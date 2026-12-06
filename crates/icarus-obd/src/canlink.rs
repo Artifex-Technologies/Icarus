@@ -272,7 +272,12 @@ pub struct CanLink<F: Frames> {
     /// The controller's level as last known (`BusTrouble::level`): what the interface said before the first frame,
     /// then each state report. A report of a level no worse than this is the controller coming back down, not trouble.
     level: u8,
+    /// The messages sent, not yet taken (`take_sent`, as an ELM327 adapter keeps them): (when, request ID, bytes).
+    sent: VecDeque<(Instant, u32, Vec<u8>)>,
 }
+
+/// How many sent messages a link keeps for `take_sent`.
+const SENT_KEEP: usize = 256;
 
 impl<F: Frames> CanLink<F> {
     /// Finds the vehicle on the bus `name` ("can0"): OBD-II's first request (01 00) on 11-bit CAN, then on 29-bit CAN, as
@@ -343,6 +348,7 @@ impl<F: Frames> CanLink<F> {
             label: None,
             stopped: None,
             level,
+            sent: VecDeque::new(),
         };
         // (trouble reported after the first request ends the connect there: no second try on 29-bit CAN)
         for p in [Protocol::Can11At500, Protocol::Can29At500] {
@@ -377,6 +383,19 @@ impl<F: Frames> CanLink<F> {
             };
         }
         self
+    }
+
+    /// Frames already waiting on the interface, read and thrown away without waiting (ICA-241): a late answer to a request
+    /// that timed out must not be read as the next request's. A report of trouble ends it; `bus_check` takes the report.
+    fn drain(&mut self) -> Result<(), ObdError> {
+        // (bounded: a busy bus never fills the loop)
+        for _ in 0..4096 {
+            if self.bus.recv(Duration::ZERO)?.is_none() {
+                break;
+            }
+        }
+        self.bus_check()?;
+        Ok(())
     }
 
     /// The frames underneath (the socket, or the simulated bus), to look at: what a simulated bus was sent. Read only: a
@@ -489,8 +508,11 @@ impl<F: Frames> CanLink<F> {
         if data.is_empty() {
             return Err(ObdError::Adapter("an empty request".into()));
         }
+        let sent = (Instant::now(), to, data.to_vec());
         if data.len() <= room {
-            return self.out(to, ext, &[&[data.len() as u8][..], data].concat());
+            self.out(to, ext, &[&[data.len() as u8][..], data].concat())?;
+            self.keep_sent(sent);
+            return Ok(());
         }
         let Some(fc_from) = fc_from else {
             return Err(ObdError::Adapter(format!(
@@ -525,7 +547,15 @@ impl<F: Frames> CanLink<F> {
                 }
             }
         }
+        self.keep_sent(sent);
         Ok(())
+    }
+
+    fn keep_sent(&mut self, s: (Instant, u32, Vec<u8>)) {
+        if self.sent.len() >= SENT_KEEP {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(s);
     }
 
     /// The module's flow control after a first frame Icarus sent: (block size, gap). "Wait" is waited out, up to
@@ -761,6 +791,7 @@ impl<F: Frames> CanLink<F> {
 impl<F: Frames> Link for CanLink<F> {
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         self.read_only_check(data)?;
+        self.drain()?;
         let can29 = matches!(self.protocol, Protocol::Can29At500 | Protocol::Can29At250);
         let to = if can29 { FUNCTIONAL29 } else { FUNCTIONAL11 };
         self.send_message(to, None, None, data)?;
@@ -791,6 +822,7 @@ impl<F: Frames> Link for CanLink<F> {
                 "{tx:X}/{rx:X} are not a request and an answer ID, both 11-bit or both 29-bit"
             )));
         }
+        self.drain()?;
         let ext = self.ext;
         self.send_message(tx, Some(rx), ext, data)?;
         let (answers, bad) = self.gather(&|id| id == rx, Some(&|_| tx), ext, true)?;
@@ -820,6 +852,7 @@ impl<F: Frames> Link for CanLink<F> {
                 "{tx:X}/{rx:X} are not a request and an answer ID, both 11-bit or both 29-bit"
             )));
         }
+        self.drain()?;
         self.send_message(tx, None, None, data)?;
         let from = move |id: u32| {
             id != tx
@@ -878,6 +911,10 @@ impl<F: Frames> Link for CanLink<F> {
 
     fn take_dropped(&mut self) -> Vec<String> {
         std::mem::take(&mut self.unseen)
+    }
+
+    fn take_sent(&mut self) -> Vec<(Instant, u32, Vec<u8>)> {
+        self.sent.drain(..).collect()
     }
 }
 
@@ -1135,6 +1172,48 @@ mod tests {
     /// The frames the tester sent since the last call, and forgotten.
     fn sent(l: &mut CanLink<SimBus>) -> Vec<Frame> {
         std::mem::take(&mut l.bus.sent)
+    }
+
+    /// ICA-241: a late answer to a request that timed out, still waiting on the interface, is not read as the next
+    /// request's: the socket is emptied before each request goes out.
+    #[test]
+    fn a_late_answer_is_not_read_as_the_next_requests() {
+        let mut l = link(SimCar::new());
+        // an answer to an earlier "01 0C" (RPM), from the engine, arriving after its request gave up
+        l.bus.out.push_back(Frame {
+            id: 0x7E8,
+            ext: false,
+            data: vec![0x04, 0x41, 0x0C, 0x1A, 0xF8, 0, 0, 0],
+            at: 0.0,
+        });
+        let a = l.request(&[0x01, 0x0D]).unwrap();
+        assert!(!a.is_empty());
+        assert!(
+            a.iter().all(|x| x.data.starts_with(&[0x41, 0x0D])),
+            "only the speed's answers: {a:?}"
+        );
+        // and the same to one module, and a probe
+        l.bus.out.push_back(Frame {
+            id: 0x7E8,
+            ext: false,
+            data: vec![0x04, 0x41, 0x0C, 0x1A, 0xF8, 0, 0, 0],
+            at: 0.0,
+        });
+        let a = l.request_to(0x7E0, 0x7E8, &[0x01, 0x0D]).unwrap();
+        assert!(a.iter().all(|x| x.data.starts_with(&[0x41, 0x0D])), "{a:?}");
+    }
+
+    /// ICA-241: what a CAN link sends is kept for `take_sent` in the form an ELM327 adapter's is (when, request ID,
+    /// bytes), once per message, a long one too, and taken once.
+    #[test]
+    fn what_a_can_link_sends_is_kept_for_take_sent() {
+        let mut l = link(SimCar::new());
+        l.take_sent();
+        l.request(&[0x01, 0x0D]).unwrap();
+        l.request_to(0x7E0, 0x7E8, &[0x09, 0x02]).unwrap();
+        let sent: Vec<(u32, Vec<u8>)> = l.take_sent().into_iter().map(|s| (s.1, s.2)).collect();
+        assert_eq!(sent, [(0x7DF, vec![0x01, 0x0D]), (0x7E0, vec![0x09, 0x02])]);
+        assert!(l.take_sent().is_empty(), "taken once");
     }
 
     #[test]

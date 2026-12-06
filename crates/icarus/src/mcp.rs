@@ -176,6 +176,7 @@ fn learning_sessions(file: Option<&str>) -> Result<String, String> {
 static NAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn connect() -> Result<Box<dyn Link>, String> {
+    icarus_obd::ifacelock::set_purpose("icarus mcp");
     let spec = adapter_for(
         NAMED.get().cloned().or_else(|| {
             std::env::var("ICARUS_ADAPTER")
@@ -655,6 +656,7 @@ mod tests {
         let devices = Devices {
             can: &can,
             serial: &serial,
+            lock: &icarus_obd::connect::no_lock,
         };
         let line = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
