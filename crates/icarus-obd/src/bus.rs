@@ -380,7 +380,13 @@ impl Analyzer {
         s.count += 1;
         s.last = f.at;
         // a key module's frame: counted in the table, never put together, put in words or learned from
-        if let Some(k) = self.fence.on_id(f.id) {
+        // the fence names 11-bit IDs (and 29-bit ones above 7FF): a 29-bit frame numbered 7FF or less is another message
+        let fenced = if f.ext && f.id <= 0x7FF {
+            None
+        } else {
+            self.fence.on_id(f.id)
+        };
+        if let Some(k) = fenced {
             let what = format!(
                 "{} is fenced: nothing to or from it is learned or written down here",
                 k.describe()
@@ -404,6 +410,7 @@ impl Analyzer {
         }
     }
 
+    /// Only called for 11-bit frames (`add` checks `!f.ext`), so `partial`'s bare ID keys never mix the two kinds.
     fn isotp(&mut self, f: &Frame) -> Option<Vec<u8>> {
         match self.partial.feed(f.id, &f.data) {
             icarus_core::diag::Fed::Message(m) => Some(m),

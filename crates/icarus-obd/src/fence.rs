@@ -376,7 +376,7 @@ mod tests {
         for name in [&chime.name, &oil.name, &throttle.name] {
             assert_eq!(Kind::of("", name), None, "an innocent name: {name}");
         }
-        let dir = std::env::temp_dir().join(format!("icarus-fence-{}", std::process::id()));
+        let dir = crate::TestDir::new("fence");
         let _ = std::fs::remove_dir_all(&dir);
         let log = crate::settings::log_path(&dir);
         let connect = || {
@@ -460,8 +460,7 @@ mod tests {
         use crate::elm::Elm;
         use crate::sim::SimCar;
         crate::lock::switch_for_test(&[]);
-        let root =
-            std::env::temp_dir().join(format!("icarus-fence-moddata-{}", std::process::id()));
+        let root = crate::TestDir::new("fence-moddata");
         let _ = std::fs::remove_dir_all(&root);
         let (vehicles, data) = (root.join("vehicles"), root.join("data"));
         let write = |kind: &str| {
@@ -538,8 +537,7 @@ mod tests {
     /// profiles are loaded, and said.
     #[test]
     fn profiles_with_key_modules_load_and_entries_on_them_are_left_out() {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-fence-profiles-{}", std::process::id()));
+        let dir = crate::TestDir::new("fence-profiles");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

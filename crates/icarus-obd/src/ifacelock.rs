@@ -112,7 +112,7 @@ mod tests {
     /// holder's purpose), another interface is free, and it is let go when dropped.
     #[test]
     fn one_sender_per_interface_and_the_refusal_names_the_holder() {
-        let d = std::env::temp_dir().join(format!("icarus-ifacelock-{}", std::process::id()));
+        let d = crate::TestDir::new("ifacelock");
         let _ = std::fs::remove_dir_all(&d);
         let first = take_in(&d, "can0", "the Icarus window").unwrap();
         let e = take_in(&d, "can0", "icarus mcp").unwrap_err();
@@ -128,7 +128,7 @@ mod tests {
     /// A lock file left by a program that died (written by hand, no flock on it) holds nothing.
     #[test]
     fn a_dead_programs_file_holds_nothing() {
-        let d = std::env::temp_dir().join(format!("icarus-ifacelock-dead-{}", std::process::id()));
+        let d = crate::TestDir::new("ifacelock-dead");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(

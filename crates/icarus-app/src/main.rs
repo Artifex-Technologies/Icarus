@@ -130,8 +130,6 @@ fn bus_health(b: &worker::BusView) -> String {
     parts.join("; ")
 }
 
-/// The Bus page's signals cell for one ID (ICA-88): the message's name and what the DBC names in its last bytes; "" for
-/// an ID the DBC does not name.
 /// What the profile calls a bus ID: the names are of 11-bit IDs and of 29-bit ones above 0x7FF, so a 29-bit ID of 0x7FF or
 /// below (a different message from the 11-bit one of the same number, ICA-251) has none.
 fn bus_name(names: &std::collections::BTreeMap<u32, String>, id: u32, ext: bool) -> &str {
@@ -141,6 +139,8 @@ fn bus_name(names: &std::collections::BTreeMap<u32, String>, id: u32, ext: bool)
     names.get(&id).map(String::as_str).unwrap_or("")
 }
 
+/// The Bus page's signals cell for one ID (ICA-88): the message's name and what the DBC names in its last bytes; "" for
+/// an ID the DBC does not name.
 fn dbc_cell(d: &icarus_core::dbc::Dbc, id: u32, ext: bool, data: &[u8]) -> String {
     d.line(id, ext, data).unwrap_or_default()
 }

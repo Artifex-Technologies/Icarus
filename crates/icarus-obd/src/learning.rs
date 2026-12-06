@@ -31,7 +31,7 @@ pub fn session_text(
     let seen: Vec<&crate::vehicles::ModuleAddr> = modules
         .iter()
         .filter(|m| {
-            a.ids.contains_key(&(m.tx, m.tx > 0x7FF))
+            a.ids.contains_key(&(m.tx, m.is_29bit()))
                 || a.ids.contains_key(&(m.rx(), m.rx() > 0x7FF))
         })
         .collect();
@@ -297,7 +297,7 @@ mod tests {
         assert!(t.contains("security access (level 01)"), "{t}");
         assert!(t.contains("write data by identifier: A001 to 00"), "{t}");
         assert!(!t.contains(crate::sim::VIN));
-        let dir = std::env::temp_dir().join(format!("icarus-learning-{}", std::process::id()));
+        let dir = crate::TestDir::new("learning");
         let _ = std::fs::remove_dir_all(&dir);
         let p1 = save(&dir, &t).unwrap();
         let p2 = save(&dir, &t).unwrap();
@@ -335,7 +335,7 @@ mod tests {
         }
         a.finish();
         assert_eq!(a.settings.len(), 1);
-        let dir = std::env::temp_dir().join(format!("icarus-learning-src-{}", std::process::id()));
+        let dir = crate::TestDir::new("learning-src");
         let _ = std::fs::remove_dir_all(&dir);
         let saved = save(
             &dir,
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn sarina_counts_only_when_she_is_installed() {
-        let root = std::env::temp_dir().join(format!("icarus-sarina-{}", std::process::id()));
+        let root = crate::TestDir::new("sarina");
         let _ = std::fs::remove_dir_all(&root);
         let (labyrinth, sarina) = (root.join("labyrinth"), root.join("sarina"));
         std::fs::create_dir_all(&labyrinth).unwrap();

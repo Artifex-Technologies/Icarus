@@ -186,4 +186,27 @@ mod tests {
         plots.feed(&dbc, 1.0, &both);
         assert_eq!((plots.hist[0].len(), plots.hist[1].len()), (1, 1));
     }
+
+    /// Two rows of the same number, one 11-bit and one 29-bit, are two messages: each pick takes its own row's bytes and
+    /// its own DBC message (ICA-251).
+    #[test]
+    fn same_number_rows_with_different_ext_feed_their_own_picks() {
+        let dbc = icarus_core::dbc::parse(
+            "VERSION \"\"\n\nBO_ 512 Std: 1 ECU\n SG_ Level : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\nBO_ 2147484160 Wide: 1 ECU\n SG_ Level : 0|8@1+ (10,0) [0|2550] \"\" Vector__XXX\n",
+        );
+        assert!(dbc.skipped.is_empty(), "{:?}", dbc.skipped);
+        let mut plots = SignalPlots::default();
+        plots.toggle(pick(0x200, "Level"));
+        plots.toggle(Pick {
+            ext: true,
+            ..pick(0x200, "Level")
+        });
+        assert_eq!(plots.picks.len(), 2);
+        assert!(plots.is_picked(0x200, false, "Level") && plots.is_picked(0x200, true, "Level"));
+        let row = |ext: bool, b: u8| (0x200, 1, 0.0, vec![b], vec![0.0], ext);
+        plots.feed(&dbc, 1.0, &[row(true, 7), row(false, 3)]);
+        let one = |i: usize| -> Vec<f64> { plots.hist[i].iter().map(|x| x.1).collect() };
+        assert_eq!(one(0), [3.0]);
+        assert_eq!(one(1), [70.0]);
+    }
 }
