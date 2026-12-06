@@ -20,6 +20,10 @@ pub struct Reach {
     pub can29: bool,
     /// Ford's medium-speed CAN on OBD pins 3 and 11 (`bus = "ms-can"` in a profile).
     pub ms_can: bool,
+    /// 29-bit module IDs on a vehicle whose OBD-II runs on 11-bit CAN, reached by switching the adapter's protocol to
+    /// 29-bit CAN and back (`Bus::Can29`, ICA-64): an ELM327 that tried ATTP7 and a vehicle on protocol 6. SocketCAN
+    /// carries both widths at once (`can29`), and needs no switch.
+    pub switch29: bool,
 }
 
 impl Reach {
@@ -30,6 +34,7 @@ impl Reach {
             can11: matches!(p, Protocol::Can11At500 | Protocol::Can11At250),
             can29: matches!(p, Protocol::Can29At500 | Protocol::Can29At250),
             ms_can: false,
+            switch29: false,
         }
     }
 }
@@ -41,6 +46,9 @@ pub enum Bus {
     Main,
     /// Ford's medium-speed CAN on pins 3 and 11 (125 kbit/s, 11-bit IDs).
     MsCan,
+    /// The same pins at 29-bit IDs (ISO 15765-4 protocol 7, 500 kbit/s) on a vehicle whose OBD-II runs on 11-bit CAN
+    /// (protocol 6): the adapter tries protocol 7 (`ATTP7`) and goes back (`ATTP6`), as for the medium-speed CAN.
+    Can29,
 }
 
 /// What stands where a vehicle would be, on a link that reaches none.
@@ -131,6 +139,9 @@ pub trait Link {
             Bus::Main => Ok(()),
             Bus::MsCan => Err(ObdError::Adapter(
                 "this link cannot switch to Ford's medium-speed CAN".into(),
+            )),
+            Bus::Can29 => Err(ObdError::Adapter(
+                "this link cannot switch to 29-bit CAN on an 11-bit vehicle".into(),
             )),
         }
     }

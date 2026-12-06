@@ -913,6 +913,7 @@ impl<F: Frames> Link for CanLink<F> {
             can11: true,
             can29: true,
             ms_can: false,
+            switch29: false,
         }
     }
 

@@ -181,7 +181,9 @@ impl Link for BenchLink {
     fn set_bus(&mut self, bus: Bus) -> Result<(), ObdError> {
         match bus {
             Bus::Main => self.inner.set_bus(Bus::Main),
-            Bus::MsCan => Err(ObdError::ReadOnly("bench check: the main bus only".into())),
+            Bus::MsCan | Bus::Can29 => {
+                Err(ObdError::ReadOnly("bench check: the main bus only".into()))
+            }
         }
     }
     fn take_dropped(&mut self) -> Vec<String> {

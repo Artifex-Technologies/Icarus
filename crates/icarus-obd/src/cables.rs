@@ -406,6 +406,7 @@ mod tests {
                 can11: false,
                 can29: true,
                 ms_can: false,
+                switch29: false,
             },
             ..OBDLINK_EX
         };

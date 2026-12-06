@@ -1193,6 +1193,7 @@ impl Link for DoipLink {
             can11: true,
             can29: true,
             ms_can: false,
+            switch29: false,
         }
     }
 

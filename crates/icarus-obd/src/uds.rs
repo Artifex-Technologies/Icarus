@@ -758,6 +758,17 @@ pub fn at_module<T>(
     if let Some(why) = m.unreachable(link.reach()) {
         return Err(ObdError::Adapter(format!("{:03X} {}: {why}", m.tx, m.name)));
     }
+    // a 29-bit module on a vehicle whose OBD-II runs on 11-bit CAN (ICA-64): the link tries 29-bit CAN for it and goes
+    // back whatever `f` returned, as for the medium-speed CAN
+    if !m.on_ms_can() && m.is_29bit() && !link.reach().can29 {
+        let r = link
+            .set_bus(crate::link::Bus::Can29)
+            .and_then(|()| at(link, m.ext, f));
+        let back = link.set_bus(crate::link::Bus::Main);
+        let v = r?;
+        back?;
+        return Ok(v);
+    }
     if !m.on_ms_can() {
         return at(link, m.ext, f);
     }
@@ -2292,6 +2303,75 @@ mod tests {
             log.iter().position(|l| l == "ATSH7E0\r") > Some(0),
             "{log:?}"
         );
+    }
+
+    /// ICA-64: a 29-bit module on a vehicle whose OBD-II runs on 11-bit CAN is reached through an ELM327 by trying
+    /// protocol 7 (ATTP7, never ATSP) and going back to 6 afterwards, also when the module's requests fail. An adapter
+    /// that refuses says why.
+    #[test]
+    fn a_29_bit_module_on_an_11_bit_vehicle_is_scanned_through_an_elm327() {
+        use crate::sim::recording::Recorder;
+        let m = crate::vehicles::ModuleAddr {
+            tx: 0x18DA_40F1,
+            rx: None,
+            name: "gateway (29-bit)".into(),
+            ext: None,
+            bus: None,
+            kind: String::new(),
+            checked: false,
+            source: String::new(),
+            same_as: None,
+        };
+        let car = SimCar::new().with_module(0x18DA_40F1, 0x18DA_F140);
+        let (port, sent) = Recorder::new(car);
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        assert_eq!(elm.protocol, crate::elm::Protocol::Can11At500);
+        assert!(elm.reach().switch29 && m.unreachable(elm.reach()).is_none());
+        taken(&sent);
+        let step = ScanGuard::new(&[]).scan(&mut elm, &m).unwrap();
+        let Step::Found(found) = step else {
+            panic!("the 29-bit module was not found: {step:?}");
+        };
+        assert!(
+            found
+                .identity
+                .iter()
+                .any(|(_, v)| v.contains("ICARUS-ODD-ID")),
+            "{:?}",
+            found.identity
+        );
+        let log = taken(&sent);
+        let protocols: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|c| c.starts_with("ATSP") || c.starts_with("ATTP"))
+            .collect();
+        // the finding and the reading are each a switch and its way back, as on the medium-speed CAN
+        assert_eq!(
+            protocols,
+            ["ATTP7\r", "ATTP6\r", "ATTP7\r", "ATTP6\r"],
+            "{log:?}"
+        );
+        assert_eq!(log.last().map(String::as_str), Some("ATTP6\r"), "{log:?}");
+        assert_eq!(elm.protocol, crate::elm::Protocol::Can11At500);
+        // the vehicle's own modules answer as before
+        assert!(present(&mut elm, 0x7E0, 0x7E8).unwrap());
+        // the way back also when the module's requests fail
+        taken(&sent);
+        let e = at_module(&mut elm, &m, |_| -> Result<(), ObdError> {
+            Err(ObdError::NoData)
+        });
+        assert!(e.is_err());
+        assert_eq!(taken(&sent), ["ATTP7\r", "ATTP6\r"]);
+        // an adapter that refuses ATTP7: the reason, the way back said anyway, no more tries
+        let (mut port, sent) = Recorder::new(SimCar::new().with_module(0x18DA_40F1, 0x18DA_F140));
+        port.unknown = Some("ATTP7");
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        taken(&sent);
+        let e = at_module(&mut elm, &m, |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("29-bit") && e.contains("refused"), "{e}");
+        assert_eq!(taken(&sent), ["ATTP7\r", "ATTP6\r"]);
+        assert!(!elm.reach().switch29 && m.unreachable(elm.reach()).is_some());
     }
 
     #[test]

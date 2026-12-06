@@ -660,6 +660,10 @@ pub struct Elm {
     bus: Option<Bus>,
     /// Why this adapter cannot switch to the medium-speed CAN, once it refused to.
     no_ms_can: Option<String>,
+    /// Why this adapter cannot switch to 29-bit CAN on an 11-bit vehicle (`Bus::Can29`), once it refused to.
+    no_can29: Option<String>,
+    /// The vehicle's own OBD-II protocol while the adapter is switched to 29-bit CAN (`self.protocol` is protocol 7 then).
+    home: Option<Protocol>,
     /// Why this adapter cannot open its receive filter wide for a sweep's probe, once it refused to or reported trouble
     /// under it (`probe`, which then listens to the guessed answer ID alone for the rest of the connection).
     no_wide: Option<String>,
@@ -990,6 +994,8 @@ impl Elm {
             want_bus: Bus::Main,
             bus: Some(Bus::Main),
             no_ms_can: None,
+            no_can29: None,
+            home: None,
             no_wide: None,
             raw_frames: false,
             dropped: Vec::new(),
@@ -1322,11 +1328,12 @@ impl Elm {
     /// when the adapter has an STN chip (an OBDLink, which switches buses: `STN_UNVERIFIED`), the vehicle's OBD-II runs on
     /// 11-bit CAN at 500 kbit/s (Ford's high-speed CAN), and the adapter has not refused the switch.
     pub fn reach(&self) -> crate::link::Reach {
+        // switched to 29-bit CAN for a module, the vehicle is still the one whose OBD-II runs on 11-bit CAN
+        let own = self.home.unwrap_or(self.protocol);
         crate::link::Reach {
-            ms_can: self.stn.is_some()
-                && self.no_ms_can.is_none()
-                && self.protocol == Protocol::Can11At500,
-            ..crate::link::Reach::of(self.protocol)
+            ms_can: self.stn.is_some() && self.no_ms_can.is_none() && own == Protocol::Can11At500,
+            switch29: self.no_can29.is_none() && own == Protocol::Can11At500,
+            ..crate::link::Reach::of(own)
         }
     }
 
@@ -1338,6 +1345,12 @@ impl Elm {
             return Err(ObdError::Adapter(self.no_ms_can.clone().unwrap_or_else(|| {
                 "switching to Ford's medium-speed CAN needs an OBDLink (an STN chip) on a vehicle whose OBD-II runs on \
                  11-bit CAN at 500 kbit/s; this adapter or vehicle is not one"
+                    .into()
+            })));
+        }
+        if bus == Bus::Can29 && !self.reach().switch29 {
+            return Err(ObdError::Adapter(self.no_can29.clone().unwrap_or_else(|| {
+                "switching to 29-bit CAN needs a vehicle whose OBD-II runs on 11-bit CAN at 500 kbit/s; this vehicle is not one"
                     .into()
             })));
         }
@@ -1353,6 +1366,7 @@ impl Elm {
         }
         let cmd = match bus {
             Bus::MsCan => STN_UNVERIFIED.ms_can,
+            Bus::Can29 => TRY_CAN29,
             Bus::Main => STN_UNVERIFIED.main_bus,
         };
         self.bus = None;
@@ -1360,7 +1374,28 @@ impl Elm {
         match self.ok_commands(&[cmd]) {
             Ok(()) => {
                 self.bus = Some(bus);
+                // 29-bit answers carry 8-digit headers: they are read as protocol 7's, and the vehicle's own protocol
+                // is remembered for what the adapter reaches
+                match (bus, self.home) {
+                    (Bus::Can29, None) => {
+                        self.home = Some(self.protocol);
+                        self.protocol = Protocol::Can29At500;
+                    }
+                    (Bus::Can29, Some(_)) => {}
+                    (_, home) => {
+                        if let Some(p) = home {
+                            self.protocol = p;
+                        }
+                        self.home = None;
+                    }
+                }
                 Ok(())
+            }
+            Err(ObdError::Adapter(why)) if bus == Bus::Can29 => {
+                let why = format!("this adapter refused to switch to 29-bit CAN ({why})");
+                self.no_can29 = Some(why.clone());
+                self.want_bus = Bus::Main;
+                Err(ObdError::Adapter(why))
             }
             Err(ObdError::Adapter(why)) if bus == Bus::MsCan => {
                 let why =
@@ -1613,7 +1648,11 @@ impl Elm {
                 "{tx:X}/{rx:X} are not both 11-bit or both 29-bit CAN IDs"
             )));
         }
-        let (wide, reach) = (tx > 0x7FF, self.reach());
+        let (wide, mut reach) = (tx > 0x7FF, self.reach());
+        if self.want_bus == Bus::Can29 {
+            // switched for a 29-bit module (`at_module`): the adapter is on protocol 7 now
+            (reach.can11, reach.can29) = (false, true);
+        }
         if (!wide && !reach.can11) || (wide && !reach.can29) {
             return Err(ObdError::Adapter(format!(
                 "talking to the module at {tx:X} needs {}-bit CAN; this vehicle uses {}",
@@ -2093,6 +2132,14 @@ pub const WATCH_SPEEDS: WatchSpeeds = WatchSpeeds {
     stn: [2_000_000, 1_000_000, 500_000],
     elm: [500_000],
 };
+
+/// Protocol 7, ISO 15765-4 CAN at 29-bit IDs and 500 kbit/s, tried (never set: `ATSP7` would write it into the adapter's
+/// memory as its default) to reach a 29-bit module on a vehicle whose OBD-II runs on protocol 6 (ICA-64); the way back
+/// is `STN_UNVERIFIED.main_bus`, `ATTP6`. With the adapter's memory function on, protocol 7 found valid by a module's
+/// answer may be stored as the default all the same (ICA-238, `MEMORY_COMMANDS`); the way back, and the next valid
+/// answer on protocol 6, store 6 again, so the adapter ends where it began. Nothing here makes that worse than the
+/// way back of the medium-speed CAN.
+const TRY_CAN29: &str = "ATTP7";
 
 /// The adapter's header and filters are not known (after a switch of bus): any request says them again.
 const UNKNOWN_TARGET: (u32, u32) = (u32::MAX, u32::MAX);

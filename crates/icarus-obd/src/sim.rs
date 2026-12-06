@@ -438,6 +438,9 @@ pub struct SimCar {
     tried: Option<String>,
     /// No answer yet since the protocol was set, tried or reset: the first answer is when it is found valid.
     unproven: bool,
+    /// The adapter is on 29-bit CAN (protocol 7) though the vehicle's own OBD-II is on another (`ATTP7`, ICA-64): only
+    /// the 29-bit modules a test added (`with_module`) answer then, and none of the 11-bit ones.
+    on29: bool,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -828,6 +831,7 @@ impl SimCar {
             stored: "0".into(),
             tried: None,
             unproven: true,
+            on29: false,
         }
     }
 
@@ -980,7 +984,7 @@ impl SimCar {
 
     /// The protocol the simulated vehicle answers on, as ATDPN gives its number: 7 (29-bit CAN) for the Honda, else 6.
     fn protocol_digit(&self) -> &'static str {
-        if self.make == Make::Honda {
+        if self.make == Make::Honda || self.on29 {
             "7"
         } else {
             "6"
@@ -995,6 +999,7 @@ impl SimCar {
         self.auto = self.searching;
         self.tried = (!self.searching).then(|| s.clone());
         self.unproven = true;
+        self.on29 = !self.searching && on_protocol(s, "7");
     }
 
     /// A speed change asked for (`STBR`, `ATBRD`): to `baud`, if the adapter is on a modelled serial line and can make it.
@@ -1970,6 +1975,18 @@ impl SimCar {
         }
         let engine = self.engine();
         let ms = self.ms;
+        // on 29-bit CAN under an 11-bit vehicle: only the 29-bit modules a test added are there; on the vehicle's own
+        // protocol, those are not
+        if self.on29 && self.make != Make::Honda && tx <= 0x7FF {
+            return None;
+        }
+        if !self.on29
+            && self.make != Make::Honda
+            && tx > 0x7FF
+            && self.odd.iter().any(|o| o.0 == tx)
+        {
+            return None;
+        }
         if ms && self.make != Make::Ford {
             return None; // nothing of the other layouts is on a medium-speed CAN
         }
@@ -2832,7 +2849,7 @@ impl SimCar {
             _ if c.starts_with("ATSH") || c.starts_with("ATCRA") => {
                 let sh = c.starts_with("ATSH");
                 let digits = &c[if sh { 4 } else { 5 }..];
-                let wide = self.make == Make::Honda;
+                let wide = self.make == Make::Honda || self.on29;
                 match (u32::from_str_radix(digits, 16), digits.len(), wide, sh) {
                     (Ok(id), 3, false, true) => {
                         self.header = id;
@@ -2882,6 +2899,7 @@ impl SimCar {
                 self.auto = self.searching;
                 self.tried = (!self.searching).then(|| p.to_string());
                 self.unproven = true;
+                self.on29 = !self.searching && on_protocol(p, "7");
                 if c.starts_with("ATSP") {
                     match p {
                         // since the ELM327's v1.3 these set the search without writing it
