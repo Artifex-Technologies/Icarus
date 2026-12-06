@@ -838,7 +838,7 @@ needs. The rules it keeps:
   position is written.
 - **Elevation from pressure (ICA-243).** A vehicle that offers PID 33 gets its own column, "Elevation from barometric
   pressure (estimated) [m]" (standard atmosphere, `gps::elevation_from_pressure_m`), from the last reading (PID 33 is
-  already read in turn, so no extra request), held 120 s (`derived::BARO_HOLD_S`) and cleared when a new part begins. It never replaces "GPS elevation [m]"; `icarus logs` gives its range in feet.
+  read on its own schedule, the first sweep and then every 60 s, taking the engine computer 7E8 answer, and kept out of the turn and the pruning, ICA-252), held 120 s (`derived::BARO_HOLD_S`) and cleared when a new part begins. It never replaces "GPS elevation [m]"; `icarus logs` gives its range in feet.
 
 ## Checking the setup (ICA-216)
 

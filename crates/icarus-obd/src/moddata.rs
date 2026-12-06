@@ -3775,7 +3775,7 @@ mod tests {
 
     #[test]
     fn a_set_name_cannot_leave_the_library() {
-        let dir = std::env::temp_dir().join(format!("icarus-setname-{}", std::process::id()));
+        let dir = crate::TestDir::new("setname");
         for name in ["../x", "a/b", "/etc", "..", "Sim"] {
             assert!(
                 load_set(name, Some(&dir), &[])

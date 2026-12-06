@@ -77,7 +77,7 @@ pub const BARO_PID: u8 = 0x33;
 pub const BARO_EVERY_S: f64 = 60.0;
 
 /// The reading to take from a value's answers: the engine computer's (7E8) when it answered, else the first.
-fn preferred<'a>(r: &'a [j1979::Reading]) -> Option<&'a j1979::Reading> {
+fn preferred(r: &[j1979::Reading]) -> Option<&j1979::Reading> {
     r.iter().find(|x| x.from == "7E8").or(r.first())
 }
 

@@ -497,7 +497,8 @@ mod tests {
         let mut c = car();
         let s = crate::sim::settings().remove(0);
         let v = s.values.values().next().unwrap().clone();
-        let log = std::env::temp_dir().join(format!("icarus-session-log-{}", std::process::id()));
+        let logs = crate::TestDir::new("session-log");
+        let log = logs.join("log");
         let r = crate::settings::change(&mut c, &s, &v, &log).map(|_| ());
         refused(&mut c, r);
         assert!(!log.exists(), "nothing was logged as changed");
@@ -636,7 +637,8 @@ mod tests {
         read_only(crate::actuator::start(&mut car(), &t, 30.0).map(|_| ()));
         let s = crate::sim::settings().remove(0);
         let v = s.values.values().next().unwrap().clone();
-        let log = std::env::temp_dir().join(format!("icarus-lock-log-{}", std::process::id()));
+        let logs = crate::TestDir::new("lock-log");
+        let log = logs.join("log");
         read_only(crate::settings::change(&mut car(), &s, &v, &log).map(|_| ()));
         let r = crate::sim::services().remove(0);
         read_only(crate::service::run(&mut car(), &r, true).map(|_| ()));
