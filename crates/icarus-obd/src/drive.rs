@@ -38,6 +38,7 @@
 //! and goes on through adapter glitches (ICA-112: a failed sweep is tried again; several in a row, the adapter is opened
 //! again and the same recording goes on).
 
+use crate::derived::BARO_HOLD_S;
 use crate::elm::ObdError;
 use crate::link::Link;
 use crate::moddata::{self, Loaded, Outcome, Pacer, Place, Scope};
@@ -68,9 +69,6 @@ pub fn drive_set(offered: &[u8]) -> (Vec<u8>, Vec<u8>) {
         .collect();
     (fast, rest)
 }
-
-/// A barometric reading is used for the estimated elevation for this long (seconds): it is read in turn and changes slowly.
-const BARO_HOLD_S: f64 = 120.0;
 
 /// Engine speed at or above this is the engine running (a cranking engine turns at 150-300 rpm).
 pub const RUNNING_RPM: f64 = 400.0;
@@ -1483,6 +1481,8 @@ impl Recorder {
         if let Some(p) = self.part.as_mut() {
             p.finish()?;
         }
+        // a pressure read in the last part says nothing about this one
+        self.baro = None;
         let no = self.part_no + 1;
         // the file's name says when its rows begin (a recording that waits for its first row: when that came)
         let stamp = if no == 1 { stamp() } else { self.stamp.clone() };
@@ -1746,6 +1746,8 @@ impl Recorder {
                 .filter(|(_, at)| t - at <= BARO_HOLD_S)
                 .and_then(|(kpa, _)| gps::elevation_from_pressure_m(kpa))
             {
+                // no "-0.0": a height that rounds to zero is zero
+                let h = if h.abs() < 0.05 { 0.0 } else { h };
                 cells[c] = Cell::Text(format!("{h:.1}"));
             }
         }
@@ -4420,6 +4422,9 @@ mod tests {
             .copied()
             .expect("PID 33 read");
         let want = gps::elevation_from_pressure_m(k).unwrap();
+        // independently of the helper: the standard-atmosphere formula written out
+        let by_hand = 44330.0 * (1.0 - (k / 101.325_f64).powf(0.1903));
+        assert!((want - by_hand).abs() < 1e-9);
         let got: Vec<f64> = s.cols[est].iter().flatten().copied().collect();
         assert!(!got.is_empty());
         assert!(

@@ -40,6 +40,9 @@ struct Cols {
     pedal: Option<usize>,
 }
 
+/// The GPS speed column as a recording names it.
+const GPS_SPEED_HEADER: &str = "GPS speed [km/h]";
+
 fn find(header: &[String], want: &[&str]) -> Option<usize> {
     header.iter().position(|h| {
         let h = h.to_lowercase();
@@ -466,7 +469,7 @@ pub fn series(text: &str) -> Result<Series, String> {
     }
     // a negative GPS speed is a phone's "speed not known" (ICA-250), never a reading: older recordings hold it as -3.6
     for (i, n) in s.names.iter().enumerate() {
-        if n.to_lowercase().contains("gps speed") {
+        if n.eq_ignore_ascii_case(GPS_SPEED_HEADER) {
             for v in s.cols[i].iter_mut() {
                 if v.is_some_and(|x| x < 0.0) {
                     *v = None;
@@ -583,7 +586,7 @@ pub fn summarize_with(text: &str, basis: &trip::Basis) -> Result<Summary, String
     if !trims && c.speed.is_none() && !gps {
         return Err("no fuel trim, vehicle speed or GPS speed columns in this log".into());
     }
-    let rows: Vec<Vec<Option<f64>>> = lines
+    let mut rows: Vec<Vec<Option<f64>>> = lines
         .map(|l| {
             split(l)
                 .iter()
@@ -592,6 +595,17 @@ pub fn summarize_with(text: &str, basis: &trip::Basis) -> Result<Summary, String
         })
         .filter(|r: &Vec<_>| !r.is_empty())
         .collect();
+    // a negative GPS speed is "not known", as in `series` (ICA-250)
+    if let Some(i) = header
+        .iter()
+        .position(|h| h.eq_ignore_ascii_case(GPS_SPEED_HEADER))
+    {
+        for r in rows.iter_mut() {
+            if r.get(i).copied().flatten().is_some_and(|x| x < 0.0) {
+                r[i] = None;
+            }
+        }
+    }
     let get = |r: &Vec<Option<f64>>, i: Option<usize>| i.and_then(|i| r.get(i).copied().flatten());
     let mut s = Summary {
         readings: rows.len(),
@@ -890,7 +904,8 @@ pub fn baro_elevation_lines(s: &Series) -> Vec<String> {
         return Vec::new();
     };
     let hi = vals.iter().copied().fold(lo, f64::max);
-    let ft = |m: f64| (m * 3.280_84).round();
+    // `+ 0.0` turns a rounded -0 into 0
+    let ft = |m: f64| (m * 3.280_84).round() + 0.0;
     vec![format!(
         "Elevation, estimated from the vehicle's barometric pressure (weather moves it a few hundred feet): {} to {} ft.",
         ft(lo),
@@ -952,6 +967,19 @@ mod tests {
             baro_elevation_lines(&series("time_s,\"GPS elevation [m]\"\n0,5\n").unwrap())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_tiny_negative_height_is_not_minus_zero_feet() {
+        let log = "time_s,\"Elevation from barometric pressure (estimated) [m]\"\n0,-0.1\n1,0.4\n";
+        let l = baro_elevation_lines(&series(log).unwrap());
+        assert!(l[0].contains("0 to 1 ft") && !l[0].contains("-0"), "{l:?}");
+    }
+
+    #[test]
+    fn a_negative_gps_speed_is_no_reading_in_the_summary_too() {
+        let log = "time_s,\"GPS latitude [°]\",\"GPS longitude [°]\",\"GPS speed [km/h]\"\n0,0,0,-3.60\n1,0,0,5.00\n";
+        assert!(summarize_with(log, &trip::Basis::as_read("none")).is_ok());
     }
 
     #[test]

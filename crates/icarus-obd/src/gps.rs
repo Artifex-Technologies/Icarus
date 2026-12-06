@@ -834,8 +834,10 @@ mod tests {
     fn elevation_from_barometric_pressure() {
         let m = |k| elevation_from_pressure_m(k).unwrap();
         assert!(m(101.325).abs() < 0.01, "sea level");
-        assert!((m(84.3) / 0.3048 - 5000.0).abs() < 60.0, "{}", m(84.3));
-        assert!((m(76.7) / 0.3048 - 7500.0).abs() < 90.0, "{}", m(76.7));
+        // the exact formula's values, so a wrong exponent cannot pass
+        assert!((m(84.3) - 1526.2).abs() < 0.5, "{}", m(84.3));
+        assert!((m(76.7) - 2286.0).abs() < 4.0, "{}", m(76.7));
+        assert!((m(84.3) / 0.3048 - 5000.0).abs() < 15.0);
         assert_eq!(elevation_from_pressure_m(0.0), None);
         assert_eq!(elevation_from_pressure_m(f64::NAN), None);
     }

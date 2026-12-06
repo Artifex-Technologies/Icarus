@@ -778,10 +778,6 @@ needs. The rules it keeps:
 - **Unknown is empty (ICA-250).** A negative speed or course in RMC/VTG is the phone's "not known" (an iPhone sends -1 m/s
   while standing), never a reading: the cell stays empty, and a log that already holds one reads as empty in `logs speedo`,
   the runs and the trip averages.
-- **Elevation from pressure (ICA-243).** A vehicle that offers PID 33 gets its own column, "Elevation from barometric
-  pressure (estimated) [m]" (standard atmosphere, `gps::elevation_from_pressure_m`), from the last reading (PID 33 is
-  already read in turn, so no extra request). It never replaces "GPS elevation [m]"; `icarus logs` gives its range in feet.
-
 - **A setting, not a session's choice.** The GPS source and "record GPS" are kept in `~/.config/icarus/recording.toml`
   (`recsettings::RecSettings`, written whole or not at all; a file that does not read is said and left as it is). The
   window's Record drive and `icarus record` follow it; `--gps SOURCE` overrides it for one run, `--gps none` turns it
@@ -840,6 +836,9 @@ needs. The rules it keeps:
 - **Guest mode**: the GPS choice made in a guest session holds for that session only and is not kept, so a later
   recording (the service's included) never opens a source a guest named; a guest's drive is not recorded, so no
   position is written.
+- **Elevation from pressure (ICA-243).** A vehicle that offers PID 33 gets its own column, "Elevation from barometric
+  pressure (estimated) [m]" (standard atmosphere, `gps::elevation_from_pressure_m`), from the last reading (PID 33 is
+  already read in turn, so no extra request), held 120 s (`derived::BARO_HOLD_S`) and cleared when a new part begins. It never replaces "GPS elevation [m]"; `icarus logs` gives its range in feet.
 
 ## Checking the setup (ICA-216)
 
