@@ -79,6 +79,10 @@ mod tests {
         assert!(customary("rpm", 800.0).is_none());
         // ICA-234: a GPS elevation in feet, as recorded in meters
         assert_eq!(both("m", 1000.0, 0), "3281 ft (1000 m)");
+        // the estimated-elevation column's bracketed unit takes the same path
+        let col = crate::gps::BARO_ELEVATION_COLUMN;
+        let unit = col.rsplit_once(" [").unwrap().1.trim_end_matches(']');
+        assert_eq!(both(unit, 1000.0, 0), "3281 ft (1000 m)");
     }
 
     #[test]

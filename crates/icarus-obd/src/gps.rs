@@ -153,8 +153,9 @@ impl Fix {
                 if self.valid {
                     self.lat = coord(f.get(2).map_or("", |s| s), f.get(3).map_or("", |s| s));
                     self.lon = coord(f.get(4).map_or("", |s| s), f.get(5).map_or("", |s| s));
-                    self.speed_kmh = num::<f64>(&f, 6).map(|k| k * 1.852);
-                    self.course = num(&f, 7);
+                    // a negative speed or course is the phone's "not known" (-1), never a reading (ICA-250)
+                    self.speed_kmh = num::<f64>(&f, 6).filter(|k| *k >= 0.0).map(|k| k * 1.852);
+                    self.course = num::<f64>(&f, 7).filter(|c| *c >= 0.0);
                 }
                 self.date = f.get(8).filter(|d| d.len() == 6).cloned();
             }
@@ -163,7 +164,7 @@ impl Fix {
                 if let Some(i) = f.iter().position(|x| x == "K") {
                     if let Some(v) = i.checked_sub(1).and_then(|j| num::<f64>(&f, j)) {
                         if self.valid {
-                            self.speed_kmh = Some(v);
+                            self.speed_kmh = (v >= 0.0).then_some(v);
                         }
                     }
                 }
@@ -592,6 +593,17 @@ pub const COLUMNS: [&str; 4] = [
     "GPS elevation [m]",
 ];
 
+/// The column of an elevation ESTIMATED from the vehicle's barometric pressure (PID 33, ICA-243): its own column, never
+/// the GPS elevation's and never a replacement for it.
+pub const BARO_ELEVATION_COLUMN: &str = "Elevation from barometric pressure (estimated) [m]";
+
+/// Elevation in meters from an absolute pressure in kPa, by the standard atmosphere: h = 44330 x (1 - (P/101.325)^0.1903).
+/// An estimate only: the weather moves the pressure by a few hundred feet either way. None for a pressure that is not
+/// a reading (zero, negative, not a number).
+pub fn elevation_from_pressure_m(kpa: f64) -> Option<f64> {
+    (kpa.is_finite() && kpa > 0.0).then(|| 44330.0 * (1.0 - (kpa / 101.325).powf(0.1903)))
+}
+
 /// A GPS cell as a file holds it: `COLUMNS[i]`'s value with its decimals (six for a coordinate, a tenth of a meter for
 /// elevation, two for speed).
 pub fn cell_text(i: usize, v: f64) -> String {
@@ -796,6 +808,39 @@ pub fn speed_sensor_dead(vehicle_kmh: f64, gps_kmh: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_negative_speed_or_course_is_unknown_not_a_reading() {
+        // the phone's "speed not known" is -1 m/s (RMC knots -1.94, VTG km/h -3.6): ICA-250
+        let mut fx = Fix::default();
+        fx.feed(&sentence(
+            "GPRMC,120000,A,0000.000,N,00000.000,E,-1.94,-1.0,010126,,",
+        ))
+        .unwrap();
+        assert!(fx.valid);
+        assert_eq!((fx.speed_kmh, fx.course), (None, None));
+        fx.feed(&sentence(
+            "GPRMC,120001,A,0000.000,N,00000.000,E,10.0,90.0,010126,,",
+        ))
+        .unwrap();
+        assert!((fx.speed_kmh.unwrap() - 18.52).abs() < 0.01);
+        fx.feed(&sentence("GPVTG,,T,,M,-1.94,N,-3.6,K,A")).unwrap();
+        assert_eq!(fx.speed_kmh, None, "VTG's -3.6 clears it too");
+        fx.feed(&sentence("GPVTG,,T,,M,0.0,N,0.0,K,A")).unwrap();
+        assert_eq!(fx.speed_kmh, Some(0.0), "standing still is a reading");
+    }
+
+    #[test]
+    fn elevation_from_barometric_pressure() {
+        let m = |k| elevation_from_pressure_m(k).unwrap();
+        assert!(m(101.325).abs() < 0.01, "sea level");
+        // the exact formula's values, so a wrong exponent cannot pass
+        assert!((m(84.3) - 1524.97).abs() < 0.05, "{}", m(84.3));
+        assert!((m(76.7) - 2287.70).abs() < 0.05, "{}", m(76.7));
+        assert!((m(84.3) / 0.3048 - 5000.0).abs() < 15.0);
+        assert_eq!(elevation_from_pressure_m(0.0), None);
+        assert_eq!(elevation_from_pressure_m(f64::NAN), None);
+    }
 
     #[test]
     fn checksums_and_fields() {
