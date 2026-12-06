@@ -68,8 +68,7 @@ pub fn parse_line(line: &str, bus: Bus, at: f64) -> Option<Frame> {
 
 #[derive(Clone, Debug, Default)]
 pub struct IdStats {
-    /// Whether the last frame of this ID had a 29-bit ID (an extended ID of 0x7FF or below reads the same as a standard one
-    /// by number alone; the table is still keyed by the number).
+    /// Whether this ID is a 29-bit one (the table is keyed by the number and this, so the two kinds never share a row).
     pub ext: bool,
     pub count: u64,
     pub first: f64,
@@ -195,7 +194,9 @@ struct Waiting<T> {
 
 #[derive(Default)]
 pub struct Analyzer {
-    pub ids: BTreeMap<u32, IdStats>,
+    /// Keyed by (ID, 29-bit?): an extended ID of 0x7FF or below is a different message from the standard ID of the same
+    /// number (ICA-251).
+    pub ids: BTreeMap<(u32, bool), IdStats>,
     /// ISO-TP messages being put together, per ID (`icarus_core::diag`, shared with the capture importers).
     partial: icarus_core::diag::Reassembler<u32>,
     /// What the diagnostic messages said, newest last (at most 500).
@@ -362,7 +363,7 @@ impl Analyzer {
         self.now = f.at;
         self.load.add(f);
         self.expire(|at| f.at - at > ANSWER_WAIT + ANSWER_SLACK);
-        let s = self.ids.entry(f.id).or_insert_with(|| IdStats {
+        let s = self.ids.entry((f.id, f.ext)).or_insert_with(|| IdStats {
             first: f.at,
             ..Default::default()
         });
@@ -1141,7 +1142,7 @@ mod tests {
         a.add(&f(0x2C4, &[0x03, 0x10, 0x00], 0.0));
         a.add(&f(0x2C4, &[0x03, 0x14, 0x00], 0.5));
         a.add(&f(0x2C4, &[0x03, 0x14, 0x00], 1.0));
-        let s = &a.ids[&0x2C4];
+        let s = &a.ids[&(0x2C4, false)];
         assert_eq!((s.count, s.hz()), (3, 2.0));
         assert_eq!(s.changed_at, vec![0.0, 0.5, 0.0], "byte 1 changed at 0.5 s");
     }

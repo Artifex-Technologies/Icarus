@@ -30,7 +30,10 @@ pub fn session_text(
     );
     let seen: Vec<&crate::vehicles::ModuleAddr> = modules
         .iter()
-        .filter(|m| a.ids.contains_key(&m.tx) || a.ids.contains_key(&m.rx()))
+        .filter(|m| {
+            a.ids.contains_key(&(m.tx, m.tx > 0x7FF))
+                || a.ids.contains_key(&(m.rx(), m.rx() > 0x7FF))
+        })
         .collect();
     if !seen.is_empty() {
         t += "## Modules on the bus (as Icarus's profile names them)\n\n";

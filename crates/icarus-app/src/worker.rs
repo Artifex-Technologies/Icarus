@@ -278,7 +278,7 @@ pub(crate) fn view(
         rows: a
             .ids
             .iter()
-            .map(|(id, s)| {
+            .map(|((id, _), s)| {
                 (
                     *id,
                     s.count,
