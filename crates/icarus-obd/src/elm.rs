@@ -489,6 +489,51 @@ impl From<io::Error> for ObdError {
     }
 }
 
+/// What is known of a vehicle's protocol before the adapter connects to it (ICA-171), from its record in the garage
+/// folder (`record::Record::hint`) or its profile. Nothing here is guessed: with none, a connection is the automatic search
+/// alone, as before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtocolHint {
+    /// The protocol number that last answered on this vehicle (`ATDPN`'s): tried first, with `ATTP`.
+    pub last: Option<u8>,
+    /// The older protocols (1 to 5: J1850, ISO 9141-2, KWP2000 on the K-line) that may be tried one by one when the
+    /// automatic search finds nothing. Empty for a vehicle known to be on CAN, and for one nothing is known of.
+    pub allowed: Vec<u8>,
+}
+
+impl ProtocolHint {
+    /// The vehicle's record says protocol `n` last answered: it is tried first. A vehicle on CAN (6 to 9) is never tried
+    /// on another CAN rate or width (`ATSP8`, `ATSP9` at 250 kbit/s on a 500 kbit/s bus is the wrong-rate transmission
+    /// ICA-107 guards against) and never gets a K-line or J1850 init (pin 7 of a CAN vehicle may be a switched line); an
+    /// older one (1 to 5) may be tried on the other older protocols if the search misses it.
+    pub fn remembered(n: u8) -> ProtocolHint {
+        let allowed = if (1..=5).contains(&n) {
+            ProtocolHint::pre_can().allowed
+        } else {
+            Vec::new()
+        };
+        ProtocolHint {
+            last: (1..=9).contains(&n).then_some(n),
+            allowed,
+        }
+    }
+
+    /// The record or profile says the vehicle is older than CAN, and not which protocol: after the automatic search, the
+    /// K-line and J1850 protocols are tried one by one (fast KWP2000, 5-baud KWP2000, ISO 9141-2, J1850 VPW, J1850 PWM).
+    pub fn pre_can() -> ProtocolHint {
+        ProtocolHint {
+            last: None,
+            allowed: vec![5, 4, 3, 2, 1],
+        }
+    }
+}
+
+/// How long to wait for the answer to `01 00` on protocol `n`: a K-line protocol (3 to 5) wakes the module first (a
+/// 5-baud address at 5 bit/s takes about two seconds, then the keywords), so it is given 20 seconds; the others 15.
+fn kline_wait(n: u8) -> Duration {
+    Duration::from_secs(if (3..=5).contains(&n) { 20 } else { 15 })
+}
+
 /// The OBD-II signalling the vehicle uses, as the adapter numbers them (`ATDPN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -795,10 +840,75 @@ impl Elm {
         reset: Reset,
         search: Search,
     ) -> Result<Elm, ObdError> {
-        let mut elm = Elm::setup(port, "ATSP0", reset)?;
+        Elm::connect_hinted_with(port, reset, search, &ProtocolHint::default())
+    }
+
+    /// `connect`, knowing what the vehicle's record says of its protocol (`ProtocolHint`, ICA-171): the protocol that
+    /// last answered is tried first, then the automatic search, then (only where the record or profile allows it) the
+    /// older protocols one by one.
+    pub fn connect_hinted(port: Box<dyn Port>, hint: &ProtocolHint) -> Result<Elm, ObdError> {
+        Elm::connect_hinted_with(port, Reset::Full, Search::ObdIi, hint)
+    }
+
+    /// `connect_with` and the hint. Every protocol tried is tried with `ATTP` (never `ATSP n`, which writes it into the
+    /// adapter's memory at once); the automatic search is `ATSP0`, which writes nothing. `ATPC` closes a protocol before
+    /// the next is tried, and a K-line protocol is given its longer wake-up wait (`kline_wait`). With the adapter's
+    /// memory function on, a protocol tried and found valid may be stored as its default all the same (ICA-238,
+    /// `MEMORY_COMMANDS`): only a protocol a vehicle answered on is, which the automatic search stores as well, and a
+    /// wrong protocol is never stored; nothing here changes that setting.
+    pub(crate) fn connect_hinted_with(
+        port: Box<dyn Port>,
+        reset: Reset,
+        search: Search,
+        hint: &ProtocolHint,
+    ) -> Result<Elm, ObdError> {
+        let remembered = hint.last.filter(|n| (1..=9).contains(n));
+        let start = match remembered {
+            Some(n) => format!("ATTP{n:X}"),
+            None => "ATSP0".to_string(),
+        };
+        let mut elm = Elm::setup(port, &start, reset)?;
         // the first request makes the adapter try each protocol until one answers
         elm.protocol = Protocol::Other(0);
-        let first = elm.raw_request("0100", Duration::from_secs(15))?;
+        let first_wait = remembered.map_or(Duration::from_secs(15), kline_wait);
+        let mut first = elm.raw_request("0100", first_wait)?;
+        let nothing = |lines: &[String]| {
+            matches!(
+                check_errors(lines),
+                Err(ObdError::NoConnection(_) | ObdError::NoData)
+            )
+        };
+        let mut tried_more = false;
+        if remembered.is_some() && nothing(&first) {
+            // the remembered protocol did not answer: the automatic search, as every connection made before
+            tried_more = true;
+            elm.protocol_close_and("ATSP0")?;
+            first = elm.raw_request("0100", Duration::from_secs(15))?;
+        }
+        if nothing(&first) && !hint.allowed.is_empty() {
+            // the search missed it (an older K-line or J1850 vehicle can be): only the protocols the record or profile
+            // allows, each tried by its number, never one the vehicle is known not to be on
+            tried_more = true;
+            for &n in hint.allowed.iter().filter(|n| (1..=5).contains(*n)) {
+                if Some(n) == remembered {
+                    continue;
+                }
+                elm.protocol_close_and(&format!("ATTP{n:X}"))?;
+                first = elm.raw_request("0100", kline_wait(n))?;
+                if !nothing(&first) {
+                    break;
+                }
+            }
+            if nothing(&first) {
+                // nothing answered: the adapter goes back to the automatic search
+                elm.protocol_close_and("ATSP0")?;
+            }
+        }
+        if tried_more && nothing(&first) {
+            return Err(ObdError::NoConnection(
+                "the adapter answers, but no vehicle does".into(),
+            ));
+        }
         // nothing answered 01 00 on any protocol: a vehicle on OBD over UDS (SAE J1979-2) answers 22 F400 instead,
         // asked only where the caller reads such a vehicle, and never after the search saw errors on the bus
         let first = match (check_errors(&first), search) {
@@ -844,6 +954,20 @@ impl Elm {
             .unwrap_or_default();
         elm.count.one_module = senders.len() == 1;
         Ok(elm)
+    }
+
+    /// Closes the protocol (`ATPC`) and sends `cmd` (a protocol to try, or the automatic search), which the adapter must
+    /// take.
+    fn protocol_close_and(&mut self, cmd: &str) -> Result<(), ObdError> {
+        self.command("ATPC", Duration::from_secs(2))?;
+        let said = self.command(cmd, Duration::from_secs(2))?;
+        if said.iter().any(|l| l == "OK") {
+            Ok(())
+        } else {
+            Err(ObdError::Adapter(format!(
+                "the adapter did not take {cmd} (it answered {said:?})"
+            )))
+        }
     }
 
     /// After a search that found no vehicle answering `01 00` (ICA-188): whether the vehicle is on OBD over UDS (SAE
@@ -2253,7 +2377,7 @@ fn check_errors(lines: &[String]) -> Result<(), ObdError> {
         }
         if u.contains("UNABLE TO CONNECT") {
             return Err(ObdError::NoConnection(
-                "the adapter found no vehicle".into(),
+                "the adapter answers, but no vehicle does".into(),
             ));
         }
         if LINE_ERRORS
@@ -3181,6 +3305,146 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// What `commands` of the sent log are protocol commands or closings (ATSP, ATTP, ATPC), in order, without the
+    /// carriage return.
+    fn protocol_log(sent: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| c.starts_with("ATSP") || c.starts_with("ATTP") || c == "ATPC")
+            .collect()
+    }
+
+    /// ICA-171: a vehicle older than CAN that the automatic search misses is found by trying the protocols its record or
+    /// profile allows, one by one with `ATTP` (never `ATSP n`) and `ATPC` between; nothing answering says so.
+    #[test]
+    fn an_older_vehicle_the_search_misses_is_found_by_the_fallback() {
+        use crate::sim::recording::Recorder;
+        // the plain connection, as before: the search alone, which misses it
+        let (port, sent) = Recorder::new(SimCar::pre_can_hidden_from_search(3));
+        let err = Elm::connect(Box::new(port)).map(|_| ()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the adapter answers, but no vehicle does"),
+            "{err}"
+        );
+        assert_eq!(protocol_log(&sent), ["ATSP0"]);
+        // the record or profile says it is older than CAN
+        let (port, sent) = Recorder::new(SimCar::pre_can_hidden_from_search(3));
+        let elm = Elm::connect_hinted(Box::new(port), &ProtocolHint::pre_can()).unwrap();
+        assert_eq!(elm.protocol, Protocol::Iso9141);
+        assert_eq!(
+            protocol_log(&sent),
+            ["ATSP0", "ATPC", "ATTP5", "ATPC", "ATTP4", "ATPC", "ATTP3"]
+        );
+        // nothing but the search's ATSP0 ever sets a protocol
+        assert!(protocol_log(&sent)
+            .iter()
+            .all(|c| !c.starts_with("ATSP") || c == "ATSP0"));
+        // a vehicle on none of them: every allowed protocol tried, the search put back, and the adapter's word for it
+        let car = SimCar::pre_can_hidden_from_search(3);
+        let (port, sent) = Recorder::new(car);
+        let hint = ProtocolHint {
+            last: None,
+            allowed: vec![5, 4],
+        };
+        let err = Elm::connect_hinted(Box::new(port), &hint)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the adapter answers, but no vehicle does"),
+            "{err}"
+        );
+        assert_eq!(
+            protocol_log(&sent),
+            ["ATSP0", "ATPC", "ATTP5", "ATPC", "ATTP4", "ATPC", "ATSP0"]
+        );
+    }
+
+    /// ICA-171: a second connection to the same vehicle starts with the protocol that answered the first, kept in its
+    /// record in the garage folder, and finds it at once.
+    #[test]
+    fn a_second_connection_starts_with_the_remembered_protocol() {
+        use crate::sim::recording::Recorder;
+        let (port, _) = Recorder::new(SimCar::pre_can_hidden_from_search(4));
+        let first = Elm::connect_hinted(Box::new(port), &ProtocolHint::pre_can()).unwrap();
+        assert_eq!(first.protocol, Protocol::Kwp5Baud);
+        // what the session writes into the vehicle's record, as `record::merge` does with the protocol's description
+        let file = crate::test_home().join("record-ica171.json");
+        let _ = std::fs::remove_file(&file);
+        let outcome = crate::record::Outcome {
+            tx: 0x7E0,
+            ext: None,
+            request: vec![0x01, 0x00],
+            got: crate::record::Got::Data(6),
+            sum: None,
+        };
+        crate::record::merge_in(&file, &[outcome], "sim", first.protocol.describe(), 1).unwrap();
+        let record = crate::record::load_in(&file);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(record.last_protocol, Some(4));
+        let hint = record.hint();
+        assert_eq!(hint.last, Some(4));
+        // the second connection: ATTP4 first, and the search not needed at all
+        let (port, sent) = Recorder::new(SimCar::pre_can_hidden_from_search(4));
+        let second = Elm::connect_hinted(Box::new(port), &hint).unwrap();
+        assert_eq!(second.protocol, Protocol::Kwp5Baud);
+        assert_eq!(protocol_log(&sent), ["ATTP4"]);
+        // the vehicle changed its protocol (another adapter, a repair): the remembered one fails, the search comes next
+        let (port, sent) = Recorder::new(SimCar::pre_can(3));
+        let third = Elm::connect_hinted(Box::new(port), &hint).unwrap();
+        assert_eq!(third.protocol, Protocol::Iso9141);
+        assert_eq!(protocol_log(&sent), ["ATTP4", "ATPC", "ATSP0"]);
+    }
+
+    /// ICA-171: with a record saying CAN, 11-bit, 500 kbit/s, the fallback never sends ATSP8 or ATSP9 (the wrong rate on
+    /// a 500 kbit/s bus, ICA-107) nor a K-line or J1850 protocol (pin 7 of such a vehicle may be a switched line): the
+    /// remembered protocol first, then the search, and nothing else when neither answers.
+    #[test]
+    fn a_vehicle_known_to_be_on_can_is_never_tried_on_another_rate_or_the_k_line() {
+        use crate::sim::recording::Recorder;
+        let hint = ProtocolHint::remembered(6);
+        assert_eq!((hint.last, hint.allowed.is_empty()), (Some(6), true));
+        let hint_from_record = crate::record::Record {
+            last_protocol: Some(6),
+            ..Default::default()
+        }
+        .hint();
+        assert_eq!(hint_from_record, hint);
+        // found: the remembered protocol alone
+        let (port, sent) = Recorder::new(SimCar::new());
+        let elm = Elm::connect_hinted(Box::new(port), &hint).unwrap();
+        assert_eq!(elm.protocol, Protocol::Can11At500);
+        assert_eq!(protocol_log(&sent), ["ATTP6"]);
+        // not found (nothing on the bus answers): the search, then the adapter's word; no other protocol
+        let (port, sent) = Recorder::new(SimCar::pre_can_hidden_from_search(3));
+        let err = Elm::connect_hinted(Box::new(port), &hint)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the adapter answers, but no vehicle does"),
+            "{err}"
+        );
+        let log = protocol_log(&sent);
+        assert_eq!(log, ["ATTP6", "ATPC", "ATSP0"]);
+        for n in 1..=9u8 {
+            for cmd in [format!("ATSP{n}"), format!("ATTP{n}")] {
+                if cmd != "ATTP6" {
+                    assert!(!log.contains(&cmd), "{cmd} was sent: {log:?}");
+                }
+            }
+        }
+        // a hint with an older vehicle's protocols is the only one that lists any
+        assert_eq!(ProtocolHint::default().allowed, Vec::<u8>::new());
+        assert!(ProtocolHint::remembered(3).allowed.iter().all(|n| *n <= 5));
+        for can in [6u8, 7, 8, 9] {
+            assert!(ProtocolHint::remembered(can).allowed.is_empty());
+        }
+    }
+
     /// ICA-238: the adapter's memory function is never turned on or off (`MEMORY_COMMANDS`): not at a connection, a
     /// search for OBD over UDS with its tries (ATTP6, ATTP7), a bus watch, a bench check, the switch to Ford's MS-CAN and
     /// back (`STN_UNVERIFIED.main_bus`, ATTP6), or the stored protocol set back (`icarus doctor --reset-protocol`,
@@ -3257,7 +3521,7 @@ pub(crate) mod tests {
         let err = Elm::connect(port).err().unwrap();
         assert!(
             err.to_string().contains(
-                "the adapter found no vehicle (a newer vehicle on OBD over UDS answers `icarus obd info` / `codes` / \
+                "the adapter answers, but no vehicle does (a newer vehicle on OBD over UDS answers `icarus obd info` / `codes` / \
                  `live`)"
             ),
             "{err}"

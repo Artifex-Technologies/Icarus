@@ -212,12 +212,12 @@ pub fn collect(
     Ok(d)
 }
 
-/// Mode 06's results, or why they were not read (a vehicle not on CAN; a failure on the way): the reason is kept, so
+/// Mode 06's results, or why they were not read (a failure on the way): the reason is kept, so
 /// the misfire summary says Mode 06 was not read instead of saying the vehicle keeps no misfire tests.
 fn selftests(link: &mut dyn Link) -> (Vec<crate::mode06::TestResult>, Option<String>) {
     match crate::mode06::read(link) {
         Ok(results) => (results, None),
-        // the reason as it is (Mode 06 is read on CAN only so far), not as something the adapter said
+        // the reason as it is, not as something the adapter said
         Err(ObdError::Adapter(why)) => (Vec::new(), Some(why)),
         Err(e) => (Vec::new(), Some(e.to_string())),
     }
@@ -910,26 +910,21 @@ mod tests {
             ),
             "{md}"
         );
-        // a vehicle not on CAN: Mode 06 is not read (nothing is sent for it), the reason is kept, and the report says
-        // that, not that the vehicle holds no misfire tests
-        let (rec, sent) = crate::sim::recording::Recorder::new(SimCar::new());
-        let mut elm = Elm::connect(Box::new(rec)).unwrap();
-        elm.protocol = crate::elm::Protocol::Iso9141;
-        sent.lock().unwrap().clear();
+        // a vehicle older than CAN is read in the form it has (ICA-11): its results come, nothing is unread
+        let mut elm = Elm::connect(Box::new(SimCar::pre_can(3))).unwrap();
         let (results, unread) = selftests(&mut elm);
-        assert!(results.is_empty() && sent.lock().unwrap().is_empty());
-        assert_eq!(
-            unread.as_deref(),
-            Some("on-board test results are read on CAN vehicles only so far")
-        );
+        assert!(!results.is_empty() && unread.is_none());
+        // Mode 06 that could not be read, whatever the reason: the reason is kept, and the report says that, not that
+        // the vehicle holds no misfire tests
+        let unread = Some("the vehicle did not answer service 06".to_string());
         let md = markdown(&Diagnosis {
             selftests_unread: unread,
             ..Default::default()
         });
         assert!(
             md.contains(
-                "## Misfire summary\n\nNot enough to tell: Mode 06 was not read (on-board test results are read on CAN \
-                 vehicles only so far).\n"
+                "## Misfire summary\n\nNot enough to tell: Mode 06 was not read (the vehicle did not answer service \
+                 06).\n"
             ) && !md.contains("hold no misfire tests"),
             "{md}"
         );
