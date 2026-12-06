@@ -17,6 +17,7 @@ mod logs;
 mod maintenance;
 mod maps;
 mod scout;
+mod sigplot;
 mod single;
 mod worker;
 
@@ -113,10 +114,26 @@ enum Link {
     On,
 }
 
+/// The bus's load, frame rate and, where the interface tells them, its state and error counters (ICA-248).
+fn bus_health(b: &worker::BusView) -> String {
+    let mut parts = vec![match (b.load, b.bitrate) {
+        (Some(l), Some(r)) => format!("Bus load up to {l:.1}% at {} kbit/s", r / 1000),
+        _ => "Bus load unknown (the bit rate is not known)".to_string(),
+    }];
+    parts.push(format!("{:.0} frames a second", b.fps));
+    if let Some(l) = &b.link {
+        let w = l.words();
+        if !w.is_empty() {
+            parts.push(w);
+        }
+    }
+    parts.join("; ")
+}
+
 /// The Bus page's signals cell for one ID (ICA-88): the message's name and what the DBC names in its last bytes; "" for
 /// an ID the DBC does not name.
-fn dbc_cell(d: &icarus_core::dbc::Dbc, id: u32, data: &[u8]) -> String {
-    d.line(id, id > 0x7FF, data).unwrap_or_default()
+fn dbc_cell(d: &icarus_core::dbc::Dbc, id: u32, ext: bool, data: &[u8]) -> String {
+    d.line(id, ext, data).unwrap_or_default()
 }
 
 /// What to do at start (command line): `--connect` (the adapter from ICARUS_ADAPTER, or `--adapter A`), `--page NAME`,
@@ -426,6 +443,15 @@ struct App {
     bus_dbc_path: String,
     bus_dbc: Option<icarus_core::dbc::Dbc>,
     bus_dbc_note: String,
+    /// Signals graphed over time (ICA-249), and the capture file paths and what opening or saving one said (ICA-247).
+    bus_plots: sigplot::SignalPlots,
+    bus_file: String,
+    bus_file_note: String,
+    /// What is added to a capture's times on saving it as candump (which logs the clock): 0 for a file opened, the Unix
+    /// time the watch began for a watch. Set when the view arrives or the file opens, so saving twice writes the same.
+    bus_base: f64,
+    /// A capture file being read off the UI thread: the view of it, or why it could not be opened.
+    bus_open: Option<std::sync::mpsc::Receiver<Result<(worker::BusView, String), String>>>,
     /// What the vehicle profile calls the bus's IDs (ICA-17), and for which profile ("" for none): read again when it changes.
     bus_names: (String, std::collections::BTreeMap<u32, String>),
     bus: Option<worker::BusView>,
@@ -750,6 +776,11 @@ impl App {
             bus_dbc_path: String::new(),
             bus_dbc: None,
             bus_dbc_note: String::new(),
+            bus_plots: Default::default(),
+            bus_file: String::new(),
+            bus_file_note: String::new(),
+            bus_base: 0.0,
+            bus_open: None,
             bus_names: (String::from("?"), Default::default()),
             bus: None,
             setting_views: Vec::new(),
@@ -1475,6 +1506,16 @@ impl App {
                             self.learn_saved = v.saved.clone();
                             self.refresh_sessions();
                         }
+                    }
+                    if let Some(d) = &self.bus_dbc {
+                        self.bus_plots.feed(d, v.at, &v.rows);
+                    }
+                    if !v.running {
+                        // the watch is over: saved as candump, its times are the clock's at the time it began
+                        self.bus_base = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() - v.at)
+                            .unwrap_or(0.0);
                     }
                     self.bus = Some(*v);
                 }
@@ -4174,6 +4215,8 @@ impl App {
             } else if ui.button("Watch").clicked() {
                 self.live_on = false;
                 self.bus = None;
+                self.bus_open = None;
+                self.bus_plots.hist.iter_mut().for_each(|h| h.clear());
                 let _ = self.tx.send(Cmd::BusStart(
                     self.bus_can.then(|| self.bus_ifname.trim().to_string()),
                     false,
@@ -4219,6 +4262,105 @@ impl App {
         if !self.bus_dbc_note.is_empty() {
             ui.label(RichText::new(&self.bus_dbc_note).small().weak());
         }
+        // captures other CAN tools read and write (ICA-247)
+        ui.horizontal(|ui| {
+            ui.label("Capture file (.log candump, .asc Vector)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bus_file)
+                    .hint_text("a file to open, or to save the last watch to")
+                    .desired_width(320.0),
+            );
+            if ui
+                .add_enabled(!running && self.bus_open.is_none(), egui::Button::new("Open"))
+                .clicked()
+            {
+                let p = self.bus_file.trim().to_string();
+                // read and put together off the UI thread: a big file takes a while
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.bus_open = Some(rx);
+                self.bus_file_note = "Opening...".into();
+                std::thread::spawn(move || {
+                    let r = icarus_obd::canlog::read_file(&p).map(|records| {
+                        let mut a = icarus_obd::bus::Analyzer::watching(
+                            icarus_obd::fence::Fence::default(),
+                        );
+                        // a remote frame has no data: kept for saving, not counted in the table or the load
+                        let remote = records.iter().filter(|r| r.remote).count();
+                        for r in records.iter().filter(|r| !r.remote) {
+                            a.add(&r.frame());
+                        }
+                        let at = records.last().map(|r| r.at).unwrap_or(0.0);
+                        let mut v = worker::view(&a, at, false, Some(format!("opened {p}")));
+                        let note = format!(
+                            "Opened {} frame(s){}. Graphs follow a live watch only.",
+                            records.len(),
+                            if remote > 0 {
+                                format!(" ({remote} remote, kept for saving but not in the table)")
+                            } else {
+                                String::new()
+                            }
+                        );
+                        v.capture = records;
+                        (v, note)
+                    });
+                    let _ = tx.send(r);
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(rx) = &self.bus_open {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        self.bus_open = None;
+                        match r {
+                            Ok((v, note)) => {
+                                self.bus_file_note = note;
+                                self.bus_base = 0.0;
+                                self.bus_plots.hist.iter_mut().for_each(|h| h.clear());
+                                self.bus = Some(v);
+                            }
+                            Err(e) => self.bus_file_note = e,
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(_) => {
+                        self.bus_open = None;
+                        self.bus_file_note = "The file could not be read.".into();
+                    }
+                }
+            }
+            let can_save = !running && self.bus_open.is_none() && self.bus.as_ref().is_some_and(|b| !b.capture.is_empty());
+            if ui
+                .add_enabled(can_save, egui::Button::new("Save"))
+                .on_hover_text("Writes the frames of the last watch (or the file opened) in the format the name ends in")
+                .clicked()
+            {
+                let p = self.bus_file.trim().to_string();
+                self.bus_file_note = match (
+                    icarus_obd::canlog::Format::from_path(&p),
+                    self.bus.as_ref(),
+                ) {
+                    (Some(f), Some(b)) => {
+                        let base = self.bus_base;
+                        let iface = if self.bus_can {
+                            self.bus_ifname.trim().to_string()
+                        } else {
+                            "adapter".into()
+                        };
+                        let text = icarus_obd::canlog::write(f, &b.capture, &iface, base);
+                        match std::fs::write(&p, text) {
+                            Ok(()) => format!("Saved {} frame(s) to {p}.", b.capture.len()),
+                            Err(e) => format!("{p}: {e}"),
+                        }
+                    }
+                    (None, _) => "The file name must end in .log or .asc.".into(),
+                    _ => "Nothing watched yet.".into(),
+                };
+            }
+        });
+        if !self.bus_file_note.is_empty() {
+            ui.label(RichText::new(&self.bus_file_note).small().weak());
+        }
         ui.add_space(8.0);
         card(ui, pal, "Listen with another device", |ui| {
             self.listen_body(ui, pal)
@@ -4237,6 +4379,10 @@ impl App {
             ))
             .weak(),
         );
+        // how busy and how healthy the bus is (ICA-248)
+        ui.label(RichText::new(bus_health(b)).small());
+        self.bus_signal_graphs(ui, pal);
+        let Some(b) = &self.bus else { return };
         ui.horizontal_top(|ui| {
             egui::ScrollArea::vertical()
                 .id_salt("bus-ids")
@@ -4253,7 +4399,7 @@ impl App {
                                 ui.label(RichText::new("signals").small().weak());
                             }
                             ui.end_row();
-                            for (id, count, hz, data, ages) in &b.rows {
+                            for (id, count, hz, data, ages, ext) in &b.rows {
                                 ui.label(
                                     RichText::new(if *id > 0x7FF {
                                         format!("{id:08X}")
@@ -4290,7 +4436,7 @@ impl App {
                                     }
                                 });
                                 if let Some(d) = &self.bus_dbc {
-                                    ui.label(RichText::new(dbc_cell(d, *id, data)).small());
+                                    ui.label(RichText::new(dbc_cell(d, *id, *ext, data)).small());
                                 }
                                 ui.end_row();
                             }
@@ -4323,6 +4469,68 @@ impl App {
         if running {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// Up to six decoded signals graphed over time (ICA-249).
+    fn bus_signal_graphs(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let (Some(dbc), Some(b)) = (&self.bus_dbc, &self.bus) else {
+            return;
+        };
+        // the signals of the messages the bus has shown
+        let mut offer: Vec<sigplot::Pick> = Vec::new();
+        for (id, _, _, _, _, ext) in &b.rows {
+            if let Some(m) = dbc.message(*id, *ext) {
+                for s in &m.signals {
+                    offer.push(sigplot::Pick {
+                        id: *id,
+                        ext: *ext,
+                        signal: s.name.clone(),
+                        unit: s.unit.clone(),
+                    });
+                }
+            }
+        }
+        if offer.is_empty() && self.bus_plots.picks.is_empty() {
+            return;
+        }
+        let mut toggled: Option<sigplot::Pick> = None;
+        egui::CollapsingHeader::new(format!(
+            "Graph signals ({} of {})",
+            self.bus_plots.picks.len(),
+            sigplot::MAX
+        ))
+        .id_salt("bus-signal-graphs")
+        .default_open(!self.bus_plots.picks.is_empty())
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for p in &offer {
+                    let on = self.bus_plots.is_picked(p.id, p.ext, &p.signal);
+                    let full = !on && self.bus_plots.picks.len() >= sigplot::MAX;
+                    let mut v = on;
+                    if ui
+                        .add_enabled(!full, egui::Checkbox::new(&mut v, &p.signal))
+                        .on_disabled_hover_text("Six signals at most: untick one first")
+                        .changed()
+                    {
+                        toggled = Some(p.clone());
+                    }
+                }
+            });
+            if !self.bus_plots.picks.is_empty() && ui.small_button("Stop graphing all").clicked() {
+                self.bus_plots.clear();
+            }
+            for (p, h) in self.bus_plots.picks.iter().zip(&self.bus_plots.hist) {
+                let now = h
+                    .back()
+                    .map(|(_, v)| format!("{v:.2} {}", p.unit))
+                    .unwrap_or_default();
+                ui.label(RichText::new(format!("{}: {now}", p.signal)).small());
+                graph(ui, pal, h);
+            }
+        });
+        if let Some(p) = toggled {
+            self.bus_plots.toggle(p);
         }
     }
 
@@ -7302,11 +7510,11 @@ mod bus_dbc {
                     ctx.send(Cmd::BusStart(None, false)).unwrap();
                 }
                 Event::Bus(v) => {
-                    for (id, _, _, data, _) in &v.rows {
+                    for (id, _, _, data, _, ext) in &v.rows {
                         if *id == 0x2C4 {
-                            cell = Some(dbc_cell(&dbc, *id, data));
+                            cell = Some(dbc_cell(&dbc, *id, *ext, data));
                         } else {
-                            other = Some(dbc_cell(&dbc, *id, data));
+                            other = Some(dbc_cell(&dbc, *id, *ext, data));
                         }
                     }
                 }

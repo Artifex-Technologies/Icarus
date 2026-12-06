@@ -201,12 +201,22 @@ pub trait Watch {
     }
     /// What is watched, in words: "the CAN interface can0", "the SLCAN adapter /dev/ttyACM0".
     fn words(&self) -> String;
+    /// The bit rate the bus runs at, when it is known (ICA-248: the interface's, or the SLCAN adapter's).
+    fn bitrate(&self) -> Option<u32> {
+        None
+    }
+    /// The interface's controller state and error counters now, when it tells them (SocketCAN, ICA-248): read, never
+    /// sent.
+    fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
+        None
+    }
 }
 
 /// A CAN interface's frames, read and never sent: the watch holds the frames privately and asks only `recv`.
 struct Listening {
     frames: Box<dyn Frames>,
     name: String,
+    bitrate: Option<u32>,
 }
 
 impl Watch for Listening {
@@ -219,12 +229,19 @@ impl Watch for Listening {
     fn words(&self) -> String {
         format!("the CAN interface {}", self.name)
     }
+    fn bitrate(&self) -> Option<u32> {
+        self.bitrate
+    }
+    fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
+        self.frames.link_state()
+    }
 }
 
 /// An SLCAN adapter whose channel was opened listen-only.
 struct SlcanWatch {
     slcan: crate::slcan::Slcan,
     path: String,
+    bitrate: u32,
 }
 
 impl Watch for SlcanWatch {
@@ -237,6 +254,9 @@ impl Watch for SlcanWatch {
     fn words(&self) -> String {
         format!("the SLCAN adapter {}", self.path)
     }
+    fn bitrate(&self) -> Option<u32> {
+        Some(self.bitrate)
+    }
 }
 
 /// The bus `spec` names, opened for watching only: a Linux CAN interface (`can0`, `can:can0`: its frames read, none sent)
@@ -245,8 +265,12 @@ impl Watch for SlcanWatch {
 pub fn watch(spec: &str, devices: &Devices) -> Result<Box<dyn Watch>, String> {
     match Target::parse(spec.trim())? {
         Target::Can(ifn) => {
-            let (frames, _) = (devices.can)(&ifn).map_err(|x| x.to_string())?;
-            Ok(Box::new(Listening { frames, name: ifn }))
+            let (frames, bitrate) = (devices.can)(&ifn).map_err(|x| x.to_string())?;
+            Ok(Box::new(Listening {
+                frames,
+                name: ifn,
+                bitrate,
+            }))
         }
         Target::Slcan {
             path,
@@ -256,7 +280,11 @@ pub fn watch(spec: &str, devices: &Devices) -> Result<Box<dyn Watch>, String> {
             let port = (devices.serial)(&path, baud).map_err(|x| format!("{path}: {x}"))?;
             let slcan =
                 crate::slcan::Slcan::listen(port, bitrate).map_err(|x| format!("{path}: {x}"))?;
-            Ok(Box::new(SlcanWatch { slcan, path }))
+            Ok(Box::new(SlcanWatch {
+                slcan,
+                path,
+                bitrate,
+            }))
         }
         _ => Err(format!(
             "{spec} is not a CAN interface or an SLCAN adapter (can0, can:can0, slcan:/dev/ttyACM0)"

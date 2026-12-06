@@ -68,6 +68,9 @@ pub fn parse_line(line: &str, bus: Bus, at: f64) -> Option<Frame> {
 
 #[derive(Clone, Debug, Default)]
 pub struct IdStats {
+    /// Whether the last frame of this ID had a 29-bit ID (an extended ID of 0x7FF or below reads the same as a standard one
+    /// by number alone; the table is still keyed by the number).
+    pub ext: bool,
     pub count: u64,
     pub first: f64,
     pub last: f64,
@@ -228,6 +231,8 @@ pub struct Analyzer {
     /// Sarina, to work out.
     pub notes: Vec<String>,
     pub frames: u64,
+    /// Bus load and frames a second (ICA-248).
+    pub load: crate::busload::LoadMeter,
     /// Diagnostic messages described so far (the log keeps only the last 500).
     pub logged: u64,
     /// J1939 (heavy-duty vehicles, ICA-94): the 29-bit frames read as parameter groups, when the bus is J1939; a change in
@@ -355,6 +360,7 @@ impl Analyzer {
     pub fn add(&mut self, f: &Frame) {
         self.frames += 1;
         self.now = f.at;
+        self.load.add(f);
         self.expire(|at| f.at - at > ANSWER_WAIT + ANSWER_SLACK);
         let s = self.ids.entry(f.id).or_insert_with(|| IdStats {
             first: f.at,
@@ -369,6 +375,7 @@ impl Analyzer {
             }
         }
         s.data = f.data.clone();
+        s.ext = f.ext;
         s.count += 1;
         s.last = f.at;
         // a key module's frame: counted in the table, never put together, put in words or learned from
