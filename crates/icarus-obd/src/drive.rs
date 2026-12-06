@@ -69,6 +69,9 @@ pub fn drive_set(offered: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (fast, rest)
 }
 
+/// A barometric reading is used for the estimated elevation for this long (seconds): it is read in turn and changes slowly.
+const BARO_HOLD_S: f64 = 120.0;
+
 /// Engine speed at or above this is the engine running (a cranking engine turns at 150-300 rpm).
 pub const RUNNING_RPM: f64 = 400.0;
 
@@ -1160,6 +1163,10 @@ pub struct Recorder {
     /// The module columns: (item, value id), then the raw answers (one per item).
     value_cols: Vec<(usize, String)>,
     names: Vec<String>,
+    /// The column of the elevation estimated from barometric pressure (ICA-243), when the vehicle offers PID 33, and the
+    /// latest reading (kPa, when): PID 33 is read in turn, so a row uses the last one within `BARO_HOLD_S`.
+    baro_col: Option<usize>,
+    baro: Option<(f64, f64)>,
     head: Vec<String>,
     dir: PathBuf,
     stamp: String,
@@ -1320,6 +1327,11 @@ impl Recorder {
         if gps.is_some() {
             names.extend(gps::COLUMNS.iter().map(|c| c.to_string()));
         }
+        // the elevation estimated from the vehicle's barometric pressure: its own column beside the GPS ones
+        let baro_col = pids.contains(&0x33).then(|| {
+            names.push(gps::BARO_ELEVATION_COLUMN.to_string());
+            names.len() - 1
+        });
         if let Some(md) = &plan.modules {
             for i in 0..md.items.len() {
                 let (m, r) = md.item(i);
@@ -1336,6 +1348,8 @@ impl Recorder {
             pids,
             value_cols,
             names,
+            baro_col,
+            baro: None,
             head,
             dir: plan.dir,
             stamp: stamp(),
@@ -1721,6 +1735,18 @@ impl Recorder {
         for (pid, v) in &s.values {
             if let Some(i) = self.pids.iter().position(|p| p == pid) {
                 cells[i] = Cell::Num(*v);
+            }
+        }
+        if let Some(c) = self.baro_col {
+            if let Some((_, kpa)) = s.values.iter().find(|v| v.0 == 0x33) {
+                self.baro = Some((*kpa, t));
+            }
+            if let Some(h) = self
+                .baro
+                .filter(|(_, at)| t - at <= BARO_HOLD_S)
+                .and_then(|(kpa, _)| gps::elevation_from_pressure_m(kpa))
+            {
+                cells[c] = Cell::Text(format!("{h:.1}"));
             }
         }
         let mut wrote_module = false;
@@ -4354,6 +4380,53 @@ mod tests {
         );
         assert!(!n.see(waiting, at(96_999)));
         assert!(n.see(waiting, at(97_000)));
+    }
+
+    /// ICA-243: a recording of a vehicle that offers PID 33 has its own column of the elevation estimated from that
+    /// pressure, filled from the last reading, and the GPS elevation column keeps what the receiver said.
+    #[test]
+    fn the_barometric_elevation_is_its_own_column() {
+        let dir = scratch("baroelev");
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut p = plan(&mut elm, &dir.join("gps"), false);
+        p.gps = Some("sim".into());
+        let mut r = Recorder::start(p).unwrap();
+        assert!(
+            r.pids.contains(&0x33),
+            "the simulated vehicle offers PID 33"
+        );
+        let end = Instant::now() + Duration::from_secs(30);
+        while r.gps.as_ref().unwrap().cells()[3].is_none() {
+            assert!(Instant::now() < end, "no elevation from the receiver");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // PID 33 is read in turn: a few sweeps reach it, and later rows keep using it
+        for i in 0..20 {
+            r.sweep(&mut elm, &[], f64::from(i) * 0.5).unwrap();
+        }
+        let path = r.close().unwrap().remove(0);
+        let s = drivelog::series(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let est = s
+            .find(&["elevation from barometric"])
+            .expect("the estimated column");
+        let gps_col = s.find(&["gps elevation"]).unwrap();
+        assert_ne!(est, gps_col);
+        assert_eq!(s.names[est], gps::BARO_ELEVATION_COLUMN);
+        let kpa = s.find(&["barometric pressure"]).unwrap();
+        let k = s.cols[kpa]
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .expect("PID 33 read");
+        let want = gps::elevation_from_pressure_m(k).unwrap();
+        let got: Vec<f64> = s.cols[est].iter().flatten().copied().collect();
+        assert!(!got.is_empty());
+        assert!(
+            got.iter().all(|g| (g - want).abs() < 0.06),
+            "{got:?} {want}"
+        );
+        assert!(s.cols[gps_col].iter().flatten().all(|g| *g == 10.0));
     }
 
     /// ICA-234: the `# gps:` line says what a recording holds, in every part: a GPS with a fix (its four columns,
