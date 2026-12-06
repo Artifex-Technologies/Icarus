@@ -1087,9 +1087,9 @@ pub fn slcan_refusal_in(tree: &dyn SystemTree, usb_root: &Path, path: &str) -> O
         found.product_name.clone()
     };
     let kind = if cap.j2534 {
-        "a J2534 cable"
+        format!("a J2534 cable ({})", cap.name)
     } else {
-        "an ELM327/STN adapter"
+        format!("an OBD adapter ({})", cap.name)
     };
     Some(format!(
         "{what}, {kind}, is not an SLCAN adapter: Icarus does not send an SLCAN setup to it (it would be \
@@ -1824,7 +1824,7 @@ mod tests {
         let root = Path::new(usb);
         let elm = slcan_refusal_in(&t, root, "/dev/ttyUSB0").unwrap();
         assert!(
-            elm.contains("OBDLink EX") && elm.contains("ELM327/STN"),
+            elm.contains("OBDLink EX") && elm.contains("an OBD adapter ("),
             "{elm}"
         );
         let j = slcan_refusal_in(&t, root, "/dev/ttyUSB1").unwrap();

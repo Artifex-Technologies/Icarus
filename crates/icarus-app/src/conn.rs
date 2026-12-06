@@ -11,7 +11,7 @@ use std::time::Instant;
 
 /// Whether the connection `held` (or, with none held, the adapter last written as `spec`) reads the battery at all
 /// (ICA-241: derived, never kept by hand). With nothing held and nothing written yet, it is taken to: an ELM327 adapter
-/// is the usual one.
+/// is the usual one. (An SLCAN or replay spec also reads as true, but neither is ever a held `Conn`, so it is moot.)
 pub fn reads_battery_of(held: Option<&Conn>, spec: &str) -> bool {
     use icarus_obd::port::Target;
     match held {

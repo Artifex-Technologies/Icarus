@@ -2095,7 +2095,7 @@ The adapter `A` is one of:
 | `bt:AA:BB:CC:DD:EE:FF` | a paired Bluetooth adapter such as the OBDLink MX+ (RFCOMM channel 1; `#2` picks another) |
 | `/dev/ttyUSB0[@115200]` | a USB adapter (38400 baud unless given) |
 | `tcp:192.168.0.10:35000` | a Wi-Fi adapter |
-| `can:can0` (or just `can0`, `vcan0`) | a Linux CAN interface (SocketCAN), such as a CANable set up with `ip link set can0 up type can bitrate 500000` |. One program sends on an interface at a time (ICA-241: an advisory lock per interface, the second is refused naming the first; watching is never refused). The Bus page refuses an SLCAN path whose device is an ELM327/STN adapter or a J2534 cable.
+| `can:can0` (or just `can0`, `vcan0`) | a Linux CAN interface (SocketCAN), such as a CANable set up with `ip link set can0 up type can bitrate 500000`; one program sends on an interface at a time (ICA-241: an advisory lock per interface, the second is refused naming the first; watching is never refused), and the Bus page refuses an SLCAN path whose device is an OBD adapter or a J2534 cable |
 | `slcan:/dev/ttyACM0[@baud][#bitrate]` | an SLCAN adapter, for watching the bus only (listen-only; see The bus) |
 | `openport` (or `openport:/dev/ttyACM0`) | a Tactrix OpenPort 2.0 J2534 cable, through Icarus's own driver for it (docs/INTERFACES.md) |
 | `mongoose:/dev/ttyACM0` | a Drewtech Mongoose Pro J2534 cable on that port, through Icarus's own driver (11-bit CAN; docs/INTERFACES.md) |

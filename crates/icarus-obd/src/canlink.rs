@@ -391,6 +391,11 @@ impl<F: Frames> CanLink<F> {
         // (bounded: a busy bus never fills the loop)
         for _ in 0..4096 {
             if self.bus.recv(Duration::ZERO)?.is_none() {
+                // None is also the end of a wait at an error frame: a report taken that is no trouble (the controller
+                // easing) means more may be queued behind it, so read on; trouble that stops the link is an error here
+                if self.bus_check()? {
+                    continue;
+                }
                 break;
             }
         }
@@ -534,6 +539,9 @@ impl<F: Frames> CanLink<F> {
         ]
         .concat();
         self.out(to, ext, &ff)?;
+        // (kept once the first frame is out: a failed flow control still put frames on the bus, and ICA-80's comparison
+        // with a listening device must see them)
+        self.keep_sent(sent);
         let (mut rest, mut seq) = (&data[first..], 1u8);
         while !rest.is_empty() {
             let (block, pause) = self.flow_control(fc_from, ext)?;
@@ -547,7 +555,6 @@ impl<F: Frames> CanLink<F> {
                 }
             }
         }
-        self.keep_sent(sent);
         Ok(())
     }
 
@@ -1201,6 +1208,85 @@ mod tests {
         });
         let a = l.request_to(0x7E0, 0x7E8, &[0x01, 0x0D]).unwrap();
         assert!(a.iter().all(|x| x.data.starts_with(&[0x41, 0x0D])), "{a:?}");
+    }
+
+    /// A bus for the drain and send tests: a simulated one with gaps (a `None` that is a skipped or error frame, not an
+    /// empty queue, as `SocketCan::recv` gives) put among the stale frames, and a way to go silent.
+    struct Gappy {
+        bus: SimBus,
+        hold: VecDeque<Option<Frame>>,
+        trouble: Option<BusTrouble>,
+        mute: bool,
+    }
+    impl Frames for Gappy {
+        fn send(&mut self, f: &Frame) -> io::Result<()> {
+            self.bus.send(f)
+        }
+        fn recv(&mut self, t: Duration) -> io::Result<Option<Frame>> {
+            if let Some(item) = self.hold.pop_front() {
+                if item.is_none() {
+                    self.trouble = Some(BusTrouble::Recovered);
+                }
+                return Ok(item);
+            }
+            if self.mute {
+                return Ok(None);
+            }
+            self.bus.recv(t)
+        }
+        fn take_trouble(&mut self) -> Option<BusTrouble> {
+            self.trouble.take()
+        }
+    }
+    fn gappy() -> CanLink<Gappy> {
+        let g = Gappy {
+            bus: SimBus::new(SimCar::new()),
+            hold: VecDeque::new(),
+            trouble: None,
+            mute: false,
+        };
+        CanLink::connect(g, "vcan0").unwrap()
+    }
+
+    /// ICA-241: the drain reads past a `None` that is an error frame (a late answer sits behind it), not stopping at it.
+    #[test]
+    fn the_drain_reads_on_past_an_error_frame() {
+        let mut l = gappy();
+        let stale = |b: u8| Frame {
+            id: 0x7E8,
+            ext: false,
+            data: vec![0x04, 0x41, 0x0C, b, 0xF8, 0, 0, 0],
+            at: 0.0,
+        };
+        l.bus.hold.extend([
+            Some(stale(0x1A)),
+            None,
+            Some(stale(0x1B)),
+            None,
+            Some(stale(0x1C)),
+        ]);
+        let a = l.request(&[0x01, 0x0D]).unwrap();
+        assert!(!a.is_empty());
+        assert!(
+            a.iter().all(|x| x.data.starts_with(&[0x41, 0x0D])),
+            "only the speed's answers: {a:?}"
+        );
+        assert!(l.bus.hold.is_empty(), "everything queued was read");
+    }
+
+    /// ICA-241: a long request whose first frame went out but whose flow control never came is still kept for
+    /// `take_sent`: frames reached the bus.
+    #[test]
+    fn a_long_request_with_no_flow_control_is_still_kept_as_sent() {
+        let mut l = gappy();
+        l.take_sent();
+        l.timing.frame = Duration::from_millis(10);
+        l.bus.mute = true;
+        let long = [&[0x22][..], &[0xF1, 0x90].repeat(8)].concat();
+        assert!(l.request_to(0x7E0, 0x7E8, &long).is_err());
+        let sent = l.take_sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0].1, &sent[0].2), (0x7E0, &long));
     }
 
     /// ICA-241: what a CAN link sends is kept for `take_sent` in the form an ELM327 adapter's is (when, request ID,

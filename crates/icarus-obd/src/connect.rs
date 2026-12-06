@@ -97,10 +97,23 @@ fn this_can(ifn: &str) -> io::Result<(Box<dyn Frames>, Option<u32>)> {
 /// This computer's serial port `path` at `baud`, opened for an SLCAN adapter: not when the device on it is one Icarus
 /// recognizes as an ELM327/STN adapter or a J2534 cable (ICA-241), which an SLCAN setup (`C`, `S6`, `L`) must never reach.
 fn this_serial(path: &str, baud: u32) -> io::Result<Box<dyn Port>> {
-    if let Some(why) = crate::devices::slcan_refusal(path) {
+    serial_unless_refused(path, baud, &crate::devices::slcan_refusal, &|p, b| {
+        Ok(Box::new(crate::port::open_serial(p, b)?))
+    })
+}
+
+#[allow(clippy::type_complexity)]
+/// `this_serial` with the refusal check and the opening given (a test injects both: nothing opens a real port).
+fn serial_unless_refused(
+    path: &str,
+    baud: u32,
+    refusal: &dyn Fn(&str) -> Option<String>,
+    open: &dyn Fn(&str, u32) -> io::Result<Box<dyn Port>>, // (path, baud)
+) -> io::Result<Box<dyn Port>> {
+    if let Some(why) = refusal(path) {
         return Err(io::Error::other(why));
     }
-    Ok(Box::new(crate::port::open_serial(path, baud)?))
+    open(path, baud)
 }
 
 impl Devices<'static> {
@@ -254,6 +267,13 @@ pub fn watch(spec: &str, devices: &Devices) -> Result<Box<dyn Watch>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canlink::SimBus;
+    use crate::elm::Protocol;
+    use crate::sim::SimCar;
+
+    fn no_serial(_: &str, _: u32) -> io::Result<Box<dyn Port>> {
+        Err(io::Error::other("no serial port in this test"))
+    }
 
     /// ICA-241: a second program opening the same interface to send is refused, naming the first's purpose; watching
     /// it is not refused; another interface is free; and the lock goes with the link.
@@ -320,12 +340,43 @@ mod tests {
         assert!(matches!(opened, Opened::Elm(_)));
         assert_eq!(asked.get(), 0);
     }
-    use crate::canlink::SimBus;
-    use crate::elm::Protocol;
-    use crate::sim::SimCar;
 
-    fn no_serial(_: &str, _: u32) -> io::Result<Box<dyn Port>> {
-        Err(io::Error::other("no serial port in this test"))
+    /// ICA-241: a device refused as no SLCAN adapter is refused before the port is opened, for an adapter and a watch.
+    #[test]
+    fn a_refused_slcan_port_is_never_opened() {
+        let opened = std::cell::Cell::new(0);
+        let refuse =
+            |p: &str| (p == "/dev/ttyUSB7").then(|| "an ELM327 is no SLCAN adapter".to_string());
+        let open = |_: &str, _: u32| -> io::Result<Box<dyn Port>> {
+            opened.set(opened.get() + 1);
+            Err(io::Error::other("would open"))
+        };
+        let e = serial_unless_refused("/dev/ttyUSB7", 115_200, &refuse, &open)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("no SLCAN adapter"), "{e}");
+        assert_eq!(opened.get(), 0, "refused before the port was opened");
+        let e = serial_unless_refused("/dev/ttyUSB8", 115_200, &refuse, &open)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("would open"), "{e}");
+        assert_eq!(opened.get(), 1);
+        // and `watch` reports the refusal the serial opener gives, naming the path
+        let serial = |p: &str, b: u32| serial_unless_refused(p, b, &refuse, &open);
+        let can =
+            |_: &str| -> io::Result<(Box<dyn Frames>, Option<u32>)> { Err(io::Error::other("no")) };
+        let lock = |_: &str| -> Result<Box<dyn std::any::Any>, String> { Ok(Box::new(())) };
+        let devices = Devices {
+            can: &can,
+            serial: &serial,
+            lock: &lock,
+        };
+        let e = watch("slcan:/dev/ttyUSB7", &devices).err().unwrap();
+        assert!(
+            e.contains("/dev/ttyUSB7") && e.contains("no SLCAN adapter"),
+            "{e}"
+        );
+        assert_eq!(opened.get(), 1, "the watch did not open it either");
     }
 
     /// `can:vcan0` and a bare `vcan0` open a CanLink on the frames the devices give, named by the interface, its bit

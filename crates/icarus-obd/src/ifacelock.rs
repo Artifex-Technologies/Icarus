@@ -97,7 +97,10 @@ pub fn take_in(dir: &Path, ifn: &str, what: &str) -> Result<Held, String> {
 
 /// Takes the lock for `ifn` as this program (`set_purpose`), in `folder()`.
 pub fn take(ifn: &str) -> Result<Held, String> {
-    let dir = folder().ok_or("no folder for the interface lock")?;
+    let dir = folder().ok_or(
+        "no folder for the interface lock (one program sends on a CAN interface at a time, and the lock file needs a \
+         place): set XDG_RUNTIME_DIR, XDG_STATE_HOME or HOME",
+    )?;
     take_in(&dir, ifn, &purpose())
 }
 
