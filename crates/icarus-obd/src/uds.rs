@@ -39,7 +39,8 @@ pub fn check_read_only(data: &[u8]) -> Result<(), ObdError> {
         // GMLAN's $A9 has other sub-functions than the one that reads codes by their status; only that one goes out
         if sid == 0xA9 && !matches!(data, [0xA9, 0x81, ..]) {
             return Err(ObdError::Adapter(
-                "Icarus is read-only for now: only GMLAN's $A9 $81 (read codes by status) is sent".into(),
+                "Icarus is read-only for now: only GMLAN's $A9 $81 (read codes by status) is sent"
+                    .into(),
             ));
         }
         return Ok(());
@@ -2495,13 +2496,15 @@ mod tests {
         let codes = read.dtcs.unwrap();
         assert_eq!(codes.dialect, Dialect::Gmlan);
         assert_eq!(
-            codes.codes.iter().map(|c| c.code.as_str()).collect::<Vec<_>>(),
+            codes
+                .codes
+                .iter()
+                .map(|c| c.code.as_str())
+                .collect::<Vec<_>>(),
             ["P0171"]
         );
         assert!(
-            read.identity
-                .iter()
-                .any(|(_, v)| v == crate::sim::GM_VIN),
+            read.identity.iter().any(|(_, v)| v == crate::sim::GM_VIN),
             "{:?}",
             read.identity
         );

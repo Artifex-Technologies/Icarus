@@ -157,7 +157,8 @@ pub fn clear_module(
         // GM's own language is read here and not written: its clear is not known to be right (ICA-65)
         Dialect::Gmlan => {
             return Err(
-                "this module speaks GMLAN: Icarus reads its codes and does not clear them yet".into(),
+                "this module speaks GMLAN: Icarus reads its codes and does not clear them yet"
+                    .into(),
             )
         }
     };

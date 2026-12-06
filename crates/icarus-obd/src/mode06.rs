@@ -5,6 +5,11 @@
 //! The CAN form (ISO 15765-4, vehicles from about 2008) is read: each answer holds blocks of nine bytes, monitor ID (MID),
 //! test ID (TID), unit and scaling ID (UASID), value, minimum, maximum. Pass or fail compares the raw numbers, which needs no
 //! scaling; a value in real units is shown only for the scalings Icarus knows for certain.
+//!
+//! The form before CAN (SAE J1850, ISO 9141-2, KWP2000 on the K-line, ICA-11) is another one: a message a result, `46 <TID>
+//! <TLT and CID> <value> <limit>`, the test and then one component, its limit a maximum or a minimum by the top bit of the
+//! second byte (`parse_legacy`). It is taken into the same `TestResult` (the component as the monitor, the test as the
+//! test, no scaling, so the numbers are shown raw), so the pass or fail and the names the CAN form has apply to it.
 
 use crate::elm::ObdError;
 use crate::j1979::bitmap;
@@ -146,12 +151,85 @@ pub fn parse(data: &[u8]) -> Vec<TestResult> {
         .collect()
 }
 
-/// Every result the engine module (7E8, else the first module) gives.
+/// One result in the form before CAN: `46 <TID> <TLT and CID> <value hi> <value lo> <limit hi> <limit lo>`. The top bit
+/// of the second byte says what the limit is (0 a maximum the value must not pass, 1 a minimum it must not fall under),
+/// the others the component tested (an oxygen sensor, as CAN's monitor ID has it for the tests both forms share). The
+/// value and the limit are two bytes unsigned, shown raw (no unit and scaling ID: `uasid` 0).
+///
+/// UNVERIFIED ON HARDWARE: this layout is from my memory of J1979's text before its CAN edition, not from a vehicle's
+/// answer, and is tested only against the simulated older vehicle (`SimCar::pre_can`). A real vehicle that answers
+/// otherwise would show wrong numbers here, or none (an answer of another length is not a result).
+pub fn parse_legacy(data: &[u8]) -> Option<TestResult> {
+    let [0x46, tid, tlt_cid, v1, v2, l1, l2] = *data else {
+        return None;
+    };
+    if tid == 0 {
+        return None; // the support map, not a result
+    }
+    let (value, limit) = (
+        u16::from_be_bytes([v1, v2]) as i64,
+        u16::from_be_bytes([l1, l2]) as i64,
+    );
+    let (min, max) = if tlt_cid & 0x80 == 0 {
+        (0, limit)
+    } else {
+        (limit, 0xFFFF)
+    };
+    Some(TestResult {
+        mid: tlt_cid & 0x7F,
+        tid,
+        uasid: 0,
+        value,
+        min,
+        max,
+    })
+}
+
+/// Every result of an older vehicle (J1850, ISO 9141-2, KWP2000 on the K-line): the test IDs it supports (`06 00`, then
+/// `06 20`... while the map says more), each asked for (`06 <TID>`), its results one message a component. A read.
+fn read_legacy(elm: &mut dyn Link) -> Result<Vec<TestResult>, ObdError> {
+    let mut tids = Vec::new();
+    let mut base = 0u8;
+    loop {
+        let a = match elm.request(&[0x06, base]) {
+            Ok(a) => a,
+            Err(ObdError::NoData) => break,
+            Err(e) => return Err(e),
+        };
+        let Some(x) = a
+            .iter()
+            .find(|x| x.data.len() >= 6 && x.data[..2] == [0x46, base])
+        else {
+            break;
+        };
+        let found = bitmap(base, &x.data[2..6]);
+        let more = found.contains(&base.wrapping_add(0x20));
+        tids.extend(found.into_iter().filter(|t| t % 0x20 != 0));
+        if !more || base >= 0xE0 {
+            break;
+        }
+        base += 0x20;
+    }
+    let mut out = Vec::new();
+    for tid in tids {
+        match elm.request(&[0x06, tid]) {
+            Ok(a) => out.extend(
+                a.iter()
+                    .filter_map(|x| parse_legacy(&x.data))
+                    .filter(|r| r.tid == tid),
+            ),
+            Err(ObdError::NoData) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Every result the engine module (7E8, else the first module) gives; on a vehicle older than CAN, as it gives them
+/// (`parse_legacy`).
 pub fn read(elm: &mut dyn Link) -> Result<Vec<TestResult>, ObdError> {
     if !elm.protocol().is_can() {
-        return Err(ObdError::Adapter(
-            "on-board test results are read on CAN vehicles only so far".into(),
-        ));
+        return read_legacy(elm);
     }
     let mut mids = Vec::new();
     let mut base = 0u8;
@@ -224,6 +302,52 @@ mod tests {
             "misfires, this or the last drive cycle"
         );
         assert!(parse(&[0x7F, 0x06, 0x12]).is_empty());
+    }
+
+    /// ICA-11: the test results of a simulated vehicle older than CAN (J1850, ISO 9141-2, KWP2000 on the K-line) decode,
+    /// each result with its limit a maximum or a minimum by the form's top bit.
+    #[test]
+    fn an_older_vehicle_reports_its_tests_in_the_form_before_can() {
+        let r = parse_legacy(&[0x46, 0x01, 0x01, 0x01, 0x6A, 0x01, 0xC2]).unwrap();
+        assert_eq!(
+            (r.mid, r.tid, r.value, r.min, r.max),
+            (1, 1, 0x16A, 0, 0x1C2)
+        );
+        assert!(r.passed());
+        let low = parse_legacy(&[0x46, 0x05, 0x81, 0x00, 0x10, 0x00, 0x20]).unwrap();
+        assert_eq!((low.mid, low.min, low.max), (1, 0x20, 0xFFFF));
+        assert!(!low.passed(), "0x10 is under the minimum 0x20");
+        for not_a_result in [
+            &[0x46, 0x00, 0x88, 0x00, 0x00, 0x00, 0x00][..],
+            &[0x7F, 0x06, 0x12],
+            &[0x46, 0x01, 0x01, 0x01],
+        ] {
+            assert!(parse_legacy(not_a_result).is_none());
+        }
+        for n in [1u8, 2, 3, 4, 5] {
+            let mut elm = Elm::connect(Box::new(SimCar::pre_can(n)))
+                .unwrap_or_else(|e| panic!("protocol {n}: {e}"));
+            assert_eq!(elm.protocol.number(), n);
+            assert!(!elm.protocol.is_can());
+            let r = read(&mut elm).unwrap();
+            let got: Vec<(u8, u8, i64, bool)> = r
+                .iter()
+                .map(|t| (t.mid, t.tid, t.value, t.passed()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (1, 1, 0x16A, true),
+                    (2, 1, 0x1D0, false),
+                    (1, 5, 0x2A, true)
+                ],
+                "protocol {n}"
+            );
+            assert_eq!(
+                test_name(r[0].mid, r[0].tid),
+                "rich-to-lean switch threshold"
+            );
+        }
     }
 
     #[test]
