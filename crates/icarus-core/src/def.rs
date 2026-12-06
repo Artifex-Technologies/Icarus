@@ -266,6 +266,22 @@ pub struct Table {
     pub z: Data,
 }
 
+/// A table's axis: across the top (`X`, the columns) or down the side (`Y`, the rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    X,
+    Y,
+}
+
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::X => "column (x)",
+            Side::Y => "row (y)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Axis {
     /// Only positions 0, 1, 2...
@@ -676,6 +692,116 @@ impl Definition {
         })
     }
 
+    /// The stored breakpoints of `side` of table `t`, when it has them (`Axis::Stored`).
+    pub fn stored_axis(t: &Table, side: Side) -> Option<&Data> {
+        match (side, &t.x, &t.y) {
+            (Side::X, Axis::Stored(d), _) | (Side::Y, _, Axis::Stored(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Where breakpoint `index` (from 0) of the stored axis `d` sits: an axis is one row or one column of cells.
+    fn axis_cell(d: &Data, index: usize) -> Result<(usize, usize), DefError> {
+        if d.rows > 1 && d.cols > 1 {
+            return Err(DefError::Bad(
+                "a stored axis is a single row or column of breakpoints".into(),
+            ));
+        }
+        let (r, c) = if d.rows == 1 { (0, index) } else { (index, 0) };
+        if r >= d.rows || c >= d.cols {
+            return Err(DefError::Bad(format!(
+                "the axis has {} breakpoint(s): position {index} (from 0) is not one of them",
+                d.rows * d.cols
+            )));
+        }
+        Ok((r, c))
+    }
+
+    /// The other elements that read the bytes of breakpoint `index` of `side` of the table `e` (ICA-146): tables that
+    /// share the axis, and anything else whose values come from those bytes. Editing the breakpoint changes what each
+    /// shows, so they are listed before it is written.
+    pub fn axis_sharers(
+        &self,
+        e: &Element,
+        side: Side,
+        index: usize,
+    ) -> Result<Vec<&Element>, DefError> {
+        let d = match &e.kind {
+            Kind::Table(t) => Self::stored_axis(t, side),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            DefError::Bad(format!(
+                "\"{}\" has no stored {} axis",
+                e.title,
+                side.name()
+            ))
+        })?;
+        let (r, c) = Self::axis_cell(d, index)?;
+        let at = self.cell_offset(d, r, c)?;
+        Ok(self
+            .covering(at..at + d.cell.bytes())
+            .into_iter()
+            .filter(|x| !std::ptr::eq(*x, e))
+            .collect())
+    }
+
+    /// Stores `value` (real units) as breakpoint `index` of the stored axis `side` of table `e`, once, however many
+    /// elements share it (`axis_sharers` names them; the caller says so before the write). The breakpoints must stay
+    /// rising: one that would not be (as asked, or as the cell stores it) is refused and the image is left as it was.
+    /// Every gate of `set` applies: the definition's limits, the open checks (`refusal`, for each element that reads the
+    /// bytes) and what the cell can hold.
+    pub fn set_axis(
+        &self,
+        rom: &mut Rom,
+        e: &Element,
+        side: Side,
+        index: usize,
+        value: f64,
+    ) -> Result<f64, DefError> {
+        let d = match &e.kind {
+            Kind::Table(t) => Self::stored_axis(t, side),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            DefError::Bad(format!(
+                "\"{}\" has no stored {} axis (its breakpoints are positions, labels or another element's values)",
+                e.title,
+                side.name()
+            ))
+        })?;
+        let (r, c) = Self::axis_cell(d, index)?;
+        let at = self.cell_offset(d, r, c)?;
+        let rising = |rom: &Rom, v: Option<f64>| -> Result<(), DefError> {
+            let mut all: Vec<f64> = self.values(rom, d)?.concat();
+            if let Some(v) = v {
+                all[index] = v;
+            }
+            let bad = all
+                .windows(2)
+                .position(|w| w[1].partial_cmp(&w[0]) != Some(std::cmp::Ordering::Greater));
+            match bad {
+                None => Ok(()),
+                Some(i) => Err(DefError::Bad(format!(
+                    "{} as breakpoint {index} would leave the {} axis not rising (breakpoint {i} is {}, breakpoint {} is {}): breakpoints must rise",
+                    said_num(all[index], d.decimals),
+                    side.name(),
+                    said_num(all[i], d.decimals),
+                    i + 1,
+                    said_num(all[i + 1], d.decimals)
+                ))),
+            }
+        };
+        rising(rom, Some(value))?;
+        let was = rom.read(at, d.cell)?;
+        let stored = self.set(rom, d, r, c, value)?;
+        if let Err(x) = rising(rom, None) {
+            rom.write(at, d.cell, was)?;
+            return Err(x);
+        }
+        Ok(stored)
+    }
+
     /// Moves the stored number of cell (row, col) of `d` by `n` steps, in the direction its real value goes up (a formula
     /// with the values it uses as they are in `rom`); returns the value as stored. Refused: a step past the end of the
     /// cell's type or one the formula does not show (either changes nothing), a value past the definition's limits, and
@@ -869,11 +995,7 @@ impl Definition {
 
     /// An axis's breakpoints in real units and the decimals they are shown with; None for an axis that has none
     /// (positions only, or labels written in the definition).
-    pub(crate) fn axis_numbers(
-        &self,
-        rom: &Rom,
-        axis: &Axis,
-    ) -> Result<Option<(Vec<f64>, u8)>, DefError> {
+    pub fn axis_numbers(&self, rom: &Rom, axis: &Axis) -> Result<Option<(Vec<f64>, u8)>, DefError> {
         Ok(match axis {
             Axis::Index(_) | Axis::Labels(_) => None,
             Axis::Stored(d) => Some((self.values(rom, d)?.concat(), d.decimals)),
@@ -1396,6 +1518,82 @@ mod tests {
         d.major_stride_bits = 64; // each row starts 8 bytes after the last
         assert_eq!(def.cell_offset(&d, 1, 1).unwrap(), 0x109);
         assert!(def.cell_offset(&d, 2, 0).is_err());
+    }
+
+    /// Two tables whose columns are the same stored axis (4 bytes at 0x00: 10, 20, 30, 40, a unit a step), each with
+    /// its own values (0x10 and 0x20, 4 cells). Nothing from a vehicle.
+    fn shared_axis() -> (Definition, Rom) {
+        let axis = || Axis::Stored(data(0x00, 1, 4, "X"));
+        let table = |id, title: &str, at| {
+            el(
+                id,
+                title,
+                Kind::Table(Table {
+                    x: axis(),
+                    y: Axis::Index(1),
+                    z: data(at, 1, 4, "X"),
+                }),
+            )
+        };
+        let def = Definition {
+            elements: vec![
+                table(1, "Boost target", 0x10),
+                table(2, "Boost limit", 0x20),
+            ],
+            ..Definition::default()
+        };
+        let mut img = vec![0u8; 0x30];
+        img[..4].copy_from_slice(&[10, 20, 30, 40]);
+        (def, Rom::new(img))
+    }
+
+    /// ICA-146: two tables read one stored axis; editing it names the other, writes the bytes once.
+    #[test]
+    fn a_shared_axis_is_listed_and_written_once() {
+        let (def, mut rom) = shared_axis();
+        let e = &def.elements[0];
+        let shared = def.axis_sharers(e, Side::X, 2).unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].title, "Boost limit");
+        assert_eq!(def.set_axis(&mut rom, e, Side::X, 2, 35.0).unwrap(), 35.0);
+        assert_eq!(rom.changes(), vec![2..3], "one byte, once");
+        // both tables now read 35 there
+        for t in &def.elements {
+            let Kind::Table(t) = &t.kind else { panic!() };
+            assert_eq!(
+                def.table(&rom, t).unwrap().x,
+                ["10.0", "20.0", "35.0", "40.0"]
+            );
+        }
+        // an axis that is not stored is not edited
+        let mut other = def.elements[0].clone();
+        if let Kind::Table(t) = &mut other.kind {
+            t.x = Axis::Index(4);
+        }
+        assert!(def.set_axis(&mut rom, &other, Side::X, 0, 5.0).is_err());
+    }
+
+    #[test]
+    fn a_breakpoint_that_is_not_rising_is_refused() {
+        let (def, mut rom) = shared_axis();
+        let e = &def.elements[0];
+        for (i, v) in [(2, 20.0), (2, 45.0), (0, 25.0), (1, 5.0)] {
+            let err = def.set_axis(&mut rom, e, Side::X, i, v).unwrap_err();
+            assert!(err.to_string().contains("rising"), "{err}");
+        }
+        assert!(rom.changes().is_empty(), "nothing written");
+        assert!(def.set_axis(&mut rom, e, Side::X, 4, 50.0).is_err());
+        // the definition's limits still apply
+        let mut limited = def.clone();
+        if let Kind::Table(t) = &mut limited.elements[0].kind {
+            if let Axis::Stored(d) = &mut t.x {
+                d.max = Some(32.0);
+            }
+        }
+        assert!(limited
+            .set_axis(&mut rom, &limited.elements[0], Side::X, 2, 35.0)
+            .is_err());
+        assert!(rom.changes().is_empty());
     }
 
     #[test]

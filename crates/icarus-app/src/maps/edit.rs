@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Event, Key, RichText};
 use icarus_core::block::{Block, Line, Op};
-use icarus_core::def::{fmt_num, Data, Definition, Kind};
+use icarus_core::def::{fmt_num, Data, Definition, Kind, Side};
 use icarus_core::mapunits::{self, Shown};
 use icarus_core::rom::Rom;
 use yggdrasil_ui::theme;
@@ -13,6 +13,8 @@ pub(crate) enum MapEdit {
     /// An operation on the chosen cells: one cell, or the rectangle chosen.
     Cells(Op),
     Flag(bool),
+    /// A stored breakpoint (axis, position from 0, the text typed) set (ICA-146).
+    Axis(Side, usize, String),
     /// The chosen cells copied as tab-separated text with their axes (Ctrl+C).
     Copy,
     /// Tab-separated text with axes pasted (Ctrl+V): its values go where its axes say.
@@ -195,6 +197,142 @@ pub(crate) fn edit_bar(
             *edit = Some(MapEdit::MapToStock);
         }
     });
+}
+
+/// A stored breakpoint's text as the table's edge shows it, in display units.
+pub(crate) fn axis_text(
+    def: &Definition,
+    rom: &Rom,
+    e: &icarus_core::def::Element,
+    side: Side,
+    index: usize,
+    us: bool,
+) -> Option<String> {
+    let Kind::Table(t) = &e.kind else { return None };
+    let axis = if side == Side::X { &t.x } else { &t.y };
+    let (v, dec) = def.axis_numbers(rom, axis).ok()??;
+    let sh = Shown::new(def.axis_units(axis), us);
+    Some(fmt_num(sh.to_shown(*v.get(index)?), sh.decimals(dec)))
+}
+
+/// The row for a stored breakpoint chosen by a click on the table's edge (ICA-146): its value to type, the other elements
+/// that read the same bytes (named before anything is written), and the button that sets it. Nothing shows for a map with
+/// no breakpoint chosen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn axis_bar(
+    ui: &mut egui::Ui,
+    def: &Definition,
+    rom: &Rom,
+    e: &icarus_core::def::Element,
+    chosen: &mut Option<(Side, usize)>,
+    text: &mut String,
+    filled: &str,
+    edit: &mut Option<MapEdit>,
+    us: bool,
+) {
+    let (Some((side, index)), Kind::Table(t)) = (*chosen, &e.kind) else {
+        return;
+    };
+    let Some(d) = Definition::stored_axis(t, side) else {
+        return;
+    };
+    let Ok(sharers) = def.axis_sharers(e, side, index) else {
+        return;
+    };
+    let sh = Shown::new(&d.units, us);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "Breakpoint {} of the {} axis:",
+            index + 1,
+            side.name()
+        ));
+        let resp = ui.add(
+            egui::TextEdit::singleline(text)
+                .id(egui::Id::new("maps axis box"))
+                .desired_width(90.0),
+        );
+        ui.label(RichText::new(&sh.unit).weak());
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let changed = text.trim() != filled.trim();
+        if (ui
+            .add_enabled(changed, egui::Button::new("Set breakpoint"))
+            .on_hover_text(
+                "stored once, nearest value the cell holds; the breakpoints must keep rising",
+            )
+            .clicked()
+            || (enter && changed))
+            && edit.is_none()
+        {
+            *edit = Some(MapEdit::Axis(side, index, text.clone()));
+        }
+        if ui.small_button("Done").clicked() {
+            *chosen = None;
+        }
+    });
+    if !sharers.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "Shared: the same bytes are also read by {}; they change with it (written once).",
+                sharers
+                    .iter()
+                    .map(|s| format!("\"{}\"", s.title))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .color(ui.visuals().warn_fg_color),
+        );
+    }
+    let _ = rom;
+}
+
+/// Sets a stored breakpoint typed in display units, as one entry of the edit history (so it is undone like any); says what
+/// else reads it. Every gate of `Definition::set_axis` applies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn axis_edit(
+    def: &Definition,
+    rom: &mut Rom,
+    history: &mut icarus_core::history::History,
+    e: &icarus_core::def::Element,
+    side: Side,
+    index: usize,
+    text: &str,
+    time: &str,
+    us: bool,
+) -> Result<String, String> {
+    let Kind::Table(t) = &e.kind else {
+        return Err("not a table".into());
+    };
+    let d = Definition::stored_axis(t, side)
+        .ok_or_else(|| format!("\"{}\" has no stored {} axis", e.title, side.name()))?;
+    let sh = Shown::new(&d.units, us);
+    let value = sh.read(text, false, true, d)?;
+    let sharers: Vec<String> = def
+        .axis_sharers(e, side, index)
+        .map_err(|x| x.to_string())?
+        .iter()
+        .map(|s| s.title.clone())
+        .collect();
+    let what = format!(
+        "{} breakpoint {} to {} {}",
+        side.name(),
+        index + 1,
+        text.trim(),
+        sh.unit
+    );
+    history
+        .record(def, rom, Some(e), &what, time, |rom| {
+            def.set_axis(rom, e, side, index, value).map(|_| ())
+        })
+        .map_err(|x| x.to_string())?;
+    Ok(if sharers.is_empty() {
+        format!("Breakpoint {} set", index + 1)
+    } else {
+        format!(
+            "Breakpoint {} set, written once; \"{}\" reads it too",
+            index + 1,
+            sharers.join("\", \"")
+        )
+    })
 }
 
 /// Shows `v` in the value box at the map's decimals, kept in full behind the text (`box_value`).

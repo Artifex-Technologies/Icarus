@@ -908,6 +908,8 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--partial",
             "--force",
             "--broadcast",
+            "--delta",
+            "--percent",
         ]
         .contains(&a[i].as_str())
         {
@@ -1292,6 +1294,94 @@ fn load_checksums(
     icarus_core::checksum::parse(&text, size).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `icarus set IMAGE DEF NAME VALUE --axis x|y --col N` (ICA-146): one breakpoint of a table's stored axis (`--col N`, or
+/// `--row N` for the y axis, from 0). The other elements that read the same bytes are listed before the write, which
+/// happens once; the breakpoints must stay rising. The same gates as any cell (limits, open checks), then the same way
+/// of keeping the edit.
+#[allow(clippy::too_many_arguments)]
+fn set_axis_cmd(
+    def: &Definition,
+    rom: &mut Rom,
+    e: &icarus_core::def::Element,
+    args: &Args,
+    axis: &str,
+    value: Option<&String>,
+    specs: &[icarus_core::checksum::Spec],
+    image: &str,
+) -> Result<(), String> {
+    use icarus_core::def::{Axis, Side};
+    let side = match axis.to_lowercase().as_str() {
+        "x" => Side::X,
+        "y" => Side::Y,
+        _ => return Err("--axis is x (the columns' breakpoints) or y (the rows')".into()),
+    };
+    let Some(value) = value else {
+        return Err("a VALUE for the breakpoint".into());
+    };
+    let Kind::Table(t) = &e.kind else {
+        return Err(format!("{} is not a table: it has no axes", e.title));
+    };
+    let index = match (side, args.opt("col"), args.opt("row")) {
+        (_, Some(c), None) | (Side::X, Some(c), Some(_)) => c,
+        (_, None, Some(r)) => r,
+        (Side::Y, Some(_), Some(r)) => r,
+        (_, None, None) => {
+            return Err("say which breakpoint with --col N (from 0; --row N also for y)".into())
+        }
+    }
+    .parse::<usize>()
+    .map_err(|_| "the breakpoint's position is a number (from 0)".to_string())?;
+    let Some(d) = Definition::stored_axis(t, side) else {
+        let what = match if side == Side::X { &t.x } else { &t.y } {
+            Axis::Link { .. } => "its breakpoints are another element's values: edit that element",
+            _ => "its breakpoints are positions or labels written in the definition",
+        };
+        return Err(format!(
+            "{} has no stored {} axis: {what}",
+            e.title,
+            side.name()
+        ));
+    };
+    let sh = Shown::new(&d.units, icarus_core::moddata::units::us_customary());
+    let v = sh.reading(value, false, false, d)?.value;
+    let before = def
+        .values(rom, d)
+        .map_err(|x| x.to_string())?
+        .concat()
+        .get(index)
+        .copied();
+    // everything that reads these bytes is named before the write
+    let sharers = def
+        .axis_sharers(e, side, index)
+        .map_err(|x| x.to_string())?;
+    if !sharers.is_empty() {
+        println!(
+            "This breakpoint is shared: the bytes are also read by {}.",
+            sharers
+                .iter()
+                .map(|s| format!("\"{}\"", s.title))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let stored = def
+        .set_axis(rom, e, side, index, v)
+        .map_err(|x| x.to_string())?;
+    println!(
+        "{} {} axis [{index}]: {} -> {}{}",
+        e.title,
+        side.name(),
+        before.map_or("-".to_string(), |b| sh.both(b, d.decimals)),
+        sh.both(stored, d.decimals),
+        if sharers.is_empty() {
+            String::new()
+        } else {
+            " (written once; every table above shows it)".to_string()
+        }
+    );
+    keep_edit(rom, def, specs, image, args)
+}
+
 fn cmd_set(a: &[String]) -> Result<(), String> {
     let args = parse_args(
         a,
@@ -1308,12 +1398,13 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             "scale",
             "interpolate",
             "from",
+            "axis",
         ],
     )?;
     let (image, defp, name, value) = match args.pos.as_slice() {
         [image, defp, name] => (image, defp, name, None),
         [image, defp, name, value] => (image, defp, name, Some(value)),
-        _ => return Err("usage: icarus set IMAGE.bin DEF.xdf|.a2l NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]\n       icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane\n       icarus set IMAGE.bin DEF NAME --from FILE.tsv".into()),
+        _ => return Err("usage: icarus set IMAGE.bin DEF.xdf|.a2l NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]\n       icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane\n       icarus set IMAGE.bin DEF NAME --from FILE.tsv\n       icarus set IMAGE.bin DEF NAME VALUE --axis x|y --col N [--out NEW.bin | --version NAME]   (a table's stored breakpoint)".into()),
     };
     if args.opt("version").is_some() && args.opt("out").is_some() {
         return Err("--version keeps the change as a version (stock stays as it is); --out writes an image: one or the other".into());
@@ -1322,6 +1413,9 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let mut rom = Rom::new(load_image(image, Some(&def))?);
     let specs = load_checksums(defp, args.opt("checksums"), rom.len())?;
     let e = def.element(name).map_err(|e| e.to_string())?;
+    if let Some(axis) = args.opt("axis") {
+        return set_axis_cmd(&def, &mut rom, e, &args, axis, value, &specs, image);
+    }
     // values said in both units (ICA-142), the units setting's first as `icarus show` gives them; a value typed must
     // name its unit for a map whose unit is converted (`Shown::read`), so a number never means one unit on one machine
     // and another elsewhere
@@ -1591,7 +1685,7 @@ fn cmd_diff(a: &[String]) -> Result<(), String> {
     let args = parse_args(a, &["def"])?;
     let [orig, tuned] = args.pos.as_slice() else {
         return Err(
-            "usage: icarus diff ORIGINAL.bin TUNED.bin|VERSION.version.toml [--def DEF.xdf|.a2l]"
+            "usage: icarus diff ORIGINAL.bin TUNED.bin|VERSION.version.toml [--def DEF.xdf|.a2l [--delta] [--percent]]"
                 .into(),
         );
     };
@@ -1614,14 +1708,69 @@ fn cmd_diff(a: &[String]) -> Result<(), String> {
     } else {
         load_image(tuned, def.as_ref())?
     };
-    for line in diff_report(def.as_ref(), &ob, &tb)? {
+    let view = DiffView {
+        delta: args.opt("delta").is_some(),
+        percent: args.opt("percent").is_some(),
+    };
+    if (view.delta || view.percent) && def.is_none() {
+        return Err(
+            "--delta and --percent compare cell values: give the definition with --def".into(),
+        );
+    }
+    for line in diff_report(def.as_ref(), &ob, &tb, view)? {
         println!("{line}");
     }
     Ok(())
 }
 
+/// What more `icarus diff` says of each changed cell (ICA-141): the difference (new minus old) and the percentage
+/// (against old), both in the definition's own units (what the diff always shows).
+#[derive(Clone, Copy, Default)]
+struct DiffView {
+    delta: bool,
+    percent: bool,
+}
+
+impl DiffView {
+    /// " (+5.0 deg, +5.0 %)" for a cell that went from `a` to `b`; empty when neither is asked.
+    fn note(self, a: f64, b: f64, decimals: u8, units: &str) -> String {
+        let signed = |n: f64, dec: u8| {
+            let t = fmt_num(n, dec);
+            if t.starts_with('-') || t.chars().all(|c| c == '0' || c == '.') {
+                t
+            } else {
+                format!("+{t}")
+            }
+        };
+        let mut parts = Vec::new();
+        if self.delta {
+            parts.push(
+                format!("{} {units}", signed(b - a, decimals))
+                    .trim_end()
+                    .to_string(),
+            );
+        }
+        if self.percent {
+            parts.push(match icarus_core::mapunits::percent_change(a, b) {
+                Some(p) => format!("{} %", signed(p, 1)),
+                None => "from 0, no percentage".to_string(),
+            });
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join(", "))
+        }
+    }
+}
+
 /// What `tb` changes against `ob`: byte ranges, and with a definition each element, cell by cell.
-fn diff_report(def: Option<&Definition>, ob: &[u8], tb: &[u8]) -> Result<Vec<String>, String> {
+fn diff_report(
+    def: Option<&Definition>,
+    ob: &[u8],
+    tb: &[u8],
+    view: DiffView,
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let ranges = rom::diff(ob, tb);
     if ranges.is_empty() {
@@ -1680,10 +1829,11 @@ fn diff_report(def: Option<&Definition>, ob: &[u8], tb: &[u8]) -> Result<Vec<Str
                         def.values(&tr, d).map_err(|x| x.to_string())?,
                     );
                     out.push(format!(
-                        "  {} -> {} {}",
+                        "  {} -> {} {}{}",
                         fmt_num(a[0][0], d.decimals),
                         fmt_num(b[0][0], d.decimals),
-                        d.units
+                        d.units,
+                        view.note(a[0][0], b[0][0], d.decimals, &d.units)
                     ));
                 }
                 Kind::Table(t) => {
@@ -1701,12 +1851,13 @@ fn diff_report(def: Option<&Definition>, ob: &[u8], tb: &[u8]) -> Result<Vec<Str
                                 n += 1;
                                 if n <= 12 {
                                     out.push(format!(
-                                        "  at {} / {}: {} -> {} {}",
+                                        "  at {} / {}: {} -> {} {}{}",
                                         b.y.get(ri).map(String::as_str).unwrap_or("-"),
                                         b.x.get(ci).map(String::as_str).unwrap_or("-"),
                                         fmt_num(*va, t.z.decimals),
                                         fmt_num(*vb, t.z.decimals),
-                                        t.z.units
+                                        t.z.units,
+                                        view.note(*va, *vb, t.z.decimals, &t.z.units)
                                     ));
                                 }
                             }
@@ -5900,6 +6051,152 @@ mod tests {
   </XDFTABLE>
 </XDFFORMAT>"#;
 
+    /// ICA-141: `--delta` and `--percent` say each changed cell's difference and percentage; a cell 5 % up reads 5.0 %,
+    /// and cells that did not change are not listed.
+    #[test]
+    fn diff_says_the_difference_and_the_percentage() {
+        let def = icarus_core::def::parse_any(DEF.as_bytes())
+            .unwrap()
+            .definition;
+        let mut stock = vec![0u8; 0x20];
+        stock[0x10..0x14].copy_from_slice(&[40, 30, 40, 50]);
+        let mut tuned = stock.clone();
+        tuned[0x10] = 42; // 20.0 -> 21.0 deg: 5 %
+        let both = DiffView {
+            delta: true,
+            percent: true,
+        };
+        let lines = diff_report(Some(&def), &stock, &tuned, both).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.trim_end() == "  at 0 / 0: 20.0 -> 21.0 deg (+1.0 deg, +5.0 %)"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.iter().filter(|l| l.starts_with("  at ")).count(), 1);
+        let plain = diff_report(Some(&def), &stock, &tuned, DiffView::default()).unwrap();
+        assert!(
+            plain
+                .iter()
+                .any(|l| l.trim_end() == "  at 0 / 0: 20.0 -> 21.0 deg"),
+            "{plain:?}"
+        );
+        let only = DiffView {
+            delta: false,
+            percent: true,
+        };
+        let lines = diff_report(Some(&def), &stock, &tuned, only).unwrap();
+        assert!(
+            lines.iter().any(|l| l.ends_with("21.0 deg (+5.0 %)")),
+            "{lines:?}"
+        );
+        // a drop, and a change from zero
+        tuned[0x10] = 38;
+        let lines = diff_report(Some(&def), &stock, &tuned, both).unwrap();
+        assert!(
+            lines.iter().any(|l| l.ends_with("(-1.0 deg, -5.0 %)")),
+            "{lines:?}"
+        );
+        stock[0x10] = 0;
+        tuned[0x10] = 4;
+        let lines = diff_report(Some(&def), &stock, &tuned, both).unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("from 0, no percentage")),
+            "{lines:?}"
+        );
+    }
+
+    /// Two tables whose columns are one stored axis (3 bytes at 0x00, 10 20 30), made up for the tests.
+    const SHARED: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Test</deftitle></XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>Boost target</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" mmedcolcount="3" /><indexcount>3</indexcount><decimalpl>0</decimalpl><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="3" /><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x2">
+    <title>Boost limit</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" mmedcolcount="3" /><indexcount>3</indexcount><decimalpl>0</decimalpl><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x20" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="3" /><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>"#;
+
+    /// ICA-146: `icarus set ... --axis x --col N` writes a shared stored axis once; a breakpoint that is not rising is
+    /// refused and nothing is written.
+    #[test]
+    fn set_axis_writes_a_shared_axis_once_and_keeps_it_rising() {
+        let dir = std::env::temp_dir().join(format!("icarus-cli-setaxis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("stock.bin");
+        let mut stock = vec![0u8; 0x30];
+        stock[..3].copy_from_slice(&[10, 20, 30]);
+        std::fs::write(&image, &stock).unwrap();
+        let defp = dir.join("test.xdf");
+        std::fs::write(&defp, SHARED).unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (img, d) = (image.to_str().unwrap(), defp.to_str().unwrap());
+        let out = dir.join("out.bin");
+        let o = out.to_str().unwrap();
+        // not rising: refused, nothing written
+        let err = cmd_set(&s(&[
+            img,
+            d,
+            "Boost target",
+            "35",
+            "--axis",
+            "x",
+            "--col",
+            "1",
+            "--out",
+            o,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("rising"), "{err}");
+        assert!(!out.exists());
+        let err = cmd_set(&s(&[
+            img,
+            d,
+            "Boost target",
+            "25",
+            "--axis",
+            "y",
+            "--col",
+            "0",
+            "--out",
+            o,
+        ]))
+        .unwrap_err();
+        assert!(err.contains("no stored"), "{err}");
+        cmd_set(&s(&[
+            img,
+            d,
+            "Boost target",
+            "25",
+            "--axis",
+            "x",
+            "--col",
+            "1",
+            "--out",
+            o,
+        ]))
+        .unwrap();
+        let written = std::fs::read(&out).unwrap();
+        let changed: Vec<usize> = (0..written.len())
+            .filter(|i| written[*i] != stock[*i])
+            .collect();
+        assert_eq!(changed, vec![1]);
+        assert_eq!(written[1], 25);
+        let def = load_def(d).unwrap();
+        let e = def.element("Boost target").unwrap();
+        let shared = def.axis_sharers(e, icarus_core::def::Side::X, 1).unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].title, "Boost limit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// ICA-58: `icarus set ... --version NAME` keeps the change as a version (no image written), refused with --out; `icarus
     /// version rename` and `delete` then act on that file only.
     #[test]
@@ -6005,7 +6302,13 @@ mod tests {
         );
         let v = icarus_core::version::load(&path).unwrap();
         assert_eq!(v.changes[0].elements, vec!["Spark"]);
-        let lines = diff_report(Some(&def), &stock, &v.apply(&stock).unwrap()).unwrap();
+        let lines = diff_report(
+            Some(&def),
+            &stock,
+            &v.apply(&stock).unwrap(),
+            DiffView::default(),
+        )
+        .unwrap();
         assert_eq!(lines[0], "1 byte(s) differ in 1 place(s).");
         assert!(lines.iter().any(|l| l == "Spark (map)"), "{lines:?}");
         assert!(

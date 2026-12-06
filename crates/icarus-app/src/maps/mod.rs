@@ -99,6 +99,8 @@ pub(crate) struct Edited {
     revision: Option<u64>,
     changes: Vec<std::ops::Range<usize>>,
     maps: usize,
+    /// Per element: its bytes differ from stock (ICA-141), marked in the list when no second image is compared.
+    marks: Vec<bool>,
 }
 
 /// The checksums of the image as it was read, for the status line.
@@ -149,6 +151,10 @@ impl Maps {
             save_note: String::new(),
             look: Look {
                 view: View::Cells,
+                compare: icarus_core::mapunits::Compare::Values,
+                axis: None,
+                axis_text: String::new(),
+                axis_filled: String::new(),
                 yaw: 0.6,
                 pitch: 0.9,
             },
@@ -234,10 +240,19 @@ impl Maps {
             .collect();
         maps.sort_unstable();
         maps.dedup();
+        let mut marks = vec![false; def.elements.len()];
+        for r in &changes {
+            for e in def.covering(r.clone()) {
+                if let Some(i) = def.elements.iter().position(|x| std::ptr::eq(x, e)) {
+                    marks[i] = true;
+                }
+            }
+        }
         self.edited = Edited {
             revision: Some(revision),
             maps: maps.len(),
             changes,
+            marks,
         };
     }
 
@@ -346,6 +361,14 @@ fn map_row(ui: &mut egui::Ui, pal: &theme::Palette, rh: f32, row: &MapRow) -> bo
 /// How a table is shown: its cells, a 2D graph or a 3D surface (surface.rs), and the 3D view's turn and tilt (radians).
 pub(crate) struct Look {
     pub(crate) view: View,
+    /// Values, difference (new minus old) or percent against stock or the second image (ICA-141).
+    pub(crate) compare: icarus_core::mapunits::Compare,
+    /// The stored breakpoint chosen for editing (ICA-146): which axis and its position (from 0); clicked in the table's
+    /// edge. `axis_text` is what is typed for it, `axis_filled` what the box was filled with (a value not changed is
+    /// not stored back rounded).
+    pub(crate) axis: Option<(icarus_core::def::Side, usize)>,
+    pub(crate) axis_text: String,
+    axis_filled: String,
     yaw: f32,
     pitch: f32,
 }
@@ -678,7 +701,13 @@ impl Maps {
                 Level::Tuning
             },
         };
-        let (shown, above) = find::shown(def, &filter, changed, favorites);
+        // the maps that differ (ICA-141): from the second image or version when one is compared, else from stock
+        let marks: &[bool] = if cmp.is_some() {
+            changed
+        } else {
+            &edited.marks
+        };
+        let (shown, above) = find::shown(def, &filter, marks, favorites);
         let groups = find::tree(def, &shown);
         // a search or a filter opens every heading; so does a single one
         let narrowed = !q.is_empty() || *only_changed || *only_favorites || *only_last_log;
@@ -694,7 +723,7 @@ impl Maps {
                         .desired_width(300.0),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if cmp.is_some() {
+                    if cmp.is_some() || marks.iter().any(|m| *m) {
                         ui.checkbox(only_changed, "only what changed");
                     }
                     ui.checkbox(only_favorites, "favorites");
@@ -749,7 +778,7 @@ impl Maps {
                                         let row = MapRow {
                                             title: &e.title,
                                             chosen: *selected == Some(i),
-                                            changed: changed.get(i).copied().unwrap_or(false),
+                                            changed: marks.get(i).copied().unwrap_or(false),
                                             favorite: find::is_favorite(favorites, e),
                                         };
                                         if map_row(ui, pal, rh, &row) {
@@ -794,6 +823,17 @@ impl Maps {
                     *sel_end,
                     value_text,
                     value_exact,
+                    &mut edit,
+                    us,
+                );
+                edit::axis_bar(
+                    ui,
+                    def,
+                    rom,
+                    e,
+                    &mut look.axis,
+                    &mut look.axis_text,
+                    &look.axis_filled,
                     &mut edit,
                     us,
                 );
@@ -852,6 +892,7 @@ impl Maps {
             value_exact,
             save_note,
             history,
+            look,
             ..
         } = self;
         let (Some(def), Some(rom)) = (def.as_ref(), rom.as_mut()) else {
@@ -891,6 +932,16 @@ impl Maps {
                     })
                 }
                 _ => Ok(String::new()),
+            },
+            MapEdit::Axis(side, index, text) => match e {
+                Some(e) => edit::axis_edit(def, rom, history, e, side, index, &text, &time, us).inspect(|_| {
+                    // the box follows the breakpoint as stored
+                    if let Some(t) = edit::axis_text(def, rom, e, side, index, us) {
+                        look.axis_text = t.clone();
+                        look.axis_filled = t;
+                    }
+                }),
+                None => Ok(String::new()),
             },
             MapEdit::Flag(on) => match e.map(|e| (e, &e.kind)) {
                 Some((e, Kind::Flag(f))) => kept(history.record(

@@ -271,6 +271,141 @@ fn a_cell_is_chosen_stepped_and_typed_on_the_page() {
     assert_eq!(rom.original()[0x10], 20, "the image as read is kept");
 }
 
+/// ICA-146: two tables whose columns are one stored axis (100, 150, 200 at 0x0A), the values of the first at 0x14 (71, 72,
+/// 73) and of the second at 0x28 (81, 82, 83); added to `DEF` for the tests of axes only.
+const SHARED_AXIS: &str = r#"  <XDFTABLE uniqueid="0x10">
+    <title>Shared A</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x0A" mmedelementsizebits="8" mmedcolcount="3" /><indexcount>3</indexcount><decimalpl>0</decimalpl></XDFAXIS>
+    <XDFAXIS id="y"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x14" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="3" /><decimalpl>0</decimalpl></XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x11">
+    <title>Shared B</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x0A" mmedelementsizebits="8" mmedcolcount="3" /><indexcount>3</indexcount><decimalpl>0</decimalpl></XDFAXIS>
+    <XDFAXIS id="y"><indexcount>1</indexcount></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x28" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="3" /><decimalpl>0</decimalpl></XDFAXIS>
+  </XDFTABLE>
+"#;
+
+fn with_shared_axis(home: &TestHome) -> Harness<'static, Maps> {
+    let def = DEF.replace("</XDFFORMAT>", &format!("{SHARED_AXIS}</XDFFORMAT>"));
+    opened_with(
+        home,
+        &def,
+        &[
+            (0x0A, &[100, 150, 200]),
+            (0x14, &[71, 72, 73]),
+            (0x28, &[81, 82, 83]),
+        ],
+    )
+}
+
+/// Types `text` over the text box that holds `now`, then Enter is not pressed.
+fn retype(h: &mut Harness<'_, Maps>, now: &str, text: &str) {
+    let b = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some(now));
+    b.focus();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    b.type_text(text);
+    h.run();
+}
+
+/// ICA-146: a breakpoint of a stored axis chosen at the table's edge, typed and set: the other table that reads the same
+/// bytes is named before and after, the bytes are written once (one byte changed), a breakpoint that would not rise is
+/// refused with nothing stored, and a map whose axis rests on an open check (ICA-199) is refused as a cell is.
+#[test]
+fn a_shared_axis_breakpoint_is_edited_once_and_the_other_table_named() {
+    let home = TestHome::new("maps-axis");
+    let mut h = with_shared_axis(&home);
+    h.get_by_label("Shared A").click();
+    h.run();
+    h.get_by_label("150").click();
+    h.run();
+    assert_eq!(h.state().look.axis, Some((icarus_core::def::Side::X, 1)));
+    // named before anything is written
+    h.get_by_label_contains("also read by \"Shared B\"");
+    assert_eq!(stored(&h, 0x0B), 150);
+    retype(&mut h, "150", "175");
+    h.get_by_label("Set breakpoint").click();
+    h.run();
+    assert_eq!(stored(&h, 0x0B), 175);
+    assert_eq!(
+        h.state().rom.as_ref().unwrap().changes(),
+        vec![0x0B..0x0C],
+        "written once"
+    );
+    h.get_by_label_contains("written once; \"Shared B\" reads it too");
+    // the other table shows it too
+    h.get_by_label("Shared B").click();
+    h.run();
+    h.get_by_label("175");
+    h.get_by_label("Shared A").click();
+    h.run();
+    // not rising: refused, nothing stored
+    h.get_by_label("175").click();
+    h.run();
+    retype(&mut h, "175", "250");
+    h.get_by_label("Set breakpoint").click();
+    h.run();
+    h.get_by_label_contains("breakpoints must rise");
+    assert_eq!(stored(&h, 0x0B), 175);
+    assert_eq!(h.state().history.entries().len(), 1);
+
+    // the open check of ICA-199 holds for an axis too: Boost target's breakpoints use another value
+    h.get_by_label("Boost target").click();
+    h.run();
+    h.get_by_label("20").click();
+    h.run();
+    retype(&mut h, "20", "30");
+    h.get_by_label("Set breakpoint").click();
+    h.run();
+    h.get_by_label_contains("is not edited while check ICA-54 is open");
+    assert_eq!(stored(&h, 0x04), 10);
+}
+
+/// ICA-141: the Maps page shows values, difference (new minus old) and percent against stock: a cell edited 5 % up
+/// (20.0 to 21.0) reads +5.0 in the percent view and +1.0 in the difference view, the others 0.0; the edited map is
+/// marked in the list, and the 2D and 3D pictures draw with the stock behind.
+#[test]
+fn the_page_shows_values_difference_and_percent_against_stock() {
+    let home = TestHome::new("maps-compare");
+    let mut h = opened(&home);
+    h.get_by_label("Spark").click();
+    h.run();
+    h.get_by_label("20.0").click();
+    h.run();
+    retype(&mut h, "20.0", "21");
+    h.get_by_label("Set").click();
+    h.run();
+    assert_eq!(stored(&h, 0x12), 42);
+    h.get_by_label("21.0");
+    assert!(
+        h.state().edited.marks[0],
+        "the edited map is marked in the list"
+    );
+    assert!(!h.state().edited.marks[1]);
+
+    h.get_by_label("Percent").click();
+    h.run();
+    h.get_by_label("+5.0");
+    assert_eq!(h.get_all_by_label("0.0").count(), 3, "0 elsewhere");
+    h.get_by_label("Difference").click();
+    h.run();
+    h.get_by_label("+1.0");
+    assert_eq!(h.get_all_by_label("0.0").count(), 3);
+    h.get_by_label("Values").click();
+    h.run();
+    h.get_by_label("21.0");
+    // the pictures, the stock faint behind (nothing to read from them but that they draw)
+    for view in ["2D", "3D"] {
+        h.get_by_label(view).click();
+        h.run();
+        h.get_by_label("Percent").click();
+        h.run();
+        h.get_by_label("Values").click();
+        h.run();
+    }
+}
+
 /// ICA-199 on the page: a step of a map whose axis's formula uses another value is refused, the reason shown where edit
 /// errors are, naming the open check, and nothing is stored: by the + button on one cell, and (ICA-137) by the + key
 /// on both cells chosen, nothing kept in the edit history.

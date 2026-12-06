@@ -1399,6 +1399,7 @@ icarus set IMAGE.bin FILE.xdf "Spark" --rows 4-9 --cols 2-6 --smooth       # smo
 icarus set IMAGE.bin FILE.xdf "Spark" --rows 4 --interpolate h             # row 4 a straight line between its ends
 icarus show IMAGE.bin FILE.xdf "Spark" --tsv --rows 4-9 > spark.tsv         # the block as text, with its axes
 icarus set IMAGE.bin FILE.xdf "Spark" --from spark.tsv                     # ...and back, where its axes say
+icarus set IMAGE.bin FILE.xdf "Boost target" 175 --axis x --col 1   # a stored breakpoint (--axis y --row N): tables sharing its bytes are named first, written once, breakpoints must keep rising
 ```
 
 Each cell goes through the same edit as a single one (the definition's limits, the refusals below, the nearest value
@@ -1759,6 +1760,7 @@ icarus def DEF [--find TEXT]                      # what a definition describes;
 icarus show IMAGE.bin DEF NAME                    # one map, curve or value from an image, in real units
 icarus show IMAGE.bin DEF NAME --tsv              # a table as tab-separated text with its axes (--rows/--cols: a block)
 icarus diff ORIGINAL.bin TUNED.bin --def DEF      # what a tune changed, map by map and cell by cell
+icarus diff ORIGINAL.bin TUNED.bin --def DEF --delta --percent   # also each cell's difference (new minus old) and percent of old, in the definition's units
 ```
 
 `diff` is the quickest way to learn from an existing tune: give it the stock image and a modified one, and it names every

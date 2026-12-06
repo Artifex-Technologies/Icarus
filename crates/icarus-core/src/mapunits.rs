@@ -187,6 +187,14 @@ impl Shown {
         }
     }
 
+    /// A difference in the definition's unit, as shown (ICA-141): a rise of 5 °C is 9 °F, with no offset added.
+    pub fn to_shown_delta(&self, v: f64) -> f64 {
+        match self.conv {
+            Some(c) if self.on => v * c.scale,
+            _ => v,
+        }
+    }
+
     /// A difference as shown (an amount added), in the definition's unit: 9 °F is 5 °C, with no offset.
     pub fn to_own_delta(&self, v: f64) -> f64 {
         match self.conv {
@@ -513,6 +521,64 @@ pub fn table(
     })
 }
 
+/// How two images' values for a map are compared (ICA-141).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Compare {
+    /// The values themselves.
+    #[default]
+    Values,
+    /// New minus old, in the unit shown (a temperature difference converts as a difference, not as a temperature).
+    Difference,
+    /// New against old, in percent of the old value as the definition keeps it.
+    Percent,
+}
+
+/// `new` against `old` in percent of `old`: 0 when they are equal, None when `old` is 0 and `new` is not (a change from
+/// nothing has no percentage). Percent of a value kept in the definition's own unit, so it does not depend on the units
+/// shown (a percentage of a temperature in degrees Celsius is not one of the same temperature in Fahrenheit).
+pub fn percent_change(old: f64, new: f64) -> Option<f64> {
+    if new == old {
+        Some(0.0)
+    } else if old == 0.0 {
+        None
+    } else {
+        Some((new - old) / old.abs() * 100.0)
+    }
+}
+
+/// Table `t` compared (ICA-141): the layout and axes of `new` as `table` shows them, with `z` the cells' `mode`
+/// (`Values`: new's values as shown; `Difference`: new minus old in the unit shown, a difference converted as one;
+/// `Percent`: `percent_change`, NaN where there is none). `old` and `new` are two images read with the same definition.
+pub fn compare(
+    def: &Definition,
+    old: &Rom,
+    new: &Rom,
+    t: &Table,
+    customary: bool,
+    mode: Compare,
+) -> Result<ShownTable, DefError> {
+    let mut shown = table(def, new, t, customary)?;
+    if mode == Compare::Values {
+        return Ok(shown);
+    }
+    let a = def.values(old, &t.z)?;
+    let b = def.values(new, &t.z)?;
+    shown.z = a
+        .iter()
+        .zip(&b)
+        .map(|(ra, rb)| {
+            ra.iter()
+                .zip(rb)
+                .map(|(o, n)| match mode {
+                    Compare::Percent => percent_change(*o, *n).unwrap_or(f64::NAN),
+                    _ => shown.values.to_shown_delta(n - o),
+                })
+                .collect()
+        })
+        .collect();
+    Ok(shown)
+}
+
 /// An axis's labels as shown and its unit: breakpoints converted when their unit is recognized, at the decimals
 /// `Shown::decimals` gives; labels written in the definition and positions as `Definition::table` has them.
 fn axis(
@@ -664,6 +730,61 @@ mod tests {
             assert_eq!(recognize(text), None, "{text:?}");
         }
         assert!(converted("kPaA") && converted("degC") && !converted("kPa") && !converted("deg"));
+    }
+
+    /// ICA-141: a map 5 % higher over a block compares as 5.0 % there and 0 elsewhere; a difference in degrees converts
+    /// as a difference (10 °C more is 18 °F more, not 50), and a speed's difference in km/h as mph.
+    #[test]
+    fn differences_and_percentages_compare_two_images() {
+        let (def, old) = fixture();
+        let (_, d) = z(&def, "Boost");
+        let Kind::Table(t) = &def.element("Boost").unwrap().kind else {
+            panic!()
+        };
+        // the third and fourth cells (101, 255) 5 % higher: 106 is 5.0495 %, so use exact 5 % on 100 -> 105
+        let mut img = old.bytes().to_vec();
+        img[0x31] = 100;
+        let old = Rom::new(img.clone());
+        img[0x31] = 105;
+        let new = Rom::new(img);
+        let pct = compare(&def, &old, &new, t, true, Compare::Percent).unwrap();
+        assert_eq!(pct.z[0], [0.0, 5.0, 0.0, 0.0]);
+        let diff = compare(&def, &old, &new, t, false, Compare::Difference).unwrap();
+        assert_eq!(diff.z[0], [0.0, 5.0, 0.0, 0.0]);
+        // psi: 5 kPa is 0.725 psi
+        let diff = compare(&def, &old, &new, t, true, Compare::Difference).unwrap();
+        assert!((diff.z[0][1] - 0.725).abs() < 1e-3, "{:?}", diff.z);
+        assert_eq!(diff.z[0][0], 0.0);
+        let vals = compare(&def, &old, &new, t, false, Compare::Values).unwrap();
+        assert_eq!(vals.z[0][1], 105.0);
+        let _ = d;
+
+        // degrees: one a step in degC (X/2-40): 4 steps is 2 degC, 3.6 degF, never 35.6
+        let Kind::Table(c) = &def.element("Coolant target").unwrap().kind else {
+            panic!()
+        };
+        let mut img = new.bytes().to_vec();
+        img[0x20] = 224;
+        let hotter = Rom::new(img);
+        let base = Rom::new(new.bytes().to_vec());
+        let diff = compare(&def, &base, &hotter, c, true, Compare::Difference).unwrap();
+        assert!(
+            (diff.z[0][0] - 4.0 * 0.5 * 1.8).abs() < 1e-9,
+            "{:?}",
+            diff.z
+        );
+        // percent is of the value as the definition keeps it (70 degC -> 72 degC)
+        let pct = compare(&def, &base, &hotter, c, true, Compare::Percent).unwrap();
+        assert!((pct.z[0][0] - 2.0 / 70.0 * 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_percentage_from_nothing_is_none_and_equal_is_zero() {
+        assert_eq!(percent_change(0.0, 0.0), Some(0.0));
+        assert_eq!(percent_change(0.0, 3.0), None);
+        assert_eq!(percent_change(50.0, 50.0), Some(0.0));
+        assert_eq!(percent_change(200.0, 190.0), Some(-5.0));
+        assert_eq!(percent_change(-100.0, -90.0), Some(10.0));
     }
 
     /// ICA-142 review: a pressure is shown in psi only when the definition says absolute or gauge, and the unit shown
