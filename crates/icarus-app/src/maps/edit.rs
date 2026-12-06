@@ -216,29 +216,49 @@ pub(crate) fn axis_text(
 }
 
 /// The row for a stored breakpoint chosen by a click on the table's edge (ICA-146): its value to type, the other elements
-/// that read the same bytes (named before anything is written), and the button that sets it. Nothing shows for a map with
-/// no breakpoint chosen.
-#[allow(clippy::too_many_arguments)]
+/// that read the same bytes (named before anything is written; worked out once per breakpoint chosen, not every frame),
+/// and the button that sets it. Nothing shows for a map with no breakpoint chosen.
 pub(crate) fn axis_bar(
     ui: &mut egui::Ui,
     def: &Definition,
-    rom: &Rom,
     e: &icarus_core::def::Element,
-    chosen: &mut Option<(Side, usize)>,
-    text: &mut String,
-    filled: &str,
+    look: &mut super::Look,
     edit: &mut Option<MapEdit>,
     us: bool,
 ) {
-    let (Some((side, index)), Kind::Table(t)) = (*chosen, &e.kind) else {
+    let (Some((side, index)), Kind::Table(t)) = (look.axis, &e.kind) else {
         return;
     };
     let Some(d) = Definition::stored_axis(t, side) else {
         return;
     };
-    let Ok(sharers) = def.axis_sharers(e, side, index) else {
-        return;
+    let key = (e as *const _ as usize, side, index);
+    if look.axis_shared.as_ref().map(|k| k.0) != Some(key) {
+        let names = def
+            .axis_sharers(e, side, index)
+            .map(|v| v.iter().map(|s| s.title.clone()).collect::<Vec<_>>())
+            .map_err(|x| x.to_string());
+        look.axis_shared = Some((key, names));
+    }
+    let sharers = match &look.axis_shared {
+        Some((_, Ok(names))) => names.clone(),
+        Some((_, Err(why))) => {
+            ui.label(
+                RichText::new(format!(
+                    "Breakpoint {} of the {} axis cannot be edited: {why}",
+                    index + 1,
+                    side.name()
+                ))
+                .color(ui.visuals().warn_fg_color),
+            );
+            if ui.small_button("Done").clicked() {
+                look.axis = None;
+            }
+            return;
+        }
+        None => Vec::new(),
     };
+    let (text, filled, chosen) = (&mut look.axis_text, &look.axis_filled, &mut look.axis);
     let sh = Shown::new(&d.units, us);
     ui.horizontal_wrapped(|ui| {
         ui.label(format!(
@@ -275,14 +295,13 @@ pub(crate) fn axis_bar(
                 "Shared: the same bytes are also read by {}; they change with it (written once).",
                 sharers
                     .iter()
-                    .map(|s| format!("\"{}\"", s.title))
+                    .map(|s| format!("\"{s}\""))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
             .color(ui.visuals().warn_fg_color),
         );
     }
-    let _ = rom;
 }
 
 /// Sets a stored breakpoint typed in display units, as one entry of the edit history (so it is undone like any); says what
@@ -323,7 +342,7 @@ pub(crate) fn axis_edit(
         .record(def, rom, Some(e), &what, time, |rom| {
             def.set_axis(rom, e, side, index, value).map(|_| ())
         })
-        .map_err(|x| x.to_string())?;
+        .map_err(|x| sh.refused(&Op::Set(value), d, &x.to_string()))?;
     Ok(if sharers.is_empty() {
         format!("Breakpoint {} set", index + 1)
     } else {

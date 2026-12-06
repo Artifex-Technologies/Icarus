@@ -124,8 +124,9 @@ that must match the stock image first (`checksum.rs`: sums, XOR, CRC-16/CCITT, C
 
 **Stored axes and comparing** (ICA-146, ICA-141). A table's stored breakpoints are edited as cells are (Maps page: click one
 at the table's edge; `icarus set ... --axis x|y --col N`), through `Definition::set_axis`: the other elements that read the
-same bytes are named before the write (`axis_sharers`), the bytes are written once, the breakpoints must stay rising (one
-that would not be is refused, as the cell stores it too), and every gate of `set` applies (limits, ICA-199's refusals).
+same bytes are named before the write (`axis_sharers`), the bytes are written once, the breakpoints must stay rising (an edit
+that would make a neighbor of the breakpoint not rise is refused, as the cell stores it too; an axis already not rising, with
+equal or descending breakpoints, is not locked: an edit that does not make it worse is made), and every gate of `set` applies (limits, ICA-199's refusals).
 Comparing: the Maps page shows values, difference (new minus old, in the unit shown, so a temperature difference converts
 as a difference) or percent (of the old value as the definition keeps it) against stock or the second image or version
 (`mapunits::compare`), cells colored by the size of the change, maps that differ marked in the list, the stock drawn faintly

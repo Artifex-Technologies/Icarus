@@ -1364,9 +1364,10 @@ fn set_axis_cmd(
                 .join(", ")
         );
     }
+    // worded as `set` words a refusal, so the window and the command say the same of a converted unit
     let stored = def
         .set_axis(rom, e, side, index, v)
-        .map_err(|x| x.to_string())?;
+        .map_err(|x| sh.refused(&icarus_core::block::Op::Set(v), d, &x.to_string()))?;
     println!(
         "{} {} axis [{index}]: {} -> {}{}",
         e.title,
@@ -1734,14 +1735,7 @@ struct DiffView {
 impl DiffView {
     /// " (+5.0 deg, +5.0 %)" for a cell that went from `a` to `b`; empty when neither is asked.
     fn note(self, a: f64, b: f64, decimals: u8, units: &str) -> String {
-        let signed = |n: f64, dec: u8| {
-            let t = fmt_num(n, dec);
-            if t.starts_with('-') || t.chars().all(|c| c == '0' || c == '.') {
-                t
-            } else {
-                format!("+{t}")
-            }
-        };
+        let signed = icarus_core::mapunits::signed;
         let mut parts = Vec::new();
         if self.delta {
             parts.push(
@@ -1844,12 +1838,15 @@ fn diff_report(
                     if a.x != b.x || a.y != b.y {
                         out.push("  the axis breakpoints changed too".to_string());
                     }
+                    // a changed cell is listed, up to a limit (more when the difference or percentage is asked for: a block
+                    // changed 5 % is the answer then), and what is not listed is counted
+                    let cap = if view.delta || view.percent { 64 } else { 12 };
                     let mut n = 0;
                     for (ri, (ra, rb)) in a.z.iter().zip(&b.z).enumerate() {
                         for (ci, (va, vb)) in ra.iter().zip(rb).enumerate() {
                             if va != vb {
                                 n += 1;
-                                if n <= 12 {
+                                if n <= cap {
                                     out.push(format!(
                                         "  at {} / {}: {} -> {} {}{}",
                                         b.y.get(ri).map(String::as_str).unwrap_or("-"),
@@ -1863,8 +1860,15 @@ fn diff_report(
                             }
                         }
                     }
-                    if n > 12 {
-                        out.push(format!("  ... {} cells changed in all", n));
+                    if n > cap {
+                        out.push(format!(
+                            "  ... {} more cells changed, not listed ({n} changed in all)",
+                            n - cap
+                        ));
+                    }
+                    let all = a.z.iter().map(Vec::len).sum::<usize>();
+                    if (view.delta || view.percent) && n < all {
+                        out.push(format!("  {} other cell(s) unchanged (0)", all - n));
                     }
                 }
             }
@@ -6195,6 +6199,115 @@ mod tests {
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].title, "Boost limit");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-141 review: a block of cells changed 5 % is listed whole with `--percent` (past the plain limit of 12), what is
+    /// not listed is counted, and the cells that did not change are said once.
+    #[test]
+    fn diff_lists_a_block_and_counts_what_it_does_not() {
+        const BIG: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Test</deftitle></XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>Big</title>
+    <XDFAXIS id="x" uniqueid="0x0"><indexcount>10</indexcount></XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0"><indexcount>10</indexcount></XDFAXIS>
+    <XDFAXIS id="z">
+      <EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="10" mmedcolcount="10" />
+      <units>deg</units>
+      <decimalpl>1</decimalpl>
+      <MATH equation="X/2"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>"#;
+        let def = icarus_core::def::parse_any(BIG.as_bytes())
+            .unwrap()
+            .definition;
+        let mut stock = vec![0u8; 0x100];
+        stock[0x10..0x74].fill(40); // 20.0 everywhere
+        let mut tuned = stock.clone();
+        // a 4 x 5 block, 20 cells, 20.0 -> 21.0
+        for r in 0..4 {
+            for c in 0..5 {
+                tuned[0x10 + r * 10 + c] = 42;
+            }
+        }
+        let pct = DiffView {
+            delta: false,
+            percent: true,
+        };
+        let lines = diff_report(Some(&def), &stock, &tuned, pct).unwrap();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("  at ")).count(), 20);
+        assert!(lines
+            .iter()
+            .all(|l| !l.starts_with("  at ") || l.contains("(+5.0 %)")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("80 other cell(s) unchanged")),
+            "{lines:?}"
+        );
+        let plain = diff_report(Some(&def), &stock, &tuned, DiffView::default()).unwrap();
+        assert_eq!(plain.iter().filter(|l| l.starts_with("  at ")).count(), 12);
+        assert!(
+            plain
+                .iter()
+                .any(|l| l.contains("8 more cells changed, not listed (20 changed in all)")),
+            "{plain:?}"
+        );
+        // past the listing limit with the view asked for too
+        for b in &mut tuned[0x10..0x74] {
+            *b = 42;
+        }
+        let lines = diff_report(Some(&def), &stock, &tuned, pct).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("36 more cells changed, not listed (100 changed in all)")),
+            "{lines:?}"
+        );
+    }
+
+    /// ICA-146 review: an axis in a converted unit is read as `set` reads a value: a bare number is refused on the command
+    /// line (the setting could mean either unit), a number with its unit is taken.
+    #[test]
+    fn set_axis_in_a_converted_unit_names_the_unit() {
+        let dir = icarus_obd::TestDir::new("setaxis-unit");
+        let def = SHARED.replace(
+            "<indexcount>3</indexcount><decimalpl>0</decimalpl>",
+            "<indexcount>3</indexcount><decimalpl>0</decimalpl><units>km/h</units>",
+        );
+        let image = dir.path().join("stock.bin");
+        let mut stock = vec![0u8; 0x30];
+        stock[..3].copy_from_slice(&[10, 20, 30]);
+        std::fs::write(&image, &stock).unwrap();
+        let defp = dir.path().join("test.xdf");
+        std::fs::write(&defp, def).unwrap();
+        let out = dir.path().join("out.bin");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (img, d, o) = (
+            image.to_str().unwrap(),
+            defp.to_str().unwrap(),
+            out.to_str().unwrap(),
+        );
+        let run = |value: &str| {
+            cmd_set(&s(&[
+                img,
+                d,
+                "Boost target",
+                value,
+                "--axis",
+                "x",
+                "--col",
+                "1",
+                "--out",
+                o,
+            ]))
+        };
+        let err = run("25").unwrap_err();
+        assert!(err.contains("name the unit"), "{err}");
+        assert!(!out.exists());
+        run("25 km/h").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap()[1], 25);
     }
 
     /// ICA-58: `icarus set ... --version NAME` keeps the change as a version (no image written), refused with --out; `icarus

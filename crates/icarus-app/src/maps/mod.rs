@@ -155,6 +155,10 @@ impl Maps {
                 axis: None,
                 axis_text: String::new(),
                 axis_filled: String::new(),
+                axis_key: (None, 0),
+                axis_shared: None,
+                stock: None,
+                ghost: None,
                 yaw: 0.6,
                 pitch: 0.9,
             },
@@ -221,6 +225,19 @@ impl Maps {
         (format!("{checksums} · {edits} · {warned}"), warn)
     }
 
+    /// Drops the breakpoint chosen for editing when what it was chosen for has changed: another map chosen, a definition or
+    /// image opened, an undo, a redo or any edit (the edit history's revision moves with each). Without it a breakpoint
+    /// clicked in one map would be set in the next one chosen.
+    fn sync_axis(&mut self) {
+        let key = (self.selected, self.history.revision());
+        if self.look.axis_key != key {
+            self.look.axis_key = key;
+            self.look.axis = None;
+            self.look.axis_text.clear();
+            self.look.axis_filled.clear();
+        }
+    }
+
     /// The edits worked out again when the edit history has changed since (every change to the image goes through
     /// it), not at every frame.
     fn refresh_edited(&mut self) {
@@ -233,24 +250,20 @@ impl Maps {
             return;
         }
         let changes = rom.changes();
-        let mut maps: Vec<&str> = changes
+        let marks = def.covered(&changes);
+        let mut titles: Vec<&str> = def
+            .elements
             .iter()
-            .flat_map(|r| def.covering(r.clone()))
-            .map(|e| e.title.as_str())
+            .zip(&marks)
+            .filter(|(_, m)| **m)
+            .map(|(e, _)| e.title.as_str())
             .collect();
-        maps.sort_unstable();
-        maps.dedup();
-        let mut marks = vec![false; def.elements.len()];
-        for r in &changes {
-            for e in def.covering(r.clone()) {
-                if let Some(i) = def.elements.iter().position(|x| std::ptr::eq(x, e)) {
-                    marks[i] = true;
-                }
-            }
-        }
+        titles.sort_unstable();
+        titles.dedup();
+        let maps = titles.len();
         self.edited = Edited {
             revision: Some(revision),
-            maps: maps.len(),
+            maps,
             changes,
             marks,
         };
@@ -369,9 +382,28 @@ pub(crate) struct Look {
     pub(crate) axis: Option<(icarus_core::def::Side, usize)>,
     pub(crate) axis_text: String,
     axis_filled: String,
+    /// What the axis choice was made for: the map chosen and the edit history's revision then. When either moves (another
+    /// map, an undo, a redo, any edit) the choice is dropped (`Maps::sync_axis`), so a breakpoint chosen in one map is never
+    /// set in another.
+    axis_key: (Option<usize>, u64),
+    /// The other elements that read the chosen breakpoint's bytes, worked out once for (element, side, index) and not
+    /// at every frame; or why not.
+    axis_shared: Option<AxisShared>,
+    /// The stock image as a `Rom` and the stock's table of the map shown, kept for the pictures and the difference views
+    /// (the image is copied once per opening, not at every frame); dropped when a definition or image is opened.
+    stock: Option<((usize, usize), std::rc::Rc<Rom>)>,
+    ghost: Option<Ghost>,
     yaw: f32,
     pitch: f32,
 }
+
+type AxisShared = (
+    (usize, icarus_core::def::Side, usize),
+    Result<Vec<String>, String>,
+);
+/// The stock's values of the table at this address (as shown, in these units; the last is the stock's key), or None where
+/// they would not read.
+type Ghost = ((usize, bool, usize), std::rc::Rc<Option<Vec<Vec<f64>>>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
@@ -382,15 +414,7 @@ pub(crate) enum View {
 
 /// Per element: whether its values differ between images `a` and `b` (the same size).
 fn changed_elements(def: &Definition, a: &[u8], b: &[u8]) -> Vec<bool> {
-    let mut changed = vec![false; def.elements.len()];
-    for r in rom::diff(a, b) {
-        for e in def.covering(r) {
-            if let Some(i) = def.elements.iter().position(|x| std::ptr::eq(x, e)) {
-                changed[i] = true;
-            }
-        }
-    }
-    changed
+    def.covered(&rom::diff(a, b))
 }
 
 /// Chooses map `i` in the list. Another map than the one chosen drops the chosen cell and the value typed for it, so Set
@@ -484,6 +508,7 @@ impl Maps {
             });
         }
         ui.add_space(6.0);
+        self.sync_axis();
         let mut edit: Option<MapEdit> = None;
         let mut vact: Option<VersionAct> = None;
         let us = self.customary.unwrap_or_else(crate::logs::us_first);
@@ -826,17 +851,7 @@ impl Maps {
                     &mut edit,
                     us,
                 );
-                edit::axis_bar(
-                    ui,
-                    def,
-                    rom,
-                    e,
-                    &mut look.axis,
-                    &mut look.axis_text,
-                    &look.axis_filled,
-                    &mut edit,
-                    us,
-                );
+                edit::axis_bar(ui, def, e, look, &mut edit, us);
                 element_view(
                     ui,
                     pal,
@@ -936,6 +951,8 @@ impl Maps {
             MapEdit::Axis(side, index, text) => match e {
                 Some(e) => edit::axis_edit(def, rom, history, e, side, index, &text, &time, us).inspect(|_| {
                     // the box follows the breakpoint as stored
+                    // the edit moved the history's revision: this choice stays, for the new one
+                    look.axis_key.1 = history.revision();
                     if let Some(t) = edit::axis_text(def, rom, e, side, index, us) {
                         look.axis_text = t.clone();
                         look.axis_filled = t;

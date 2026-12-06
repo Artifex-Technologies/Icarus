@@ -187,7 +187,10 @@ impl Shown {
         }
     }
 
-    /// A difference in the definition's unit, as shown (ICA-141): a rise of 5 °C is 9 °F, with no offset added.
+    /// A difference in the definition's unit, as shown (ICA-141): a rise of 5 °C is 9 °F, with no offset added. This
+    /// takes the conversion to be affine (customary = metric x scale + offset, which every unit `recognize` gives is, and
+    /// a test holds it to), so a difference scales by `scale` alone. A unit whose conversion is not affine (L/100km to
+    /// mpg) would need its own difference and must not be added to `Conv` without one.
     pub fn to_shown_delta(&self, v: f64) -> f64 {
         match self.conv {
             Some(c) if self.on => v * c.scale,
@@ -519,6 +522,28 @@ pub fn table(
         z,
         values,
     })
+}
+
+/// A difference or percentage as text, signed ("+5.0", "-2", "0"): no plus sign when it rounds to nothing at `decimals`,
+/// "n/a" where there is no number (a change from zero). One version for the window and the command line.
+pub fn signed(x: f64, decimals: u8) -> String {
+    if !x.is_finite() {
+        return "n/a".to_string();
+    }
+    let t = fmt_num(x, decimals);
+    if t.starts_with('-') || t.chars().all(|c| c == '0' || c == '.') {
+        t
+    } else {
+        format!("+{t}")
+    }
+}
+
+/// Whether `x` shows as a change at `decimals` (it does not when it rounds to nothing, or is no number).
+pub fn shows_change(x: f64, decimals: u8) -> bool {
+    x.is_finite()
+        && fmt_num(x, decimals)
+            .chars()
+            .any(|c| ('1'..='9').contains(&c))
 }
 
 /// How two images' values for a map are compared (ICA-141).
@@ -1089,5 +1114,34 @@ mod tests {
         assert_eq!(spark.units, "deg");
         let text = def.tsv(&rom, s, Block::whole(&s.z)).unwrap();
         assert!(def.from_tsv(&rom, s, &text.replacen("deg", "", 1)).is_ok());
+    }
+
+    #[test]
+    fn differences_are_signed_and_every_conversion_is_affine() {
+        assert_eq!(signed(5.0, 1), "+5.0");
+        assert_eq!(signed(-2.04, 1), "-2.0");
+        assert_eq!(signed(0.001, 1), "0.0");
+        assert_eq!(signed(f64::NAN, 1), "n/a");
+        assert!(shows_change(0.06, 1) && !shows_change(0.04, 1) && !shows_change(f64::NAN, 1));
+        for unit in [
+            "degC",
+            "km/h",
+            "kPa abs",
+            "kPa gauge",
+            "bar abs",
+            "bar gauge",
+            "km",
+            "L/h",
+            "Nm",
+        ] {
+            let c = Conv::of(unit).unwrap_or_else(|| panic!("{unit}"));
+            for v in [-40.0, 0.0, 12.5, 500.0] {
+                let linear = v * c.scale + c.offset;
+                assert!(
+                    (c.to_customary(v) - linear).abs() < 1e-6 * (1.0 + linear.abs()),
+                    "{unit} at {v}"
+                );
+            }
+        }
     }
 }

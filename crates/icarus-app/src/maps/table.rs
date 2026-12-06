@@ -8,6 +8,7 @@ use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Kind, Side};
 use icarus_core::mapunits::{self, Compare, Shown};
 use icarus_core::rom::Rom;
+use std::rc::Rc;
 use yggdrasil_ui::theme;
 
 #[allow(clippy::too_many_arguments)]
@@ -140,8 +141,17 @@ pub(crate) fn element_view(
                 );
             });
             let mode = look.compare;
+            // the stock as a Rom is copied once (kept in `look`, keyed by the image's buffer), not at every frame
+            let stock_key = (rom.original().as_ptr() as usize, rom.original().len());
             let orig_rom = (cmp.is_none() && (mode != Compare::Values || view != View::Cells))
-                .then(|| Rom::new(rom.original().to_vec()));
+                .then(|| match &look.stock {
+                    Some((k, r)) if *k == stock_key => r.clone(),
+                    _ => {
+                        let r = Rc::new(Rom::new(rom.original().to_vec()));
+                        look.stock = Some((stock_key, r.clone()));
+                        r
+                    }
+                });
             let (old_rom, new_rom): (&Rom, &Rom) = match (cmp, &orig_rom) {
                 (Some(c), _) => (rom, c),
                 (None, Some(o)) => (o, rom),
@@ -174,14 +184,23 @@ pub(crate) fn element_view(
                 // values: the second image's when comparing, as the cells show them, with the old drawn faintly behind
                 // when it differs; the difference or percentage: those, on their own
                 let new_z = w.as_ref().map_or(&v.z, |w| &w.z);
-                let old_z = if cmp.is_some() {
-                    Some(v.z.clone())
+                let old_z: Rc<Option<Vec<Vec<f64>>>> = if cmp.is_some() {
+                    Rc::new(Some(v.z.clone()))
                 } else {
-                    mapunits::table(def, old_rom, t, us).ok().map(|o| o.z)
+                    // the stock's cells do not change while the image is open: worked out once for this map
+                    let key = (t as *const _ as usize, us, stock_key.0);
+                    match &look.ghost {
+                        Some((k, z)) if *k == key => z.clone(),
+                        _ => {
+                            let z = Rc::new(mapunits::table(def, old_rom, t, us).ok().map(|o| o.z));
+                            look.ghost = Some((key, z.clone()));
+                            z
+                        }
+                    }
                 };
                 let (z, ghost) = match &diff {
                     Some(d) => (&d.z, None),
-                    None => (new_z, old_z.as_ref().filter(|o| *o != new_z)),
+                    None => (new_z, (*old_z).as_ref().filter(|o| *o != new_z)),
                 };
                 let ghost = ghost.map(|g| g.as_slice());
                 let hit = if view == View::Surface {
@@ -308,7 +327,7 @@ pub(crate) fn element_view(
                                     let in_block = chosen_block.is_some_and(|b| b.contains((r, c)));
                                     let frame = egui::Frame::new()
                                         .fill(match change {
-                                            Some(x) => change_color(x, max_change),
+                                            Some(x) => change_color(x, max_change, diff_dec),
                                             None => heat(f),
                                         })
                                         .inner_margin(Margin::symmetric(5, 2))
@@ -399,29 +418,20 @@ fn axis_label(
     }
 }
 
-/// A difference or percentage as text: signed ("+5.0", "-2", "0"), "n/a" where there is none (a change from zero).
-pub(crate) fn signed(x: f64, decimals: u8) -> String {
-    if !x.is_finite() {
-        return "n/a".to_string();
-    }
-    let t = fmt_num(x, decimals);
-    if t.starts_with('-') || t.chars().all(|c| c == '0' || c == '.') {
-        t
-    } else {
-        format!("+{t}")
-    }
-}
+pub(crate) use icarus_core::mapunits::signed;
 
-/// A change's color by its size against the biggest change in the map: gray for none, blue (down) or red (up) the more
-/// the bigger, dark enough for white text; amber-gray where there is no number.
-pub(crate) fn change_color(x: f64, biggest: f64) -> Color32 {
+/// A change's color by its size against the biggest change in the map: gray for none (and for a change that shows as
+/// nothing at `decimals`, so the color never says what the text does not), blue (down) or red (up) the more the bigger,
+/// dark enough for white text; amber-gray where there is no number. The size is on a square-root scale, with a floor, so
+/// one large change does not turn the real smaller ones gray.
+pub(crate) fn change_color(x: f64, biggest: f64, decimals: u8) -> Color32 {
     if !x.is_finite() {
         return Color32::from_rgb(110, 90, 40);
     }
-    if x == 0.0 || biggest <= 0.0 {
+    if !mapunits::shows_change(x, decimals) || biggest <= 0.0 {
         return Color32::from_gray(58);
     }
-    let f = (x.abs() / biggest).clamp(0.0, 1.0) as f32;
+    let f = (x.abs() / biggest).clamp(0.0, 1.0).sqrt().max(0.3) as f32;
     let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f) as u8;
     if x > 0.0 {
         Color32::from_rgb(lerp(70, 200), lerp(58, 50), lerp(58, 45))
@@ -448,15 +458,20 @@ mod tests {
         assert_eq!(signed(0.0, 1), "0.0");
         assert_eq!(signed(0.001, 1), "0.0", "rounds to nothing: no plus sign");
         assert_eq!(signed(f64::NAN, 1), "n/a");
-        let none = change_color(0.0, 10.0);
-        let small = change_color(1.0, 10.0);
-        let big = change_color(10.0, 10.0);
-        let down = change_color(-10.0, 10.0);
+        let none = change_color(0.0, 10.0, 1);
+        let small = change_color(1.0, 10.0, 1);
+        let big = change_color(10.0, 10.0, 1);
+        let down = change_color(-10.0, 10.0, 1);
         assert!(
             small.r() > none.r() && big.r() > small.r(),
             "redder with size"
         );
         assert!(down.b() > down.r(), "down is blue");
         assert_ne!(none, big);
+        // 0.04 shows as 0.0: gray, as the text says; 5 beside an outlier of 500 is still plainly a change
+        assert_eq!(change_color(0.04, 10.0, 1), none);
+        assert_ne!(change_color(5.0, 500.0, 1), none);
+        let near = change_color(5.0, 500.0, 1);
+        assert!(near.r() > 90, "{near:?}");
     }
 }

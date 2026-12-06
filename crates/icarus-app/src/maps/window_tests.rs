@@ -362,6 +362,62 @@ fn a_shared_axis_breakpoint_is_edited_once_and_the_other_table_named() {
     assert_eq!(stored(&h, 0x04), 10);
 }
 
+/// ICA-146 review: a breakpoint chosen in one map is not carried to the next map chosen (it would have been set there
+/// without the user choosing it), nor kept across an undo; and the stock's table for the pictures is built once.
+#[test]
+fn a_chosen_breakpoint_is_dropped_with_the_map_and_the_undo() {
+    let home = TestHome::new("maps-axis-drop");
+    let mut h = with_shared_axis(&home);
+    h.get_by_label("Shared A").click();
+    h.run();
+    h.get_by_label("150").click();
+    h.run();
+    assert_eq!(h.state().look.axis, Some((icarus_core::def::Side::X, 1)));
+    h.get_by_label("Shared B").click();
+    h.run();
+    assert_eq!(h.state().look.axis, None, "another map: nothing chosen");
+    assert!(h.query_by_label_contains("Breakpoint 2 of the").is_none());
+    assert_eq!(stored(&h, 0x0B), 150, "nothing was set");
+
+    // set one, then undo it: the choice does not outlive the edit it was made for
+    h.get_by_label("Shared A").click();
+    h.run();
+    h.get_by_label("150").click();
+    h.run();
+    retype(&mut h, "150", "175");
+    h.get_by_label("Set breakpoint").click();
+    h.run();
+    assert_eq!(h.state().look.axis, Some((icarus_core::def::Side::X, 1)));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(stored(&h, 0x0B), 150);
+    assert_eq!(h.state().look.axis, None, "undone: the choice is dropped");
+
+    // the pictures keep the stock's Rom and table, once: switching the view does not copy the image again
+    h.get_by_label("2D").click();
+    h.run();
+    h.get_by_label("Percent").click();
+    h.run();
+    let first = h
+        .state()
+        .look
+        .stock
+        .as_ref()
+        .map(|(_, r)| std::rc::Rc::as_ptr(r));
+    assert!(first.is_some());
+    h.run();
+    h.run();
+    assert_eq!(
+        h.state()
+            .look
+            .stock
+            .as_ref()
+            .map(|(_, r)| std::rc::Rc::as_ptr(r)),
+        first
+    );
+    assert!(h.state().look.ghost.is_some());
+}
+
 /// ICA-141: the Maps page shows values, difference (new minus old) and percent against stock: a cell edited 5 % up
 /// (20.0 to 21.0) reads +5.0 in the percent view and +1.0 in the difference view, the others 0.0; the edited map is
 /// marked in the list, and the 2D and 3D pictures draw with the stock behind.
