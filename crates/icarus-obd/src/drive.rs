@@ -70,6 +70,17 @@ pub fn drive_set(offered: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (fast, rest)
 }
 
+/// Barometric pressure (PID 33) feeds the estimated elevation column. It is not read in turn with the other values: it is
+/// asked on a slow, fixed schedule of its own (ICA-252), at least this often (seconds), one more request in that sweep and
+/// no change to how often the others come. It is kept out of the pruning of values that never answered.
+pub const BARO_PID: u8 = 0x33;
+pub const BARO_EVERY_S: f64 = 60.0;
+
+/// The reading to take from a value's answers: the engine computer's (7E8) when it answered, else the first.
+fn preferred<'a>(r: &'a [j1979::Reading]) -> Option<&'a j1979::Reading> {
+    r.iter().find(|x| x.from == "7E8").or(r.first())
+}
+
 /// Engine speed at or above this is the engine running (a cranking engine turns at 150-300 rpm).
 pub const RUNNING_RPM: f64 = 400.0;
 
@@ -1153,6 +1164,9 @@ pub struct Recorder {
     pub fast: Vec<u8>,
     pub rest: Vec<u8>,
     rest_at: usize,
+    /// Whether the vehicle offers barometric pressure (read on its own schedule, `BARO_EVERY_S`), and when it was last asked.
+    baro_offered: bool,
+    baro_asked: Option<f64>,
     unanswered: prune::Unanswered,
     modules: Option<Modules>,
     gps: Option<gps::Follower>,
@@ -1162,7 +1176,7 @@ pub struct Recorder {
     value_cols: Vec<(usize, String)>,
     names: Vec<String>,
     /// The column of the elevation estimated from barometric pressure (ICA-243), when the vehicle offers PID 33, and the
-    /// latest reading (kPa, when): PID 33 is read in turn, so a row uses the last one within `BARO_HOLD_S`.
+    /// latest reading (kPa, when): PID 33 is read every `BARO_EVERY_S`, so a row uses the last one within `BARO_HOLD_S`.
     baro_col: Option<usize>,
     baro: Option<(f64, f64)>,
     head: Vec<String>,
@@ -1283,13 +1297,16 @@ impl Recorder {
         if let Some(g) = &gps {
             g.fix_within(GPS_FIX_WAIT);
         }
-        let (fast, rest) = drive_set(&plan.offered);
+        let (fast, mut rest) = drive_set(&plan.offered);
         let pids: Vec<u8> = fast
             .iter()
             .chain(&rest)
             .copied()
             .filter(|p| j1979::pid(*p).is_some())
             .collect();
+        // barometric pressure has its own schedule: out of the turn (and so out of the pruning)
+        let baro_offered = rest.contains(&BARO_PID);
+        rest.retain(|p| *p != BARO_PID);
         let mut names: Vec<String> = pids
             .iter()
             .filter_map(|p| j1979::pid(*p))
@@ -1348,6 +1365,8 @@ impl Recorder {
             names,
             baro_col,
             baro: None,
+            baro_offered,
+            baro_asked: None,
             head,
             dir: plan.dir,
             stamp: stamp(),
@@ -1483,6 +1502,7 @@ impl Recorder {
         }
         // a pressure read in the last part says nothing about this one
         self.baro = None;
+        self.baro_asked = None;
         let no = self.part_no + 1;
         // the file's name says when its rows begin (a recording that waits for its first row: when that came)
         let stamp = if no == 1 { stamp() } else { self.stamp.clone() };
@@ -1617,6 +1637,18 @@ impl Recorder {
                 ask.push(*p);
             }
         }
+        // barometric pressure: on its own slow schedule, one request more in the sweep it falls due
+        if self.baro_offered
+            && !ask.contains(&BARO_PID)
+            && self
+                .baro_asked
+                .is_none_or(|a| !(0.0..BARO_EVERY_S).contains(&(t - a)))
+        {
+            ask.push(BARO_PID);
+        }
+        if ask.contains(&BARO_PID) {
+            self.baro_asked = Some(t);
+        }
         let mut turn = Vec::new();
         for _ in 0..self.rest.len().min(2) {
             let p = self.rest[self.rest_at % self.rest.len()];
@@ -1630,7 +1662,7 @@ impl Recorder {
         match j1979::read_many(link, &ask) {
             Ok(all) => {
                 for (pid, r) in all {
-                    if let Some(x) = r.iter().find(|x| x.from == "7E8").or(r.first()) {
+                    if let Some(x) = preferred(&r) {
                         s.values.push((pid, x.value));
                     }
                 }
