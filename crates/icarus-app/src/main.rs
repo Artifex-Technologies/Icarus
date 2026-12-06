@@ -3454,7 +3454,7 @@ impl App {
                     }
                     Ok(read) => {
                         let (d, codes) = (&read.dialect, &read.codes);
-                        let lang = if *d == Dialect::Uds { "UDS" } else { "KWP2000" };
+                        let lang = d.name();
                         // a module listing every code it can set, none failed (UDS 19 02 FF), is clean (ICA-207)
                         if let Some(clean) = clean_codes_label(read, lang) {
                             ui.label(RichText::new(clean).color(pal.green));

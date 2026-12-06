@@ -441,6 +441,8 @@ pub struct SimCar {
     /// The adapter is on 29-bit CAN (protocol 7) though the vehicle's own OBD-II is on another (`ATTP7`, ICA-64): only
     /// the 29-bit modules a test added (`with_module`) answer then, and none of the 11-bit ones.
     on29: bool,
+    /// Modules that speak only GM's GMLAN (`with_gmlan_module`, ICA-65): (request ID, the codes as `A9 81` gives them).
+    gmlan: Vec<(u32, Vec<u8>)>,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -832,6 +834,7 @@ impl SimCar {
             tried: None,
             unproven: true,
             on29: false,
+            gmlan: Vec::new(),
         }
     }
 
@@ -1251,6 +1254,15 @@ impl SimCar {
     #[cfg(test)]
     pub(crate) fn with_module(mut self, tx: u32, rx: u32) -> SimCar {
         self.odd.push((tx, rx));
+        self
+    }
+
+    /// The same vehicle with one more module that speaks only GMLAN (ICA-65), at request ID `tx` (answering at `tx` + 8): it
+    /// gives its `codes` (three bytes each: the code's two and a status) to `A9 81` and its VIN to `1A 90`, and refuses
+    /// UDS's and KWP2000's code requests and identity reads as "service not supported". Made up; no real module's address.
+    #[cfg(test)]
+    pub(crate) fn with_gmlan_module(mut self, tx: u32, codes: &[u8]) -> SimCar {
+        self.gmlan.push((tx, codes.to_vec()));
         self
     }
 
@@ -1970,6 +1982,19 @@ impl SimCar {
             }
         }
         let refuse = |code: u8| Some(vec![0x7F, req[0], code]);
+        if let Some((_, codes)) = self.gmlan.iter().find(|g| g.0 == tx && !self.ms) {
+            // GMLAN only: tester present, `A9 81` (the codes: `E9 <count>` and three bytes each), `1A 90` (the VIN); UDS and
+            // KWP2000's code requests are refused as "service not supported", everything else too
+            return match req {
+                [0x3E, 0x00] => Some(vec![0x7E, 0x00]),
+                [0xA9, 0x81, _] => {
+                    let shown: &[u8] = if self.cleared.contains(&tx) { &[] } else { codes };
+                    Some([&[0xE9, (shown.len() / 3) as u8][..], shown].concat())
+                }
+                [0x1A, 0x90] => Some([&[0x5A, 0x90][..], self.vin.as_bytes()].concat()),
+                _ => refuse(0x11),
+            };
+        }
         if self.busy_data == Some(tx) && req.first() == Some(&0x22) {
             return refuse(0x21);
         }

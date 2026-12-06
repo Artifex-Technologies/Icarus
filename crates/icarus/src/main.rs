@@ -2412,11 +2412,7 @@ fn code_lines(codes: &uds::CodesRead) -> Vec<String> {
         }
         Ok(read) => read,
     };
-    let lang = if read.dialect == uds::Dialect::Uds {
-        "UDS"
-    } else {
-        "KWP2000"
-    };
+    let lang = read.dialect.name();
     if let Some(clean) = read.none_failed() {
         return vec![format!("     trouble codes     {clean} ({lang})")];
     }
