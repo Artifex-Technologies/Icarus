@@ -6848,6 +6848,7 @@ impl LearnSetting {
 }
 
 fn main() -> eframe::Result {
+    icarus_obd::ifacelock::set_purpose("the Icarus window");
     let args: Vec<String> = std::env::args().skip(1).collect();
     // the session floor (ICA-192) held from the whole line, then the line read, before anything is handed over
     // a guest session (ICA-172) the same way: from the whole line, before it is read

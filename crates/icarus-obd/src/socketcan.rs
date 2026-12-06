@@ -219,9 +219,8 @@ impl crate::canlink::Frames for CanSocket {
                 self.trouble = Some(t);
                 return Ok(None);
             }
-            if left.is_zero() {
-                return Ok(None);
-            }
+            // (a skipped frame ends nothing: with no time left, `read_raw` still answers None once nothing is queued, so
+            // a drain at zero timeout reads on past remote frames to the end of what is queued, ICA-241)
         }
     }
 

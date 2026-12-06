@@ -526,6 +526,7 @@ pub(crate) fn no_devices() -> Devices<'static> {
     Devices {
         can: &can,
         serial: &serial,
+        lock: &icarus_obd::connect::no_lock,
     }
 }
 
@@ -598,9 +599,9 @@ pub(crate) fn run_paced(
     // the connection's adapter (named in messages) and its vehicle's VIN (where its logs go); whether it is wired is asked
     // of the open port itself (`Link::wired`), never of what the adapter's path leads to now
     let mut spec = String::new();
-    // ICA-67: whether the last connection read the battery at all (an ELM327 adapter's ATRV). A SocketCAN interface does
-    // not: no reading is never taken for the engine off or for a charger, and the window parks on silence alone
-    let mut reads_battery = true;
+    // ICA-67: whether the connection reads the battery at all (an ELM327 adapter's ATRV) is derived from the one held
+    // (`conn::reads_battery_of`; ICA-241), never kept by hand. A SocketCAN interface does not: no reading is never taken
+    // for the engine off or for a charger, and the window parks on silence alone
     let mut vin: Option<String> = None;
     // the connection open now, and how many there have been: a write runs only on the one it was confirmed on (ICA-105)
     let mut connection: Option<Connection> = None;
@@ -900,7 +901,6 @@ pub(crate) fn run_paced(
                         calibration = read.line;
                         // a new adapter counts its answers from nothing: one more than it has now is an answer
                         answers_seen = e.answered();
-                        reads_battery = e.reads_battery();
                         elm = Some(e);
                         lost = false;
                         // a new connection: the vehicle answered it, so it is not parked (ICA-180)
@@ -1472,7 +1472,7 @@ pub(crate) fn run_paced(
                 send(Event::Status(parked_words(
                     battery,
                     said.as_deref(),
-                    reads_battery,
+                    crate::conn::reads_battery_of(elm.as_ref(), &spec),
                 )));
             }
             // (parked with the adapter held for a charger being opened again: the arm above)
@@ -1753,7 +1753,6 @@ pub(crate) fn run_paced(
                         reopens.answered();
                         reopen_failures = 0;
                         answers_seen = e.answered();
-                        reads_battery = e.reads_battery();
                         elm = Some(e);
                         quiet = false;
                         lost = false;
@@ -1773,7 +1772,10 @@ pub(crate) fn run_paced(
                     // than open it again every few seconds all night
                     Err(why) => {
                         // (ICA-67: never on a link that reads no battery: no reading is no charger)
-                        let quietly = if reopens.charger() && reads_battery && refused.is_none() {
+                        let quietly = if reopens.charger()
+                            && crate::conn::reads_battery_of(elm.as_ref(), &spec)
+                            && refused.is_none()
+                        {
                             protocol
                                 .ok_or_else(|| "no protocol known".to_string())
                                 .and_then(|p| open_quietly(&spec, p))
@@ -1838,7 +1840,7 @@ pub(crate) fn run_paced(
                 let Some(e) = elm.as_mut() else { continue };
                 let on = e.protocol().number();
                 let r = recorder.as_mut().expect("recording");
-                r.set_charger(reopens.charger() && reads_battery);
+                r.set_charger(reopens.charger() && crate::conn::reads_battery_of(Some(&*e), &spec));
                 let swept = r.sweep(e, &live, t);
                 match swept {
                     Ok(mut s) => {
@@ -3207,6 +3209,7 @@ pub(crate) mod tests {
                         let devices = Devices {
                             can: &bus,
                             serial: no_devices().serial,
+                            lock: &icarus_obd::connect::no_lock,
                         };
                         return open_on(spec, &devices);
                     }
@@ -5564,6 +5567,7 @@ pub(crate) mod tests {
             let devices = Devices {
                 can: &bus,
                 serial: no_devices().serial,
+                lock: &icarus_obd::connect::no_lock,
             };
             let open = |spec: &str| open_on(spec, &devices);
             run_with_links(
@@ -5576,6 +5580,7 @@ pub(crate) mod tests {
                 Devices {
                     can: &bus,
                     serial: no_devices().serial,
+                    lock: &icarus_obd::connect::no_lock,
                 },
             )
         });
@@ -5676,6 +5681,7 @@ pub(crate) mod tests {
             let devices = Devices {
                 can: &bus,
                 serial: &serial,
+                lock: &icarus_obd::connect::no_lock,
             };
             let open = |spec: &str| open_on(spec, &devices);
             run_with_links(
@@ -5688,6 +5694,7 @@ pub(crate) mod tests {
                 Devices {
                     can: &bus,
                     serial: &serial,
+                    lock: &icarus_obd::connect::no_lock,
                 },
             )
         });

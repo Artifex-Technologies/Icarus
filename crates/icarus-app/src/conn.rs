@@ -9,6 +9,20 @@ use icarus_obd::elm::{Answer, Elm, ObdError, Protocol};
 use icarus_obd::link::{Bus, Link, Reach, StandIn};
 use std::time::Instant;
 
+/// Whether the connection `held` (or, with none held, the adapter last written as `spec`) reads the battery at all
+/// (ICA-241: derived, never kept by hand). With nothing held and nothing written yet, it is taken to: an ELM327 adapter
+/// is the usual one. (An SLCAN or replay spec also reads as true, but neither is ever a held `Conn`, so it is moot.)
+pub fn reads_battery_of(held: Option<&Conn>, spec: &str) -> bool {
+    use icarus_obd::port::Target;
+    match held {
+        Some(c) => c.reads_battery(),
+        None => !matches!(
+            Target::parse(spec.trim()),
+            Ok(Target::Can(_) | Target::J2534(_) | Target::Doip(_))
+        ),
+    }
+}
+
 /// A connection the worker holds.
 pub enum Conn {
     Elm(Box<Elm>),
@@ -95,13 +109,10 @@ impl Conn {
         }
     }
 
-    /// What went onto the bus since the last call (ICA-80's comparison with a listening device): an ELM327 adapter keeps
-    /// it; another link gives none.
+    /// What went onto the bus since the last call (ICA-80's comparison with a listening device): an ELM327 adapter and a
+    /// CAN interface (`canlink::CanLink`, ICA-241) keep it, in the same form; a link that keeps none gives none.
     pub fn take_sent(&mut self) -> Vec<(Instant, u32, Vec<u8>)> {
-        match self {
-            Conn::Elm(e) => e.take_sent(),
-            Conn::Own { .. } => Vec::new(),
-        }
+        self.link().take_sent()
     }
 
     /// Counts an answer that came back on a link of Icarus's own: any module's message (a refusal included), not silence.
@@ -165,6 +176,9 @@ impl Link for Conn {
     fn take_dropped(&mut self) -> Vec<String> {
         self.link().take_dropped()
     }
+    fn take_sent(&mut self) -> Vec<(Instant, u32, Vec<u8>)> {
+        self.link().take_sent()
+    }
     fn take_outcomes(&mut self) -> Vec<icarus_obd::record::Outcome> {
         self.link().take_outcomes()
     }
@@ -188,5 +202,48 @@ impl Link for Conn {
     }
     fn doip_target(&self) -> Option<u16> {
         self.link_ref().doip_target()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ICA-241: the battery reading is derived from the connection held, or from the adapter as written when none is: an
+    /// ELM327 adapter reads it (ATRV), a CAN interface does not; and an ELM327 connection still keeps what it sent.
+    #[test]
+    fn reads_battery_follows_the_connection_and_an_elm327_keeps_what_it_sent() {
+        let mut elm = Conn::from(Elm::connect(Box::new(icarus_obd::sim::SimCar::new())).unwrap());
+        assert!(elm.reads_battery());
+        assert!(
+            reads_battery_of(Some(&elm), "can:can0"),
+            "the one held decides"
+        );
+        assert!(
+            !elm.take_sent().is_empty(),
+            "an ELM327 adapter logs what it sent"
+        );
+        let bus = icarus_obd::canlink::SimBus::new(icarus_obd::sim::SimCar::new());
+        let link = icarus_obd::canlink::CanLink::connect(bus, "vcan0").unwrap();
+        let mut own = Conn::Own {
+            link: Box::new(link),
+            answered: 0,
+        };
+        assert!(!own.reads_battery());
+        assert!(!reads_battery_of(Some(&own), "/dev/ttyUSB0"));
+        assert!(
+            !own.take_sent().is_empty(),
+            "a CAN link logs what it sent too"
+        );
+        for (spec, reads) in [
+            ("", true),
+            ("/dev/ttyUSB0@115200", true),
+            ("bt:AA:BB:CC:DD:EE:01", true),
+            ("sim", true),
+            ("can:can0", false),
+            ("can0", false),
+        ] {
+            assert_eq!(reads_battery_of(None, spec), reads, "{spec:?}");
+        }
     }
 }

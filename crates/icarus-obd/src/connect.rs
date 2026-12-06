@@ -36,10 +36,56 @@ pub type OpenCan<'a> = dyn Fn(&str) -> io::Result<(Box<dyn Frames>, Option<u32>)
 /// A serial port opened at a speed (an SLCAN adapter's).
 pub type OpenSerial<'a> = dyn Fn(&str, u32) -> io::Result<Box<dyn Port>> + 'a;
 
+/// What holds a SocketCAN interface for sending on it (ICA-241): taken when a link is opened to send, kept as long as the
+/// link lives, an error (the holder named) when another program holds it.
+pub type OpenLock<'a> = dyn Fn(&str) -> Result<Box<dyn std::any::Any>, String> + 'a;
+
 /// What opens the devices under a link: this computer's (`Devices::this`), or a test's own.
 pub struct Devices<'a> {
     pub can: &'a OpenCan<'a>,
     pub serial: &'a OpenSerial<'a>,
+    /// The interface lock a link that sends takes (never a watch).
+    pub lock: &'a OpenLock<'a>,
+}
+
+/// A test's interface lock: none is taken.
+pub fn no_lock(_: &str) -> Result<Box<dyn std::any::Any>, String> {
+    Ok(Box::new(()))
+}
+
+/// This computer's interface lock (`ifacelock::take`).
+fn this_lock(ifn: &str) -> Result<Box<dyn std::any::Any>, String> {
+    crate::ifacelock::take(ifn).map(|h| Box::new(h) as Box<dyn std::any::Any>)
+}
+
+/// A frame source with the interface lock it was opened under: the lock lives as long as the frames.
+struct Locked {
+    frames: Box<dyn Frames>,
+    _held: Box<dyn std::any::Any>,
+}
+
+impl Frames for Locked {
+    fn send(&mut self, f: &Frame) -> io::Result<()> {
+        self.frames.send(f)
+    }
+    fn recv(&mut self, timeout: Duration) -> io::Result<Option<Frame>> {
+        self.frames.recv(timeout)
+    }
+    fn voltage(&mut self) -> Option<f64> {
+        self.frames.voltage()
+    }
+    fn wired(&self) -> bool {
+        self.frames.wired()
+    }
+    fn watch_errors(&mut self) -> io::Result<()> {
+        self.frames.watch_errors()
+    }
+    fn take_trouble(&mut self) -> Option<crate::canlink::BusTrouble> {
+        self.frames.take_trouble()
+    }
+    fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
+        self.frames.link_state()
+    }
 }
 
 /// This computer's SocketCAN interface `ifn`, with its bit rate from the kernel (ICA-68).
@@ -48,9 +94,26 @@ fn this_can(ifn: &str) -> io::Result<(Box<dyn Frames>, Option<u32>)> {
     Ok((Box::new(sock), crate::socketcan::bitrate(ifn)))
 }
 
-/// This computer's serial port `path` at `baud`.
+/// This computer's serial port `path` at `baud`, opened for an SLCAN adapter: not when the device on it is one Icarus
+/// recognizes as an ELM327/STN adapter or a J2534 cable (ICA-241), which an SLCAN setup (`C`, `S6`, `L`) must never reach.
 fn this_serial(path: &str, baud: u32) -> io::Result<Box<dyn Port>> {
-    Ok(Box::new(crate::port::open_serial(path, baud)?))
+    serial_unless_refused(path, baud, &crate::devices::slcan_refusal, &|p, b| {
+        Ok(Box::new(crate::port::open_serial(p, b)?))
+    })
+}
+
+#[allow(clippy::type_complexity)]
+/// `this_serial` with the refusal check and the opening given (a test injects both: nothing opens a real port).
+fn serial_unless_refused(
+    path: &str,
+    baud: u32,
+    refusal: &dyn Fn(&str) -> Option<String>,
+    open: &dyn Fn(&str, u32) -> io::Result<Box<dyn Port>>, // (path, baud)
+) -> io::Result<Box<dyn Port>> {
+    if let Some(why) = refusal(path) {
+        return Err(io::Error::other(why));
+    }
+    open(path, baud)
 }
 
 impl Devices<'static> {
@@ -59,6 +122,7 @@ impl Devices<'static> {
         Devices {
             can: &this_can,
             serial: &this_serial,
+            lock: &this_lock,
         }
     }
 }
@@ -83,7 +147,13 @@ pub fn link(
             .map(|l| (Opened::Link(l), None))
             .map_err(|e| format!("{spec}: {e}")),
         Target::Can(ifn) => {
+            // ICA-241: one program sends on an interface at a time; a second is refused, naming the first
+            let held = (devices.lock)(ifn)?;
             let (frames, rate) = (devices.can)(ifn).map_err(|x| x.to_string())?;
+            let frames = Locked {
+                frames,
+                _held: held,
+            };
             // the interface's bit rate from the kernel (ICA-68): shown, and 250 kbit/s named as such
             CanLink::connect(frames, ifn)
                 .map(|l| (Opened::Link(Box::new(l.with_bitrate(rate))), None))
@@ -205,6 +275,110 @@ mod tests {
         Err(io::Error::other("no serial port in this test"))
     }
 
+    /// ICA-241: a second program opening the same interface to send is refused, naming the first's purpose; watching
+    /// it is not refused; another interface is free; and the lock goes with the link.
+    #[test]
+    fn a_second_sender_on_one_interface_is_refused_but_a_watch_is_not() {
+        let dir = std::env::temp_dir().join(format!("icarus-connect-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let can = |_: &str| -> io::Result<(Box<dyn Frames>, Option<u32>)> {
+            Ok((
+                Box::new(crate::canlink::SimBus::new(crate::sim::SimCar::new())),
+                None,
+            ))
+        };
+        let serial = |_: &str, _: u32| -> io::Result<Box<dyn Port>> { Err(io::Error::other("no")) };
+        let window = |ifn: &str| {
+            crate::ifacelock::take_in(&dir, ifn, "the Icarus window")
+                .map(|h| Box::new(h) as Box<dyn std::any::Any>)
+        };
+        let mcp = |ifn: &str| {
+            crate::ifacelock::take_in(&dir, ifn, "icarus mcp")
+                .map(|h| Box::new(h) as Box<dyn std::any::Any>)
+        };
+        let first = Devices {
+            can: &can,
+            serial: &serial,
+            lock: &window,
+        };
+        let second = Devices {
+            can: &can,
+            serial: &serial,
+            lock: &mcp,
+        };
+        let (held, _) = adapter_or_can("can:vcan0", Search::ObdIi, &first).unwrap();
+        let refused = adapter_or_can("can:vcan0", Search::ObdIi, &second)
+            .err()
+            .unwrap();
+        assert!(refused.contains("the Icarus window"), "{refused}");
+        assert!(watch("can:vcan0", &second).is_ok(), "a watch sends nothing");
+        assert!(adapter_or_can("can:vcan1", Search::ObdIi, &second).is_ok());
+        drop(held);
+        assert!(adapter_or_can("can:vcan0", Search::ObdIi, &second).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-241: an ELM327 adapter connection is opened as before: no interface lock is asked for it, and it comes back as
+    /// `Opened::Elm`.
+    #[test]
+    fn an_elm327_connection_takes_no_interface_lock() {
+        let asked = std::cell::Cell::new(0);
+        let lock = |_: &str| -> Result<Box<dyn std::any::Any>, String> {
+            asked.set(asked.get() + 1);
+            Ok(Box::new(()))
+        };
+        let can = |_: &str| -> io::Result<(Box<dyn Frames>, Option<u32>)> {
+            Err(io::Error::other("no CAN"))
+        };
+        let serial = |_: &str, _: u32| -> io::Result<Box<dyn Port>> { Err(io::Error::other("no")) };
+        let devices = Devices {
+            can: &can,
+            serial: &serial,
+            lock: &lock,
+        };
+        let (opened, _) = adapter_or_can("sim", Search::ObdIi, &devices).unwrap();
+        assert!(matches!(opened, Opened::Elm(_)));
+        assert_eq!(asked.get(), 0);
+    }
+
+    /// ICA-241: a device refused as no SLCAN adapter is refused before the port is opened, for an adapter and a watch.
+    #[test]
+    fn a_refused_slcan_port_is_never_opened() {
+        let opened = std::cell::Cell::new(0);
+        let refuse =
+            |p: &str| (p == "/dev/ttyUSB7").then(|| "an ELM327 is no SLCAN adapter".to_string());
+        let open = |_: &str, _: u32| -> io::Result<Box<dyn Port>> {
+            opened.set(opened.get() + 1);
+            Err(io::Error::other("would open"))
+        };
+        let e = serial_unless_refused("/dev/ttyUSB7", 115_200, &refuse, &open)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("no SLCAN adapter"), "{e}");
+        assert_eq!(opened.get(), 0, "refused before the port was opened");
+        let e = serial_unless_refused("/dev/ttyUSB8", 115_200, &refuse, &open)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("would open"), "{e}");
+        assert_eq!(opened.get(), 1);
+        // and `watch` reports the refusal the serial opener gives, naming the path
+        let serial = |p: &str, b: u32| serial_unless_refused(p, b, &refuse, &open);
+        let can =
+            |_: &str| -> io::Result<(Box<dyn Frames>, Option<u32>)> { Err(io::Error::other("no")) };
+        let lock = |_: &str| -> Result<Box<dyn std::any::Any>, String> { Ok(Box::new(())) };
+        let devices = Devices {
+            can: &can,
+            serial: &serial,
+            lock: &lock,
+        };
+        let e = watch("slcan:/dev/ttyUSB7", &devices).err().unwrap();
+        assert!(
+            e.contains("/dev/ttyUSB7") && e.contains("no SLCAN adapter"),
+            "{e}"
+        );
+        assert_eq!(opened.get(), 1, "the watch did not open it either");
+    }
+
     /// `can:vcan0` and a bare `vcan0` open a CanLink on the frames the devices give, named by the interface, its bit
     /// rate as the kernel would tell it; 250 kbit/s moves the protocol.
     #[test]
@@ -220,6 +394,7 @@ mod tests {
             let devices = Devices {
                 can: &can,
                 serial: &no_serial,
+                lock: &no_lock,
             };
             let (opened, note) = adapter_or_can(spec, Search::ObdIi, &devices).unwrap();
             assert!(note.is_none());
@@ -250,6 +425,7 @@ mod tests {
         let devices = Devices {
             can: &can,
             serial: &no_serial,
+            lock: &no_lock,
         };
         for (spec, says) in [
             ("slcan:/dev/ttyACM0", "listen-only"),
@@ -294,6 +470,7 @@ mod tests {
         let devices = Devices {
             can: &can,
             serial: &serial,
+            lock: &no_lock,
         };
         let mut w = watch("slcan:/dev/ttyACM0", &devices).unwrap();
         assert_eq!(w.words(), "the SLCAN adapter /dev/ttyACM0");
