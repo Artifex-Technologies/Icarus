@@ -4056,11 +4056,18 @@ fn bus_watch(
                 .ok_or("--save needs a file name ending in .log (candump) or .asc (Vector)")
         })
         .transpose()?;
+    // the file is made now, so a name that cannot be written is said before the watch, not after it
+    let mut save_file = save
+        .as_ref()
+        .map(|(p, _)| std::fs::File::create(p).map_err(|x| format!("{p}: {x}")))
+        .transpose()?;
     let began_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     let mut saved_frames: Vec<icarus_obd::canlog::Record> = Vec::new();
+    // frames past the most a file holds: counted, not kept
+    let mut unsaved = 0u64;
     // a CAN database (ICA-6): what each ID's bytes mean, shown after the table
     let dbc = args
         .opt("dbc")
@@ -4109,8 +4116,12 @@ fn bus_watch(
                         .join(" ")
                 );
             }
-            if save.is_some() && saved_frames.len() < 5_000_000 {
-                saved_frames.push((&f).into());
+            if save.is_some() {
+                if saved_frames.len() < icarus_obd::canlog::MAX_RECORDS {
+                    saved_frames.push((&f).into());
+                } else {
+                    unsaved += 1;
+                }
             }
             an.add(&f);
         }
@@ -4122,55 +4133,68 @@ fn bus_watch(
         start.elapsed().as_secs_f64() < secs && !actuator::interrupted()
     };
     eprintln!("watching for {secs} s (Ctrl+C stops); nothing is sent onto the bus...");
-    let ended = if let Some(ifn) = can_interface(&args) {
-        let sock = socketcan::open(&ifn).map_err(|x| x.to_string())?;
-        loop {
-            let f = sock
-                .read(
-                    std::time::Duration::from_millis(100),
-                    start.elapsed().as_secs_f64(),
-                )
-                .map_err(|x| x.to_string())?;
-            if !step(&mut an, f) {
-                break "stopped".to_string();
+    // the watch's result is kept until the frames are saved: a watch that fails (an unplugged adapter) saves what it got
+    let ended: Result<String, String> = (|| {
+        Ok(if let Some(ifn) = can_interface(&args) {
+            let sock = socketcan::open(&ifn).map_err(|x| x.to_string())?;
+            loop {
+                let f = sock
+                    .read(
+                        std::time::Duration::from_millis(100),
+                        start.elapsed().as_secs_f64(),
+                    )
+                    .map_err(|x| x.to_string())?;
+                if !step(&mut an, f) {
+                    break "stopped".to_string();
+                }
             }
-        }
-    } else if let Some((path, baud, bitrate)) = slcan_target(&args) {
-        // listen-only (L), never O: the adapter acknowledges nothing and sends nothing
-        let port = serial(&path, baud).map_err(|x| format!("{path}: {x}"))?;
-        if raw {
-            println!(
-                "{}",
-                icarus_obd::drivelog::adapter_line(&format!("SLCAN {path} at {bitrate} bit/s"))
-            );
-        }
-        watch_slcan(port, bitrate, start, |f| step(&mut an, f))?
-    } else {
-        // listen only: the adapter is set up without the protocol search's request (it sent one 0100 before, 2026-11-22)
-        let mut elm = listen_elm(&args)?;
-        let proto = elm.protocol;
-        if proto == icarus_obd::elm::Protocol::J1939 && an.j1939.is_none() {
-            an.j1939 = Some(Default::default());
-        }
-        if raw {
-            // the adapter first, so a firmware change shows in the log; bus::parse_line skips this line
-            println!(
-                "{}",
-                icarus_obd::drivelog::adapter_line(&icarus_obd::link::Link::adapter(&elm))
-            );
-        }
-        elm.monitor_ids(diagnostic.then_some((0x700, 0x700)), |line| {
-            let f = bus::parse_line(line, proto, start.elapsed().as_secs_f64());
-            step(&mut an, f)
+        } else if let Some((path, baud, bitrate)) = slcan_target(&args) {
+            // listen-only (L), never O: the adapter acknowledges nothing and sends nothing
+            let port = serial(&path, baud).map_err(|x| format!("{path}: {x}"))?;
+            if raw {
+                println!(
+                    "{}",
+                    icarus_obd::drivelog::adapter_line(&format!("SLCAN {path} at {bitrate} bit/s"))
+                );
+            }
+            watch_slcan(port, bitrate, start, |f| step(&mut an, f))?
+        } else {
+            // listen only: the adapter is set up without the protocol search's request (it sent one 0100 before, 2026-11-22)
+            let mut elm = listen_elm(&args)?;
+            let proto = elm.protocol;
+            if proto == icarus_obd::elm::Protocol::J1939 && an.j1939.is_none() {
+                an.j1939 = Some(Default::default());
+            }
+            if raw {
+                // the adapter first, so a firmware change shows in the log; bus::parse_line skips this line
+                println!(
+                    "{}",
+                    icarus_obd::drivelog::adapter_line(&icarus_obd::link::Link::adapter(&elm))
+                );
+            }
+            elm.monitor_ids(diagnostic.then_some((0x700, 0x700)), |line| {
+                let f = bus::parse_line(line, proto, start.elapsed().as_secs_f64());
+                step(&mut an, f)
+            })
+            .map_err(e)?
         })
-        .map_err(e)?
-    };
-    if let Some((path, format)) = &save {
-        let iface = can_interface(&args).unwrap_or_else(|| "can0".into());
+    })();
+    if let (Some((path, format)), Some(file)) = (&save, save_file.as_mut()) {
+        // the adapter's name where it has none of a CAN interface's kind
+        let iface = can_interface(&args).unwrap_or_else(|| "adapter".into());
         let text = icarus_obd::canlog::write(*format, &saved_frames, &iface, began_unix);
-        std::fs::write(path, text).map_err(|x| format!("{path}: {x}"))?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())
+            .map_err(|x| format!("{path}: {x}"))?;
         eprintln!("saved {} frames to {path}", saved_frames.len());
+        if unsaved > 0 {
+            eprintln!(
+                "{unsaved} more frame(s) were not saved: a file holds {} at most",
+                icarus_obd::canlog::MAX_RECORDS
+            );
+        }
     }
+    let ended = ended?;
     let now = start.elapsed().as_secs_f64();
     println!(
         "\n{} frames, {} IDs ({ended}). Bytes that changed in the last second are marked *:",
@@ -6104,6 +6128,13 @@ mod tests {
             let got = icarus_obd::canlog::read_file(&file).unwrap();
             let ids: Vec<(u32, bool)> = got.iter().map(|r| (r.id, r.ext)).collect();
             assert_eq!(ids, [(0x2C4, false), (0x18DA_F110, true)], "{name}");
+            assert_eq!(
+                got[0].data,
+                [0x03, 0x1A, 0xF8, 0x00, 0x1C, 0x00, 0x00, 0x00],
+                "{name}"
+            );
+            assert_eq!(got[1].data, [0x41, 0x0D, 0x00], "{name}");
+            assert!(0.0 <= got[0].at && got[0].at <= got[1].at, "{name}");
         }
         let a: Vec<String> = ["watch", "--can", "can0", "--save", "x.txt"]
             .map(String::from)
@@ -6117,6 +6148,64 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.contains(".log"), "{e}");
+    }
+
+    /// Review of ICA-247: a watch whose adapter is lost saves the frames it had before it returns the error, and a name
+    /// that cannot be written is refused before the watch starts.
+    #[test]
+    fn bus_watch_saves_what_it_saw_when_the_adapter_is_lost() {
+        let dir = icarus_obd::TestDir::new("bus-save-lost");
+        let file = dir.path().join("lost.log").display().to_string();
+        let port = Dying {
+            out: Default::default(),
+            stream: "t2C48031AF8001C000000\rT18DAF1103410D00\r"
+                .bytes()
+                .collect(),
+            listening: false,
+        };
+        let port = std::cell::RefCell::new(Some(port));
+        let a: Vec<String> = [
+            "watch",
+            "--adapter",
+            "slcan:/dev/ttyACM0",
+            "--seconds",
+            "20",
+            "--save",
+            &file,
+        ]
+        .map(String::from)
+        .to_vec();
+        let err = bus_watch(
+            &a,
+            &|_, _| Ok(Box::new(port.borrow_mut().take().unwrap())),
+            icarus_obd::fence::Fence::default(),
+            &[],
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("unplugged"), "{err}");
+        let got = icarus_obd::canlog::read_file(&file).unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().all(|r| !r.data.is_empty()));
+        // an unwritable name stops before any adapter is opened
+        let bad = dir
+            .path()
+            .join("no-such-dir")
+            .join("x.asc")
+            .display()
+            .to_string();
+        let a: Vec<String> = ["watch", "--adapter", "slcan:/dev/ttyACM0", "--save", &bad]
+            .map(String::from)
+            .to_vec();
+        let err = bus_watch(
+            &a,
+            &|_, _| unreachable!(),
+            icarus_obd::fence::Fence::default(),
+            &[],
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("no-such-dir"), "{err}");
     }
 
     /// A stand-in SLCAN adapter that streams its lines once listening, then fails as an unplugged one does.

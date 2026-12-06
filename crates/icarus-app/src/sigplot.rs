@@ -1,5 +1,6 @@
 //! Decoded signals graphed over time on the Bus page (ICA-249): up to six signals a DBC names are picked, and each keeps
-//! the values it had as the views came in, for the page's graph (the one Live data uses). Nothing is sent.
+//! the values it had as the views came in, for the page's graph (the one Live data uses). Nothing is sent. A series has a
+//! point per view (a few a second), not per frame: a signal that changes faster than that is sampled, not drawn whole.
 
 use crate::worker::BusRow;
 use std::collections::VecDeque;
@@ -56,16 +57,21 @@ impl SignalPlots {
     }
 
     /// Takes each pick's value from a view's rows (the last bytes of each ID) at `at` seconds. A view at a time already
-    /// taken (the same view twice) adds nothing; a new watch (time going back) starts the graphs again.
+    /// taken (the same view twice) adds nothing; a new watch (time going back for any pick) starts every graph again.
     pub fn feed(&mut self, dbc: &icarus_core::dbc::Dbc, at: f64, rows: &[BusRow]) {
+        if self
+            .hist
+            .iter()
+            .any(|h| h.back().is_some_and(|(t, _)| at < *t))
+        {
+            self.hist.iter_mut().for_each(|h| h.clear());
+        }
         for (p, h) in self.picks.iter().zip(self.hist.iter_mut()) {
-            if h.back().is_some_and(|(t, _)| at < *t) {
-                h.clear();
-            }
             if h.back().is_some_and(|(t, _)| at == *t) {
                 continue;
             }
-            let Some((_, _, _, data, _)) = rows.iter().find(|r| r.0 == p.id) else {
+            let Some((_, _, _, data, _, _)) = rows.iter().find(|r| r.0 == p.id && r.5 == p.ext)
+            else {
                 continue;
             };
             let Some((_, values)) = dbc.decode(p.id, p.ext, data) else {
@@ -155,5 +161,29 @@ mod tests {
         let v = crate::worker::view(&a, 0.1, true, None);
         plots.feed(&dbc, v.at, &v.rows);
         assert_eq!(plots.hist[0].len(), 1);
+    }
+
+    /// A view that skips one pick's row leaves its series alone, and a new watch clears all the series, not only the
+    /// pick whose last time was passed. An extended ID of 0x200 is not the standard one.
+    #[test]
+    fn a_new_watch_clears_every_series_and_ext_is_told_apart() {
+        let dbc = icarus_core::dbc::parse(DBC);
+        let mut plots = SignalPlots::default();
+        plots.toggle(pick(0x200, "EngineSpeed"));
+        plots.toggle(pick(0x201, "Temp"));
+        let row = |id: u32, ext: bool, d: &[u8]| (id, 1, 0.0, d.to_vec(), vec![0.0; d.len()], ext);
+        let both = [
+            row(0x200, false, &[0x20, 0x03, 0, 0, 0, 0, 0, 0]),
+            row(0x201, false, &[60, 0]),
+        ];
+        plots.feed(&dbc, 5.0, &both);
+        plots.feed(&dbc, 5.5, &both[..1]);
+        assert_eq!((plots.hist[0].len(), plots.hist[1].len()), (2, 1));
+        // the same numbers as extended IDs are other messages: nothing taken
+        let ext = [row(0x200, true, &[0x20, 0x03, 0, 0, 0, 0, 0, 0])];
+        plots.feed(&dbc, 6.0, &ext);
+        assert_eq!(plots.hist[0].len(), 2);
+        plots.feed(&dbc, 1.0, &both);
+        assert_eq!((plots.hist[0].len(), plots.hist[1].len()), (1, 1));
     }
 }

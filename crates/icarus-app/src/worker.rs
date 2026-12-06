@@ -226,8 +226,9 @@ pub struct SettingView {
     pub undo_to: Option<String>,
 }
 
-/// One ID in the bus table: (ID, count, Hz, last bytes, seconds since each byte changed).
-pub type BusRow = (u32, u64, f64, Vec<u8>, Vec<f64>);
+/// One ID in the bus table: (ID, count, Hz, last bytes, seconds since each byte changed, whether its last frame had a
+/// 29-bit ID).
+pub type BusRow = (u32, u64, f64, Vec<u8>, Vec<f64>, bool);
 
 /// What the bus monitor shows, sent a few times a second.
 #[derive(Default)]
@@ -259,7 +260,7 @@ pub struct BusView {
 }
 
 /// The most frames a watch keeps to be saved (the rest are counted and shown, not kept).
-pub const CAPTURE_MAX: usize = 200_000;
+pub const CAPTURE_MAX: usize = icarus_obd::canlog::MAX_RECORDS;
 
 pub(crate) fn view(
     a: &icarus_obd::bus::Analyzer,
@@ -287,6 +288,7 @@ pub(crate) fn view(
                         .iter()
                         .map(|t| if s.count > 1 { now - t } else { f64::INFINITY })
                         .collect(),
+                    s.ext,
                 )
             })
             .collect(),

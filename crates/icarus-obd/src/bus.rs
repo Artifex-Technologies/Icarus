@@ -68,6 +68,9 @@ pub fn parse_line(line: &str, bus: Bus, at: f64) -> Option<Frame> {
 
 #[derive(Clone, Debug, Default)]
 pub struct IdStats {
+    /// Whether the last frame of this ID had a 29-bit ID (an extended ID of 0x7FF or below reads the same as a standard one
+    /// by number alone; the table is still keyed by the number).
+    pub ext: bool,
     pub count: u64,
     pub first: f64,
     pub last: f64,
@@ -372,6 +375,7 @@ impl Analyzer {
             }
         }
         s.data = f.data.clone();
+        s.ext = f.ext;
         s.count += 1;
         s.last = f.at;
         // a key module's frame: counted in the table, never put together, put in words or learned from

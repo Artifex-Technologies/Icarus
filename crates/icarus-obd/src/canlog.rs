@@ -10,6 +10,10 @@ use std::io::Read;
 
 /// The largest capture file read (bytes): a longer one is refused, not read in part.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The most frames a capture file read or a watch saved holds: a file with more is refused (with the line the limit was
+/// passed at), a watch keeps this many and says the rest were not saved. Bytes alone do not bound it (a tiny line is a
+/// frame), and each frame takes memory in the table, the meter and the copy kept for saving.
+pub const MAX_RECORDS: usize = 200_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
@@ -37,7 +41,7 @@ impl From<&crate::bus::Frame> for Record {
 }
 
 impl Record {
-    /// As a watched frame.
+    /// As a watched frame. A remote frame has no data to show: callers skip those (`remote`) when feeding an analyzer.
     pub fn frame(&self) -> crate::bus::Frame {
         crate::bus::Frame {
             id: self.id,
@@ -78,10 +82,19 @@ pub fn write(format: Format, records: &[Record], iface: &str, base: f64) -> Stri
 }
 
 pub fn read(format: Format, text: &str) -> Result<Vec<Record>, String> {
+    read_max(format, text, MAX_RECORDS)
+}
+
+/// As `read`, refusing a file of more than `max` frames (the line where it passes them is named).
+pub fn read_max(format: Format, text: &str, max: usize) -> Result<Vec<Record>, String> {
     match format {
-        Format::Candump => read_candump(text),
-        Format::Asc => read_asc(text),
+        Format::Candump => read_candump_max(text, max),
+        Format::Asc => read_asc_max(text, max),
     }
+}
+
+fn too_many(n: usize, max: usize) -> String {
+    bad(n, &format!("more than {max} frames, too many to open"))
 }
 
 /// Reads a file of either format (by its name), refusing one over `limit` bytes.
@@ -150,7 +163,13 @@ fn bytes_of(hexs: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// candump's log format as `candump -L` writes it. Not read: CAN FD lines (`123##...`) and lines with a trailing flags
+/// field, which are refused with their line number.
 pub fn read_candump(text: &str) -> Result<Vec<Record>, String> {
+    read_candump_max(text, MAX_RECORDS)
+}
+
+pub fn read_candump_max(text: &str, max: usize) -> Result<Vec<Record>, String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;
@@ -194,6 +213,9 @@ pub fn read_candump(text: &str) -> Result<Vec<Record>, String> {
             let d = bytes_of(body).ok_or_else(|| bad(n, "the data is not up to 8 hex bytes"))?;
             (false, d.len() as u8, d)
         };
+        if out.len() >= max {
+            return Err(too_many(n, max));
+        }
         out.push(Record {
             at,
             id,
@@ -206,6 +228,8 @@ pub fn read_candump(text: &str) -> Result<Vec<Record>, String> {
     Ok(out)
 }
 
+/// ASC's times are seconds from the start of the watch; the header's date is the Unix epoch's (a start time is not kept,
+/// so another tool shows the capture as starting then).
 pub fn write_asc(records: &[Record]) -> String {
     let mut out = String::from(
         "date Thu Jan  1 12:00:00 am 1970\nbase hex  timestamps absolute\nno internal events logged\n",
@@ -231,6 +255,10 @@ pub fn write_asc(records: &[Record]) -> String {
 }
 
 pub fn read_asc(text: &str) -> Result<Vec<Record>, String> {
+    read_asc_max(text, MAX_RECORDS)
+}
+
+pub fn read_asc_max(text: &str, max: usize) -> Result<Vec<Record>, String> {
     let mut out = Vec::new();
     let mut hex_ids = true;
     for (i, line) in text.lines().enumerate() {
@@ -283,6 +311,9 @@ pub fn read_asc(text: &str) -> Result<Vec<Record>, String> {
         }
         if !matches!(t[3], "Rx" | "Tx" | "RX" | "TX") {
             return Err(bad(n, "the direction is not Rx or Tx"));
+        }
+        if out.len() >= max {
+            return Err(too_many(n, max));
         }
         match t[4] {
             "r" | "R" => {
@@ -420,6 +451,24 @@ mod tests {
         assert!(e.starts_with("line 2:"), "{e}");
         assert!(read_asc("   1.0 1  123  Rx   q 0\n").is_err());
         assert!(read_asc("   1.0 1  123  Rx   d 2 0G 02\n").is_err());
+    }
+
+    #[test]
+    fn more_frames_than_the_limit_are_refused_with_the_line() {
+        let c = "(1.0) can0 123#00\n".repeat(5);
+        let e = read_max(Format::Candump, &c, 4).unwrap_err();
+        assert!(e.starts_with("line 5:") && e.contains("more than 4"), "{e}");
+        assert_eq!(read_max(Format::Candump, &c, 5).unwrap().len(), 5);
+        let a = format!("base hex\n{}", "   1.0 1  123  Rx   d 1 00\n".repeat(3));
+        let e = read_max(Format::Asc, &a, 2).unwrap_err();
+        assert!(e.starts_with("line 4:"), "{e}");
+        assert_eq!(read_max(Format::Asc, &a, 3).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn candump_fd_and_flag_lines_are_refused() {
+        assert!(read_candump("(1.0) can0 123##1DEADBEEF\n").is_err());
+        assert!(read_candump("(1.0) can0 123#00 B\n").is_err());
     }
 
     #[test]

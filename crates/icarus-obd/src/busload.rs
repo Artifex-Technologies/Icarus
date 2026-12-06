@@ -9,7 +9,8 @@ pub const WINDOW_S: f64 = 1.0;
 
 /// The bits one classical CAN data frame takes on the wire: the fields (47 for an 11-bit ID, 67 for a 29-bit one, with the
 /// 3 bits of interframe space, plus 8 per data byte) and the stuff bits at their worst (one after every 5 equal bits in
-/// the stuffed part). The real load is at or under it.
+/// the stuffed part). The real load is at or under it (by up to about a fifth). Only data frames are counted: SocketCAN
+/// does not hand over remote and error frames, so a bus's load from it leaves them out.
 pub fn frame_bits(ext: bool, len: usize) -> u32 {
     let len = len.min(8) as u32;
     let (fixed, stuffed) = if ext { (67, 54) } else { (47, 34) };
@@ -88,6 +89,7 @@ mod tests {
         send(&mut m, 0.0, 200, 100.0);
         let (fps, pct) = (m.frames_per_second(1.99), m.percent(1.99).unwrap());
         assert!((fps - 100.0).abs() < 2.0, "{fps}");
+        // the worst-case stuffing is assumed, so this is an upper bound (about 2.2 with none)
         assert!((pct - 2.7).abs() < 0.1, "{pct}");
         // from 2 s on, 200 frames a second
         send(&mut m, 2.0, 400, 200.0);
