@@ -246,10 +246,34 @@ pub struct BusView {
     pub frames: u64,
     pub running: bool,
     pub ended: Option<String>,
+    /// Seconds into the watch (or the capture) this view is of.
+    pub at: f64,
+    /// Bus load in percent over the last second, when the bit rate is known (ICA-248), and frames a second.
+    pub load: Option<f64>,
+    pub fps: f64,
+    pub bitrate: Option<u32>,
+    /// The CAN interface's state and error counters, where it tells them (SocketCAN).
+    pub link: Option<icarus_obd::socketcan::LinkState>,
+    /// The frames seen, kept for saving as candump's or Vector's file (ICA-247): sent with the last view only.
+    pub capture: Vec<icarus_obd::canlog::Record>,
 }
 
-fn view(a: &icarus_obd::bus::Analyzer, now: f64, running: bool, ended: Option<String>) -> BusView {
+/// The most frames a watch keeps to be saved (the rest are counted and shown, not kept).
+pub const CAPTURE_MAX: usize = 200_000;
+
+pub(crate) fn view(
+    a: &icarus_obd::bus::Analyzer,
+    now: f64,
+    running: bool,
+    ended: Option<String>,
+) -> BusView {
     BusView {
+        at: now,
+        load: a.load.percent(now),
+        fps: a.load.frames_per_second(now),
+        bitrate: a.load.bitrate,
+        link: None,
+        capture: Vec::new(),
         rows: a
             .ids
             .iter()
@@ -1291,6 +1315,9 @@ pub(crate) fn run_paced(
                 let mut a = icarus_obd::bus::Analyzer::watching(fence()).answering(&profiles);
                 let t0 = Instant::now();
                 let mut last_view = Instant::now();
+                let link_state: std::cell::Cell<Option<icarus_obd::socketcan::LinkState>> =
+                    Default::default();
+                let mut captured: Vec<icarus_obd::canlog::Record> = Vec::new();
                 let mut pending: Option<Cmd> = None;
                 // keep watching? (a stop or any other command ends it; another command is handled afterwards)
                 let mut go_on =
@@ -1309,6 +1336,7 @@ pub(crate) fn run_paced(
                             last_view = Instant::now();
                             let mut v = view(a, t0.elapsed().as_secs_f64(), true, None);
                             v.learning = learning;
+                            v.link = link_state.get();
                             send(Event::Bus(Box::new(v)));
                         }
                         true
@@ -1328,13 +1356,28 @@ pub(crate) fn run_paced(
                         Err(x) => Err(x),
                         Ok(mut watch) => {
                             what = watch.words();
+                            a.load.bitrate = watch.bitrate();
+                            let mut last_link = Instant::now() - Duration::from_secs(10);
                             let watched = loop {
                                 match watch
                                     .read(Duration::from_millis(50), t0.elapsed().as_secs_f64())
                                 {
-                                    Ok(Some(f)) => a.add(&f),
+                                    Ok(Some(f)) => {
+                                        if captured.len() < CAPTURE_MAX {
+                                            captured.push((&f).into());
+                                        }
+                                        a.add(&f)
+                                    }
                                     Ok(None) => {}
                                     Err(x) => break Err(x.to_string()),
+                                }
+                                // the interface's own state and counters, read twice a second (no frame is sent)
+                                if last_link.elapsed() >= Duration::from_millis(500) {
+                                    last_link = Instant::now();
+                                    link_state.set(watch.link_state());
+                                    if let Some(l) = link_state.get().and_then(|l| l.bitrate) {
+                                        a.load.bitrate = Some(l);
+                                    }
                                 }
                                 if !go_on(&mut a, &mut pending) {
                                     break Ok("stopped".to_string());
@@ -1357,6 +1400,9 @@ pub(crate) fn run_paced(
                                     proto,
                                     t0.elapsed().as_secs_f64(),
                                 ) {
+                                    if captured.len() < CAPTURE_MAX {
+                                        captured.push((&f).into());
+                                    }
                                     a.add(&f);
                                 }
                                 go_on(&mut a, &mut pending)
@@ -1380,6 +1426,8 @@ pub(crate) fn run_paced(
                 a.finish();
                 let mut last = view(&a, t0.elapsed().as_secs_f64(), false, Some(ended));
                 last.learning = learning;
+                last.link = link_state.get();
+                last.capture = captured;
                 if learning {
                     let vehicle = match vin.as_deref() {
                         Some(v) if v == icarus_obd::sim::VIN => "the simulated vehicle".to_string(),

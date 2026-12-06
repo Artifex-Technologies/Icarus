@@ -217,3 +217,9 @@ serial identifier) is in the file. I treat one as private until I have read it.
   side whose turn it is, which can be wrong, and the import's notes say how many times that happened. A capture with
   directions (link type 201, PacketLogger) never has this problem.
 
+
+## Bus captures in other tools formats (ICA-247)
+
+`icarus bus watch ... --save FILE.log` writes the frames as candump log lines and `--save FILE.asc` as Vector ASC; the extension picks the format (remote frames and extended IDs survive). The Bus page opens either (up to 64 MiB; a bad line is refused with its number) and saves the last watch the same way.
+
+Bus load, frames a second and, on SocketCAN, the controller state and error counters show on the Bus page (ICA-248). With a DBC open, up to six decoded signals can be graphed over time (ICA-249). All of it only reads.

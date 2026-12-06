@@ -4027,7 +4027,7 @@ fn bus_watch(
 ) -> Result<bus::Analyzer, String> {
     if a.first().map(String::as_str) != Some("watch") {
         return Err(
-            "usage: icarus bus watch (--adapter A [--protocol N] | --can can0 | --adapter slcan:/dev/ttyACM0) [--seconds N] [--raw] [--diagnostic] [--j1939] [--dbc FILE]"
+            "usage: icarus bus watch (--adapter A [--protocol N] | --can can0 | --adapter slcan:/dev/ttyACM0) [--seconds N] [--raw] [--diagnostic] [--j1939] [--dbc FILE] [--save FILE.log|FILE.asc]"
                 .into(),
         );
     }
@@ -4043,7 +4043,24 @@ fn bus_watch(
         .filter(|x| *x != "--raw" && *x != "--diagnostic" && *x != "--j1939")
         .cloned()
         .collect();
-    let args = parse_args(&rest, &["adapter", "can", "seconds", "protocol", "dbc"])?;
+    let args = parse_args(
+        &rest,
+        &["adapter", "can", "seconds", "protocol", "dbc", "save"],
+    )?;
+    // --save: the frames written as candump's log (.log) or Vector's ASC (.asc) when the watch ends (ICA-247)
+    let save = args
+        .opt("save")
+        .map(|p| {
+            icarus_obd::canlog::Format::from_path(p)
+                .map(|f| (p.to_string(), f))
+                .ok_or("--save needs a file name ending in .log (candump) or .asc (Vector)")
+        })
+        .transpose()?;
+    let began_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut saved_frames: Vec<icarus_obd::canlog::Record> = Vec::new();
     // a CAN database (ICA-6): what each ID's bytes mean, shown after the table
     let dbc = args
         .opt("dbc")
@@ -4091,6 +4108,9 @@ fn bus_watch(
                         .collect::<Vec<_>>()
                         .join(" ")
                 );
+            }
+            if save.is_some() && saved_frames.len() < 5_000_000 {
+                saved_frames.push((&f).into());
             }
             an.add(&f);
         }
@@ -4145,6 +4165,12 @@ fn bus_watch(
         })
         .map_err(e)?
     };
+    if let Some((path, format)) = &save {
+        let iface = can_interface(&args).unwrap_or_else(|| "can0".into());
+        let text = icarus_obd::canlog::write(*format, &saved_frames, &iface, began_unix);
+        std::fs::write(path, text).map_err(|x| format!("{path}: {x}"))?;
+        eprintln!("saved {} frames to {path}", saved_frames.len());
+    }
     let now = start.elapsed().as_secs_f64();
     println!(
         "\n{} frames, {} IDs ({ended}). Bytes that changed in the last second are marked *:",
@@ -6046,6 +6072,51 @@ mod tests {
         let args = parse_args(&a[1..3], &["adapter"]).unwrap();
         let why = connect(&args).err().unwrap();
         assert!(why.contains("listen-only"), "{why}");
+    }
+
+    /// ICA-247: `--save FILE.asc` / `FILE.log` writes the watched frames in the other tools' formats, and they read back.
+    #[test]
+    fn bus_watch_saves_candump_and_asc() {
+        use icarus_obd::slcan::recorded::Session;
+        let dir = icarus_obd::TestDir::new("bus-save");
+        for name in ["w.log", "w.asc"] {
+            let (session, _sent) = Session::new(&["t2C48031AF8001C000000", "T18DAF1103410D00"]);
+            let session = std::cell::RefCell::new(Some(session));
+            let file = dir.path().join(name).display().to_string();
+            let a: Vec<String> = [
+                "watch",
+                "--adapter",
+                "slcan:/dev/ttyACM0",
+                "--seconds",
+                "0.3",
+                "--save",
+                &file,
+            ]
+            .map(String::from)
+            .to_vec();
+            bus_watch(
+                &a,
+                &|_, _| Ok(Box::new(session.borrow_mut().take().unwrap())),
+                icarus_obd::fence::Fence::default(),
+                &[],
+            )
+            .unwrap();
+            let got = icarus_obd::canlog::read_file(&file).unwrap();
+            let ids: Vec<(u32, bool)> = got.iter().map(|r| (r.id, r.ext)).collect();
+            assert_eq!(ids, [(0x2C4, false), (0x18DA_F110, true)], "{name}");
+        }
+        let a: Vec<String> = ["watch", "--can", "can0", "--save", "x.txt"]
+            .map(String::from)
+            .to_vec();
+        let e = bus_watch(
+            &a,
+            &|_, _| unreachable!(),
+            icarus_obd::fence::Fence::default(),
+            &[],
+        )
+        .err()
+        .unwrap();
+        assert!(e.contains(".log"), "{e}");
     }
 
     /// A stand-in SLCAN adapter that streams its lines once listening, then fails as an unplugged one does.

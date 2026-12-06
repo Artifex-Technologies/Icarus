@@ -228,6 +228,8 @@ pub struct Analyzer {
     /// Sarina, to work out.
     pub notes: Vec<String>,
     pub frames: u64,
+    /// Bus load and frames a second (ICA-248).
+    pub load: crate::busload::LoadMeter,
     /// Diagnostic messages described so far (the log keeps only the last 500).
     pub logged: u64,
     /// J1939 (heavy-duty vehicles, ICA-94): the 29-bit frames read as parameter groups, when the bus is J1939; a change in
@@ -355,6 +357,7 @@ impl Analyzer {
     pub fn add(&mut self, f: &Frame) {
         self.frames += 1;
         self.now = f.at;
+        self.load.add(f);
         self.expire(|at| f.at - at > ANSWER_WAIT + ANSWER_SLACK);
         let s = self.ids.entry(f.id).or_insert_with(|| IdStats {
             first: f.at,
