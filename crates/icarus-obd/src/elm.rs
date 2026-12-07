@@ -65,7 +65,13 @@ pub fn connect_target_as(
         }
         t => {
             let connected = t.open().map_err(|e| e.to_string()).and_then(|port| {
-                Elm::connect_with(port, Reset::Full, search).map_err(|e| e.to_string())
+                Elm::connect_hinted_with(
+                    port,
+                    Reset::Full,
+                    search,
+                    &crate::record::last_used_hint(),
+                )
+                .map_err(|e| e.to_string())
             });
             match (connected, t) {
                 (Ok(elm), _) => Ok((elm, None)),
@@ -357,7 +363,7 @@ fn connect_serial(
     open: &mut dyn FnMut(u32) -> io::Result<Box<dyn Port>>,
 ) -> Result<(Elm, Option<String>), String> {
     connect_serial_with(path, first, open, &|p, reset| {
-        Elm::connect_with(p, reset, search)
+        Elm::connect_hinted_with(p, reset, search, &crate::record::last_used_hint())
     })
 }
 
@@ -849,8 +855,8 @@ impl Elm {
 
     /// `connect`, knowing what the vehicle's record says of its protocol (`ProtocolHint`, ICA-171): the protocol that
     /// last answered is tried first, then the automatic search, then (only where the record or profile allows it) the
-    /// older protocols one by one. Nothing in the window or the command passes a hint yet: the record is kept by VIN,
-    /// which is not known before a connection, so this is a library entry until a last-used vehicle can be named.
+    /// older protocols one by one. `connect_target_as`, which the window and
+    /// the command open every adapter through, passes the last-used vehicle's hint (`record::last_used_hint`).
     pub fn connect_hinted(port: Box<dyn Port>, hint: &ProtocolHint) -> Result<Elm, ObdError> {
         Elm::connect_hinted_with(port, Reset::Full, Search::ObdIi, hint)
     }

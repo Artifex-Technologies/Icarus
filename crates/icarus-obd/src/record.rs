@@ -369,7 +369,77 @@ pub fn merge(vin: &str, outcomes: &[Outcome], adapter: &str, protocol: &str) -> 
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    merge_in(&path(vin)?, outcomes, adapter, protocol, now)
+    merge_in(&path(vin)?, outcomes, adapter, protocol, now)?;
+    // the vehicle a next connection is most likely to meet again (ICA-171); a pointer that cannot be written costs only the hint
+    let _ = note_last_used(vin);
+    Ok(())
+}
+
+/// The small pointer to the last-used vehicle (ICA-171): `last-vehicle.json` in Icarus's state folder, beside the action
+/// log. The garage record is keyed by VIN, which is not known before the adapter connects, so the next connection takes
+/// its protocol hint from the vehicle named here. It holds a VIN, so it stays on this computer and outside the repository.
+///
+/// Where tests run (`cargo test`, or a build with the `test-home` feature) there is none unless a test names one (a test's
+/// own file, `POINTER`), so tests running side by side never leak a vehicle into each other's connections.
+pub fn last_used_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        POINTER.with(|p| p.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        if crate::test_home_active() {
+            return None;
+        }
+        crate::audit::path().and_then(|p| p.parent().map(|d| d.join("last-vehicle.json")))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pointer file a test uses in place of the state folder's.
+    static POINTER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Names `vin` as the last-used vehicle, when its record is kept at all (`kept_for`'s rule).
+pub fn note_last_used(vin: &str) -> Result<(), String> {
+    if !kept_for(vin) {
+        return Ok(());
+    }
+    let file = last_used_path().ok_or("no state folder")?;
+    note_last_used_in(&file, vin)
+}
+
+fn note_last_used_in(file: &Path, vin: &str) -> Result<(), String> {
+    crate::guest::writes("the last-used vehicle")?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text = serde_json::json!({ "vin": vin }).to_string();
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// What the last-used vehicle's record says of its protocol (`Record::hint`), for the connection about to be made. With
+/// no pointer, no record, a guest or bench session, or a vehicle whose record is not kept, the default: the automatic
+/// search alone, as every connection made before.
+pub fn last_used_hint() -> crate::elm::ProtocolHint {
+    match last_used_path() {
+        Some(file) => hint_from(&file),
+        None => Default::default(),
+    }
+}
+
+fn hint_from(pointer: &Path) -> crate::elm::ProtocolHint {
+    let vin = std::fs::read(pointer)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("vin")?.as_str().map(str::to_string));
+    match vin {
+        Some(vin) if kept_for(&vin) => path(&vin).map(|f| load_in(&f).hint()).unwrap_or_default(),
+        _ => Default::default(),
+    }
 }
 
 /// The modules at `places` (request ID, address byte) changed (ICA-229: another calibration): in `vin`'s record, what
@@ -393,6 +463,99 @@ mod tests {
     use super::*;
     use crate::elm::Elm;
     use crate::link::Link;
+
+    fn protocol_log(sent: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| c.starts_with("ATSP") || c.starts_with("ATTP") || c == "ATPC")
+            .collect()
+    }
+
+    /// A made-up vehicle for the pointer tests, its record and the pointer in a folder of their own.
+    const MADE_UP: &str = "ZZFICARUSLASTUS01";
+
+    fn answered() -> Outcome {
+        Outcome {
+            tx: 0x7E0,
+            ext: None,
+            request: vec![0x01, 0x00],
+            got: Got::Data(6),
+            sum: None,
+        }
+    }
+
+    /// ICA-171: the last-used pointer names the vehicle a connection takes its hint from. With none, or one naming a
+    /// vehicle with no record, the hint is the default and a connection is the automatic search alone, as before; the
+    /// simulated vehicle connected again starts with the protocol that answered the first time.
+    #[test]
+    fn a_connection_starts_with_the_last_used_vehicles_protocol() {
+        use crate::sim::recording::Recorder;
+        let dir = crate::TestDir::new("last-used");
+        let pointer = dir.path().join("last-vehicle.json");
+        // no pointer: the default hint, and today's connection (ATSP0 alone)
+        assert_eq!(hint_from(&pointer), Default::default());
+        let (port, sent) = Recorder::new(crate::sim::SimCar::new());
+        let first = Elm::connect_hinted(Box::new(port), &hint_from(&pointer)).unwrap();
+        assert_eq!(protocol_log(&sent), ["ATSP0"]);
+        // the pointer names a vehicle whose record holds nothing yet: still the default
+        let file = path(MADE_UP).unwrap();
+        let _ = std::fs::remove_file(&file);
+        note_last_used_in(&pointer, MADE_UP).unwrap();
+        assert_eq!(hint_from(&pointer), Default::default());
+        // what the first connection learned goes into the record, as `merge` does
+        merge_in(&file, &[answered()], "sim", first.protocol.describe(), 1).unwrap();
+        let hint = hint_from(&pointer);
+        assert_eq!(hint.last, Some(6));
+        assert!(hint.allowed.is_empty());
+        // the second connection: the remembered protocol first, no search
+        let (port, sent) = Recorder::new(crate::sim::SimCar::new());
+        Elm::connect_hinted(Box::new(port), &hint).unwrap();
+        assert_eq!(protocol_log(&sent), ["ATTP6"]);
+        // through the one entry the window and the command open adapters by
+        POINTER.with(|p| *p.borrow_mut() = Some(pointer.clone()));
+        assert_eq!(last_used_hint(), hint);
+        let target = crate::port::Target::parse("sim").unwrap();
+        assert!(crate::elm::connect_target_as(&target, crate::elm::Search::ObdIi).is_ok());
+        POINTER.with(|p| *p.borrow_mut() = None);
+        assert_eq!(last_used_hint(), Default::default());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// ICA-171: a vehicle whose record says CAN, 11-bit, 500 kbit/s (the Tacoma's) is, when it does not answer, tried on
+    /// the automatic search and nothing else: never ATSP8 or ATSP9 (a wrong rate, ICA-107), never a K-line or J1850
+    /// protocol (pin 7 is SIL). A pre-CAN vehicle's record lets the older protocols be tried, and finds a vehicle the
+    /// search misses.
+    #[test]
+    fn a_record_that_says_can_never_lets_another_rate_or_the_k_line_be_tried() {
+        use crate::sim::recording::Recorder;
+        let can = Record {
+            last_protocol: protocol_number(crate::elm::Protocol::Can11At500.describe()),
+            ..Default::default()
+        };
+        assert_eq!(can.last_protocol, Some(6));
+        let (port, sent) = Recorder::new(crate::sim::SimCar::pre_can_hidden_from_search(4));
+        let err = Elm::connect_hinted(Box::new(port), &can.hint())
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the adapter answers, but no vehicle does"),
+            "{err}"
+        );
+        let log = protocol_log(&sent);
+        assert_eq!(log, ["ATTP6", "ATPC", "ATSP0"]);
+        assert!(!log.iter().any(|c| c == "ATSP8" || c == "ATSP9"), "{log:?}");
+        // an older vehicle's record: the search misses it, the allowed protocols find it
+        let old = Record {
+            last_protocol: Some(2),
+            ..Default::default()
+        };
+        let (port, _) = Recorder::new(crate::sim::SimCar::pre_can_hidden_from_search(4));
+        let elm = Elm::connect_hinted(Box::new(port), &old.hint()).unwrap();
+        assert_eq!(elm.protocol, crate::elm::Protocol::Kwp5Baud);
+    }
 
     /// ICA-71: the simulated vehicle connected twice: the second identity read sends fewer requests (the identifiers it
     /// refused for good are not asked again) and gives the same values and the same notes; a security refusal or a busy one

@@ -1705,12 +1705,16 @@ a refusal for now (conditions not correct, an incorrect length) is asked again o
 The conditions (voltage, codes, road speed 0) are checked before the first module's identity read, identity-only modules
 included.
 
-### Labels for found identifiers (ICA-129, partial)
+### Labels for found identifiers (ICA-129)
 
-`crates/icarus-obd/src/labels.rs`: **a tested library that no command calls yet**: `icarus obd checklist` prints the steps
-and `icarus obd dbc` loads a DBC file and counts what it names; nothing yet turns `obd suggest` or `icarus learn` output into
-stored proposals, nothing enters marks (so no command reads the speed for the lock below), and `map_frames` has no
-caller. The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
+`crates/icarus-obd/src/labels.rs`, called by two commands. `icarus obd checklist` prints the steps, and with `--step N
+--speed MPH [--who driver|passenger|afterward] [--at SECONDS]` enters a mark through `Checklist::enter`: locked (refused)
+while the speed is above 0 or not given, a passenger may mark a drive step, and a shift or the door only a standing vehicle;
+`--who afterward` adds one from the timeline. `icarus obd dbc [FILE] [--reads RUN] [--frames CAPTURE] [--store NAME]` loads
+a DBC file and counts what it names, labels each unnamed byte of a run kept by `obd suggest` (`label_reads`: features,
+scaling guesses, `propose`) and maps a candump or ASC capture's broadcast frames (`map_frames`, by the DBC's names where it
+has them); every result is shown with its evidence and stored unverified (`store_in`). Nothing is written into a vehicle's
+profile, nothing is sent to a vehicle, and confirming a proposal stays a step I type (ICA-73, not built). The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
 (`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
 field changes, only rising or falling, a counter by a fixed step that wraps, zero while the engine is off, the lag at which it
 follows a standard value), scaling guesses checked against the standard values (x-40 as degrees C or F, rpm as x/4, km/h or
@@ -2169,9 +2173,12 @@ the adapter's memory).
   a 500 kbit/s bus is ICA-107's wrong-rate transmission) or a K-line or J1850 protocol; the automatic search (`ATSP0`)
   that follows a failed remembered protocol is the adapter's own and may initialize those lines itself. Nothing answering
   says "the adapter answers, but no vehicle does", after the OBD-over-UDS probe where the caller reads such a vehicle.
-  **Library only for now:** no connect site in the window or the command passes a hint, since the record is kept by VIN
-  and the VIN is not known before connecting (a last-used-vehicle lookup is still to do); `connect` is `ATSP0` alone, as
-  before. With the adapter's memory function on, a protocol found valid may be stored as its default as before
+  **Wired:** every adapter the window and the command open goes through `elm::connect_target_as`, which passes
+  `record::last_used_hint()`: the VIN is not known before connecting, so a small pointer (`last-vehicle.json` in the state
+  folder, beside the action log) names the last vehicle whose record was kept (`record::merge` writes it), and its record
+  gives the hint. With no pointer, no record, a guest or bench session, or a record naming no protocol, the hint is the
+  default and a connection is `ATSP0` alone, exactly as before (`Elm::connect` itself never takes a hint).
+  With the adapter's memory function on, a protocol found valid may be stored as its default as before
   (ICA-238); nothing here sets one or changes that function.
 
 ## Tasks (ICA-144)
