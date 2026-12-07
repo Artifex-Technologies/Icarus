@@ -1,0 +1,14 @@
+# ECM hardware families (ICA-195): which engine computer label numbers are the same hardware, held as data with the
+# bulletins each grouping rests on. This is an inference from Toyota's reflash bulletins (a bulletin that lists the same
+# reflash for these part numbers treats them as one family), not a fact read off an ECM: it stays an inference until bench
+# identity reads confirm it (ICA-157's "same-part"). Label numbers are part numbers, never a vehicle's data.
+
+[[family]]
+name = "2016-2017 automatic"
+parts = ["89661-04K50", "89661-04K51", "89661-04K52", "89661-04K53", "89661-04K54", "89661-04K55"]
+sources = ["T-SB-0077-16", "T-SB-0062-18"]
+
+[[family]]
+name = "6MT (manual)"
+parts = ["89661-04K60", "89661-04K61", "89661-04K62", "89661-04K63", "89661-04K64"]
+sources = ["T-SB-0043-20"]

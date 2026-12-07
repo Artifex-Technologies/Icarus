@@ -18,6 +18,7 @@ mod bench;
 mod data;
 mod doip;
 mod dyno;
+mod ecu;
 mod fuel;
 mod gps;
 mod hunt;
@@ -589,6 +590,29 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
                                              CPU, the VIN masked, the identity values, engine and road speed (both must
                                              be 0), PID 42 beside the adapter's reading, codes and monitors (never
                                              cleared), and this computer's charger and battery for information
+  icarus ecu swap before LABEL --adapter A [--part N] [--photo FILE] [--backup VAULT-LABEL] [--status TX:RX:DID,...]
+                  [--replacement-part N --replacement-bench BENCH-LABEL]
+                                             a checklist before an engine computer swap, read-only (the bench check's
+                                             allow-list, and 19 02): the installed ECM's calibration IDs and CVNs, VIN
+                                             (masked), ECU names, the label's part number as typed, a photo's path, the
+                                             codes of every module in the profile and the immobilizer-related ones
+                                             (B2799), any listed read-only status of a key module (identity reads only,
+                                             through the fence), and whether a verified whole backup is in the vault (else
+                                             a warning). With --replacement-part: its label number must be in the same
+                                             hardware family (data with bulletin sources; an inference from the reflash
+                                             bulletins), a bench baseline must exist (--replacement-bench) and its
+                                             calibration IDs are checked against Toyota's published ones
+                                             (~/.config/icarus/ecm-calibrations.toml, ids = [...]). Kept in
+                                             ~/Documents/Icarus/Swaps/LABEL, outside any repository
+  icarus ecu swap after LABEL --adapter A    reads again and sets it beside the before: \"VIN differs: Toyota VIN write
+                                             needed\", \"B2799: Toyota registration needed\", and Toyota's steps (the VIN
+                                             written with Techstream, the ECU communication ID registered per TIS, B2799
+                                             cleared). Icarus performs none of them; key and pairing registration stay
+                                             Toyota's
+  icarus ecu recover --adapter A [--swap LABEL] [--where bench] [--boot asserted|released] [--backup VAULT-LABEL]
+                  [--bench-tried yes]        the recovery ladder's advisor (docs/RECOVERY.md): reads only, names the next
+                                             rung from what the ECU answers (silent, programming-only, a wrong identity,
+                                             codes); a cable on USB; performs no rung
   icarus bench list                          every baseline kept, by label, with its calibration IDs and whether it is
                                              as written (its SHA-256)
   icarus bench compare A B                   what changed from A to B (each a label, for its newest baseline, or a
@@ -822,6 +846,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("obd") => cmd_obd(&args[1..]),
         Some("bench") => bench::cmd_bench(&args[1..]),
         Some("backup") => backup::cmd_backup(&args[1..]),
+        Some("ecu") => ecu::cmd_ecu(&args[1..]),
         Some("doip") => doip::cmd_doip(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),
         Some("vehicles") => cmd_vehicles(),

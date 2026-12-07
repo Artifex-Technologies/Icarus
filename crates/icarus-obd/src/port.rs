@@ -21,6 +21,11 @@ pub trait Port {
     fn stand_in(&self) -> Option<crate::link::StandIn> {
         None
     }
+    /// Whether this port reaches a bench engine computer of the simulator (`sim:bench`), alone on its bus: the one place a bus
+    /// watch may acknowledge frames (`Elm::acknowledge_on_bench`, ICA-198). Never true of a port that may reach a vehicle.
+    fn bench_ecu(&self) -> bool {
+        false
+    }
     /// The speed this computer's side of a serial line runs at (baud), when this port is a serial line whose speed can be
     /// changed (`open_serial`); None for anything else (a Bluetooth socket, TCP, a stand-in). The adapter is asked to
     /// change its own (`Elm::monitor_ids`) only when the port has a speed and is `wired` too: `/dev/rfcomm0` or a pty

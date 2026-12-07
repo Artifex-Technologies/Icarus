@@ -610,6 +610,42 @@ The immobilizer rules (my decisions, 2026-11-27), which every later write and to
 - No reverse-engineered immobilizer security.
 - Boot-mode writes only to calibration sectors or bench recovery.
 
+## ECM swap checklist, recovery ladder, bench acknowledge (ICA-195, ICA-196, ICA-198)
+
+`crates/icarus-obd/src/ecuswap.rs` and `recovery.rs`, `icarus ecu`. Read-only by construction: every request goes through
+`ecuswap::ReadLink`, which refuses what `lock::changes_vehicle` names, then anything off ICA-193's allow-list
+(`bench::allowed`) plus UDS `19 02`, then any address but the engine computer's and the modules the profile names; a test
+sends every kind of change at it and walks everything sent.
+
+- **`icarus ecu swap before LABEL`**: the installed ECM's calibration IDs and CVNs, VIN (kept whole in a 0600 file, shown
+  masked), ECU names, the label's part number as typed, a photo's path, codes from every module in the profile (a fenced key
+  module is not asked, ICA-101), the immobilizer-related codes (`ecuswap::IMMOBILIZER_CODES`: B2799), any status read the
+  profile lists for a key module (`--status TX:RX:DID`, identity reads only), and whether ICA-156's vault holds a verified
+  whole backup of this ECM (else a warning). With `--replacement-part N --replacement-bench LABEL`: the label number must be
+  in the same hardware family (`data/ecm-families.toml`, with bulletin sources: 2016-2017 automatic 89661-04K50 to 04K55,
+  T-SB-0077-16 and T-SB-0062-18; the 6MT's 04K60 to 04K64 are another family, T-SB-0043-20; an inference from the reflash
+  bulletins until bench identity reads confirm it, ICA-157's same-part, which is not built, so nothing here confirms it), a
+  bench baseline must exist for it, and its calibration IDs are checked against Toyota's published IDs
+  (`~/.config/icarus/ecm-calibrations.toml`, `ids = [...]`; Icarus ships none, and says so when there is no list).
+- **`icarus ecu swap after LABEL`**: reads again and diffs against the before: "VIN differs: Toyota VIN write needed",
+  "B2799: Toyota registration needed", then Toyota's steps (VIN written with Techstream, ECU communication ID registered per
+  TIS, B2799 cleared). Icarus performs none; key and pairing registration stay Toyota's. The records and the diff (VINs
+  masked) are in `~/Documents/Icarus/Swaps/LABEL` (0700/0600), refused inside a git working tree.
+- **Nothing of it reaches a model**: no `icarus mcp` tool, so no immobilizer status or code goes to Norn or an assistant
+  (CONTRACTS test).
+- **`icarus ecu recover`**: the recovery ladder's advisor, [RECOVERY.md](RECOVERY.md). It names the next rung from what the
+  ECU answers (silent, tester present only, a wrong identity, codes, a dropped link) and performs none. The simulator's
+  bench ECM can be left in each failed state (`sim:bench:fault=sag|interrupted-read|eeprom|boot`, `simecu::Fault`) and put
+  back only by the act that fits (`simecu::EcuState::act`); the rehearsals in `recovery.rs` run each one to a recovered ECM
+  with the identity expected.
+- **A bench-only acknowledge mode** (ICA-198): a bus watch never acknowledges frames (`ATCSM1`, and `STCMM0` on an STN
+  chip), so on a bench the ECM's own frames go unacknowledged and it sits error-passive, which is harmless.
+  `Elm::acknowledge_on_bench` lets one watch send `ATCSM0` (`STCMM1` on an STN) instead, only in a bench session
+  (`bench::on`) on the simulator's bench ECM alone on its bus (`Port::bench_ecu`), and `monitor_ids` asks both again before
+  it sends it; on any other path it is refused with nothing sent (tests: the simulated vehicle, the bench ECM fitted in it,
+  an OBDLink). The ELM327 data sheet says turning silent monitoring off is sometimes preferred for bench testing. No command
+  line asks for it yet; a truck watch is always silent.
+
 ## Which adapter the window connects to (ICA-233)
 
 `crates/icarus-app/src/autoconn.rs` decides, `scout.rs` looks, `connlog.rs` keeps the record, and
@@ -1370,7 +1406,7 @@ trying the bench rules before a real one is on my bench. The rules it keeps:
    simulated vehicle's own. Three of its codes are SAE J2012's own; B2799 is in the range J2012 leaves to the maker,
    and its meaning (the engine immobilizer system) is Toyota's.
 
-The programming side (sessions, security access, erasing and downloading, boot mode, faults on demand) is not in it.
+The programming side (sessions, security access, erasing and downloading, boot mode) is not in it. What a failed outside-tool task leaves behind is: `fault=sag|interrupted-read|eeprom|boot` (ICA-196), with `vin=truck` and `cal=other` beside them for ICA-195.
 
 ## Checking a bench ECM (ICA-193)
 
