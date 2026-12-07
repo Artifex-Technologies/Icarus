@@ -296,14 +296,23 @@ fn a_dbc_is_read_only_from_my_own_copy_after_its_license_is_checked() {
     // no license: not read
     let e = load_dbc(&file).unwrap_err();
     assert!(e.contains("license"), "{e}");
+    // a license file that does not name the project proves nothing about this file
     std::fs::write(
         dir.path().join("LICENSE"),
         "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n",
     )
     .unwrap();
+    assert!(load_dbc(&file).is_err());
+    std::fs::write(
+        dir.path().join("LICENSE"),
+        "MIT License\n\nCopyright (c) opendbc\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n",
+    )
+    .unwrap();
     let dbc = load_dbc(&file).unwrap();
     assert_eq!(dbc.license, "MIT");
-    assert_eq!(dbc.file, file.display().to_string());
+    // the name and the hash, never the folder
+    assert_eq!(dbc.file, "toyota_test.dbc");
+    assert_eq!(dbc.sha256.len(), 64);
     assert_eq!(dbc.messages.len(), 2);
     assert_eq!(dbc.messages[0].signals.len(), 2);
     // a copy inside a repository is refused, license or no
@@ -334,7 +343,7 @@ fn a_proposal_from_a_dbc_names_that_file_and_is_never_in_a_profile() {
     std::fs::write(&file, DBC).unwrap();
     std::fs::write(
         dir.path().join("LICENSE"),
-        "MIT License\n\nPermission is hereby granted, free of charge, to any person",
+        "MIT License\n\nCopyright (c) opendbc\n\nPermission is hereby granted, free of charge, to any person",
     )
     .unwrap();
     let dbc = load_dbc(&file).unwrap();
@@ -346,10 +355,13 @@ fn a_proposal_from_a_dbc_names_that_file_and_is_never_in_a_profile() {
         .collect();
     assert_eq!(rpm.len(), 1, "{props:#?}");
     assert!(
-        rpm[0].source.contains(&file.display().to_string()),
+        rpm[0].source.contains("opendbc_toyota.dbc") && rpm[0].source.contains(&dbc.sha256),
         "{}",
         rpm[0].source
     );
+    // no folder, so no home folder or user name, in what is stored
+    let folder = dir.path().display().to_string();
+    assert!(!rpm[0].source.contains(&folder), "{}", rpm[0].source);
     assert!(rpm[0].source.contains("license MIT"));
     assert_eq!(rpm[0].status, "unverified");
     assert_eq!(rpm[0].unit, "rpm");
@@ -385,4 +397,50 @@ fn a_motorola_and_an_intel_signal_are_read_from_their_bits() {
     assert!(!a.big_endian);
     assert_eq!(a.value(&[0x2A, 0, 0, 0, 0, 0, 0, 0]), Some(42.0));
     assert_eq!(a.value(&[]), None);
+}
+
+#[test]
+fn a_license_is_matched_whole_and_only_where_it_belongs_to_the_file() {
+    // identifiers match whole: "permit" and "limited" are not MIT
+    for odd in [
+        "// SPDX-License-Identifier: permit-all",
+        "// SPDX-License-Identifier: limited-use",
+        "// SPDX-License-Identifier: MIT-like-custom",
+    ] {
+        let dir = TestDir::new("dbc-spdx");
+        let file = dir.path().join("a.dbc");
+        std::fs::write(&file, format!("{odd}\n{DBC}")).unwrap();
+        assert!(dbc_license(&file).is_err(), "{odd}");
+    }
+    let dir = TestDir::new("dbc-spdx-ok");
+    let file = dir.path().join("a.dbc");
+    std::fs::write(&file, format!("// SPDX-License-Identifier: MIT\n{DBC}")).unwrap();
+    assert_eq!(dbc_license(&file).unwrap(), "MIT");
+    std::fs::write(
+        &file,
+        format!("// SPDX-License-Identifier: GPL-3.0-or-later\n{DBC}"),
+    )
+    .unwrap();
+    assert!(dbc_license(&file).unwrap().contains("copyleft"));
+    // a license file above counts only up to the project's root, and only when it names the project
+    let top = TestDir::new("dbc-tree");
+    let deep = top.path().join("opendbc").join("opendbc").join("dbc");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("a.dbc"), DBC).unwrap();
+    std::fs::write(
+        top.path().join("opendbc").join("LICENSE"),
+        "MIT License\nopendbc\nPermission is hereby granted, free of charge",
+    )
+    .unwrap();
+    assert_eq!(dbc_license(&deep.join("a.dbc")).unwrap(), "MIT");
+    // an unrelated folder's license file above a download is not looked at
+    let down = top.path().join("Downloads").join("stuff");
+    std::fs::create_dir_all(&down).unwrap();
+    std::fs::write(down.join("a.dbc"), DBC).unwrap();
+    std::fs::write(
+        top.path().join("Downloads").join("LICENSE"),
+        "MIT License\nopendbc\nPermission is hereby granted, free of charge",
+    )
+    .unwrap();
+    assert!(dbc_license(&down.join("a.dbc")).is_err());
 }

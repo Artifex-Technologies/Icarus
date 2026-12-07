@@ -748,7 +748,7 @@ impl<'a> Call<'a> {
         let mut got = self.send(ask);
         if !confirming
             && matches!(got, Got::Refused(c) if moddata::lasting_refusal(c))
-            && (!self.after_silence_only || self.pacer.after_silence((self.tx, self.ext)))
+            && (!self.after_silence_only || self.pacer.after_no_answer((self.tx, self.ext)))
         {
             self.pacer.again(k);
             got = self.send(ask);

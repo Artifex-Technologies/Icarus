@@ -1572,10 +1572,7 @@ pub(crate) fn fetch_request_in(
     // A negative answer names no identifier, so it could be a late refusal of an earlier request: one that would drop
     // this request for the session (or be kept for the vehicle as "not there") is asked once more, paced, and believed
     // only when the module refuses again.
-    // That can only be so when the request before it, to this module, went unanswered (a late answer comes after a
-    // silence or a timeout): after a real answer, data or a refusal, the refusal is the module's own and is believed
-    // at once (ICA-126).
-    if matches!(out, Err(Outcome::Refused(c)) if lasting_refusal(c)) && pacer.after_silence(k.0) {
+    if matches!(out, Err(Outcome::Refused(c)) if lasting_refusal(c)) {
         pacer.again(k);
         out = ask(link);
     }
@@ -1740,6 +1737,8 @@ pub struct Pacer {
     slow: HashMap<Place, (Duration, u32)>,
     last_module: HashMap<Place, Instant>,
     silent: HashMap<Place, u32>,
+    /// Whether the last request to a module got a real answer (data or a refusal); a sweep asks a refusal again unless so.
+    answered: HashMap<Place, bool>,
     failed: HashMap<Key, u32>,
     dropped: HashMap<Key, String>,
     gone: HashMap<Place, String>,
@@ -1759,6 +1758,7 @@ impl Pacer {
             slow: HashMap::new(),
             last_module: HashMap::new(),
             silent: HashMap::new(),
+            answered: HashMap::new(),
             failed: HashMap::new(),
             dropped: HashMap::new(),
             gone: HashMap::new(),
@@ -1825,15 +1825,28 @@ impl Pacer {
             .map_or(Duration::ZERO, |u| u - now)
     }
 
-    /// Whether the last request to the module at `place` went unanswered (silence or a timeout): only then can a
-    /// refusal that names no identifier be a late answer to it.
-    pub(crate) fn after_silence(&self, place: Place) -> bool {
-        self.silent.get(&place).is_some_and(|n| *n > 0)
+    /// Whether the last request to the module at `place` brought no real answer (silence, a timeout, a garbled or failed
+    /// one, or none yet): only then can a refusal that names no identifier be a late answer to an earlier request. A
+    /// sweep (ICA-126) asks a refusal again only so; `fetch_request` always does.
+    pub(crate) fn after_no_answer(&self, place: Place) -> bool {
+        !self.answered.get(&place).copied().unwrap_or(false)
     }
 
     /// The pacer's clock now (a sweep's own time limits are counted on it, so tests count them without sleeping).
     pub fn now(&self) -> Instant {
         (self.now)()
+    }
+
+    /// A read of the vehicle that is no request of this pacer's (the conditions a sweep holds to): waits out the gap
+    /// first, and counts the gap from the end of it.
+    pub(crate) fn paced_other<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let now = (self.now)();
+        if let Some(u) = self.last.map(|l| l + self.gap).filter(|u| *u > now) {
+            (self.sleep)(u - now);
+        }
+        let r = f();
+        self.last = Some((self.now)());
+        r
     }
 
     /// Why the module at `place` is asked nothing more this session, if it stopped answering (`after`: three reads in
@@ -1849,18 +1862,6 @@ impl Pacer {
         if self.last.is_none() {
             self.last = Some((self.now)());
         }
-    }
-
-    /// A read of the vehicle that is no request of this pacer's (the conditions a sweep holds to): waits out the gap
-    /// first, and counts the gap from the end of it.
-    pub(crate) fn paced_other<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        let now = (self.now)();
-        if let Some(u) = self.last.map(|l| l + self.gap).filter(|u| *u > now) {
-            (self.sleep)(u - now);
-        }
-        let r = f();
-        self.last = Some((self.now)());
-        r
     }
 
     /// The pacer's own wait, for whoever sends through it (`uds::read_data_with` between the sends of one request).
@@ -1925,11 +1926,13 @@ impl Pacer {
         if !matches!(o, Outcome::Failed(_)) {
             self.failed.remove(&k);
         }
-        // a refusal is an answer: the module is there, so the silences before it no longer count in a row
-        if matches!(
+        let real = matches!(
             o,
             Outcome::Refused(_) | Outcome::Values(_) | Outcome::Short(_)
-        ) {
+        );
+        self.answered.insert(k.0, real);
+        // a refusal is an answer: the module is there, so the silences before it no longer count in a row
+        if real {
             self.silent.insert(k.0, 0);
         }
         match o {
@@ -3732,8 +3735,6 @@ mod tests {
             0,
         );
         let mut p = pacer();
-        // the request before this one went unanswered: only then can a refusal be a late one
-        p.after(k, &Outcome::Silent);
         let before = NAPS.with(|n| n.get());
         let o = read_request(&mut l, &mut p, &gates, &m, r, &Scope::default());
         assert!(
@@ -3753,9 +3754,7 @@ mod tests {
         assert!(p.before(k, None).is_ok(), "nor dropped for the session");
         // a late refusal and then silence: not believed either
         let mut l = Script(vec![vec![a(&[0x7F, 0x22, 0x31])], vec![]], 0);
-        let mut quiet = pacer();
-        quiet.after(k, &Outcome::Silent);
-        let o = read_request(&mut l, &mut quiet, &gates, &m, r, &Scope::default());
+        let o = read_request(&mut l, &mut pacer(), &gates, &m, r, &Scope::default());
         assert_eq!(o, Outcome::Silent);
         assert!(!State::default().record(kept, &o, "2026-11-14"));
         // refused twice: believed, dropped for the session and kept for the vehicle
@@ -3764,7 +3763,6 @@ mod tests {
             0,
         );
         let mut p = pacer();
-        p.after(k, &Outcome::Silent);
         let o = read_request(&mut l, &mut p, &gates, &m, r, &Scope::default());
         assert_eq!(o, Outcome::Refused(0x31));
         assert_eq!(l.1, 2);
@@ -3784,16 +3782,6 @@ mod tests {
         );
         let o = read_request(&mut l, &mut pacer(), &gates, &m, r, &Scope::default());
         assert_eq!((o, l.1), (Outcome::Refused(0x22), 1));
-        // after a real answer the refusal is the module's own: believed at once, asked once (ICA-126)
-        let mut l = Script(
-            vec![
-                vec![a(&[0x7F, 0x22, 0x31])],
-                vec![a(&[0x62, 0x1F, 0x21, 5])],
-            ],
-            0,
-        );
-        let o = read_request(&mut l, &mut pacer(), &gates, &m, r, &Scope::default());
-        assert_eq!((o, l.1), (Outcome::Refused(0x31), 1));
     }
 
     #[test]
@@ -3832,6 +3820,22 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_real_answer_means_a_refusal_is_the_modules_own() {
+        // a sweep asks a refusal again unless the module's last request got a real answer (ICA-126)
+        let mut p = pacer();
+        let k = ((0x700, None), 0x22, 0x1F01);
+        assert!(p.after_no_answer(k.0), "nothing answered yet");
+        p.after(k, &Outcome::Values(vec![]));
+        assert!(!p.after_no_answer(k.0));
+        p.after(k, &Outcome::Failed("garbled".into()));
+        assert!(p.after_no_answer(k.0), "a garbled answer is no answer");
+        p.after(k, &Outcome::Refused(0x22));
+        assert!(!p.after_no_answer(k.0), "a refusal is an answer");
+        p.after(k, &Outcome::Silent);
+        assert!(p.after_no_answer(k.0));
     }
 
     #[test]

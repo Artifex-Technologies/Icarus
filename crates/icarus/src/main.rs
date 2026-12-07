@@ -3171,9 +3171,9 @@ fn module_arg(id: &str) -> Result<vehicles::ModuleAddr, String> {
     })
 }
 
-/// `icarus obd checklist` (ICA-129): the fixed, safe list of marks to enter while reading (`labels::STEPS`). The checklist's
-/// screen is locked while road speed is above 0 or unreadable; during a short drive a passenger enters marks, or they are
-/// added afterward from the timeline.
+/// `icarus obd checklist` (ICA-129): prints the fixed, safe list of marks to enter while reading (`labels::STEPS`). It
+/// reads nothing from the vehicle and enters no mark: the lock on speed is the rule of `Checklist::enter`, which no screen
+/// or command calls yet (ICA-129 is partial).
 fn obd_checklist() -> Result<(), String> {
     say!("Marks for labeling what an unnamed identifier is (enter them with obd suggest's marks):");
     for (i, s) in icarus_obd::labels::STEPS.iter().enumerate() {
@@ -3190,20 +3190,27 @@ fn obd_checklist() -> Result<(), String> {
         );
     }
     say!(
-        "The screen is locked while the speed is above 0 or cannot be read. Shift with a foot on the brake, the parking brake set and the wheels chocked."
+        "Shift with a foot on the brake, the parking brake set and the wheels chocked; the shifts and the door are for a standing vehicle only. This command only lists the steps: it reads no speed and enters no mark (the speed lock is a rule of the library, not yet of a screen)."
     );
     Ok(())
 }
 
 /// `icarus obd dbc FILE` (ICA-129): checks a DBC file I downloaded (opendbc's Toyota file): outside any working tree of a
-/// repository, its license known, then what it names. It is read from my own copy only, never bundled; a proposal made from
-/// it names the file and stays unverified.
+/// repository, its license known (named in its own header, or in an opendbc license file in its folder), then counts what
+/// it names. It is read from my own copy only, never bundled. No command yet maps frames with it (`labels::map_frames`).
 fn obd_dbc(args: &Args) -> Result<(), String> {
     let [file] = args.pos.as_slice() else {
         return Err("usage: icarus obd dbc FILE".into());
     };
     let d = icarus_obd::labels::load_dbc(std::path::Path::new(file))?;
-    say!("{}: license {}; {} messages, {} signals (read from this copy only; nothing is kept or bundled)", d.file, d.license, d.messages.len(), d.messages.iter().map(|m| m.signals.len()).sum::<usize>());
+    say!(
+        "{}: license {}; {} messages, {} signals (sha256 {}; read from this copy only; nothing is kept or bundled)",
+        d.file,
+        d.license,
+        d.messages.len(),
+        d.messages.iter().map(|m| m.signals.len()).sum::<usize>(),
+        d.sha256
+    );
     Ok(())
 }
 

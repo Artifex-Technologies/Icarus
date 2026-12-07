@@ -1,5 +1,11 @@
 //! Labels for identifiers nothing has named (ICA-129): what the identifiers a sweep found (ICA-126, `discover::sweep`) are,
-//! without another tool. On top of what is already built (typed marks while reading, `icarus obd suggest` and `icarus
+//! without another tool.
+//!
+//! **State (partial).** This file is a library, tested but not yet called by a command: `icarus obd checklist` prints
+//! `STEPS` and `icarus obd dbc FILE` loads a DBC file and counts what it names. Nothing yet feeds `obd suggest` or `icarus
+//! learn` output through `features`, `guess_scalings` and `propose` into `store_in`, nothing enters marks through
+//! `Checklist::enter` (so no command reads the speed for the lock), and `map_frames` has no caller. The wiring is the
+//! remaining part of ICA-129. On top of what is already built (typed marks while reading, `icarus obd suggest` and `icarus
 //! learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7) this adds
 //!
 //! - **per-field features** (`features`): how often a field changes, whether it only rises or only falls, whether it counts
@@ -10,14 +16,15 @@
 //!   the standard value within the scaling's step (or 2 % of the value's range), so a different scaling does not fit;
 //! - **a fixed, safe checklist for marks** (`Checklist`): shifting P-R-N-D with a foot on the brake, the parking brake set
 //!   and the wheels chocked; during a short drive a passenger enters marks, or they are added afterward from the timeline;
-//!   the screen is locked while speed is above 0 or cannot be read (`Checklist::locked`);
+//!   the lock while speed is above 0 or cannot be read is the rule of `Checklist::enter` and `Checklist::locked`: a library
+//!   rule, until a screen or command enters marks through it;
 //! - **passive mapping of broadcast frames** (`map_frames`) with a DBC file I downloaded myself (opendbc's Toyota file):
 //!   read at runtime from my own copy only after its license is checked (`load_dbc`), never bundled, never inside a
-//!   repository. A proposal made from it names that file as its source.
+//!   repository. A proposal made from it names the file's name and SHA-256 (never its folder) as its source.
 //!
 //! Every result is a **proposal** (`Proposal`): kept with the evidence it rests on, marked "unverified", in Icarus's state
 //! folder (`proposals_dir`), never in the repository and never in a vehicle profile. It stays unverified until I confirm it
-//! (ICA-73), and Norn ranks only the ambiguous ones (ICA-72): neither is built here. Nothing in this file sends a request.
+//! (ICA-73), and Norn ranks only the ambiguous ones (ICA-72): neither is built here, nor is a ranking by Norn. Nothing in this file sends a request.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -918,8 +925,10 @@ pub struct Message {
 /// A DBC file read from my own copy: where it is, its license, and its messages.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dbc {
-    /// The file as I gave it: a proposal made from this names it.
+    /// The file's name, without its folder (a path would carry my home folder): a proposal made from this names it.
     pub file: String,
+    /// The SHA-256 of the file, in hex: which copy a proposal came from.
+    pub sha256: String,
     pub license: String,
     pub messages: Vec<Message>,
 }
@@ -1000,54 +1009,97 @@ pub fn parse_dbc(text: &str) -> Vec<Message> {
     out
 }
 
-/// The license of a DBC file, from the file's own first lines (an SPDX line) or a license file beside it or in the three
-/// folders above (opendbc keeps its MIT license at its root). Err when none is found or the one found is not one I know:
-/// the file is not read then.
+/// The license an SPDX identifier names, matched whole (never as part of a word): None for one I do not know. The two
+/// copyleft kinds say so: I only read my own copy and copy nothing out of it.
+fn spdx_license(id: &str) -> Option<&'static str> {
+    Some(match id.to_ascii_lowercase().as_str() {
+        "mit" => "MIT",
+        "apache-2.0" => "Apache-2.0",
+        "bsd-2-clause" | "bsd-3-clause" => "BSD",
+        "cc0-1.0" => "CC0-1.0",
+        "lgpl-2.1" | "lgpl-2.1-only" | "lgpl-2.1-or-later" | "lgpl-3.0" | "lgpl-3.0-only"
+        | "lgpl-3.0-or-later" => {
+            "LGPL (copyleft: read from my own copy only, nothing copied or bundled)"
+        }
+        "gpl-2.0" | "gpl-2.0-only" | "gpl-2.0-or-later" | "gpl-3.0" | "gpl-3.0-only"
+        | "gpl-3.0-or-later" => {
+            "GPL (copyleft: read from my own copy only, nothing copied or bundled)"
+        }
+        _ => return None,
+    })
+}
+
+/// The license `text` states: an SPDX line whose every identifier I know (whole identifiers, joined by OR or AND), else
+/// the wording of a license's own text.
+fn license_of(text: &str) -> Option<&'static str> {
+    let t = text.to_ascii_lowercase();
+    if let Some(i) = t.find("spdx-license-identifier:") {
+        let line = t[i + 24..].lines().next().unwrap_or("");
+        let ids: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '*' | '/'))
+            .filter(|w| !w.is_empty() && !matches!(*w, "or" | "and"))
+            .collect();
+        if let Some(first) = ids.first() {
+            return ids
+                .iter()
+                .all(|w| spdx_license(w).is_some())
+                .then(|| spdx_license(first))
+                .flatten();
+        }
+    }
+    if t.contains("permission is hereby granted, free of charge") {
+        Some("MIT")
+    } else if t.contains("apache license") && t.contains("version 2.0") {
+        Some("Apache-2.0")
+    } else if t.contains("gnu lesser general public license") {
+        spdx_license("lgpl-3.0")
+    } else if t.contains("gnu general public license") {
+        spdx_license("gpl-3.0")
+    } else if t.contains("redistribution and use in source and binary forms") {
+        Some("BSD")
+    } else if t.contains("cc0 1.0") || t.contains("public domain dedication") {
+        Some("CC0-1.0")
+    } else {
+        None
+    }
+}
+
+/// Whether a license text is the one of the project whose file this is (opendbc, by comma.ai): an unrelated license file
+/// that happens to lie in a folder above the file proves nothing about it.
+fn names_the_project(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("opendbc") || t.contains("comma.ai")
+}
+
+/// The license of a DBC file: from the file's own first lines (an SPDX line, or a license's wording), else from a license
+/// file in its own folder, or in the folders above it up to the project's root (the folder named for opendbc), that names
+/// the project. Err when none is found or the one found is not one I know: the file is not read then.
 pub fn dbc_license(file: &Path) -> Result<String, String> {
-    let known = |text: &str| -> Option<&'static str> {
-        let t = text.to_ascii_lowercase();
-        if let Some(i) = t.find("spdx-license-identifier:") {
-            let id = t[i + 24..].lines().next().unwrap_or("").trim().to_string();
-            for (k, v) in [
-                ("mit", "MIT"),
-                ("apache", "Apache-2.0"),
-                ("bsd", "BSD"),
-                ("cc0", "CC0-1.0"),
-                ("lgpl", "LGPL"),
-                ("gpl", "GPL"),
-            ] {
-                if id.contains(k) {
-                    return Some(v);
-                }
-            }
-        }
-        if t.contains("permission is hereby granted, free of charge") {
-            Some("MIT")
-        } else if t.contains("apache license") {
-            Some("Apache-2.0")
-        } else if t.contains("gnu lesser general public license") {
-            Some("LGPL")
-        } else if t.contains("gnu general public license") {
-            Some("GPL")
-        } else if t.contains("redistribution and use in source and binary forms") {
-            Some("BSD")
-        } else if t.contains("cc0") || t.contains("public domain dedication") {
-            Some("CC0-1.0")
-        } else {
-            None
-        }
-    };
     let head = std::fs::read_to_string(file)
         .map_err(|e| format!("{}: {e}", file.display()))?
         .lines()
         .take(40)
         .collect::<Vec<_>>()
         .join("\n");
-    if let Some(l) = known(&head) {
+    if let Some(l) = license_of(&head) {
         return Ok(l.into());
     }
-    let dir = file.canonicalize().map_err(|e| e.to_string())?;
-    for d in dir.ancestors().skip(1).take(4) {
+    let path = file.canonicalize().map_err(|e| e.to_string())?;
+    // the folders above the file up to the project's root: the highest one named for opendbc within four levels; with
+    // none named so, only its own folder
+    let up: Vec<&Path> = path.ancestors().skip(1).take(4).collect();
+    let named = |d: &&Path| {
+        d.file_name().is_some_and(|n| {
+            n.to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("opendbc")
+        })
+    };
+    let dirs = match up.iter().rposition(named) {
+        Some(root) => &up[..=root],
+        None => &up[..up.len().min(1)],
+    };
+    for d in dirs.iter() {
         let Ok(rd) = std::fs::read_dir(d) else {
             continue;
         };
@@ -1055,31 +1107,40 @@ pub fn dbc_license(file: &Path) -> Result<String, String> {
             let n = e.file_name().to_string_lossy().to_ascii_lowercase();
             if n.starts_with("license") || n.starts_with("licence") || n.starts_with("copying") {
                 if let Ok(t) = std::fs::read_to_string(e.path()) {
-                    if let Some(l) = known(&t.chars().take(4000).collect::<String>()) {
-                        return Ok(l.into());
+                    let t: String = t.chars().take(4000).collect();
+                    if names_the_project(&t) {
+                        if let Some(l) = license_of(&t) {
+                            return Ok(l.into());
+                        }
                     }
                 }
             }
         }
     }
     Err(format!(
-        "no license I know found for {} (not in its own first lines, nor in a license file beside it or above): it is not read",
+        "no license I know found for {} (not in its own first lines, nor in a license file naming opendbc in its folder or the project's): it is not read",
         file.display()
     ))
 }
 
 /// A DBC file from my own copy, read now: outside any git working tree (it is never kept in a repository), its license
-/// checked first, then parsed. Nothing is bundled and nothing is copied.
+/// checked first, then parsed. Nothing is bundled and nothing is copied. Only the file's name and its SHA-256 are kept
+/// (a proposal names them), never the folder it lies in.
 pub fn load_dbc(file: &Path) -> Result<Dbc, String> {
     crate::backup::outside_repo(file, "a DBC file")?;
     let license = dbc_license(file)?;
-    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
     let messages = parse_dbc(&text);
     if messages.is_empty() {
         return Err(format!("{}: no messages in it I can read", file.display()));
     }
     Ok(Dbc {
-        file: file.display().to_string(),
+        file: file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sha256: icarus_core::moddata::sha256_hex(&bytes),
         license,
         messages,
     })
@@ -1121,7 +1182,10 @@ pub fn map_frames(frames: &[Frame], refs: &[(u8, Series)], dbc: Option<&Dbc>) ->
                         let mut p = Proposal::new(
                             &place(format!("signal {}", sig.name)),
                             &format!("{} (standard value {pid:02X})", sig.name),
-                            &format!("DBC file {} (license {}), message {}", d.file, d.license, m.name),
+                            &format!(
+                                "DBC file {} (sha256 {}, license {}), message {}",
+                                d.file, d.sha256, d.license, m.name
+                            ),
                             vec![format!(
                                 "the DBC names it {} in {}; it follows standard value {pid:02X} over {} samples (r {c:.3})",
                                 sig.name,

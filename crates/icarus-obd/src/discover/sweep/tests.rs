@@ -367,8 +367,9 @@ fn motion_or_an_unreadable_speed_pauses_it() {
     );
     assert_eq!(r.modules[0].end, End::Finished);
     assert!(vit.speed_reads >= 3);
-    // unreadable: paused, resumable, and nothing more asked
+    // unreadable after the start: paused, resumable, and nothing more asked
     let mut vit = Vit::calm();
+    vit.speeds = VecDeque::from([Some(0.0)]);
     vit.speed_default = None;
     let mut link = Fake::new(plain);
     let r = go(
@@ -384,8 +385,9 @@ fn motion_or_an_unreadable_speed_pauses_it() {
         "{}",
         link.sent.len()
     );
-    // above 0 for good: paused too
+    // above 0 for good after the start: paused too
     let mut vit = Vit::calm();
+    vit.speeds = VecDeque::from([Some(0.0)]);
     vit.speed_default = Some(12.0);
     let mut link = Fake::new(plain);
     let r = go(
@@ -474,7 +476,11 @@ fn the_voltage_comes_from_pid_42_when_the_link_gives_none() {
         "{:?}",
         r.modules[0].end
     );
-    assert_eq!(link.sent.len(), IDENTITY_REQS.len());
+    assert_eq!(
+        link.sent.len(),
+        0,
+        "nothing at all was sent, not the identity reads"
+    );
 }
 
 #[test]
@@ -526,8 +532,8 @@ fn with_no_voltage_at_all_a_charger_allows_fifteen_minutes_and_none_does_not_sta
     assert!(matches!(&r.modules[0].end, End::NotStarted(w) if w.contains("charger")));
     assert_eq!(
         link.sent.len(),
-        IDENTITY_REQS.len(),
-        "nothing but the identity read was sent"
+        0,
+        "the conditions come before the identity reads"
     );
     // attested: it runs, and ends at 15 minutes
     let mut vit = Vit::calm();
@@ -672,14 +678,21 @@ fn find_on_the_simulated_vehicle_finds_exactly_its_local_identifiers() {
     );
     let m = &r.modules[0];
     assert_eq!(m.end, End::Finished, "{m:?}");
+    // find knows no maps: a four-byte answer at 20, 40... is recorded as the value it may be
     let ids: Vec<u16> = m.found.iter().map(|f| f.ident).collect();
-    assert_eq!(ids, [0x03, 0x04, 0x05, 0x25, 0xA7, 0xC2]);
+    assert_eq!(
+        ids,
+        [0x03, 0x04, 0x05, 0x20, 0x25, 0x40, 0x60, 0x80, 0xA0, 0xA7, 0xC0, 0xC2]
+    );
     assert_eq!(m.locked, [(0x21, 0x26)]);
-    assert_eq!(m.maps.len(), 6, "the maps at 20 to C0 are maps, not values");
+    assert!(m.maps.is_empty());
     assert!(m.found.iter().all(|f| f.service == 0x21));
+    // the simulated engine's table (sim.rs `local_id`): the chain 00-C0 (7 maps; 21 00 is outside find's range), the 5
+    // listed identifiers, 04 (answers though no map lists it) and 26 (locked): 14 in all, 13 of them in 21 01 to 21 FF
+    assert_eq!(m.found.len() + m.locked.len() + m.maps.len(), 6 + 6 + 1);
     // placeholders: unnamed, unverified
     let def = placeholders(&addr(ENGINE, "engine (ECM)"), &m.found).unwrap();
-    assert_eq!(def.requests.len(), 6);
+    assert_eq!(def.requests.len(), 12);
     assert!(def
         .requests
         .iter()
@@ -719,4 +732,189 @@ fn discover_walks_the_maps_first_on_the_simulated_engine() {
         .map(|f| f.ident)
         .collect();
     assert_eq!(ids, [0x03, 0x05, 0x25, 0xA7, 0xC2]);
+}
+
+/// A record as a first run left it: (request in hex, "data" or "refused", the refusal's code).
+fn record_of(entries: &[(&str, &str, Option<u8>)]) -> Record {
+    let mut rec = Record::default();
+    for (req, got, code) in entries {
+        rec.requests.insert(
+            format!("7E0 {req}"),
+            record::Entry {
+                module: "7E0".into(),
+                request: (*req).into(),
+                got: (*got).into(),
+                code: *code,
+                count: 1,
+                ..Default::default()
+            },
+        );
+    }
+    rec
+}
+
+fn local_ids(m: &ModuleReport) -> Vec<u16> {
+    m.found
+        .iter()
+        .filter(|f| f.service == 0x21)
+        .map(|f| f.ident)
+        .collect()
+}
+
+#[test]
+fn a_resumed_run_reads_the_maps_again_and_asks_the_identifiers_they_list() {
+    let (p, f) = toyota();
+    let v = vehicle(&p, &f);
+    // a first run that stopped after 21 00 and 21 20 answered, before the identifiers they list
+    let rec = record_of(&[("2100", "data", None), ("2120", "data", None)]);
+    assert!(done_in(&rec, 0x7E0, None).contains(&(0x21, 0x00)));
+    let mut elm = Elm::connect(Box::new(Recorder::new(SimCar::new()).0)).unwrap();
+    let r = run(
+        &mut elm,
+        &mut pacer(),
+        &mut Vit::calm(),
+        &v,
+        &[addr(ENGINE, "engine (ECM)")],
+        &opts(Mode::Discover, Some(0x1F00..=0x1F0F)),
+        &rec,
+    );
+    let m = &r.modules[0];
+    assert_eq!(m.maps.len(), 7, "the maps are read again: {m:?}");
+    assert_eq!(local_ids(m), [0x03, 0x05, 0x25, 0xA7, 0xC2]);
+    // a listed identifier the record holds is not asked again
+    let rec = record_of(&[
+        ("2100", "data", None),
+        ("2103", "data", None),
+        ("2105", "refused", Some(0x31)),
+    ]);
+    let mut elm = Elm::connect(Box::new(Recorder::new(SimCar::new()).0)).unwrap();
+    let r = run(
+        &mut elm,
+        &mut pacer(),
+        &mut Vit::calm(),
+        &v,
+        &[addr(ENGINE, "engine (ECM)")],
+        &opts(Mode::Discover, Some(0x1F00..=0x1F0F)),
+        &rec,
+    );
+    assert_eq!(local_ids(&r.modules[0]), [0x25, 0xA7, 0xC2]);
+    assert_eq!(r.modules[0].resumed, 2);
+}
+
+#[test]
+fn a_refusal_for_now_is_asked_again_on_the_next_run_and_a_lasting_one_is_not() {
+    let rec = record_of(&[
+        ("221F01", "refused", Some(0x22)),
+        ("221F02", "refused", Some(0x13)),
+        ("221F03", "refused", Some(0x31)),
+        ("221F04", "refused", Some(0x33)),
+        ("221F05", "refused", Some(0x21)),
+        ("221F06", "data", None),
+    ]);
+    let want: Vec<_> = done_in(&rec, 0x7E0, None).into_iter().collect();
+    assert_eq!(want, [(0x22, 0x1F03), (0x22, 0x1F04), (0x22, 0x1F06)]);
+}
+
+#[test]
+fn a_four_byte_answer_that_is_no_map_is_a_value() {
+    // find: a four-byte answer at 21 40 is recorded as found
+    let mut link = Fake::new(|n, d| match d {
+        [0x21, 0x40] => Some(vec![0x61, 0x40, 9, 8, 7, 6]),
+        _ => plain(n, d),
+    });
+    let r = go(
+        &mut link,
+        &mut Vit::calm(),
+        &opts(Mode::Find, None),
+        &Record::default(),
+        &addr(ENGINE, "engine"),
+    );
+    let m = &r.modules[0];
+    assert!(m.maps.is_empty());
+    assert!(m
+        .found
+        .iter()
+        .any(|f| f.ident == 0x40 && f.data == [9, 8, 7, 6]));
+    // discover: only the chain's own identifiers are maps (21 00 here, whose map lists nothing)
+    let mut link = Fake::new(|n, d| match d {
+        [0x21, 0x00] => Some(vec![0x61, 0x00, 0, 0, 0, 0]),
+        _ => plain(n, d),
+    });
+    let r = go(
+        &mut link,
+        &mut Vit::calm(),
+        &opts(Mode::Discover, Some(0x1F00..=0x1F0F)),
+        &Record::default(),
+        &addr(ENGINE, "engine"),
+    );
+    assert_eq!(r.modules[0].maps, [(0, [0, 0, 0, 0])]);
+}
+
+#[test]
+fn the_conditions_are_checked_before_any_module_is_read() {
+    // an identity-only module, battery low: not one request goes out
+    let mut vit = Vit::calm();
+    vit.volts = Some(11.0);
+    let mut link = Fake::new(plain);
+    let r = go(
+        &mut link,
+        &mut vit,
+        &opts(Mode::Discover, None),
+        &Record::default(),
+        &addr(0x780, "airbag"),
+    );
+    assert!(matches!(&r.modules[0].end, End::NotStarted(w) if w.contains("11.0")));
+    assert!(link.sent.is_empty());
+    // moving at the start: nothing is asked either, and the speed was read
+    let mut vit = Vit::calm();
+    vit.speed_default = Some(20.0);
+    let mut link = Fake::new(plain);
+    let r = go(
+        &mut link,
+        &mut vit,
+        &opts(Mode::Discover, None),
+        &Record::default(),
+        &addr(0x7A5, "unlisted"),
+    );
+    assert!(matches!(&r.modules[0].end, End::NotStarted(w) if w.contains("above 0")));
+    assert!(link.sent.is_empty());
+    assert!(vit.speed_reads >= 1);
+}
+
+thread_local! {
+    static STOP: Cell<bool> = const { Cell::new(false) };
+}
+fn stop_now() -> Option<String> {
+    STOP.with(|s| s.get()).then(|| "any words at all".into())
+}
+
+#[test]
+fn a_stop_from_the_pacer_ends_the_session_whatever_its_words() {
+    STOP.with(|s| s.set(false));
+    let mut link = Fake::new(|n, d| {
+        if n > IDENTITY_REQS.len() + 3 {
+            STOP.with(|s| s.set(true));
+        }
+        plain(n, d)
+    });
+    let (p, f) = toyota();
+    let v = vehicle(&p, &f);
+    let mut pc = Pacer::new(fake_now, fake_sleep, stop_now);
+    let r = run(
+        &mut link,
+        &mut pc,
+        &mut Vit::calm(),
+        &v,
+        &[addr(ENGINE, "engine"), addr(0x7E1, "transmission")],
+        &opts(Mode::Discover, None),
+        &Record::default(),
+    );
+    STOP.with(|s| s.set(false));
+    assert!(
+        matches!(r.modules[0].end, End::Stopped(_)),
+        "{:?}",
+        r.modules[0].end
+    );
+    assert_eq!(r.ended.as_deref(), Some("any words at all"));
+    assert_eq!(r.modules.len(), 1, "the second module is not swept");
 }

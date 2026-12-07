@@ -158,7 +158,9 @@ impl Vitals for StandardVitals {
 }
 
 /// The requests the vehicle's record already holds for a module, by (service, identifier): an identifier that answered,
-/// or was refused for any reason but being busy, is done; one that went unanswered is asked again.
+/// or was refused for good (`moddata::lasting_refusal`: not there, or security access), is done; one that went
+/// unanswered, was busy, or was refused for now (conditions not correct, an incorrect length: the state the vehicle was
+/// in) is asked again on the next run. The bit maps' own identifiers are read again whatever the record says (`Step::Map`).
 pub type Done = BTreeSet<(u8, u16)>;
 
 /// `Done` for the module at `tx` (behind a gateway, `ext`) from the vehicle's record: where a sweep resumes.
@@ -167,7 +169,7 @@ pub fn done_in(rec: &Record, tx: u32, ext: Option<u8>) -> Done {
         .into_iter()
         .filter(|e| match e.got.as_str() {
             "data" => true,
-            "refused" => e.code.is_some_and(|c| !matches!(c, 0x21 | 0x78)),
+            "refused" => e.code.is_some_and(moddata::lasting_refusal),
             _ => false,
         })
         .filter_map(
@@ -284,10 +286,17 @@ struct Session<'o> {
     new_codes: BTreeSet<String>,
 }
 
+/// How far a stop reaches: the whole session (the vehicle, the clock, me) or only the module it happened to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Span {
+    Session,
+    Module,
+}
+
 /// What the conditions say before the next request.
 enum Tick {
     Go,
-    Stop(String),
+    Stop(Span, String),
     Pause(String),
 }
 
@@ -346,7 +355,11 @@ impl Session<'_> {
             Some(c) => self.baseline = Some(c),
             None => return Err("the trouble codes cannot be read, so a new one would not be seen: a sweep does not start".into()),
         }
-        Ok(())
+        // parked: road speed 0 before the first request of any module (a pause that does not clear ends it, resumable)
+        match self.speed_gate(link, pacer, vitals) {
+            Tick::Go => Ok(()),
+            Tick::Pause(why) | Tick::Stop(_, why) => Err(format!("{why}: a sweep does not start")),
+        }
     }
 
     fn over(&self, pacer: &Pacer) -> bool {
@@ -358,10 +371,13 @@ impl Session<'_> {
     fn tick(&mut self, link: &mut dyn Link, pacer: &mut Pacer, vitals: &mut dyn Vitals) -> Tick {
         self.since += 1;
         if self.over(pacer) {
-            return Tick::Stop(format!(
-                "the time limit ({} minutes) is reached",
-                self.limit.as_secs() / 60
-            ));
+            return Tick::Stop(
+                Span::Session,
+                format!(
+                    "the time limit ({} minutes) is reached",
+                    self.limit.as_secs() / 60
+                ),
+            );
         }
         if self.since < self.opts.check_every.max(1) {
             return Tick::Go;
@@ -374,10 +390,16 @@ impl Session<'_> {
         let volts = Self::other(pacer, || vitals.volts(link));
         match volts {
             Some(v) if v < MIN_VOLTS => {
-                return Tick::Stop(format!("the battery reads {v:.1} V, below {MIN_VOLTS} V"))
+                return Tick::Stop(
+                    Span::Session,
+                    format!("the battery reads {v:.1} V, below {MIN_VOLTS} V"),
+                )
             }
             None if self.volts_known => {
-                return Tick::Stop("the battery's voltage can no longer be read".into())
+                return Tick::Stop(
+                    Span::Session,
+                    "the battery's voltage can no longer be read".into(),
+                )
             }
             _ => {}
         }
@@ -390,12 +412,29 @@ impl Session<'_> {
                 };
                 if !fresh.is_empty() {
                     self.new_codes.extend(fresh.iter().cloned());
-                    return Tick::Stop(format!("a new trouble code: {}", fresh.join(", ")));
+                    return Tick::Stop(
+                        Span::Session,
+                        format!("a new trouble code: {}", fresh.join(", ")),
+                    );
                 }
             }
-            None => return Tick::Stop("the trouble codes can no longer be read".into()),
+            None => {
+                return Tick::Stop(
+                    Span::Session,
+                    "the trouble codes can no longer be read".into(),
+                )
+            }
         }
-        // speed: above 0 or unreadable pauses
+        self.speed_gate(link, pacer, vitals)
+    }
+
+    /// Speed: above 0 or unreadable pauses (nothing is asked meanwhile) until it reads 0 again or the wait is over.
+    fn speed_gate(
+        &mut self,
+        link: &mut dyn Link,
+        pacer: &mut Pacer,
+        vitals: &mut dyn Vitals,
+    ) -> Tick {
         let mut waited = Duration::ZERO;
         loop {
             let speed = Self::other(pacer, || vitals.speed_kmh(link));
@@ -410,15 +449,18 @@ impl Session<'_> {
                 });
             }
             if let Some(why) = pacer.stopped() {
-                return Tick::Stop(why);
+                return Tick::Stop(Span::Session, why);
             }
             (pacer.nap())(PAUSE_POLL);
             waited += PAUSE_POLL;
             if self.over(pacer) {
-                return Tick::Stop(format!(
-                    "the time limit ({} minutes) is reached",
-                    self.limit.as_secs() / 60
-                ));
+                return Tick::Stop(
+                    Span::Session,
+                    format!(
+                        "the time limit ({} minutes) is reached",
+                        self.limit.as_secs() / 60
+                    ),
+                );
             }
         }
     }
@@ -526,7 +568,16 @@ fn module(
         refused: 0,
         end: End::Finished,
     };
-    // its identity first: every module gets that, and what it says of itself goes to the gates
+    // the conditions first (voltage, the codes now, road speed 0), before anything is asked of the first module: its
+    // identity reads too are made under them, and so are those of a module that gets identity reads only
+    if !session.began {
+        if let Err(why) = session.begin(link, pacer, vitals) {
+            out.end = End::NotStarted(why.clone());
+            report.ended = Some(why);
+            return out;
+        }
+    }
+    // its identity: every module gets that, and what it says of itself goes to the gates
     let mut halt = None;
     let reach = link.reach();
     {
@@ -536,6 +587,9 @@ fn module(
     if out.identity.iter().all(|(_, g)| !matches!(g, Got::Data(_))) {
         // nothing answered with a value: a module that is not there, or one that keeps no identity
         if let Some(why) = halt.take() {
+            if pacer.stopped().is_some() {
+                report.ended = Some(why.clone());
+            }
             out.end = End::Stopped(why);
             return out;
         }
@@ -554,22 +608,18 @@ fn module(
         return out;
     }
     if let Some(why) = halt.take() {
+        if pacer.stopped().is_some() {
+            report.ended = Some(why.clone());
+        }
         out.end = End::Stopped(why);
         return out;
     }
-    if !session.began {
-        if let Err(why) = session.begin(link, pacer, vitals) {
-            out.end = End::NotStarted(why.clone());
-            report.ended = Some(why);
-            return out;
-        }
-    }
-    sweep(
+    let span = sweep(
         link, pacer, vitals, v, m, session, done, &mut out, &mut halt,
     );
     if let End::Stopped(why) = &out.end {
         // a condition of the whole session ends it; a module's own trouble ends only the module
-        if session_wide(why) {
+        if span == Span::Session {
             report.ended = Some(why.clone());
         }
     }
@@ -577,16 +627,6 @@ fn module(
         report.ended = Some(why.clone());
     }
     out
-}
-
-/// Whether a stop's reason is the session's (the vehicle, the clock, me), not one module's.
-fn session_wide(why: &str) -> bool {
-    why.starts_with("a new trouble code")
-        || why.starts_with("the battery")
-        || why.starts_with("the time limit")
-        || why.starts_with("the trouble codes")
-        || why.starts_with("stopped (Ctrl+C)")
-        || why.starts_with("a recording owns")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,7 +640,7 @@ fn sweep(
     done: &Done,
     out: &mut ModuleReport,
     halt: &mut Option<String>,
-) {
+) -> Span {
     let opts = session.opts;
     let reach = link.reach();
     let maps_walked = opts.mode == Mode::Discover && v.no_maps().is_none();
@@ -608,9 +648,18 @@ fn sweep(
     let mut call = Call::new(link, pacer, m, BUDGET, halt).sweeping(SAME_REFUSALS_IN_SWEEP);
     let before = sums(&out.identity);
     let mut since_identity = 0usize;
-    // one step: the conditions, the read; None to go on, Some(end) to end the module's sweep
-    let mut step = |call: &mut Call, out: &mut ModuleReport, service: u8, id: u16| -> Option<End> {
-        if done.contains(&(service, id)) {
+    // how far the stop that ended the module's sweep reaches, once there is one
+    let span = std::cell::Cell::new(Span::Module);
+    // one step: the conditions, the read; None to go on, Some(end) to end the module's sweep. A `Step::Map` is a bit map
+    // of the walk: read again whatever the record holds (the record keeps no bytes, and a map is one cheap read, so a
+    // second run rebuilds the identifiers it lists), and a four-byte answer is a map and no value.
+    let mut step = |call: &mut Call,
+                    out: &mut ModuleReport,
+                    service: u8,
+                    id: u16,
+                    kind: Step|
+     -> Option<End> {
+        if kind == Step::Value && done.contains(&(service, id)) {
             out.resumed += 1;
             return None;
         }
@@ -621,7 +670,10 @@ fn sweep(
         };
         match tick {
             Tick::Go => {}
-            Tick::Stop(why) => return Some(End::Stopped(why)),
+            Tick::Stop(by, why) => {
+                span.set(by);
+                return Some(End::Stopped(why));
+            }
             Tick::Pause(why) => return Some(End::Paused(why)),
         }
         since_identity += 1;
@@ -641,6 +693,9 @@ fn sweep(
             }
         }
         let Some(got) = call.read(Ask::Ident(service, id)) else {
+            if call.pacer.stopped().is_some() {
+                span.set(Span::Session);
+            }
             return Some(End::Stopped(
                 call.ended
                     .clone()
@@ -651,7 +706,7 @@ fn sweep(
         match got {
             Got::Data(mut d) => {
                 super::mask_vin(&mut d, v.vin);
-                if service == 0x21 && id.is_multiple_of(0x20) && d.len() == 4 {
+                if kind == Step::Map && d.len() == 4 {
                     if let Ok(map) = <[u8; 4]>::try_from(d.as_slice()) {
                         out.maps.push((id as u8, map));
                     }
@@ -665,6 +720,9 @@ fn sweep(
             }
             Got::Refused(0x33) => out.locked.push((service, id)),
             Got::NotAsked(why) if call.ended.is_some() => {
+                if call.pacer.stopped().is_some() {
+                    span.set(Span::Session);
+                }
                 return Some(End::Stopped(why));
             }
             _ => out.refused += 1,
@@ -676,7 +734,7 @@ fn sweep(
     match opts.mode {
         Mode::Find => {
             for id in 0x01u16..=0xFF {
-                if let Some(e) = step(&mut call, out, 0x21, id) {
+                if let Some(e) = step(&mut call, out, 0x21, id, Step::Value) {
                     end = Some(e);
                     break;
                 }
@@ -691,7 +749,7 @@ fn sweep(
                     let known = out.maps.iter().find(|(x, _)| *x == b).map(|(_, m)| *m);
                     if known.is_none() {
                         // 21 00 is a map and never a value, and the walk asks only what the map before lists
-                        if let Some(e) = step(&mut call, out, 0x21, u16::from(b)) {
+                        if let Some(e) = step(&mut call, out, 0x21, u16::from(b), Step::Map) {
                             end = Some(e);
                             break 'walk;
                         }
@@ -705,7 +763,7 @@ fn sweep(
                 }
                 if end.is_none() {
                     for id in listed {
-                        if let Some(e) = step(&mut call, out, 0x21, u16::from(id)) {
+                        if let Some(e) = step(&mut call, out, 0x21, u16::from(id), Step::Value) {
                             end = Some(e);
                             break;
                         }
@@ -718,7 +776,7 @@ fn sweep(
                     None => Box::new(data_ids()),
                 };
                 for id in ids {
-                    if let Some(e) = step(&mut call, out, 0x22, id) {
+                    if let Some(e) = step(&mut call, out, 0x22, id, Step::Value) {
                         end = Some(e);
                         break;
                     }
@@ -728,6 +786,16 @@ fn sweep(
     }
     let _ = reach;
     out.end = end.unwrap_or(End::Finished);
+    span.get()
+}
+
+/// What a step of the sweep reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// An identifier whose answer is a value.
+    Value,
+    /// A bit map in the chain of the walk (`discover` of a make that keeps them).
+    Map,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

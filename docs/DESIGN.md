@@ -1693,22 +1693,31 @@ on a trouble code that is new since it began (read before, every 20 requests, an
 cap. It never clears a code. Each identifier that answers is an unnamed placeholder in the set `found-MAKE` of my library
 (under Bench/LABEL in a bench session), a refusal reaches the vehicle's record, a 33 is kept as "exists, locked", and a
 second run goes on from the record. Only I start it; it is never an `icarus mcp` tool. `--range 1F00-1FFF` limits the
-data identifiers. Along with it, a refusal that names no identifier is asked once more only after a silence or a timeout
-(`moddata::fetch_request`: a late answer can only follow one); after a real answer it is the module's own and is believed.
+data identifiers. Along with it, the sweep asks a refusal that names no identifier once more only after a silence, a
+timeout or a failed answer (or with no answer yet from the module), since only those can be followed by a late answer;
+after a real answer it is the module's own and is believed at once. Module data's `fetch_request` keeps asking every time.
+The bit maps are read again on a run that resumes (the record keeps no bytes), so the identifiers they list are rebuilt;
+a refusal for now (conditions not correct, an incorrect length) is asked again on the next run, only a lasting one is not.
+The conditions (voltage, codes, road speed 0) are checked before the first module's identity read, identity-only modules
+included.
 
-### Labels for found identifiers (ICA-129)
+### Labels for found identifiers (ICA-129, partial)
 
-`crates/icarus-obd/src/labels.rs`: an identifier the sweep found needs a label without another tool. On top of typed marks
+`crates/icarus-obd/src/labels.rs`: **a tested library that no command calls yet**: `icarus obd checklist` prints the steps
+and `icarus obd dbc` loads a DBC file and counts what it names; nothing yet turns `obd suggest` or `icarus learn` output into
+stored proposals, nothing enters marks (so no command reads the speed for the lock below), and `map_frames` has no
+caller. The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
 (`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
 field changes, only rising or falling, a counter by a fixed step that wraps, zero while the engine is off, the lag at which it
 follows a standard value), scaling guesses checked against the standard values (x-40 as degrees C or F, rpm as x/4, km/h or
 mph against 0D, volts against 42, x/2.55 as percent, kPa or psi), a fixed checklist for marks (`icarus obd checklist`:
 P-R-N-D with a foot on the brake, the parking brake set and the wheels chocked; during a short drive a passenger enters
-marks or they are added afterward from the timeline; the screen is locked while speed is above 0 or cannot be read), and
+marks or they are added afterward from the timeline; `Checklist::enter` locks while speed is above 0 or cannot be read), and
 passive mapping of broadcast frames, with a DBC file I downloaded myself (`icarus obd dbc FILE`: opendbc's Toyota file): read
-at runtime from my own copy only, outside any repository, after its license is checked, never bundled. Every result is a
+at runtime from my own copy only, outside any repository, after its license is checked (whole SPDX identifiers; a license
+file counts only in its own folder or up to the project's root and only when it names opendbc), never bundled. Every result is a
 proposal with its evidence, marked "unverified", kept in the state folder (`~/.local/state/icarus/proposals`), never in the
-repository or a vehicle profile; one made from a DBC names that file as its source. It stays unverified until I confirm it
+repository or a vehicle profile; one made from a DBC names the file's name and SHA-256, never its folder, as its source. It stays unverified until I confirm it
 (ICA-73), and Norn ranks only the ambiguous ones (ICA-72); neither is built yet. Nothing there sends a request.
 
 The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
