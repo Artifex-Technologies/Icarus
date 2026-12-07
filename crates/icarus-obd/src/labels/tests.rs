@@ -1,0 +1,388 @@
+use super::*;
+use crate::TestDir;
+
+const DT: f64 = 0.2;
+const N: usize = 600;
+
+/// A simulated drive of two minutes: the engine is off for the first ten seconds, then idles and is revved; the vehicle
+/// pulls away after thirty. Everything a field below is made from is known.
+struct Drive {
+    t: Vec<f64>,
+    rpm: Vec<f64>,
+    kmh: Vec<f64>,
+    coolant: Vec<f64>,
+    volts: Vec<f64>,
+    load: Vec<f64>,
+    map: Vec<f64>,
+}
+
+fn drive() -> Drive {
+    let t: Vec<f64> = (0..N).map(|i| i as f64 * DT).collect();
+    let rpm = t
+        .iter()
+        .map(|t| {
+            if *t < 10.0 {
+                0.0
+            } else {
+                800.0 + 1200.0 * (t / 7.0).sin().powi(2) + 20.0 * (t * 3.1).sin()
+            }
+        })
+        .collect();
+    let kmh = t
+        .iter()
+        .map(|t| {
+            if *t < 30.0 {
+                0.0
+            } else {
+                ((t - 30.0) * 1.1).min(90.0)
+            }
+        })
+        .collect();
+    let coolant = t.iter().map(|t| 55.0 + 35.0 * (t / 120.0)).collect();
+    let volts = t
+        .iter()
+        .map(|t| {
+            if *t < 10.0 {
+                12.4
+            } else {
+                13.8 + 0.4 * (t / 5.0).sin()
+            }
+        })
+        .collect();
+    let load = t
+        .iter()
+        .map(|t| 20.0 + 40.0 * (t / 9.0).sin().abs())
+        .collect();
+    let map = t
+        .iter()
+        .map(|t| 35.0 + 60.0 * (t / 11.0).sin().abs())
+        .collect();
+    Drive {
+        t,
+        rpm,
+        kmh,
+        coolant,
+        volts,
+        load,
+        map,
+    }
+}
+
+impl Drive {
+    fn series(&self, v: &[f64]) -> Series {
+        Series {
+            t: self.t.clone(),
+            v: v.to_vec(),
+        }
+    }
+    fn refs(&self) -> Vec<(u8, Series)> {
+        vec![
+            (0x0C, self.series(&self.rpm)),
+            (0x0D, self.series(&self.kmh)),
+            (0x05, self.series(&self.coolant)),
+            (0x42, self.series(&self.volts)),
+            (0x11, self.series(&self.load)),
+            (0x0B, self.series(&self.map)),
+        ]
+    }
+    fn field(&self, f: impl Fn(usize) -> f64) -> Series {
+        Series {
+            t: self.t.clone(),
+            v: (0..N).map(f).collect(),
+        }
+    }
+}
+
+fn first(raw: &Series, d: &Drive) -> ScalingGuess {
+    let g = guess_scalings(raw, &d.refs());
+    assert!(!g.is_empty(), "no scaling fits");
+    g[0].clone()
+}
+
+#[test]
+fn counters_totals_constants_and_engine_linked_fields_get_their_kind() {
+    let d = drive();
+    let rpm = d.series(&d.rpm);
+    let kind = |s: &Series| features(s, Some(&rpm), None).unwrap();
+    // a counter that wraps at 16, changing by 1 every sample
+    let counter = d.field(|i| (i % 16) as f64);
+    let f = kind(&counter);
+    assert_eq!(f.kind(), Kind::Counter { wraps: true });
+    assert_eq!(f.counter.unwrap().step, 1.0);
+    // a counter that does not wrap in the time seen
+    let short = d.field(|i| (i / 10) as f64);
+    assert_eq!(kind(&short).kind(), Kind::Counter { wraps: false });
+    // a total: only rises, by uneven steps
+    let total = d.field(|i| (i * i) as f64 / 50.0);
+    assert_eq!(kind(&total).kind(), Kind::Total(Way::Rising));
+    assert_eq!(kind(&total).monotone, Some(Way::Rising));
+    // a constant
+    assert_eq!(kind(&d.field(|_| 7.0)).kind(), Kind::Constant);
+    // zero with the engine off, and moving once it runs
+    let linked = d.field(|i| d.rpm[i] / 25.0);
+    let f = kind(&linked);
+    assert_eq!(f.zero_when_off, Some(true));
+    assert_eq!(f.kind(), Kind::EngineLinked);
+    // a field the engine off leaves alone is not that
+    let steady = d.field(|i| 40.0 + (i as f64 / 9.0).sin() * 5.0);
+    assert_eq!(kind(&steady).zero_when_off, Some(false));
+    // too few samples say nothing
+    assert!(features(&Series::new(&[(0.0, 1.0); 5]), None, None).is_none());
+}
+
+#[test]
+fn the_lag_at_which_a_field_follows_a_standard_value_is_found() {
+    let d = drive();
+    // the field is engine speed, 0.4 s late
+    let late = d.field(|i| if i >= 2 { d.rpm[i - 2] / 2.0 } else { 0.0 });
+    let f = features(&late, None, Some(&d.series(&d.rpm))).unwrap();
+    let l = f.lagged.unwrap();
+    assert!((l.lag - 0.4).abs() < 0.11, "{l:?}");
+    assert!(l.r > 0.99, "{l:?}");
+    assert_eq!(f.kind(), Kind::Follows);
+}
+
+#[test]
+fn scalings_are_checked_against_the_standard_values() {
+    let d = drive();
+    let g = first(&d.field(|i| (d.rpm[i] * 4.0).round()), &d);
+    assert_eq!((g.scaling, g.pid, g.unit), ("x/4", 0x0C, "rpm"));
+    let g = first(&d.field(|i| (d.coolant[i] + 40.0).round()), &d);
+    assert_eq!((g.scaling, g.pid, g.unit), ("x-40", 0x05, "°C"));
+    // the same temperature kept in degrees F with the same offset
+    let g = first(&d.field(|i| (d.coolant[i] * 1.8 + 32.0 + 40.0).round()), &d);
+    assert_eq!(
+        (g.scaling, g.pid, g.unit),
+        ("x-40, shown in °F", 0x05, "°F")
+    );
+    // road speed in km/h and in mph
+    let g = first(&d.field(|i| d.kmh[i].round()), &d);
+    assert_eq!((g.scaling, g.pid), ("x", 0x0D));
+    let g = first(&d.field(|i| (d.kmh[i] * 0.621_371).round()), &d);
+    assert_eq!((g.scaling, g.pid, g.unit), ("x, km/h to mph", 0x0D, "mph"));
+    // volts in millivolts and in tenths
+    let g = first(&d.field(|i| (d.volts[i] * 1000.0).round()), &d);
+    assert_eq!((g.scaling, g.pid), ("x/1000", 0x42));
+    let g = first(&d.field(|i| (d.volts[i] * 10.0).round()), &d);
+    assert_eq!((g.scaling, g.pid), ("x/10", 0x42));
+    // percent as a byte
+    let g = first(&d.field(|i| (d.load[i] * 2.55).round()), &d);
+    assert_eq!((g.scaling, g.pid, g.unit), ("x/2.55", 0x11, "%"));
+    // kPa shown as psi, in tenths
+    let g = first(&d.field(|i| (d.map[i] * 0.145_038 * 10.0).round()), &d);
+    assert_eq!(
+        (g.scaling, g.pid, g.unit),
+        ("x/10, kPa to psi", 0x0B, "psi")
+    );
+    // a counter fits none
+    assert!(guess_scalings(&d.field(|i| (i % 16) as f64), &d.refs()).is_empty());
+    // a standard value that never moves proves nothing
+    let flat = vec![(0x0C, d.series(&vec![800.0; N]))];
+    assert!(guess_scalings(&d.field(|_| 3200.0), &flat).is_empty());
+}
+
+#[test]
+fn proposals_carry_their_evidence_and_are_stored_unverified_outside_the_repository() {
+    let d = drive();
+    let rpm = d.series(&d.rpm);
+    let raw = d.field(|i| (d.rpm[i] * 4.0).round());
+    let f = features(&raw, Some(&rpm), Some(&rpm)).unwrap();
+    let mut props = propose("7E0 221F06 bytes 1-2", &f, &guess_scalings(&raw, &d.refs()));
+    props.extend(propose(
+        "7E0 221F06 byte 3",
+        &features(&d.field(|i| (i % 16) as f64), None, None).unwrap(),
+        &[],
+    ));
+    assert_eq!(props.len(), 2);
+    assert_eq!(props[0].what, "engine speed");
+    assert_eq!(props[0].scaling.as_deref(), Some("x/4"));
+    assert!(
+        props[0].evidence[0].contains("standard value 0C"),
+        "{:?}",
+        props[0]
+    );
+    assert_eq!(props[1].what, "message counter");
+    assert!(props.iter().all(|p| p.status == "unverified"));
+    let dir = TestDir::new("proposals");
+    let path = store_in(dir.path(), "bench-drive", &props).unwrap();
+    assert!(path.starts_with(dir.path()));
+    let back = load_in(dir.path(), "bench-drive");
+    assert_eq!(back, props);
+    // storing again replaces the same proposal and keeps the others
+    store_in(dir.path(), "bench-drive", &props[..1]).unwrap();
+    assert_eq!(load_in(dir.path(), "bench-drive").len(), 2);
+    // never marked verified here, never in a repository, never under a name that leaves the folder
+    let mut verified = props[0].clone();
+    verified.status = "verified".into();
+    assert!(store_in(dir.path(), "x", &[verified]).is_err());
+    assert!(store_in(dir.path(), "../x", &props).is_err());
+    let repo = TestDir::new("proposals-repo");
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let e = store_in(&repo.path().join("proposals"), "x", &props).unwrap_err();
+    assert!(!e.is_empty());
+    assert!(!repo.path().join("proposals").exists());
+    // the default place is the state folder of the test's own home
+    assert!(proposals_dir().unwrap().ends_with("icarus/proposals"));
+}
+
+#[test]
+fn the_checklist_screen_is_locked_while_speed_is_above_zero_or_unreadable() {
+    assert!(!Checklist::locked(Some(0.0)));
+    assert!(Checklist::locked(Some(0.5)));
+    assert!(Checklist::locked(Some(60.0)));
+    assert!(Checklist::locked(None), "a speed nobody can read is not 0");
+    let step = |name: &str| STEPS.iter().position(|s| s.mark == name).unwrap();
+    let mut c = Checklist::default();
+    // parked: anyone may mark anything
+    c.enter(step("park"), 1.0, Who::Driver, Some(0.0)).unwrap();
+    c.enter(step("drive"), 4.0, Who::Driver, Some(0.0)).unwrap();
+    // moving: the driver's screen is locked, a passenger marks what can be marked in motion
+    assert!(c
+        .enter(step("brake"), 40.0, Who::Driver, Some(30.0))
+        .unwrap_err()
+        .contains("locked"));
+    assert!(c
+        .enter(step("brake"), 40.0, Who::Driver, None)
+        .unwrap_err()
+        .contains("locked"));
+    c.enter(step("brake"), 41.0, Who::Passenger, Some(30.0))
+        .unwrap();
+    // a shift is for a standing vehicle, whoever asks
+    assert!(c
+        .enter(step("reverse"), 42.0, Who::Passenger, Some(30.0))
+        .is_err());
+    // afterward from the timeline
+    c.add_afterward(step("left turn signal"), 55.5).unwrap();
+    assert!(c.marks.last().unwrap().afterward);
+    assert_eq!(c.marks.len(), 4);
+    assert_eq!(
+        c.for_naming()
+            .iter()
+            .map(|m| m.1.as_str())
+            .collect::<Vec<_>>(),
+        ["park", "drive", "brake", "left turn signal"]
+    );
+    // the shifts name the safety conditions
+    for s in STEPS.iter().filter(|s| s.words.starts_with("shift")) {
+        assert!(
+            s.words.contains("foot on the brake")
+                && s.words.contains("parking brake")
+                && s.words.contains("chocked")
+        );
+    }
+}
+
+const DBC: &str = "VERSION \"\"\n\nBO_ 416 ENGINE_DATA: 8 XXX\n SG_ RPM : 7|16@0+ (0.25,0) [0|8000] \"rpm\" XXX\n SG_ COUNTER : 55|4@0+ (1,0) [0|15] \"\" XXX\n\nBO_ 1024 OTHER: 8 XXX\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" XXX\n";
+
+fn frames(d: &Drive) -> Vec<Frame> {
+    (0..N)
+        .map(|i| {
+            let raw = (d.rpm[i] * 4.0).round() as u16;
+            let [hi, lo] = raw.to_be_bytes();
+            Frame {
+                t: d.t[i],
+                id: 416,
+                data: vec![hi, lo, 0, 0, 0, 0, ((i % 16) as u8) << 4, 0],
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_dbc_is_read_only_from_my_own_copy_after_its_license_is_checked() {
+    let dir = TestDir::new("dbc");
+    let file = dir.path().join("toyota_test.dbc");
+    std::fs::write(&file, DBC).unwrap();
+    // no license: not read
+    let e = load_dbc(&file).unwrap_err();
+    assert!(e.contains("license"), "{e}");
+    std::fs::write(
+        dir.path().join("LICENSE"),
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n",
+    )
+    .unwrap();
+    let dbc = load_dbc(&file).unwrap();
+    assert_eq!(dbc.license, "MIT");
+    assert_eq!(dbc.file, file.display().to_string());
+    assert_eq!(dbc.messages.len(), 2);
+    assert_eq!(dbc.messages[0].signals.len(), 2);
+    // a copy inside a repository is refused, license or no
+    let repo = TestDir::new("dbc-repo");
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    std::fs::write(repo.path().join("a.dbc"), DBC).unwrap();
+    std::fs::write(
+        repo.path().join("LICENSE"),
+        "MIT License\nPermission is hereby granted, free of charge",
+    )
+    .unwrap();
+    assert!(load_dbc(&repo.path().join("a.dbc")).is_err());
+    // an unknown license is refused too
+    let odd = TestDir::new("dbc-odd");
+    std::fs::write(
+        odd.path().join("a.dbc"),
+        format!("// all rights reserved\n{DBC}"),
+    )
+    .unwrap();
+    assert!(load_dbc(&odd.path().join("a.dbc")).is_err());
+}
+
+#[test]
+fn a_proposal_from_a_dbc_names_that_file_and_is_never_in_a_profile() {
+    let d = drive();
+    let dir = TestDir::new("dbc-proposal");
+    let file = dir.path().join("opendbc_toyota.dbc");
+    std::fs::write(&file, DBC).unwrap();
+    std::fs::write(
+        dir.path().join("LICENSE"),
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person",
+    )
+    .unwrap();
+    let dbc = load_dbc(&file).unwrap();
+    let profiles_before = crate::vehicles::builtin();
+    let props = map_frames(&frames(&d), &d.refs(), Some(&dbc));
+    let rpm: Vec<&Proposal> = props
+        .iter()
+        .filter(|p| p.place.contains("signal RPM"))
+        .collect();
+    assert_eq!(rpm.len(), 1, "{props:#?}");
+    assert!(
+        rpm[0].source.contains(&file.display().to_string()),
+        "{}",
+        rpm[0].source
+    );
+    assert!(rpm[0].source.contains("license MIT"));
+    assert_eq!(rpm[0].status, "unverified");
+    assert_eq!(rpm[0].unit, "rpm");
+    // nothing from it reached the built-in profiles
+    let after = crate::vehicles::builtin();
+    assert_eq!(profiles_before.len(), after.len());
+    for (a, b) in profiles_before.iter().zip(&after) {
+        assert_eq!(a.modules.len(), b.modules.len(), "{}", a.id);
+    }
+    // it is stored outside the repository, as every proposal is, with its source
+    let out = TestDir::new("dbc-store");
+    store_in(out.path(), "dbc", &props).unwrap();
+    let stored = std::fs::read_to_string(out.path().join("dbc.toml")).unwrap();
+    assert!(stored.contains("opendbc_toyota.dbc") && stored.contains("unverified"));
+    // without the file the same frames give proposals that do not name one
+    let blind = map_frames(&frames(&d), &d.refs(), None);
+    assert!(blind.iter().all(|p| !p.source.contains("DBC")));
+    assert!(blind
+        .iter()
+        .any(|p| p.what == "engine speed" && p.place.contains("bytes 0-1")));
+    assert!(blind.iter().any(|p| p.what == "message counter"));
+}
+
+#[test]
+fn a_motorola_and_an_intel_signal_are_read_from_their_bits() {
+    let msgs = parse_dbc(DBC);
+    let rpm = &msgs[0].signals[0];
+    assert!(rpm.big_endian);
+    assert_eq!(rpm.value(&[0x0F, 0xA0, 0, 0, 0, 0, 0, 0]), Some(1000.0));
+    let c = &msgs[0].signals[1];
+    assert_eq!(c.value(&[0, 0, 0, 0, 0, 0, 0xA0, 0]), Some(10.0));
+    let a = &msgs[1].signals[0];
+    assert!(!a.big_endian);
+    assert_eq!(a.value(&[0x2A, 0, 0, 0, 0, 0, 0, 0]), Some(42.0));
+    assert_eq!(a.value(&[]), None);
+}

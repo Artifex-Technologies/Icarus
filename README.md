@@ -1898,6 +1898,8 @@ icarus obd scan  --adapter A --make toyota   # every module (ABS, airbags, clust
 icarus obd module 7B0 --adapter A            # one module, by its request ID (750.40: behind the gateway at 750)
 icarus obd discover 750.2A --adapter A    # find its identifiers (maps, then 22 by priority); resumable, read-only, --charger
 icarus obd find 750.2A --adapter A        # 21 01 to 21 FF of one module
+icarus obd checklist                       # the safe list of marks for labeling what a found identifier is
+icarus obd dbc opendbc_toyota.dbc          # check my downloaded DBC file (license, outside any repository) before it is used
 icarus obd module 7C0 --discover --adapter A # and what it has: the codes it can set, its identification block, its
                                              # local identifiers (reads only, of a module Icarus knows; below)
 icarus obd asbuilt 726 --adapter A           # a module's as-built configuration block, saved in the vehicle's folder

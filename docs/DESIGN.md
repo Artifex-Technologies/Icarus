@@ -1696,6 +1696,21 @@ second run goes on from the record. Only I start it; it is never an `icarus mcp`
 data identifiers. Along with it, a refusal that names no identifier is asked once more only after a silence or a timeout
 (`moddata::fetch_request`: a late answer can only follow one); after a real answer it is the module's own and is believed.
 
+### Labels for found identifiers (ICA-129)
+
+`crates/icarus-obd/src/labels.rs`: an identifier the sweep found needs a label without another tool. On top of typed marks
+(`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
+field changes, only rising or falling, a counter by a fixed step that wraps, zero while the engine is off, the lag at which it
+follows a standard value), scaling guesses checked against the standard values (x-40 as degrees C or F, rpm as x/4, km/h or
+mph against 0D, volts against 42, x/2.55 as percent, kPa or psi), a fixed checklist for marks (`icarus obd checklist`:
+P-R-N-D with a foot on the brake, the parking brake set and the wheels chocked; during a short drive a passenger enters
+marks or they are added afterward from the timeline; the screen is locked while speed is above 0 or cannot be read), and
+passive mapping of broadcast frames, with a DBC file I downloaded myself (`icarus obd dbc FILE`: opendbc's Toyota file): read
+at runtime from my own copy only, outside any repository, after its license is checked, never bundled. Every result is a
+proposal with its evidence, marked "unverified", kept in the state folder (`~/.local/state/icarus/proposals`), never in the
+repository or a vehicle profile; one made from a DBC names that file as its source. It stays unverified until I confirm it
+(ICA-73), and Norn ranks only the ambiguous ones (ICA-72); neither is built yet. Nothing there sends a request.
+
 The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
 module can set, more identification values at the cluster (one holding the VIN, one behind security access), and at
 the engine a chain of bit maps from 00 to C0, each listed by the one before, an identifier that answers though no
