@@ -486,7 +486,7 @@ mod tests {
                     _ => break,
                 }
             }
-            total
+            (total, good)
         });
         let big = [7u8; 16 * 1024];
         let t0 = std::time::Instant::now();
@@ -495,7 +495,8 @@ mod tests {
         }
         // sending only queues: it does not wait for any dashboard
         assert!(t0.elapsed() < std::time::Duration::from_millis(500));
-        let total = reader.join().unwrap();
+        // the good dashboard stays connected until the check: it is handed back, not dropped with its thread
+        let (total, _good) = reader.join().unwrap();
         assert!(total > 1_000_000, "{total}");
         assert_eq!(server.clients(), 1);
     }
