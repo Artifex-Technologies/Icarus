@@ -781,6 +781,50 @@ the vehicle's folder (written whole, with the folder locked, as the fuel log is)
 recordings are deleted. `fuel list` and the Fuel log card show the corrections and each tank, and the Logs page picks up
 a new one, and a tire change, by itself.
 
+## A rough dyno (ICA-122)
+
+```
+icarus dyno setup [--vin VIN] --weight LB --area SQFT --cd CD [--crr 0.012] [--rotating PCT] [--limit RPM]
+icarus dyno pull --adapter A [--vin VIN] [--label TEXT] [--gps SOURCE] [--seconds N]
+icarus dyno log FILE [--vin VIN] [--label TEXT] [--prefer-gps] [--nosave]
+icarus dyno list [--vin VIN]
+icarus dyno compare BEFORE AFTER [--vin VIN]
+```
+
+Did a change gain power? A pull from a steady low speed in one gear, up the rev range, gives wheel horsepower and torque
+against rpm from how fast the vehicle accelerates (mass, air drag and rolling resistance: standard physics). It is an
+estimate, and every result says so; its use is comparing runs of the same road, load and weather, never a number to quote.
+**Pull only on a closed course, and never run past the rev limiter** (setting my engine's limit with `--limit` makes the
+recorder stop 300 rpm short of it and leaves points near it out).
+
+- The vehicle's weight with driver and fuel, frontal area, drag coefficient and rolling resistance are entered once and kept
+  per vehicle in `dyno.toml` in its folder (the Tools page's Rough dyno card enters them too).
+- `pull` asks only for engine speed and road speed (and reads intake air temperature and barometric pressure once), as fast
+  as the link answers; with `--gps` the road speed is GPS speed. With the gear ratios and tires entered (`icarus garage
+  gears`, ICA-119) and one gear holding through the pull, speed is worked out from engine speed, which is finer than PID 0D's
+  1 km/h steps; otherwise the vehicle's own reading is used and the error band says what that costs.
+- Power is corrected for air with an SAE J1349-style factor (99 kPa, 77 F; humidity is not read, and it assumes a naturally
+  aspirated engine); without both readings it is not corrected, and says so.
+- Each run states an error band: 5 % for the entered mass, drag and inertia, added in quadrature to what the speed's steps do
+  to the acceleration. Runs are kept under the vehicle's `Dyno` folder; `compare` (and the card, which overlays two runs on
+  one graph) says whether the change is larger than the two bands together, and when it is not, that no difference was shown.
+- `log` finds the pulls in a drive recording (engine speed climbing 1,000 rpm or more at 200 rpm a second or faster, at full
+  throttle when the log has it) and works each one the same way.
+
+## Live values to RealDash (ICA-245)
+
+```
+icarus realdash serve --adapter A [--bind ADDR[:PORT]] [--every MS] [--count N]
+icarus realdash xml [--out FILE]
+```
+
+Serves the live values (engine speed, speed, coolant and intake air temperature, throttle, load, manifold pressure, air flow,
+timing, voltage, barometric pressure, fuel level, fuel trims, oil temperature, pedal) over TCP as RealDash CAN frames (the 0x44
+frame, ids 3200 to 3203, four 16-bit values each), for RealDash on a phone or tablet or a Pi dash. `xml` writes the channel
+file RealDash loads. The format is from RealDash's own protocol description (janimm/RealDash-extras, Unlicense; nothing
+copied). It binds only the address I name (127.0.0.1 without `--bind`; `0.0.0.0` only if I type it). Read-only towards the
+vehicle: only the ordinary service 01 reads go out, and whatever the dashboard sends back is thrown away.
+
 ## Maintenance log
 
 ```sh
