@@ -198,6 +198,10 @@ fn recover(a: &[String]) -> Result<(), String> {
             .map(|b| b.status().verified)
             .map_err(|e| format!("--backup {l}: {e}"))?,
     };
+    // an `after` record kept under the label says the swap was done
+    let after_swap = args
+        .opt("swap")
+        .is_some_and(|l| ecuswap::newest_in(&ecuswap::library(), l, "after").is_ok());
     let expected = match args.opt("swap") {
         None => recovery::Expected::default(),
         Some(l) => {
@@ -225,6 +229,7 @@ fn recover(a: &[String]) -> Result<(), String> {
         boot_asserted,
         backup_verified,
         bench_tried: args.opt("bench-tried").is_some(),
+        after_swap,
     };
     println!(
         "The ECU: {}; identity {}; codes: {}",

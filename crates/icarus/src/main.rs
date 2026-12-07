@@ -596,8 +596,8 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
                                              allow-list, and 19 02): the installed ECM's calibration IDs and CVNs, VIN
                                              (masked), ECU names, the label's part number as typed, a photo's path, the
                                              codes of every module in the profile and the immobilizer-related ones
-                                             (B2799), any listed read-only status of a key module (identity reads only,
-                                             through the fence), and whether a verified whole backup is in the vault (else
+                                             (B2799), any listed read-only status of a key module (the identity reads only:
+                                             the status reads do not ask the fence, the codes reads do), and whether a verified whole backup is in the vault (else
                                              a warning). With --replacement-part: its label number must be in the same
                                              hardware family (data with bulletin sources; an inference from the reflash
                                              bulletins), a bench baseline must exist (--replacement-bench) and its
@@ -4317,7 +4317,7 @@ fn bus_watch(
 ) -> Result<bus::Analyzer, String> {
     if a.first().map(String::as_str) != Some("watch") {
         return Err(
-            "usage: icarus bus watch (--adapter A [--protocol N] | --can can0 | --adapter slcan:/dev/ttyACM0) [--seconds N] [--raw] [--diagnostic] [--j1939] [--dbc FILE] [--save FILE.log|FILE.asc]"
+            "usage: icarus bus watch (--adapter A [--protocol N] | --can can0 | --adapter slcan:/dev/ttyACM0) [--seconds N] [--raw] [--diagnostic] [--j1939] [--ack] [--dbc FILE] [--save FILE.log|FILE.asc]"
                 .into(),
         );
     }
@@ -4328,15 +4328,30 @@ fn bus_watch(
     let diagnostic = a.iter().any(|x| x == "--diagnostic");
     // --j1939: the 29-bit frames read as J1939 (heavy-duty vehicles, ICA-94); an adapter on protocol A does it by itself
     let j1939 = a.iter().any(|x| x == "--j1939");
+    // --ack: the adapter acknowledges the frames it sees (ICA-198), for a bench ECM on its own bus in a bench session
+    // (--bench LABEL) only; anywhere else the watch is refused
+    let ack = a.iter().any(|x| x == "--ack");
     let rest: Vec<String> = a[1..]
         .iter()
-        .filter(|x| *x != "--raw" && *x != "--diagnostic" && *x != "--j1939")
+        .filter(|x| !matches!(x.as_str(), "--raw" | "--diagnostic" | "--j1939" | "--ack"))
         .cloned()
         .collect();
     let args = parse_args(
         &rest,
         &["adapter", "can", "seconds", "protocol", "dbc", "save"],
     )?;
+    if ack && !icarus_obd::bench::on() {
+        return Err(
+            "--ack (a watch that acknowledges frames) is for a bench session only (--bench LABEL): watches stay silent"
+                .into(),
+        );
+    }
+    if ack && (can_interface(&args).is_some() || slcan_target(&args).is_some()) {
+        return Err(
+            "--ack goes with an ELM327 or STN adapter on a bench ECM, not a CAN interface or SLCAN"
+                .into(),
+        );
+    }
     // --save: the frames written as candump's log (.log) or Vector's ASC (.asc) when the watch ends (ICA-247)
     let save = args
         .opt("save")
@@ -4451,6 +4466,9 @@ fn bus_watch(
         } else {
             // listen only: the adapter is set up without the protocol search's request (it sent one 0100 before, 2026-11-22)
             let mut elm = listen_elm(&args)?;
+            if ack {
+                elm.acknowledge_on_bench().map_err(e)?;
+            }
             let proto = elm.protocol;
             if proto == icarus_obd::elm::Protocol::J1939 && an.j1939.is_none() {
                 an.j1939 = Some(Default::default());
@@ -6711,6 +6729,33 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.contains(".log"), "{e}");
+    }
+
+    /// ICA-198: --ack is refused outside a bench session before anything is opened or written.
+    #[test]
+    fn bus_watch_ack_is_refused_outside_a_bench_session() {
+        let dir = icarus_obd::TestDir::new("bus-ack");
+        let file = dir.path().join("ack.log").display().to_string();
+        let a: Vec<String> = [
+            "watch",
+            "--adapter",
+            "/dev/ttyUSB0",
+            "--ack",
+            "--save",
+            &file,
+        ]
+        .map(String::from)
+        .to_vec();
+        let err = bus_watch(
+            &a,
+            &|_, _| unreachable!(),
+            icarus_obd::fence::Fence::default(),
+            &[],
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("bench session only"), "{err}");
+        assert!(!dir.path().join("ack.log").exists());
     }
 
     /// Review of ICA-247: a watch whose adapter is lost saves the frames it had before it returns the error, and a name

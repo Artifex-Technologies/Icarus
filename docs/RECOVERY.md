@@ -44,7 +44,12 @@ rung:
 | silent on the bench after rung 3 was tried | 4 (none known), then 5 |
 | runs, but a calibration ID differs from the truck's, with a verified backup | 2 |
 | runs, but a calibration ID differs, with no verified backup | 5 (no write on a guess) |
-| runs with another VIN, or reports B2799 | 5 (Toyota's route) |
+| runs with another VIN (or none), or reports B2799 after a swap (an `after` record kept under `--swap LABEL`) | 5 (Toyota's route) |
+| runs with the identity expected (the truck's own) and stores B2799, no swap record | 0 (a diagnosis note: the code is read for diagnosis, not recovered from) |
+
+A request that times out (no prompt from the adapter) counts as a dropped link only when the adapter then does not answer its
+own voltage read; otherwise the ECU is taken as silent. An ECM that gives calibration IDs but a blank VIN, where the truck's
+VIN is expected, is not the truck's (another VIN).
 
 Interrupted writes at block N and a link drop during a write are covered by ICA-157's recovery tests; this document cites
 them and does not repeat them.

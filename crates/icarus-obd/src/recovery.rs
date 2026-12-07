@@ -114,6 +114,8 @@ pub struct Context {
     pub backup_verified: bool,
     /// Rung 3 was tried and the ECU is still not running.
     pub bench_tried: bool,
+    /// This ECU was put in by a swap (a `--swap` record of mine says so): a registration left to do is then Toyota's.
+    pub after_swap: bool,
 }
 
 /// The advisor's answer: a rung, why, and what to do and have.
@@ -175,7 +177,17 @@ pub fn advise(obs: &Observation, ctx: &Context) -> Advice {
                         .any(|i| c.starts_with(i))
                 })
                 .collect();
-            if immo.is_empty() {
+            if immo.is_empty() || (obs.identity == Identity::Matches && !ctx.after_swap) {
+                if !immo.is_empty() {
+                    return advice(
+                        Rung::Prevention,
+                        "the ECU answers with the identity expected (the truck's own) and stores an immobilizer-related code: nothing to recover from the ECU's side",
+                        &[
+                            "read the code's freeze frame and conditions for diagnosis (a stale B2799 on the truck's own ECM is a diagnosis, not a recovery)",
+                            "if this ECM was put in by a swap, say so with --swap after the swap record: Toyota's registration (rung 5) is then what is left",
+                        ],
+                    );
+                }
                 advice(
                     Rung::Prevention,
                     "the ECU answers with the identity expected: nothing to recover",
@@ -194,7 +206,7 @@ pub fn advise(obs: &Observation, ctx: &Context) -> Advice {
         }
         (Answers::Running, Identity::VinDiffers) => advice(
             Rung::Replacement,
-            "the ECU runs but carries another VIN: a replacement not written to the truck yet",
+            "the ECU runs but carries another VIN, or none: a replacement not written to the truck yet",
             &["Toyota's route: the VIN written with Techstream, the ECU communication ID registered per TIS, B2799 cleared"],
         ),
         (Answers::Running, Identity::CalibrationDiffers) if ctx.backup_verified => advice(
@@ -259,7 +271,17 @@ pub struct Expected {
 /// Looks at the ECU through `link` (a `ReadLink`: tester present, the VIN, the calibration IDs and the codes, nothing
 /// else) and compares it with `expected`.
 pub fn observe(link: &mut ReadLink, expected: &Expected) -> Observation {
-    let lost = |e: &ObdError| matches!(e, ObdError::Io(_) | ObdError::Timeout(_));
+    // Io is a dead link. A Timeout (no prompt from the adapter) is a dead link only when the adapter then does not answer
+    // a question of its own (its supply voltage): a silent ECM behind an adapter that still answers is silence.
+    let timed_out = std::cell::Cell::new(false);
+    let lost = |e: &ObdError| match e {
+        ObdError::Io(_) => true,
+        ObdError::Timeout(_) => {
+            timed_out.set(true);
+            false
+        }
+        _ => false,
+    };
     let mut obs = Observation {
         link_lost: false,
         answers: Answers::Silent,
@@ -283,6 +305,9 @@ pub fn observe(link: &mut ReadLink, expected: &Expected) -> Observation {
         .into_iter()
         .flat_map(|(_, _, ids)| ids)
         .collect();
+    if timed_out.get() && !obs.link_lost && crate::link::Link::voltage(link).is_none() {
+        obs.link_lost = true;
+    }
     if obs.link_lost {
         return obs;
     }
@@ -297,6 +322,8 @@ pub fn observe(link: &mut ReadLink, expected: &Expected) -> Observation {
     obs.answers = Answers::Running;
     obs.identity = match (&expected.vin, &vin) {
         (Some(a), Some(b)) if a != b => Identity::VinDiffers,
+        // a VIN was expected and the ECM gives none (blank): not the truck's
+        (Some(_), None) => Identity::VinDiffers,
         _ if !expected.calibration_ids.is_empty()
             && !expected.calibration_ids.iter().all(|e| cals.contains(e)) =>
         {
@@ -514,10 +541,21 @@ mod tests {
             ),
             Rung::Replacement
         );
+        // the truck's own ECM with a stale B2799 is a diagnosis; after a swap it is Toyota's registration
         assert_eq!(
             rung(
                 &obs(Answers::Running, Identity::Matches, &["B2799 (7E0)"]),
                 &truck
+            ),
+            Rung::Prevention
+        );
+        assert_eq!(
+            rung(
+                &obs(Answers::Running, Identity::Matches, &["B2799 (7E0)"]),
+                &Context {
+                    after_swap: true,
+                    ..truck
+                }
             ),
             Rung::Replacement
         );
@@ -528,6 +566,61 @@ mod tests {
             said.contains("Procedure F") || said.contains("registered keys"),
             "{said}"
         );
+    }
+
+    /// A stand-in adapter whose ECM never answers: every request times out, and the adapter answers its own voltage
+    /// (`alive`) or not.
+    struct Mute {
+        alive: bool,
+    }
+
+    impl crate::link::Link for Mute {
+        fn request(&mut self, _: &[u8]) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            Err(ObdError::Timeout("0100".into()))
+        }
+        fn request_to(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &[u8],
+        ) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            Err(ObdError::Timeout("ATSH7E0".into()))
+        }
+        fn protocol(&self) -> crate::elm::Protocol {
+            crate::elm::Protocol::Can11At500
+        }
+        fn adapter(&self) -> String {
+            "mute".into()
+        }
+        fn voltage(&mut self) -> Option<f64> {
+            self.alive.then_some(12.6)
+        }
+    }
+
+    #[test]
+    fn a_timeout_with_an_adapter_that_still_answers_is_a_silent_ecu_not_a_dropped_link() {
+        let mut l = ReadLink::new(Box::new(Mute { alive: true }), &[]);
+        let obs = observe(&mut l, &expected());
+        assert!(!obs.link_lost, "{obs:?}");
+        assert_eq!(obs.answers, Answers::Silent);
+        assert_eq!(advise(&obs, &bench_ctx()).rung, Rung::BenchBoot);
+        let mut l = ReadLink::new(Box::new(Mute { alive: false }), &[]);
+        assert!(observe(&mut l, &expected()).link_lost);
+    }
+
+    #[test]
+    fn an_ecm_with_a_blank_vin_is_not_the_trucks() {
+        let (mut link, _) = rig("vin=blank");
+        // calibration IDs come back but no VIN: with a VIN expected that is not a match
+        let obs = observe(&mut link, &expected());
+        assert_eq!(obs.answers, Answers::Running, "{obs:?}");
+        assert_eq!(obs.identity, Identity::VinDiffers, "{obs:?}");
+        // with no VIN expected, there is nothing to compare it with
+        let want = Expected {
+            vin: None,
+            ..expected()
+        };
+        assert_eq!(observe(&mut link, &want).identity, Identity::Matches);
     }
 
     #[test]

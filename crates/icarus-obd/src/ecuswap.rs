@@ -10,8 +10,8 @@
 //! - **Before** (`read`): the installed ECM's identity (every calibration ID and CVN, the VIN, the ECU names, the label's
 //!   part number as I typed it, the photo's path), the codes of every module (the engine computer's through `19 02`, the
 //!   others' through `uds::module_dtcs`; a fenced key module is not asked, ICA-101), the immobilizer-related codes (B2799;
-//!   `IMMOBILIZER_CODES`) and any read-only immobilizer status the caller lists, which the fence limits to the identity
-//!   reads Icarus already makes, and whether a verified whole backup of this ECM is in ICA-156's vault (else a warning).
+//!   `IMMOBILIZER_CODES`) and any read-only immobilizer status the caller lists, which is limited to the identity
+//!   reads (the status reads do not consult the fence, as the codes reads do: they are `uds::IDENTITY` DIDs only) Icarus already makes, and whether a verified whole backup of this ECM is in ICA-156's vault (else a warning).
 //! - **The replacement** (`check_replacement`): its label number must be in the same hardware family (`ecm-families.toml`,
 //!   with the bulletins each grouping rests on; an inference from the reflash bulletins until bench identity reads confirm
 //!   it, which is ICA-157's "same-part" and is not built), a bench baseline (ICA-193) must exist for it, and its calibration
@@ -234,6 +234,10 @@ impl Fit {
 
     pub fn words(&self) -> String {
         match self {
+            Fit::Same { family, sources } if sources.is_empty() => format!(
+                "{family}: taken as the same part, but nothing Icarus holds says so; bench identity reads have to \
+                 confirm it (ICA-157's same-part; not built)"
+            ),
             Fit::Same { family, sources } => format!(
                 "same hardware family ({family}), inferred from {} until bench identity reads confirm it (ICA-157's \
                  same-part; not built)",
@@ -268,7 +272,7 @@ pub fn classify(installed: &str, replacement: &str, families: &[Family]) -> Fit 
             sources: x.sources.iter().chain(&y.sources).cloned().collect(),
         },
         _ if a == b && !a.is_empty() => Fit::Same {
-            family: "the same label number".into(),
+            family: "identical label numbers, not in the family list".into(),
             sources: vec![],
         },
         (None, _) => Fit::Unknown(format!(
@@ -796,11 +800,20 @@ pub fn check_replacement(
                     b.vin_masked.as_deref().unwrap_or("none given")
                 ),
             ));
-            let ids = b
+            let ids: Vec<&str> = b
                 .modules
                 .iter()
-                .flat_map(|m| m.calibration_ids.iter().map(String::as_str));
-            f.extend(check_calibrations(ids, published));
+                .flat_map(|m| m.calibration_ids.iter().map(String::as_str))
+                .collect();
+            if ids.is_empty() {
+                f.push(Finding::new(
+                    Level::Block,
+                    "the bench baseline holds no calibration IDs: they were not read (a read-locked or silent part?), \
+                     so they cannot be checked against Toyota's list",
+                ));
+            } else {
+                f.extend(check_calibrations(ids, published));
+            }
         }
     }
     f
@@ -828,8 +841,22 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Finding> {
             "no VIN was read before, so it cannot be compared",
         )),
     }
+    let same_vin = matches!((&before.vin, &after.vin), (Some(a), Some(b)) if a == b);
     for c in &after.immobilizer_codes {
         let code = c.split(' ').next().unwrap_or(c);
+        let was = before
+            .immobilizer_codes
+            .iter()
+            .any(|b| b.split(' ').next().unwrap_or(b) == code);
+        if was && same_vin {
+            f.push(Finding::new(
+                Level::Note,
+                format!(
+                    "{code}: still stored, as before, with the same VIN (nothing new to register)"
+                ),
+            ));
+            continue;
+        }
         f.push(Finding::new(
             Level::Todo,
             format!(
@@ -944,25 +971,54 @@ pub fn save_snapshot_in(lib: &Path, s: &Snapshot) -> Result<PathBuf, String> {
     save_in(lib, &s.label, &s.stage, "toml", &text)
 }
 
+/// Biggest swap record read back (a record is a few kilobytes; a huge or edited file is refused).
+const RECORD_MAX: u64 = 1024 * 1024;
+
+/// Sort key of a record name `<stage>-<stamp>[-<n>].toml`: the stamp, then the number (the first of a second is 1).
+fn record_key(name: &str, stage: &str) -> Option<(String, u32)> {
+    let rest = name
+        .strip_prefix(stage)?
+        .strip_prefix('-')?
+        .strip_suffix(".toml")?;
+    match rest.rsplit_once('-') {
+        Some((stamp, n))
+            if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() && !stamp.is_empty() =>
+        {
+            Some((stamp.to_string(), n.parse().ok()?))
+        }
+        _ => Some((rest.to_string(), 1)),
+    }
+}
+
 /// The newest snapshot of `stage` kept under `label`.
 pub fn newest_in(lib: &Path, label: &str, stage: &str) -> Result<Snapshot, String> {
+    use std::io::Read as _;
     crate::bench::label_ok(label).map_err(|e| e.replace("bench label", "swap label"))?;
     let dir = lib.join(label);
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+    let mut files: Vec<((String, u32), PathBuf)> = std::fs::read_dir(&dir)
         .map_err(|_| format!("no swap records kept as {label:?}"))?
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&format!("{stage}-")) && n.ends_with(".toml"))
+        .filter_map(|e| {
+            let p = e.path();
+            let key = record_key(p.file_name()?.to_str()?, stage)?;
+            Some((key, p))
         })
         .collect();
     files.sort();
-    let p = files.pop().ok_or(format!(
+    let (_, p) = files.pop().ok_or(format!(
         "no {stage} record kept as {label:?}: run icarus ecu swap {stage} first"
     ))?;
-    let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut text = String::new();
+    std::fs::File::open(&p)
+        .and_then(|f| f.take(RECORD_MAX + 1).read_to_string(&mut text))
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if text.len() as u64 > RECORD_MAX {
+        return Err(format!(
+            "{}: larger than {} bytes, not read",
+            p.display(),
+            RECORD_MAX
+        ));
+    }
     toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
 }
 
@@ -1236,6 +1292,120 @@ mod tests {
         assert_eq!(newest_in(&lib, "swap-test", "before").unwrap(), s);
         assert!(newest_in(&lib, "swap-test", "after").is_err());
         assert!(newest_in(&lib, "../x", "before").is_err());
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_baseline_with_no_calibration_ids_is_blocked() {
+        use crate::bench::{Answers, Baseline, Supply};
+        let b = Baseline {
+            label: "spare".into(),
+            taken: "2026-01-01 00:00:00 UTC".into(),
+            adapter: "test".into(),
+            answers: Answers {
+                boot_pin_unconnected: true,
+                harness_checked: true,
+                current_limit_amps: 2.0,
+                port_empty_bluetooth_off: true,
+                out_of_any_vehicle: true,
+                label_part_number: "89661-04K50".into(),
+                meter_volts: None,
+                current_draw_amps: None,
+            },
+            supply: Supply {
+                samples: vec![13.5],
+                low: 12.0,
+                high: 14.5,
+                spread_limit: 0.5,
+                pid42: None,
+            },
+            sub_cpu: vec![],
+            vin_masked: None,
+            modules: vec![],
+            identity: vec![],
+            rpm: 0.0,
+            speed_mph: 0.0,
+            codes: Default::default(),
+            monitors: vec![],
+            laptop: Default::default(),
+        };
+        let f = check_replacement(
+            Some("89661-04K50"),
+            Some("89661-04K50"),
+            Some(&b),
+            &published(),
+            &families(),
+        );
+        let t = texts(&f);
+        assert!(t.contains("no calibration IDs"), "{t}");
+        assert!(!t.contains("every calibration ID is one of"), "{t}");
+        assert!(f.iter().any(|x| x.level == Level::Block));
+    }
+
+    #[test]
+    fn identical_unknown_label_numbers_say_so() {
+        let fit = classify("12345-ABCDE", "12345 abcde", &[]);
+        assert!(fit.matches());
+        let w = fit.words();
+        assert!(
+            w.contains("identical label numbers, not in the family list"),
+            "{w}"
+        );
+        assert!(!w.contains("inferred from  "), "{w}");
+    }
+
+    #[test]
+    fn a_stored_b2799_with_the_same_vin_is_not_new_work() {
+        let mut a = read(&mut link("vin=truck"), &inputs("before")).unwrap();
+        a.immobilizer_codes = vec!["B2799 (7E8)".into()];
+        let same = diff(&a, &a);
+        let t = texts(&same);
+        assert!(!t.contains("B2799: Toyota registration needed"), "{t}");
+        assert!(t.contains("B2799: still stored"), "{t}");
+        let mut other = a.clone();
+        other.vin = Some("1MADEUPVIN0000001".into());
+        assert!(texts(&diff(&a, &other)).contains("B2799: Toyota registration needed"));
+        let mut fresh = a.clone();
+        fresh.immobilizer_codes.clear();
+        assert!(texts(&diff(&fresh, &a)).contains("B2799: Toyota registration needed"));
+    }
+
+    #[test]
+    fn the_newest_record_is_the_later_one_also_within_one_second_and_a_huge_file_is_refused() {
+        let lib = crate::env("HOME")
+            .map(PathBuf::from)
+            .unwrap()
+            .join("swaps-test-2");
+        let _ = std::fs::remove_dir_all(&lib);
+        let s = read(&mut link("vin=truck"), &inputs("before")).unwrap();
+        let mut first = s.clone();
+        first.notes = vec!["first".into()];
+        let mut second = s.clone();
+        second.notes = vec!["second".into()];
+        let text = |x: &Snapshot| toml::to_string_pretty(x).unwrap();
+        // the same second: `-2` sorts before `.toml` in a plain sort of names
+        let dir = lib.join("swap-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("before-20260101T000000Z.toml"), text(&first)).unwrap();
+        std::fs::write(dir.join("before-20260101T000000Z-2.toml"), text(&second)).unwrap();
+        assert_eq!(
+            newest_in(&lib, "swap-test", "before").unwrap().notes,
+            vec!["second"]
+        );
+        // a later second beats both
+        std::fs::write(dir.join("before-20260101T000001Z.toml"), text(&first)).unwrap();
+        assert_eq!(
+            newest_in(&lib, "swap-test", "before").unwrap().notes,
+            vec!["first"]
+        );
+        // a huge file is not read
+        std::fs::write(
+            dir.join("before-20260101T000002Z.toml"),
+            vec![b'#'; 2 * 1024 * 1024],
+        )
+        .unwrap();
+        let e = newest_in(&lib, "swap-test", "before").unwrap_err();
+        assert!(e.contains("larger than"), "{e}");
         let _ = std::fs::remove_dir_all(&lib);
     }
 }

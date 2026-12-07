@@ -643,8 +643,10 @@ sends every kind of change at it and walks everything sent.
   `Elm::acknowledge_on_bench` lets one watch send `ATCSM0` (`STCMM1` on an STN) instead, only in a bench session
   (`bench::on`) on the simulator's bench ECM alone on its bus (`Port::bench_ecu`), and `monitor_ids` asks both again before
   it sends it; on any other path it is refused with nothing sent (tests: the simulated vehicle, the bench ECM fitted in it,
-  an OBDLink). The ELM327 data sheet says turning silent monitoring off is sometimes preferred for bench testing. No command
-  line asks for it yet; a truck watch is always silent.
+  an OBDLink). The ELM327 data sheet says turning silent monitoring off is sometimes preferred for bench testing.
+  `icarus bus watch --adapter A --ack` asks for it and is refused outside a bench session (`--bench LABEL`) and on a CAN
+  interface or SLCAN; the guards on the adapter side stay as above, so a real adapter, which is never the simulator's bench
+  ECM, is refused too. A truck watch is always silent.
 
 ## Which adapter the window connects to (ICA-233)
 
