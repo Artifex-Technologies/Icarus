@@ -1828,6 +1828,11 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   every frame). A soft-limit reason is used up by the edit it covered; crossings are worked out again from the image after
   any change (hex edit, undo, redo), so one whose bytes were put back is dropped and one made outside the cell box says
   no reason was typed. "Shown" means on screen for a frame at least.
+- **The command (ICA-257).** `icarus set` and `icarus version new|image` print the same Review before a save and read the
+  definition's verified mark by its file's hash, so they say whether it was verified. A save that changes
+  emissions-classified bytes needs `--reason TEXT` or `--emissions-ok`; one that crosses a sidecar's soft limit needs
+  `--reason TEXT` (the flag does not stand in). Refused saves write nothing; the reason goes in the action log and the
+  version's note.
 
 ## OBD on UDS (ICA-188)
 
