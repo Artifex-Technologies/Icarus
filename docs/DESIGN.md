@@ -1842,6 +1842,21 @@ Definitions list offers `.xml` files too. The rules:
 6. **One ROM a file.** A RomRaider file of many ROMs is refused, with the ROMs it describes named: which ROM is meant
    is not guessed. Picking it by the image's internal id would be ICA-143's check, which is not wired here.
 
+## A rough dyno and live values to a dashboard (ICA-122, ICA-245)
+
+`icarus-obd`'s `dyno` works a pull (engine speed and road speed, recorded by `record_pull` with service 01 reads only, or
+found in a drive log) into wheel hp and lb-ft: power = (effective mass x acceleration + air drag + rolling resistance) x
+speed, acceleration the slope of speed over a 1 to 2 second window, an SAE J1349-style air factor from PIDs 0F and 33, bins of
+100 rpm. Speed comes from engine speed through the saved tires and gear ratios (ICA-119) when one gear holds by ratio, else
+from GPS, else from PID 0D. Each run carries an error band (5 % model plus the speed step's effect), and `compare` calls a
+change real only when it is larger than the two bands together. Inputs are entered per vehicle (`dyno.toml`) and runs kept in
+its `Dyno` folder; nothing is sent to the vehicle beyond reads Icarus already does. It is labeled a rough estimate everywhere
+it appears, and says to use a closed course and never run past the limiter.
+
+`realdash` serves the live values as RealDash 0x44 CAN frames over TCP (format from RealDash's published protocol
+description). It binds only the address named (loopback by default), reads and discards what a client sends, and its only
+traffic towards the vehicle is the ordinary service 01 reads (tested: every request recorded on a simulated vehicle is a 01).
+
 ## Known limitations
 
 - OBD on UDS (ICA-188) is tested on the simulated vehicle only, and written from memory of J1979-2 rather than its text.

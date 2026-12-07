@@ -25,3 +25,7 @@ miniz_oxide = "0.8"
 # only there, and no sleep lock asked of logind. Turned on only by icarus-app's and icarus's [dev-dependencies], so only
 # their test builds have it (resolver 2); never turn it on for a build that is run or packaged.
 test-home = []
+
+[dev-dependencies]
+# the RealDash channel file test parses what it writes (MIT/Apache-2.0; already a dependency of icarus-core)
+roxmltree = "0.20"

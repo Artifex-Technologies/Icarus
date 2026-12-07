@@ -9,6 +9,7 @@ mod conn;
 mod connlog;
 mod crank;
 mod devices;
+mod dyno;
 mod fuel;
 mod gauges;
 mod levels;
@@ -493,6 +494,8 @@ struct App {
     maintenance: maintenance::Card,
     /// The Garage page's Fuel log card (ICA-211), its own state.
     fuel_card: fuel::FuelCard,
+    /// Tools: the rough dyno card (ICA-122).
+    dyno_card: dyno::DynoCard,
     /// The VINs whose Read-only switch is on (`icarus_obd::lock`).
     read_only: std::collections::BTreeSet<String>,
     import_path: String,
@@ -811,6 +814,7 @@ impl App {
             garage_edit: None,
             maintenance: Default::default(),
             fuel_card: Default::default(),
+            dyno_card: Default::default(),
             read_only: icarus_obd::lock::read_only(),
             import_path: String::new(),
             t_stock: "P265/65R17".into(),
@@ -5912,6 +5916,14 @@ impl App {
             }
         });
         self.gps_card(ui, pal);
+        if let Some(vin) = self.info.as_ref().and_then(|i| i.vin.clone()) {
+            if !icarus_obd::garage::no_vehicle(&vin) {
+                let dir = icarus_obd::fuel::folder(&vin);
+                card(ui, pal, "Rough dyno", |ui| {
+                    self.dyno_card.show(ui, pal, &dir)
+                });
+            }
+        }
         card(ui, pal, "Speedometer check", |ui| {
             ui.label(RichText::new("At a steady speed, note what the gauge shows, what the engine computer reports (Live data: vehicle speed) and a phone's GPS. Two different errors mean the gauge and the engine computer take speed from different places.").weak());
             egui::Grid::new("speedcheck")
