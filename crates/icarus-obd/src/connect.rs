@@ -295,6 +295,19 @@ pub fn watch(spec: &str, devices: &Devices) -> Result<Box<dyn Watch>, String> {
     }
 }
 
+/// A Tactrix OpenPort 2.0 on `path`, opened for watching the bus in its sniff mode (ICA-133): it takes no part in the bus,
+/// acknowledges nothing and cannot send. `bitrate` is the vehicle profile's: there is no default and no search. A cable
+/// that refuses sniff mode is not watched through, and normal mode is never the fallback.
+pub fn watch_openport(
+    path: &str,
+    bitrate: u32,
+    devices: &Devices,
+) -> Result<Box<dyn Watch>, String> {
+    let port = (devices.serial)(path, 115_200).map_err(|x| format!("{path}: {x}"))?;
+    let w = crate::openport::sniff(port, path, bitrate).map_err(|x| format!("{path}: {x}"))?;
+    Ok(Box::new(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
