@@ -86,6 +86,9 @@ impl Frames for Locked {
     fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
         self.frames.link_state()
     }
+    fn fd_len(&self) -> Option<usize> {
+        self.frames.fd_len()
+    }
 }
 
 /// This computer's SocketCAN interface `ifn`, with its bit rate from the kernel (ICA-68).

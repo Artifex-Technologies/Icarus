@@ -28,6 +28,9 @@ const CAN_ERR_FLAG: u32 = 0x2000_0000;
 // linux/can/raw.h and linux/can/error.h: the error frames a raw socket may ask for, by class (in the frame's ID)
 const SOL_CAN_RAW: libc::c_int = 101;
 const CAN_RAW_ERR_FILTER: libc::c_int = 2;
+const CAN_RAW_FD_FRAMES: libc::c_int = 5;
+/// A CAN FD frame's flags byte: bit rate switch.
+const CANFD_BRS: u8 = 0x01;
 const CAN_ERR_CRTL: u32 = 0x004;
 const CAN_ERR_PROT: u32 = 0x008;
 const CAN_ERR_ACK: u32 = 0x020;
@@ -51,6 +54,8 @@ struct SockaddrCan {
 #[derive(Debug)]
 pub struct CanSocket {
     fd: OwnedFd,
+    /// The longest frame this socket carries: 64 data bytes once `enable_fd` took (CAN_RAW_FD_FRAMES), else classic.
+    fd_len: Option<usize>,
     /// What the last error frame read reported of the bus, not yet taken (`Frames::take_trouble`).
     trouble: Option<crate::canlink::BusTrouble>,
 }
@@ -84,7 +89,7 @@ pub fn trouble_in(raw: &[u8; 16]) -> Option<crate::canlink::BusTrouble> {
     }
 }
 
-/// Opens a raw CAN socket on an interface (`can0`, `vcan0`...).
+/// Opens a raw CAN socket on an interface (`can0`, `vcan0`...), taking CAN FD frames as well when the interface carries them.
 pub fn open(ifname: &str) -> io::Result<CanSocket> {
     let name = std::ffi::CString::new(ifname)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad interface name"))?;
@@ -119,18 +124,34 @@ pub fn open(ifname: &str) -> io::Result<CanSocket> {
             format!("{ifname}: {e} (is it a CAN interface, and up?)"),
         ));
     }
-    Ok(CanSocket { fd, trouble: None })
+    let mut sock = CanSocket {
+        fd,
+        fd_len: None,
+        trouble: None,
+    };
+    // an interface that carries CAN FD frames (mtu 72) is read and sent on in them too (ICA-190); any other stays classic
+    sock.enable_fd(ifname);
+    Ok(sock)
 }
 
 /// A classic CAN frame from the kernel's 16-byte `struct can_frame` (ID with flags, length, 3 reserved bytes, 8 data bytes).
 /// Remote and error frames are skipped.
 pub fn decode(raw: &[u8; 16], at: f64) -> Option<Frame> {
+    decode_any(raw, at)
+}
+
+/// A frame from what the kernel gave: a 16-byte `struct can_frame` or a 72-byte `struct canfd_frame` (ID with flags, length
+/// 0-64, flags, two reserved bytes, data), told apart by the size read (ICA-190). Remote and error frames are skipped.
+pub fn decode_any(raw: &[u8], at: f64) -> Option<Frame> {
+    if raw.len() != 16 && raw.len() != crate::isotpfd::FD_MTU {
+        return None;
+    }
     let id = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if id & (CAN_RTR_FLAG | CAN_ERR_FLAG) != 0 {
         return None;
     }
     let ext = id & CAN_EFF_FLAG != 0;
-    let len = (raw[4] as usize).min(8);
+    let len = (raw[4] as usize).min(if raw.len() == 16 { 8 } else { 64 });
     Some(Frame {
         id: if ext { id & 0x1FFF_FFFF } else { id & 0x7FF },
         ext,
@@ -156,14 +177,101 @@ pub fn encode(f: &Frame) -> io::Result<[u8; 16]> {
     Ok(raw)
 }
 
+/// The kernel's `struct canfd_frame` for a frame of 9 to 64 data bytes, a length a data length code allows (ICA-190): ID with
+/// flags, length, flags (BRS, bit rate switch, so the data goes at the faster rate where the interface has one), two
+/// reserved bytes, 64 data bytes.
+pub fn encode_fd(f: &Frame) -> io::Result<[u8; crate::isotpfd::FD_MTU]> {
+    let max = if f.ext { 0x1FFF_FFFF } else { 0x7FF };
+    if f.id > max
+        || f.data.len() > crate::isotpfd::FD_MAX
+        || crate::isotpfd::padded_len(f.data.len()) != Some(f.data.len())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "not a CAN FD frame: ID {:X}, {} bytes (8, 12, 16, 20, 24, 32, 48 or 64 are the lengths a frame has)",
+                f.id,
+                f.data.len()
+            ),
+        ));
+    }
+    let mut raw = [0u8; crate::isotpfd::FD_MTU];
+    let id = if f.ext { f.id | CAN_EFF_FLAG } else { f.id };
+    raw[..4].copy_from_slice(&id.to_ne_bytes());
+    raw[4] = f.data.len() as u8;
+    raw[5] = CANFD_BRS;
+    raw[8..8 + f.data.len()].copy_from_slice(&f.data);
+    Ok(raw)
+}
+
+/// The MTU of the interface `ifname` (SIOCGIFMTU): 16 for a classic CAN interface, 72 for one that carries CAN FD frames.
+pub fn mtu(ifname: &str) -> io::Result<usize> {
+    #[repr(C)]
+    struct IfReqMtu {
+        name: [libc::c_char; libc::IF_NAMESIZE],
+        mtu: libc::c_int,
+        pad: [u8; 20],
+    }
+    if ifname.len() >= libc::IF_NAMESIZE || ifname.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad interface name",
+        ));
+    }
+    let mut req = IfReqMtu {
+        name: [0; libc::IF_NAMESIZE],
+        mtu: 0,
+        pad: [0; 20],
+    };
+    for (d, b) in req.name.iter_mut().zip(ifname.bytes()) {
+        *d = b as libc::c_char;
+    }
+    let fd = unsafe { libc::socket(AF_CAN, libc::SOCK_RAW | libc::SOCK_CLOEXEC, CAN_RAW) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFMTU, &mut req) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(req.mtu as usize)
+}
+
 impl CanSocket {
-    /// The next frame, waiting up to `timeout` (None: none came, or it was not a data frame).
-    pub fn read(&self, timeout: Duration, at: f64) -> io::Result<Option<Frame>> {
-        Ok(self.read_raw(timeout)?.and_then(|raw| decode(&raw, at)))
+    /// Takes CAN FD frames too (CAN_RAW_FD_FRAMES, ICA-190), when the interface carries them (its MTU is 72: a `vcan` set
+    /// up with `ip link set vcan0 mtu 72`, or a CAN FD controller). False, and the socket stays classic, on an interface
+    /// that does not, so a classic bus is never sent a frame it cannot carry.
+    pub fn enable_fd(&mut self, ifname: &str) -> bool {
+        if mtu(ifname).ok() != Some(crate::isotpfd::FD_MTU) {
+            return false;
+        }
+        let on: libc::c_int = 1;
+        let r = unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                SOL_CAN_RAW,
+                CAN_RAW_FD_FRAMES,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            self.fd_len = Some(crate::isotpfd::FD_MAX);
+        }
+        r == 0
     }
 
-    /// The next frame as the kernel gives it, waiting up to `timeout`.
-    fn read_raw(&self, timeout: Duration) -> io::Result<Option<[u8; 16]>> {
+    /// The next frame, waiting up to `timeout` (None: none came, or it was not a data frame).
+    pub fn read(&self, timeout: Duration, at: f64) -> io::Result<Option<Frame>> {
+        Ok(self
+            .read_raw(timeout)?
+            .and_then(|(raw, n)| decode_any(&raw[..n], at)))
+    }
+
+    /// The next frame as the kernel gives it (a 16-byte classic frame or a 72-byte FD one: the bytes and how many),
+    /// waiting up to `timeout`.
+    fn read_raw(&self, timeout: Duration) -> io::Result<Option<([u8; 72], usize)>> {
         let mut p = libc::pollfd {
             fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
@@ -176,19 +284,29 @@ impl CanSocket {
         if r == 0 {
             return Ok(None);
         }
-        let mut raw = [0u8; 16];
+        let mut raw = [0u8; 72];
         let n = unsafe { libc::read(self.fd.as_raw_fd(), raw.as_mut_ptr().cast(), raw.len()) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((n as usize == raw.len()).then_some(raw))
+        Ok(matches!(n as usize, 16 | 72).then_some((raw, n as usize)))
     }
 }
 
 /// A CAN interface carries the diagnostic link's frames (`canlink`): every frame written is one `struct can_frame`.
 impl crate::canlink::Frames for CanSocket {
     fn send(&mut self, f: &Frame) -> io::Result<()> {
-        let raw = encode(f)?;
+        let raw = if f.data.len() > 8 {
+            if self.fd_len.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a CAN FD frame on an interface that is not set up for them (mtu 72)",
+                ));
+            }
+            encode_fd(f)?.to_vec()
+        } else {
+            encode(f)?.to_vec()
+        };
         let n = unsafe { libc::write(self.fd.as_raw_fd(), raw.as_ptr().cast(), raw.len()) };
         if n < 0 {
             return Err(io::Error::last_os_error());
@@ -210,12 +328,15 @@ impl crate::canlink::Frames for CanSocket {
             let Some(raw) = self.read_raw(left)? else {
                 return Ok(None);
             };
-            if let Some(f) = decode(&raw, 0.0) {
+            if let Some(f) = decode_any(&raw.0[..raw.1], 0.0) {
                 return Ok(Some(f));
             }
             // an error frame the link acts on (ICA-107) ends this wait at once: the link asks `take_trouble`, and
             // either stops or, for a controller only coming back down, goes on listening
-            if let Some(t) = trouble_in(&raw) {
+            if let Some(t) = <[u8; 16]>::try_from(&raw.0[..16])
+                .ok()
+                .and_then(|r| trouble_in(&r))
+            {
                 self.trouble = Some(t);
                 return Ok(None);
             }
@@ -243,6 +364,10 @@ impl crate::canlink::Frames for CanSocket {
 
     fn take_trouble(&mut self) -> Option<crate::canlink::BusTrouble> {
         self.trouble.take()
+    }
+
+    fn fd_len(&self) -> Option<usize> {
+        self.fd_len
     }
 
     /// The state and error counters of the interface this socket is bound to (by its index), as the kernel tells them

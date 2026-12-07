@@ -2015,6 +2015,23 @@ the adapter's memory).
   limit`), read into the same `TestResult` (`mode06::parse_legacy`; unverified on hardware), from the module that gave the support
   map, shown only as "Component NN" and "test NN": CAN's monitor IDs are another identifier, so its names are not put on
   these.
+- **The K-line without an ELM327 (ICA-169, simulator and transport only).** `kline::KwpLink` is a `Link` for ISO 9141-2
+  (`68 6A F1`) and ISO 14230-4 (`C0|len 33 F1`) over a `Transport` (a fast init or a five-baud init, bytes with the cable's
+  echo taken off, the waits P2, P2* after a 7F xx 78, P3 and a TesterPresent inside it, a new init when the session ran out).
+  `FtdiKline` carries it on a generic FTDI cable (10400 baud through termios2, a 1 ms latency timer, a fast init as one 0x00
+  at 360 baud, a five-baud init on the break line, 200 ms a bit), tested only over `FakeSerial` with `SimEcu` behind it, on
+  a virtual clock: nothing opens a real port, and no real vehicle has confirmed it. Known gaps: the sync byte after a five-baud init is read at a fixed 10400 baud (its timing is not measured, and no B4800 is set), so an ISO 9141 module at 9600 baud or Subaru's 4800 fails the init on real hardware; `LinuxSerial` has never run against a cable. A garbled message is skipped and the good answers kept; an ISO 9141 message is cut at 260 bytes and a request reads at most 16 answers. `KnownBus::resolve(profile, record)` is the rule: CAN or J1850 from either source wins over K-line, and a record's protocol number is only a hint (it can come from another vehicle's session). The link refuses what
+  `lock::changes_vehicle` names before it reaches the line, as every link does, and never starts an init for a vehicle that
+  is not known to be on the K-line (`KnownBus`: its profile or record says so): a CAN vehicle's pin 7 is not for init patterns
+  (Toyota's is the SIL, tied to occupant-detection and transponder-key modules), nor is a J1850 vehicle's. Modules by their
+  K-line addresses (`ModuleAddr`, `Reach`) wait for ICA-108's fence, so `request_to` is refused and the link reaches no module
+  by ID. No flashing, no writes.
+- **CAN FD (ICA-190).** `isotpfd` holds the data length codes (8, 12, 16, 20, 24, 32, 48, 64) and ISO 15765-2:2016's
+  single frame escape (`00 LL`, up to 62 bytes on a 64-byte frame), first frame (12-bit length, or `10 00` and a 32-bit one past
+  4095) and consecutive frames. A SocketCAN interface with mtu 72 gets CAN_RAW_FD_FRAMES (`socketcan::open` asks; a classic
+  interface stays classic) and `CanLink` then sends and puts together messages in frames of up to 64 bytes
+  (`Frames::fd_len`). The bus watch counts FD frames (`Analyzer::fd_frames`, `IdStats::fd`) and puts their messages together.
+  Tested on `SimBus` as an FD bus (62-byte and 4000-byte messages); a real vcan0 with mtu 72 waits for ICA-69.
 - **Finding the protocol (ICA-171).** `Elm::connect_hinted` takes a `ProtocolHint` from the vehicle's record
   (`record::Record::hint`, the protocol that last answered, kept in the garage folder): that protocol first (`ATTP`), then
   `ATSP0`, then, only for a vehicle recorded as older than CAN, the K-line and J1850 protocols one by one with `ATPC`

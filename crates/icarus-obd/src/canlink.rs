@@ -63,6 +63,11 @@ pub trait Frames {
     fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
         None
     }
+    /// The most data bytes a frame on this source may carry (ICA-190): 64 on an interface set up for CAN FD frames, whose
+    /// ISO-TP then uses frames longer than eight bytes (`isotpfd`). None: classic frames only.
+    fn fd_len(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The frames of a source held elsewhere (a test keeps its simulated bus to look at after the link is gone).
@@ -88,6 +93,9 @@ impl<F: Frames + ?Sized> Frames for &mut F {
     fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
         (**self).link_state()
     }
+    fn fd_len(&self) -> Option<usize> {
+        (**self).fd_len()
+    }
 }
 
 /// A boxed frame source (`connect::Devices` hands over a SocketCAN socket, or a test's simulated bus, so).
@@ -112,6 +120,9 @@ impl<F: Frames + ?Sized> Frames for Box<F> {
     }
     fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
         (**self).link_state()
+    }
+    fn fd_len(&self) -> Option<usize> {
+        (**self).fd_len()
     }
 }
 
@@ -274,6 +285,9 @@ pub struct CanLink<F: Frames> {
     level: u8,
     /// The messages sent, not yet taken (`take_sent`, as an ELM327 adapter keeps them): (when, request ID, bytes).
     sent: VecDeque<(Instant, u32, Vec<u8>)>,
+    /// The longest frame the bus carries (ICA-190: 64 on an interface set up for CAN FD frames), when longer than a
+    /// classic one; messages then go out in frames that long (`isotpfd`), and answers in them are put together.
+    fd: Option<usize>,
 }
 
 /// How many sent messages a link keeps for `take_sent`.
@@ -349,7 +363,9 @@ impl<F: Frames> CanLink<F> {
             stopped: None,
             level,
             sent: VecDeque::new(),
+            fd: None,
         };
+        link.fd = link.bus.fd_len().filter(|n| *n > 8);
         // (trouble reported after the first request ends the connect there: no second try on 29-bit CAN)
         for p in [Protocol::Can11At500, Protocol::Can29At500] {
             link.protocol = p;
@@ -479,7 +495,8 @@ impl<F: Frames> CanLink<F> {
         self.bus_check()?;
         // (nothing waits here: whether a report was taken does not matter)
         let mut data: Vec<u8> = ext.into_iter().chain(payload.iter().copied()).collect();
-        data.resize(8, PAD);
+        // a frame of eight bytes or fewer is filled to eight; a longer one (CAN FD) to the next length a frame can have
+        data.resize(crate::isotpfd::padded_len(data.len()).unwrap_or(8), PAD);
         self.bus.send(&Frame {
             id,
             ext: id > 0x7FF,
@@ -509,13 +526,14 @@ impl<F: Frames> CanLink<F> {
         ext: Option<u8>,
         data: &[u8],
     ) -> Result<(), ObdError> {
-        let room = if ext.is_some() { 6 } else { 7 };
+        let dl = self.fd.unwrap_or(8);
+        let x = usize::from(ext.is_some());
         if data.is_empty() {
             return Err(ObdError::Adapter("an empty request".into()));
         }
         let sent = (Instant::now(), to, data.to_vec());
-        if data.len() <= room {
-            self.out(to, ext, &[&[data.len() as u8][..], data].concat())?;
+        if let Some(f) = crate::isotpfd::single(data, dl, ext.is_some()) {
+            self.out(to, ext, &f)?;
             self.keep_sent(sent);
             return Ok(());
         }
@@ -526,18 +544,12 @@ impl<F: Frames> CanLink<F> {
                 data.len()
             )));
         };
-        if data.len() > 4095 {
+        let Some((ff, first)) = crate::isotpfd::first(data, dl, ext.is_some()) else {
             return Err(ObdError::Adapter(format!(
-                "a request of {} bytes is longer than ISO-TP carries",
+                "a request of {} bytes is longer than ISO-TP carries on frames of {dl} bytes",
                 data.len()
             )));
-        }
-        let first = room - 1;
-        let ff = [
-            &[0x10 | (data.len() >> 8) as u8, data.len() as u8][..],
-            &data[..first],
-        ]
-        .concat();
+        };
         self.out(to, ext, &ff)?;
         // (kept once the first frame is out: a failed flow control still put frames on the bus, and ICA-80's comparison
         // with a listening device must see them)
@@ -547,8 +559,8 @@ impl<F: Frames> CanLink<F> {
             let (block, pause) = self.flow_control(fc_from, ext)?;
             let mut n = 0;
             while !rest.is_empty() && (block == 0 || n < block) {
-                let take = rest.len().min(room);
-                self.out(to, ext, &[&[0x20 | seq][..], &rest[..take]].concat())?;
+                let (cf, take) = crate::isotpfd::consecutive(seq, rest, dl, x == 1);
+                self.out(to, ext, &cf)?;
                 (rest, seq, n) = (&rest[take..], (seq + 1) & 0x0F, n + 1);
                 if !rest.is_empty() && !pause.is_zero() {
                     std::thread::sleep(pause);
@@ -670,26 +682,43 @@ impl<F: Frames> CanLink<F> {
             let problem = match pci >> 4 {
                 1 if fc_to.is_none() => {
                     if d.len() >= room && !done.iter().any(|a| a.from == sender(id)) {
-                        whole = Some(d[2..room].to_vec());
+                        let at = if pci & 0x0F == 0 && d[1] == 0 && d.len() > 8 {
+                            6
+                        } else {
+                            2
+                        };
+                        whole = Some(d[at..].to_vec());
                     }
                     None
                 }
                 2 if fc_to.is_none() => None,
                 0 => {
-                    let n = (pci & 0x0F) as usize;
-                    if n == 0 || n >= room || d.len() < 1 + n {
+                    // from 8 bytes on a CAN FD frame: `00 LL`, the length in the second byte (ISO 15765-2:2016)
+                    let (n, at) = if pci & 0x0F == 0 && d.len() > 8 {
+                        (d.get(1).map_or(0, |b| *b as usize), 2)
+                    } else {
+                        ((pci & 0x0F) as usize, 1)
+                    };
+                    if n == 0 || (at == 1 && n >= room) || d.len() < at + n {
                         Some(format!("{} single frame of {n} bytes", sender(id)))
                     } else {
                         open.retain(|o| o.from != id);
-                        whole = Some(d[1..1 + n].to_vec());
+                        whole = Some(d[at..at + n].to_vec());
                         None
                     }
                 }
                 1 => {
-                    let n = d
-                        .get(1)
-                        .map_or(0, |b| ((pci as usize & 0x0F) << 8) | *b as usize);
-                    if n < room || d.len() < room {
+                    // a first frame over 4095 bytes on a CAN FD frame: `10 00` and a 32-bit length
+                    let (n, at) = if pci & 0x0F == 0 && d.get(1) == Some(&0) && d.len() > 8 {
+                        (u32::from_be_bytes([d[2], d[3], d[4], d[5]]) as usize, 6)
+                    } else {
+                        (
+                            d.get(1)
+                                .map_or(0, |b| ((pci as usize & 0x0F) << 8) | *b as usize),
+                            2,
+                        )
+                    };
+                    if n < room || n > crate::isotpfd::MAX_LEN || d.len() < room {
                         Some(format!("{} first frame of a {n}-byte message", sender(id)))
                     } else if open.iter().any(|o| o.from == id) {
                         Some(format!(
@@ -699,7 +728,7 @@ impl<F: Frames> CanLink<F> {
                     } else {
                         open.push(Open {
                             from: id,
-                            buf: d[2..room].to_vec(),
+                            buf: d[at..d.len().min(at + n)].to_vec(),
                             len: n,
                             next: 1,
                         });
@@ -965,6 +994,13 @@ pub struct SimBus {
     /// A bus the interface is mis-set for (ICA-107), made up by a test: after this many frames went out as usual, no
     /// module hears a frame any more, and each one sent brings this error report instead of an answer.
     pub failing: Option<(usize, BusTrouble)>,
+    /// A bus that carries CAN FD frames (ICA-190), as an interface with mtu 72 does: the longest frame in data bytes (64).
+    /// The module's messages go out in frames that long, and frames longer than eight bytes from the tester are read.
+    pub fd: Option<usize>,
+    /// A module that answers a request to this ID with the request itself, its first byte as a positive response (|0x40),
+    /// whatever its length (a test's stand-in for a module that sends long messages: the simulated vehicle has none of
+    /// 4000 bytes).
+    pub echo: Option<u32>,
     trouble: Option<BusTrouble>,
 }
 
@@ -987,16 +1023,18 @@ impl SimBus {
             voltage: None,
             link: None,
             failing: None,
+            fd: None,
+            echo: None,
             trouble: None,
         }
     }
 
-    /// A message as the module sends it: ISO-TP frames on `id`, the address byte first when given.
-    fn frames(id: u32, ext: Option<u8>, msg: &[u8]) -> Vec<Frame> {
-        let room = if ext.is_some() { 7 } else { 8 };
+    /// A message as the module sends it: ISO-TP frames on `id`, the address byte first when given. On a bus that carries
+    /// CAN FD frames (`fd`) in frames up to that long (`isotpfd`).
+    fn frames(id: u32, ext: Option<u8>, msg: &[u8], fd: Option<usize>) -> Vec<Frame> {
         let frame = |b: Vec<u8>| {
             let mut data: Vec<u8> = ext.into_iter().chain(b).collect();
-            data.resize(8, 0xAA);
+            data.resize(crate::isotpfd::padded_len(data.len()).unwrap_or(8), 0xAA);
             Frame {
                 id,
                 ext: id > 0x7FF,
@@ -1004,6 +1042,23 @@ impl SimBus {
                 at: 0.0,
             }
         };
+        if let Some(dl) = fd.filter(|n| *n > 8) {
+            if let Some(f) = crate::isotpfd::single(msg, dl, ext.is_some()) {
+                return vec![frame(f)];
+            }
+            let Some((ff, mut at)) = crate::isotpfd::first(msg, dl, ext.is_some()) else {
+                return vec![];
+            };
+            let mut v = vec![frame(ff)];
+            let mut seq = 1u8;
+            while at < msg.len() {
+                let (cf, n) = crate::isotpfd::consecutive(seq, &msg[at..], dl, ext.is_some());
+                v.push(frame(cf));
+                (at, seq) = (at + n, (seq + 1) & 0x0F);
+            }
+            return v;
+        }
+        let room = if ext.is_some() { 7 } else { 8 };
         if msg.len() < room {
             return vec![frame([&[msg.len() as u8][..], msg].concat())];
         }
@@ -1027,11 +1082,18 @@ impl SimBus {
         // interface hears them all
         if !functional && req.first() == Some(&0x3E) {
             for (from, msg) in self.car.chatter_at(to) {
-                self.out.extend(Self::frames(from, None, &msg));
+                self.out.extend(Self::frames(from, None, &msg, self.fd));
             }
         }
-        for (from, x, msg) in self.car.can_answers(to, ext, req) {
-            let mut frames: VecDeque<Frame> = Self::frames(from, x, &msg).into();
+        let answers = if self.echo == Some(to) && ext.is_none() {
+            let mut m = req.to_vec();
+            m[0] |= 0x40;
+            vec![(to + 8, None, m)]
+        } else {
+            self.car.can_answers(to, ext, req)
+        };
+        for (from, x, msg) in answers {
+            let mut frames: VecDeque<Frame> = Self::frames(from, x, &msg, self.fd).into();
             self.out.extend(frames.pop_front());
             if !frames.is_empty() && !self.stall {
                 // the tester's flow control comes on the module's request ID
@@ -1101,17 +1163,30 @@ impl Frames for SimBus {
         };
         match pci >> 4 {
             0 => {
-                let n = (pci & 0x0F) as usize;
-                if n > 0 && d.len() > n {
-                    self.answer(f.id, ext, &d[1..=n]);
+                // `00 LL` on a frame longer than eight bytes: the single frame of a CAN FD bus
+                let (n, at) = if pci & 0x0F == 0 && d.len() > 8 {
+                    (d[1] as usize, 2)
+                } else {
+                    ((pci & 0x0F) as usize, 1)
+                };
+                if n > 0 && d.len() >= at + n {
+                    self.answer(f.id, ext, &d[at..at + n]);
                 }
             }
             1 if d.len() >= 2 => {
+                let (len, at) = if pci & 0x0F == 0 && d[1] == 0 && d.len() > 8 {
+                    (u32::from_be_bytes([d[2], d[3], d[4], d[5]]) as usize, 6)
+                } else {
+                    (((pci as usize & 0x0F) << 8) | d[1] as usize, 2)
+                };
+                if len > crate::isotpfd::MAX_LEN {
+                    return Ok(());
+                }
                 self.incoming = Some(Incoming {
                     to: f.id,
                     ext,
-                    buf: d[2..].to_vec(),
-                    len: ((pci as usize & 0x0F) << 8) | d[1] as usize,
+                    buf: d[at..].to_vec(),
+                    len,
                     next: 1,
                     since: 0,
                 });
@@ -1163,6 +1238,10 @@ impl Frames for SimBus {
 
     fn link_state(&mut self) -> Option<crate::socketcan::LinkState> {
         self.link
+    }
+
+    fn fd_len(&self) -> Option<usize> {
+        self.fd
     }
 }
 
@@ -2142,6 +2221,65 @@ mod tests {
             .to_string();
         assert!(e.contains("a protocol error on the bus"), "{e}");
         assert_eq!(bus.sent.len(), before + 1);
+    }
+
+    /// ICA-190: on a bus that carries CAN FD frames (what an interface with mtu 72 is) a 62-byte message goes in one frame
+    /// of 64 bytes and a 4000-byte one in a first frame and consecutive frames of 64, and both come back whole, the
+    /// module answering in the same frames. The first frame announces 4000 as `1F A0`, the single frame escapes as `00 3E`.
+    #[test]
+    fn can_fd_frames_carry_a_single_frame_and_a_long_message() {
+        let mut bus = SimBus::new(SimCar::new());
+        bus.fd = Some(64);
+        bus.echo = Some(0x7B0);
+        let mut l = CanLink::connect(&mut bus, "vcan0").unwrap();
+        assert_eq!(l.fd, Some(64));
+        let before = l.frames_mut().sent.len();
+        let mut one = vec![0x22];
+        one.extend((1..62).map(|i| i as u8));
+        let a = l.request_to(0x7B0, 0x7B8, &one).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].data[0], 0x62);
+        assert_eq!(&a[0].data[1..], &one[1..]);
+        let sent = l.frames_mut().sent.clone();
+        assert_eq!(sent.len(), before + 1, "one frame for 62 bytes");
+        assert_eq!(sent[before].data.len(), 64);
+        assert_eq!(&sent[before].data[..2], &[0x00, 62]);
+
+        let mut long = vec![0x22];
+        long.extend((1..4000).map(|i| (i * 13) as u8));
+        let before = l.frames_mut().sent.len();
+        let a = l.request_to(0x7B0, 0x7B8, &long).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].data.len(), 4000);
+        assert_eq!(a[0].data[0], 0x62);
+        assert_eq!(&a[0].data[1..], &long[1..]);
+        let sent = l.frames_mut().sent.clone();
+        // 62 bytes in the first frame, 63 in each consecutive one (3938 more: 63 frames, the last 32 bytes), and the
+        // tester's own flow control
+        let fd: Vec<_> = sent[before..].iter().filter(|f| f.data.len() > 8).collect();
+        assert_eq!(fd.len(), 1 + 63);
+        assert_eq!(&fd[0].data[..2], &[0x1F, 0xA0]);
+        assert!(fd.iter().all(|f| f.data.len() == 64 || f.data.len() == 48));
+        assert_eq!(fd.last().unwrap().data.len(), 48);
+    }
+
+    /// ICA-190: a bus that is not set up for CAN FD frames keeps every frame classic, however long the message, and a
+    /// message past what classic frames announce (4095) is refused with nothing sent.
+    #[test]
+    fn a_classic_bus_stays_classic() {
+        let mut bus = SimBus::new(SimCar::new());
+        bus.echo = Some(0x7B0);
+        let mut l = CanLink::connect(&mut bus, "can0").unwrap();
+        assert_eq!(l.fd, None);
+        let mut long = vec![0x22];
+        long.extend(std::iter::repeat_n(7, 300));
+        let a = l.request_to(0x7B0, 0x7B8, &long).unwrap();
+        assert_eq!(a[0].data.len(), 301);
+        assert!(l.frames_mut().sent.iter().all(|f| f.data.len() <= 8));
+        let n = l.frames_mut().sent.len();
+        let huge = vec![0x22; 4100];
+        assert!(l.request_to(0x7B0, 0x7B8, &huge).is_err());
+        assert_eq!(l.frames_mut().sent.len(), n);
     }
 
     /// The same over a real virtual CAN interface, when one exists (it needs root once to make:
