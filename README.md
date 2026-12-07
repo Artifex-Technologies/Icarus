@@ -1896,6 +1896,8 @@ icarus obd pids  --adapter A    # the live values each module offers, and what e
 icarus obd live  --adapter A 0C 06 07 14 44 --csv run.csv   # watch values (PIDs in hex), optionally into a CSV log
 icarus obd scan  --adapter A --make toyota   # every module (ABS, airbags, cluster...): identity and trouble codes
 icarus obd module 7B0 --adapter A            # one module, by its request ID (750.40: behind the gateway at 750)
+icarus obd discover 750.2A --adapter A    # find its identifiers (maps, then 22 by priority); resumable, read-only, --charger
+icarus obd find 750.2A --adapter A        # 21 01 to 21 FF of one module
 icarus obd module 7C0 --discover --adapter A # and what it has: the codes it can set, its identification block, its
                                              # local identifiers (reads only, of a module Icarus knows; below)
 icarus obd asbuilt 726 --adapter A           # a module's as-built configuration block, saved in the vehicle's folder

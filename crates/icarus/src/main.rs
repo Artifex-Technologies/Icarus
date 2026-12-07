@@ -1012,6 +1012,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--nosave",
             "--prefer-gps",
             "--no-limit",
+            "--charger",
         ]
         .contains(&a[i].as_str())
             || flags.contains(&a[i].as_str())
@@ -2346,6 +2347,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             "set",
             "year",
             "find",
+            "range",
             "note",
             "gps",
             "secs",
@@ -2386,6 +2388,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
     let gated_read = match a.first().map(String::as_str) {
         Some("asbuilt") => true,
         Some("module") => args.opt("discover").is_some(),
+        Some("discover" | "find") => true,
         _ => false,
     };
     if gated_read {
@@ -2394,7 +2397,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
     // connected, run, and the senders any broadcast left out noted however it ended
     let module_reads = matches!(
         a.first().map(String::as_str),
-        Some("scan" | "module" | "asbuilt")
+        Some("scan" | "module" | "asbuilt" | "discover" | "find")
     );
     // `obd live --csv` records a real vehicle: refused before the adapter is opened while another recording holds the
     // lock, so its adapter never goes onto the vehicle in the middle of that recording
@@ -2435,6 +2438,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         Some("scan") => with(&|e| obd_scan(e, &args)),
         Some("module") => with(&|e| obd_module(e, &args)),
         Some("asbuilt") => with(&|e| obd_asbuilt(e, &args)),
+        Some(w @ ("discover" | "find")) => with(&|e| obd_sweep(e, &args, w == "find")),
         Some("data") => data::obd_data(&args),
         Some("suggest") => data::obd_suggest(&args, &from),
         Some("report") => with(&|e| obd_report(e, &args)),
@@ -3017,6 +3021,152 @@ fn discover_module(elm: &mut dyn Link, args: &Args, read: &uds::Scanned) -> Resu
         found.local.map_or_else(|why| vec![why], |l| l.lines()),
     );
     Ok(())
+}
+
+/// `icarus obd discover [MODULE]` and `icarus obd find MODULE` (ICA-126): the identifier sweep
+/// (`icarus_obd::discover::sweep`). I start it; it is no tool of `icarus mcp`. `discover` walks the bit maps and then the
+/// data identifiers by priority of one module, or of every module the make's profile names; `find` asks one module for
+/// 21 01 to 21 FF. Reads only, paced, through discovery's allow-list; ignition on, engine off, parked. Each identifier
+/// that answers becomes an unnamed placeholder in the set `found-MAKE` of my module-data library (under Bench/LABEL in a
+/// bench session, never a vehicle's folder), each refusal reaches the vehicle's record, and a second run goes on where the
+/// record says the first stopped. `--charger` says a charger or maintainer is on the battery (logged); `--range
+/// 1F00-1FFF` limits the data identifiers asked.
+fn obd_sweep(elm: &mut dyn Link, args: &Args, find: bool) -> Result<(), String> {
+    use icarus_obd::discover::{self, sweep};
+    let g = gated(elm, args)?;
+    let vehicle = discover::Vehicle {
+        profiles: &g.all,
+        make: g.make.as_deref(),
+        also: g.also.as_deref(),
+        set: g.set.as_ref(),
+        fence: &g.fence,
+        vin: g.vin.as_deref(),
+    };
+    let modules: Vec<vehicles::ModuleAddr> = match (args.pos.as_slice(), find) {
+        ([id], _) => vec![module_arg(id)?],
+        ([], false) => {
+            let make = g
+                .make
+                .as_deref()
+                .ok_or("this vehicle's make is not known (--make NAME names it): name a module, or the make")?;
+            let p = vehicles::find(&g.all, make)?;
+            vehicles::candidates_on(p, elm.protocol())
+        }
+        _ => {
+            return Err(
+                "usage: icarus obd find ID[.ADDRESS][/ANSWER_ID] [--charger] --adapter A  (21 01 to 21 FF of one module)"
+                    .into(),
+            )
+        }
+    };
+    let mut o = sweep::Options::new(if find {
+        sweep::Mode::Find
+    } else {
+        sweep::Mode::Discover
+    });
+    o.charger = args.opt("charger").is_some();
+    if let Some(r) = args.opt("range") {
+        let bad = || format!("--range {r}: two identifiers in hex, as 1F00-1FFF");
+        let (a, b) = r.split_once('-').ok_or_else(bad)?;
+        let (a, b) = (
+            u16::from_str_radix(a, 16).map_err(|_| bad())?,
+            u16::from_str_radix(b, 16).map_err(|_| bad())?,
+        );
+        o.range = Some(a..=b);
+    }
+    let record = g
+        .vin
+        .as_deref()
+        .and_then(|v| icarus_obd::record::path(v).ok())
+        .map(|p| icarus_obd::record::load_in(&p))
+        .unwrap_or_default();
+    icarus_obd::actuator::catch_interrupt_once();
+    let stand_in = icarus_obd::link::Link::stand_in(elm).is_some();
+    let mut pacer = icarus_obd::moddata::Pacer::real(stand_in);
+    if o.charger {
+        icarus_obd::audit::log(
+            "discover: a charger or maintainer on the battery, as the owner says",
+        );
+    }
+    let report = sweep::run(
+        elm,
+        &mut pacer,
+        &mut sweep::StandardVitals,
+        &vehicle,
+        &modules,
+        &o,
+        &record,
+    );
+    for line in report.lines() {
+        say!("{line}");
+    }
+    icarus_obd::audit::log(&format!(
+        "{}: {} module(s), {} found, ended: {}",
+        if find { "find" } else { "discover" },
+        report.modules.len(),
+        report.modules.iter().map(|m| m.found.len()).sum::<usize>(),
+        report.ended.as_deref().unwrap_or("modules done")
+    ));
+    // what answered, as placeholders in a set: a bench session's folder, else my library
+    let defs: Vec<_> = report
+        .modules
+        .iter()
+        .zip(&modules)
+        .filter_map(|(r, m)| sweep::placeholders(m, &r.found))
+        .collect();
+    if defs.is_empty() {
+        return Ok(());
+    }
+    let root = match icarus_obd::bench::session_folder() {
+        Some(r) => r?,
+        None => icarus_obd::moddata::user_dir().ok_or("no place for a module-data set")?,
+    };
+    let name = sweep::set_name(g.make.as_deref());
+    let existing = icarus_obd::moddata::read_dir(&root.join(&name))
+        .ok()
+        .map(|(set, mods, _)| (set, mods));
+    let imp = sweep::set_of(
+        &name,
+        g.make.as_deref(),
+        &icarus_obd::bench::utc_now().1[..10],
+        existing,
+        defs,
+    );
+    let dir = icarus_obd::moddata::write_set(&root, &imp, true)?;
+    say!(
+        "Found identifiers written as unnamed placeholders in {} (not verified; icarus data names them).",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// A module as `icarus obd module` is told one: `7E0`, `713/77D`, `750.40`, `18DA30F1`.
+fn module_arg(id: &str) -> Result<vehicles::ModuleAddr, String> {
+    let (t, r) = id.split_once('/').map_or((id, None), |(a, b)| (a, Some(b)));
+    let (t, x) = t.split_once('.').map_or((t, None), |(a, b)| (a, Some(b)));
+    let hex = |s: &str| {
+        u32::from_str_radix(s.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("{s} is not a module ID in hex"))
+    };
+    let tx = hex(t)?;
+    if let Some(why) = vehicles::request_id_refused(tx, &profiles()) {
+        return Err(why);
+    }
+    Ok(vehicles::ModuleAddr {
+        tx,
+        rx: r.map(hex).transpose()?,
+        name: "module".into(),
+        ext: x
+            .map(|b| {
+                u8::from_str_radix(b, 16).map_err(|_| format!("{b} is not an address byte in hex"))
+            })
+            .transpose()?,
+        bus: None,
+        kind: String::new(),
+        checked: false,
+        source: String::new(),
+        same_as: None,
+    })
 }
 
 fn cmd_vin(a: &[String]) -> Result<(), String> {

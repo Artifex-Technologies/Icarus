@@ -1676,6 +1676,26 @@ module without one. The entries with an address byte are written to `module-data
 does not know, so an `ext` there would cost a rolled-back build all of the vehicle's module data. A recording rests a
 busy module by its address byte too.
 
+### The identifier sweep (ICA-126)
+
+`crates/icarus-obd/src/discover/sweep.rs`: Icarus finds a module's identifiers itself. `icarus obd discover [MODULE]` walks
+the bit maps (21 00, 20...) and the local identifiers they list, then the data identifiers (22) by priority (high bytes 01,
+10-16, 1A-1F, 20, 23, 28, 2A-2B first, then the rest); `icarus obd find MODULE` asks 21 01 to 21 FF. Reads only, one module
+at a time, through discovery's allow-list (`allowed(To::Swept, ..)`: ICA-125's reads, and `22` of any identifier but
+FA00-FAFF, F200-F3FF, the VIN, the serial number and the shop's two), the pacer (50 ms or more) and the vehicle's record.
+There is no opt-in: a module that is not listed, an airbag or occupant module, an immobilizer, smart-key or certification
+module and a chassis or driver-assist module get identity reads only (`uds::IDENTITY` but the VIN). Listed means the profile
+names it or the module-data set chosen for the vehicle gives its file a kind outside the fenced kinds.
+Conditions: voltage from the link, else PID 42, stopping below 12.2 V; past 15 minutes a maintainer I attest (`--charger`,
+logged), and with no voltage reading at all a charger I attest allows 15 minutes and none means it does not start; it pauses
+while road speed is above 0 or unreadable; it ends on a module that goes silent or whose identity changed, and everything ends
+on a trouble code that is new since it began (read before, every 20 requests, and after), Ctrl+C, or the session's 30-minute
+cap. It never clears a code. Each identifier that answers is an unnamed placeholder in the set `found-MAKE` of my library
+(under Bench/LABEL in a bench session), a refusal reaches the vehicle's record, a 33 is kept as "exists, locked", and a
+second run goes on from the record. Only I start it; it is never an `icarus mcp` tool. `--range 1F00-1FFF` limits the
+data identifiers. Along with it, a refusal that names no identifier is asked once more only after a silence or a timeout
+(`moddata::fetch_request`: a late answer can only follow one); after a real answer it is the module's own and is believed.
+
 The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
 module can set, more identification values at the cluster (one holding the VIN, one behind security access), and at
 the engine a chain of bit maps from 00 to C0, each listed by the one before, an identifier that answers though no
