@@ -1262,7 +1262,10 @@ pub(crate) fn run_paced(
                 ));
             }
             Some(Cmd::Egr) => {
-                let Some(e) = elm.as_mut() else { continue };
+                let Some(e) = elm.as_mut() else {
+                    send(Event::Egr(Err("No adapter connected.".into())));
+                    continue;
+                };
                 live.clear();
                 send(Event::Status("Reading the EGR system...".into()));
                 send(Event::Egr(

@@ -218,12 +218,12 @@ J1979-2 has is not on `obd clear`'s list).
 
 `icarus obd egr --adapter A` (or the EGR card on the Live data page) reads the EGR system and says what it finds: commanded
 against actual opening (service 01 PIDs 2C and 2D, or 69 on newer diesels: commanded, actual and error of valves A and B),
-the EGR temperature (6B, judged against coolant: hot exhaust should lift it well above coolant when the valve is open; a
+the EGR temperature (6B, judged against coolant only as information unless the valve also falls short of its command, since the sensor may sit after the cooler; a
 reading at an end of its range says the sensor is unplugged or shorted), the engine computer's own EGR test results
 (Mode 06, MIDs 31-34) as passing, close to a limit, or failed, and each stored, pending or permanent EGR code (P0400-P0409,
 P0487-P0490, P2141, P2142, P2413, P2457) in plain words with what the computer checks to set it and where to look first.
 The limits (10 points between commanded and actual, the last tenth of a test's range) are my rules of thumb: the computer's
-monitor decides pass or fail. The PID 69 and 6B layouts are from memory of SAE J1979 and tried only on `sim:diesel`.
+monitor decides pass or fail. The error lines are not judged with the valve commanded closed. A part that cannot be read becomes a line of its own and the rest is still shown; "no listed EGR code" covers only the codes named here. The PID 69 and 6B layouts are from memory of SAE J1979 and tried only on `sim:diesel` (they are left out of multi-PID batches).
 Reads only: Icarus builds no EGR delete, bypass or monitor suppression, and no EGR valve test.
 
 `icarus obd egr --stand` (no adapter) prints, and [docs/EGR-STAND.md](docs/EGR-STAND.md) holds, a checklist for running a

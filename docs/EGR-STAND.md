@@ -17,7 +17,7 @@ Icarus reads and explains: `icarus obd egr --adapter A` shows commanded against 
 ## Sensors the EGR strategy reads
 
 - Coolant temperature (EGR is held off until the engine is warm), intake air temperature, boost or manifold pressure, mass air flow, and barometric pressure, each present, plugged in and reading believable values.
-- The EGR valve's position sensor, and the EGR temperature sensor after the cooler: an unplugged sensor reads at an end of its range (this tool says so) and sets a circuit code that holds the monitor off.
+- The EGR valve's position sensor, and the EGR temperature sensor (before or after the cooler, by engine): an unplugged sensor reads at an end of its range (this tool says so) and sets a circuit code that holds the monitor off.
 - Exhaust-side sensors where the engine has them: exhaust pressure or the pressure difference across the particulate filter, exhaust temperature, and the oxygen or lambda sensor.
 - Crankshaft and camshaft position, and the accelerator pedal (both tracks) with the brake and clutch switches in a state the computer accepts.
 

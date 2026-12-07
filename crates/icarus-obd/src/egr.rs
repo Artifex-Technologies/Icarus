@@ -1,4 +1,4 @@
-//! EGR diagnosis (ICA-96): what the engine computer commands and what the valve does, the temperature after the cooler,
+//! EGR diagnosis (ICA-96): what the engine computer commands and what the valve does, the EGR temperature,
 //! the on-board EGR test results (Mode 06) judged, and each stored EGR code explained in plain words with what the engine
 //! computer checks to set it. For my Tacoma, and for a friend's diesel engines run on their factory computers on an
 //! engine stand, where the "EGR stuff" that stops a test is usually the computer missing something it expects (see
@@ -32,6 +32,8 @@ pub const NEAR_LIMIT: f64 = 0.1;
 /// With the valve commanded this far open (percent), the EGR temperature should have risen this far (degrees C) above
 /// coolant, as hot exhaust reaches the sensor.
 pub const OPEN_PERCENT: f64 = 20.0;
+/// Commanded below this (percent) the valve counts as closed.
+pub const CLOSED_PERCENT: f64 = 2.0;
 pub const HEAT_RISE_C: f64 = 30.0;
 
 /// How a finding is shown.
@@ -153,6 +155,14 @@ impl Snapshot {
             || !self.temps.is_empty()
     }
 
+    /// The actual opening: PID 69's valve A, else worked out from 2C and 2D.
+    fn actual_now(&self) -> Option<f64> {
+        self.valves
+            .iter()
+            .find_map(|v| v.actual)
+            .or_else(|| Some(self.commanded? * (1.0 + self.error? / 100.0)))
+    }
+
     /// The commanded opening, from PID 69's valve A first, else PID 2C.
     fn commanded_now(&self) -> Option<f64> {
         self.valves
@@ -184,16 +194,35 @@ fn value(link: &mut dyn Link, pid: u8) -> Result<Option<f64>, ObdError> {
     Ok(raw(link, pid)?.and_then(|d| j1979::pid(pid).and_then(|p| p.decode(&d))))
 }
 
-/// Reads the live values (2C, 2D, 69, 6B, with coolant and engine speed).
+/// Reads the live values (2C, 2D, 69, 6B, with coolant and engine speed), each only where a module's PID bit maps
+/// (00, 20, 40, 60) offer it: a PID the vehicle does not offer would cost a wait for no answer. The values come one
+/// request after another, so they are from slightly different moments.
 pub fn read_snapshot(link: &mut dyn Link) -> Result<Snapshot, ObdError> {
-    Ok(Snapshot {
-        commanded: value(link, 0x2C)?,
-        error: value(link, 0x2D)?,
-        valves: raw(link, 0x69)?.map(|d| parse_69(&d)).unwrap_or_default(),
-        temps: raw(link, 0x6B)?.map(|d| parse_6b(&d)).unwrap_or_default(),
-        coolant: value(link, 0x05)?,
-        rpm: value(link, 0x0C)?,
-    })
+    let offered: Vec<u8> = j1979::supported(link)?
+        .into_iter()
+        .flat_map(|m| m.2)
+        .collect();
+    let has = |p: u8| offered.contains(&p);
+    let mut s = Snapshot::default();
+    if has(0x2C) {
+        s.commanded = value(link, 0x2C)?;
+    }
+    if has(0x2D) {
+        s.error = value(link, 0x2D)?;
+    }
+    if has(0x69) {
+        s.valves = raw(link, 0x69)?.map(|d| parse_69(&d)).unwrap_or_default();
+    }
+    if has(0x6B) {
+        s.temps = raw(link, 0x6B)?.map(|d| parse_6b(&d)).unwrap_or_default();
+    }
+    if has(0x05) {
+        s.coolant = value(link, 0x05)?;
+    }
+    if has(0x0C) {
+        s.rpm = value(link, 0x0C)?;
+    }
+    Ok(s)
 }
 
 fn pct(v: f64) -> String {
@@ -226,7 +255,7 @@ pub fn judge_snapshot(s: &Snapshot) -> Vec<Finding> {
         out.push(f(Kind::Info, format!("Commanded EGR (2C): {}.", pct(c))));
     }
     if let Some(e) = s.error {
-        out.push(error_line("EGR error (2D)", e));
+        out.push(error_line("EGR error (2D)", e, s.commanded_now()));
     }
     for v in &s.valves {
         let mut parts = Vec::new();
@@ -244,7 +273,11 @@ pub fn judge_snapshot(s: &Snapshot) -> Vec<Finding> {
             out.push(follow_line(v.name, c, a));
         }
         if let Some(e) = v.error {
-            out.push(error_line(&format!("{} error (69)", v.name), e));
+            out.push(error_line(
+                &format!("{} error (69)", v.name),
+                e,
+                v.commanded.or(s.commanded),
+            ));
         }
     }
     // no PID 69: the standard pair gives the commanded opening and the error, from which the actual one follows
@@ -264,10 +297,27 @@ pub fn judge_snapshot(s: &Snapshot) -> Vec<Finding> {
     for (name, t) in &s.temps {
         out.push(temp_line(name, *t, s));
     }
+    out.push(f(
+        Kind::Info,
+        "These values are read one after another, not at one instant: during a change in load or speed they can disagree \
+         for a moment. Read again at a steady part load before trusting a single odd line.",
+    ));
     out
 }
 
-fn error_line(what: &str, e: f64) -> Finding {
+/// The error is a share of the commanded opening, so it means nothing with the valve commanded shut (many computers then
+/// report -100 % or an unrelated value): shown as information only below `CLOSED_PERCENT`.
+fn error_line(what: &str, e: f64, commanded: Option<f64>) -> Finding {
+    if commanded.is_some_and(|c| c < CLOSED_PERCENT) {
+        return f(
+            Kind::Info,
+            format!(
+                "{what}: {} of the commanded opening, not judged: the valve is commanded closed (the error is a share \
+                 of the opening asked for).",
+                signed(e)
+            ),
+        );
+    }
     let m = e.abs();
     let (kind, how) = if m <= ERROR_OK {
         (Kind::Ok, "the valve is doing what was asked")
@@ -292,7 +342,7 @@ fn error_line(what: &str, e: f64) -> Finding {
 
 fn follow_line(name: &str, c: f64, a: f64) -> Finding {
     let d = a - c;
-    if c < 2.0 && a < 2.0 {
+    if c < CLOSED_PERCENT && a < CLOSED_PERCENT {
         f(Kind::Ok, format!("{name}: closed, as commanded."))
     } else if d.abs() <= FOLLOW_POINTS {
         f(
@@ -337,12 +387,21 @@ fn temp_line(name: &str, t: f64, s: &Snapshot) -> Finding {
     }
     if let (Some(cmd), Some(cool)) = (s.commanded_now(), s.coolant) {
         if cmd >= OPEN_PERCENT && t - cool < HEAT_RISE_C {
+            // Where PID 6B's sensor sits (before or after the cooler) is not known here, and gas cooled by a working
+            // cooler can read near coolant: a Watch only when the valve's actual opening also falls short.
+            let short = s.actual_now().is_some_and(|a| cmd - a > FOLLOW_POINTS);
+            let kind = if short { Kind::Watch } else { Kind::Info };
+            let more = if short {
+                "with the valve not opening as far as commanded as well, little or no gas may be flowing"
+            } else {
+                "that can be a working cooler, or little or no gas flowing: the valve's actual opening says which"
+            };
             return f(
-                Kind::Watch,
+                kind,
                 format!(
-                    "{what}: {shown} with the valve commanded {} open and coolant at {}: hot exhaust should have \
-                     raised it well above coolant, so little or no gas may be flowing (valve shut or stuck, passage \
-                     blocked, or the sensor reading wrong).",
+                    "{what}: {shown} with the valve commanded {} open and coolant at {}: the exhaust should be well above \
+                     coolant where the sensor is before the cooler, but gas cooled by the cooler can read close to it \
+                     (which of the two this sensor is varies by engine); {more}.",
                     pct(cmd),
                     units::both("°C", cool, 0)
                 ),
@@ -381,15 +440,19 @@ pub fn judge_test(r: &TestResult) -> Finding {
         );
     }
     let width = (r.max - r.min) as f64;
+    // a limit of 0 is "no limit" on that side as often as it is a real one, and a maximum of 0xFFFF (or more) is "no
+    // limit": the warning is given only on a side that has a real limit
+    let real_min = r.min > 0;
+    let real_max = r.max > 0 && r.max < 0xFFFF;
     if width > 0.0 && width < 1e9 {
         let used = (r.value - r.min) as f64 / width;
-        if used >= 1.0 - NEAR_LIMIT {
+        if real_max && used >= 1.0 - NEAR_LIMIT {
             return f(
                 Kind::Watch,
                 format!("{what}: {numbers}: passing, but in the top tenth of its range, close to its maximum."),
             );
         }
-        if used <= NEAR_LIMIT {
+        if real_min && used <= NEAR_LIMIT {
             return f(
                 Kind::Watch,
                 format!("{what}: {numbers}: passing, but in the bottom tenth of its range, close to its minimum."),
@@ -471,29 +534,36 @@ pub fn code_note(code: &str) -> Option<&'static CodeNote> {
 /// An EGR code the vehicle holds: its note, where it is held (stored, pending or permanent) and by which module.
 pub type HeldCode = (&'static CodeNote, &'static str, String);
 
-/// The EGR codes the vehicle holds.
-pub fn read_codes(link: &mut dyn Link) -> Result<Vec<HeldCode>, ObdError> {
-    let mut out = Vec::new();
+/// The EGR codes the vehicle holds, and what could not be read: a kind of code the vehicle answers with an error (a
+/// permanent-code request some computers refuse) is reported and the others still read.
+pub fn read_codes(link: &mut dyn Link) -> (Vec<HeldCode>, Vec<(String, ObdError)>) {
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
     for (kind, word) in [
         (DtcKind::Stored, "stored"),
         (DtcKind::Pending, "pending"),
         (DtcKind::Permanent, "permanent"),
     ] {
-        for (from, module, codes) in j1979::dtcs(link, kind)? {
-            for c in codes {
-                if let Some(n) = code_note(&c) {
-                    out.push((n, word, format!("{module} {from}")));
+        match j1979::dtcs(link, kind) {
+            Ok(list) => {
+                for (from, module, codes) in list {
+                    for c in codes {
+                        if let Some(n) = code_note(&c) {
+                            out.push((n, word, format!("{module} {from}")));
+                        }
+                    }
                 }
             }
+            Err(e) => failed.push((format!("the {word} codes"), e)),
         }
     }
-    Ok(out)
+    (out, failed)
 }
 
 /// Each held EGR code in words.
 pub fn judge_codes(held: &[HeldCode]) -> Vec<Finding> {
     if held.is_empty() {
-        return vec![f(Kind::Ok, "No EGR code is stored, pending or permanent.")];
+        return vec![f(Kind::Ok, "No listed EGR code is stored, pending or permanent. The list is the generic EGR codes (P04xx, P2413, P2457); a \
+         maker's own code, or an exhaust pressure sensor or vent code, is not in it: read every stored code with the usual code read.")];
     }
     held.iter()
         .map(|(n, word, who)| {
@@ -549,12 +619,38 @@ impl Check {
     }
 }
 
-/// Reads the vehicle's EGR (live values, Mode 06, codes) and judges it. Reads only.
+/// Reads the vehicle's EGR (live values, Mode 06, codes) and judges it. Reads only. A part that cannot be read (the
+/// vehicle answers with an error, or the bus fails) becomes a finding of its own and the other parts are still given.
 pub fn check(link: &mut dyn Link) -> Result<Check, ObdError> {
-    let snapshot = read_snapshot(link)?;
-    let live = judge_snapshot(&snapshot);
-    let tests = judge_tests(&mode06::read(link)?);
-    let codes = judge_codes(&read_codes(link)?);
+    let could_not = |what: &str, e: &dyn std::fmt::Display| {
+        f(
+            Kind::Watch,
+            format!("Could not read {what}: {e}. The rest of the check is below."),
+        )
+    };
+    let (snapshot, live) = match read_snapshot(link) {
+        Ok(s) => {
+            let live = judge_snapshot(&s);
+            (s, live)
+        }
+        Err(e) => (
+            Snapshot::default(),
+            vec![could_not("the live EGR values", &e)],
+        ),
+    };
+    let tests = match mode06::read(link) {
+        Ok(all) => judge_tests(&all),
+        Err(e) => vec![could_not("Mode 06", &e)],
+    };
+    let (held, failed) = read_codes(link);
+    let mut codes = judge_codes(&held);
+    if !failed.is_empty() {
+        // "no listed code" is not a clean bill when a kind of code could not be read
+        if held.is_empty() {
+            codes.clear();
+        }
+        codes.extend(failed.iter().map(|(w, e)| could_not(w, e)));
+    }
     Ok(Check {
         snapshot,
         live,
@@ -584,7 +680,7 @@ pub static STAND_CHECKLIST: &[(&str, &[&str])] = &[
         "Sensors the EGR strategy reads",
         &[
             "Coolant temperature (EGR is held off until the engine is warm), intake air temperature, boost or manifold pressure, mass air flow, and barometric pressure, each present, plugged in and reading believable values.",
-            "The EGR valve's position sensor, and the EGR temperature sensor after the cooler: an unplugged sensor reads at an end of its range (this tool says so) and sets a circuit code that holds the monitor off.",
+            "The EGR valve's position sensor, and the EGR temperature sensor (before or after the cooler, by engine): an unplugged sensor reads at an end of its range (this tool says so) and sets a circuit code that holds the monitor off.",
             "Exhaust-side sensors where the engine has them: exhaust pressure or the pressure difference across the particulate filter, exhaust temperature, and the oxygen or lambda sensor.",
             "Crankshaft and camshaft position, and the accelerator pedal (both tracks) with the brake and clutch switches in a state the computer accepts.",
         ],
@@ -709,9 +805,9 @@ mod tests {
         assert!(lines
             .iter()
             .any(|l| l.kind == Kind::Problem && l.text.contains("less open than asked")));
-        assert_eq!(error_line("x", 5.0).kind, Kind::Ok);
-        assert_eq!(error_line("x", 15.0).kind, Kind::Watch);
-        assert_eq!(error_line("x", 40.0).kind, Kind::Problem);
+        assert_eq!(error_line("x", 5.0, Some(40.0)).kind, Kind::Ok);
+        assert_eq!(error_line("x", 15.0, Some(40.0)).kind, Kind::Watch);
+        assert_eq!(error_line("x", 40.0, Some(40.0)).kind, Kind::Problem);
     }
 
     #[test]
@@ -730,16 +826,44 @@ mod tests {
         assert!(hot
             .iter()
             .any(|l| l.kind == Kind::Ok && l.text.contains("356 °F")));
+        // near coolant with nothing else known: information only, as a working cooler reads so too
         let cold = judge_snapshot(&with(95.0));
         assert!(cold
+            .iter()
+            .any(|l| l.kind == Kind::Info && l.text.contains("working cooler")));
+        assert!(!cold.iter().any(|l| l.kind == Kind::Watch));
+        // the same, with the valve following its command: still information
+        let follows = Snapshot {
+            valves: vec![Valve {
+                name: "EGR valve A",
+                commanded: Some(40.0),
+                actual: Some(38.0),
+                error: None,
+            }],
+            ..with(95.0)
+        };
+        assert!(!judge_snapshot(&follows)
+            .iter()
+            .any(|l| l.kind == Kind::Watch || l.kind == Kind::Problem));
+        // with the valve also well short of its command: a Watch
+        let short = Snapshot {
+            valves: vec![Valve {
+                name: "EGR valve A",
+                commanded: Some(40.0),
+                actual: Some(10.0),
+                error: None,
+            }],
+            ..with(95.0)
+        };
+        assert!(judge_snapshot(&short)
             .iter()
             .any(|l| l.kind == Kind::Watch && l.text.contains("little or no gas")));
         let open = judge_snapshot(&with(-40.0));
         assert!(open
             .iter()
             .any(|l| l.kind == Kind::Problem && l.text.contains("unplugged")));
-        let short = judge_snapshot(&with(215.0));
-        assert!(short
+        let shorted = judge_snapshot(&with(215.0));
+        assert!(shorted
             .iter()
             .any(|l| l.kind == Kind::Problem && l.text.contains("shorted")));
     }
@@ -814,7 +938,7 @@ mod tests {
             assert!(code_note(c).is_some(), "{c}");
         }
         assert!(code_note("P0171").is_none());
-        assert!(judge_codes(&[])[0].text.contains("No EGR code"));
+        assert!(judge_codes(&[])[0].text.contains("No listed EGR code"));
     }
 
     #[test]
@@ -851,7 +975,7 @@ mod tests {
         assert!(!c.snapshot.any());
         assert!(c.live[0].text.contains("reports no EGR values"));
         assert!(c.tests[0].text.contains("No on-board EGR test"));
-        assert!(c.codes[0].text.contains("No EGR code"));
+        assert!(c.codes[0].text.contains("No listed EGR code"));
         assert_eq!(c.problems(), 0);
     }
 
@@ -868,5 +992,153 @@ mod tests {
         for bad in ["delete", "disable", "block off", "suppress", "defeat"] {
             assert!(!text.contains(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_error_is_not_judged_with_the_valve_commanded_closed() {
+        // a healthy warm idle: 2C = 0 %, and the computer reports -100 % for 2D
+        let s = Snapshot {
+            commanded: Some(0.0),
+            error: Some(-100.0),
+            rpm: Some(800.0),
+            ..Default::default()
+        };
+        let lines = judge_snapshot(&s);
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == Kind::Info && l.text.contains("not judged")));
+        assert!(!lines
+            .iter()
+            .any(|l| l.kind == Kind::Problem || l.kind == Kind::Watch));
+        // the same through PID 69
+        let s = Snapshot {
+            valves: vec![Valve {
+                name: "EGR valve A",
+                commanded: Some(0.0),
+                actual: Some(0.0),
+                error: Some(60.0),
+            }],
+            rpm: Some(800.0),
+            ..Default::default()
+        };
+        assert!(!judge_snapshot(&s)
+            .iter()
+            .any(|l| l.kind != Kind::Ok && l.kind != Kind::Info));
+        // open and badly off is still a problem
+        assert_eq!(error_line("x", -100.0, Some(30.0)).kind, Kind::Problem);
+    }
+
+    #[test]
+    fn a_mode_06_limit_of_zero_or_no_limit_is_not_a_warning() {
+        // min 0: a value of 0 is ideal for a count or an error
+        assert_eq!(judge_test(&result(0x31, 0, 0, 1000)).kind, Kind::Ok);
+        // max 0xFFFF: no limit, so a high value is not near it
+        assert_eq!(judge_test(&result(0x31, 65_000, 10, 0xFFFF)).kind, Kind::Ok);
+        // a real minimum still warns
+        assert_eq!(judge_test(&result(0x31, 11, 10, 100)).kind, Kind::Watch);
+    }
+
+    /// A link that gives the simulated diesel's answers, with some cut short or refused, and counts the PIDs asked.
+    struct Odd {
+        inner: Box<dyn Link>,
+        cut: Vec<(u8, usize)>,
+        refuse: Vec<u8>,
+        asked: Vec<u8>,
+    }
+
+    impl Odd {
+        fn new(car: SimCar) -> Odd {
+            Odd {
+                inner: Box::new(crate::elm::Elm::connect(Box::new(car)).unwrap()),
+                cut: vec![],
+                refuse: vec![],
+                asked: vec![],
+            }
+        }
+    }
+
+    impl Link for Odd {
+        fn request(&mut self, data: &[u8]) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            if data.len() == 2 && data[0] == 0x01 {
+                self.asked.push(data[1]);
+            }
+            if self.refuse.contains(&data[0]) {
+                return Err(ObdError::Adapter("BUFFER FULL".into()));
+            }
+            let mut a = self.inner.request(data)?;
+            for x in &mut a {
+                for (pid, keep) in &self.cut {
+                    if x.data.len() > 2 && x.data[0] == 0x41 && x.data[1] == *pid {
+                        x.data.truncate(2 + keep);
+                    }
+                }
+            }
+            Ok(a)
+        }
+        fn request_to(
+            &mut self,
+            tx: u32,
+            rx: u32,
+            data: &[u8],
+        ) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            self.inner.request_to(tx, rx, data)
+        }
+        fn protocol(&self) -> crate::elm::Protocol {
+            self.inner.protocol()
+        }
+        fn adapter(&self) -> String {
+            self.inner.adapter()
+        }
+        fn voltage(&mut self) -> Option<f64> {
+            None
+        }
+    }
+
+    #[test]
+    fn truncated_69_and_6b_answers_are_left_out_not_misread() {
+        let mut link = Odd::new(SimCar::diesel());
+        link.cut = vec![(0x69, 2), (0x6B, 1)];
+        let c = check(&mut link).unwrap();
+        // 69 offers valve A's three parts but only two bytes came: nothing of it; 6B has no byte for the sensor
+        assert!(c.snapshot.valves.is_empty(), "{:?}", c.snapshot.valves);
+        assert!(c.snapshot.temps.is_empty());
+        assert!(c.snapshot.commanded.is_some());
+        assert!(parse_6b(&[0b0000_0001]).is_empty());
+    }
+
+    #[test]
+    fn a_pid_the_vehicle_does_not_offer_is_not_asked_for() {
+        let mut link = Odd::new(SimCar::new());
+        let c = check(&mut link).unwrap();
+        assert!(!c.snapshot.any());
+        for p in [0x2C, 0x2D, 0x69, 0x6B] {
+            assert!(!link.asked.contains(&p), "{p:02X} asked");
+        }
+        assert!(link.asked.contains(&0x05));
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_read_does_not_throw_the_rest_away() {
+        let mut link = Odd::new(SimCar::diesel());
+        link.refuse = vec![0x06, 0x0A];
+        let c = check(&mut link).unwrap();
+        assert!(c.snapshot.any());
+        let text = c.text();
+        assert!(text.contains("Could not read Mode 06"), "{text}");
+        assert!(
+            text.contains("Could not read the permanent codes"),
+            "{text}"
+        );
+        assert!(text.contains("P0401 (stored"), "{text}");
+        assert!(text.contains("opens 15.0 points less"), "{text}");
+        // with nothing found, "no listed code" is not said when a kind could not be read
+        let mut link = Odd::new(SimCar::new());
+        link.refuse = vec![0x0A];
+        let c = check(&mut link).unwrap();
+        assert!(!c
+            .codes
+            .iter()
+            .any(|x| x.text.contains("No listed EGR code")));
+        assert!(c.codes.iter().any(|x| x.kind == Kind::Watch));
     }
 }

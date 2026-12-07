@@ -403,7 +403,7 @@ pub struct SimCar {
     /// OBD-II codes a test gives the engine in place of its own (`with_obd_codes`): (stored, pending), two bytes a code.
     obd_codes: Option<(Vec<u8>, Vec<u8>)>,
     /// A diesel engine with EGR (`diesel`, `sim:diesel`, ICA-96): commanded EGR 40 % against 25 % actual (01 PIDs 2C, 2D, 69),
-    /// the EGR temperature after the cooler (6B), two EGR results in Mode 06 (MID 31, one failing, one close to its
+    /// the EGR temperature (6B), two EGR results in Mode 06 (MID 31, one failing, one close to its
     /// limit), P0401 stored and P0404 pending.
     diesel: bool,
     /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.

@@ -49,7 +49,7 @@ fn the_simulated_diesel_egr_is_read_and_explained() {
 fn a_vehicle_without_egr_values_says_so() {
     let t = icarus(&["obd", "egr", "--adapter", "sim"]);
     assert!(t.contains("reports no EGR values"), "{t}");
-    assert!(t.contains("No EGR code"), "{t}");
+    assert!(t.contains("No listed EGR code"), "{t}");
 }
 
 #[test]

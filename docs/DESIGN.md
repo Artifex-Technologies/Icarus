@@ -2058,7 +2058,7 @@ traffic towards the vehicle is the ordinary service 01 reads (tested: every requ
 `ERROR_BAD`, `NEAR_LIMIT`, `HEAT_RISE_C`), said as such: the engine computer's monitor decides pass or fail. Each EGR code
 has a note (`CODES`) saying what the computer checks and where to look first. The answer feeds `icarus obd egr` and the EGR
 card on Live data (`Cmd::Egr`). The test-stand checklist (`STAND_CHECKLIST`, kept in step with docs/EGR-STAND.md by a test)
-lists what a factory computer expects outside its vehicle. `sim:diesel` (`SimCar::diesel`) is the test vehicle.
+lists what a factory computer expects outside its vehicle. Live values are read only where the PID bit maps offer them; the error lines (2D, 69) are not judged with the valve commanded closed; the temperature line is a Watch only when the actual opening also falls short (the sensor may be before or after the cooler); a section that cannot be read becomes its own finding. PIDs 69 and 6B have no `data_len` (layouts unchecked) and are read alone, never in a batch. `sim:diesel` (`SimCar::diesel`) is the test vehicle.
 
 No EGR delete, disable, bypass or monitor suppression exists in any form (public, gated or private), and no EGR valve
 actuator test: declined (my decision, 2026-11-27). The row's mention of a valve test is not built.
