@@ -89,19 +89,23 @@ impl PassThruMsg {
 }
 
 /// The cable's 32-bit microsecond timestamps carried on as one running count: each one adds the distance from the one
-/// before, so the wrap at 2^32 (about every 71.6 minutes) does not send time backwards. Timestamps must come in order and
-/// less than one wrap apart, as a bus that is heard at all makes them.
+/// before, so the wrap at 2^32 (about every 71.6 minutes) does not send time backwards. A step of less than half a wrap
+/// (about 35.8 minutes) forward is time passing; a step the other way of less than half a wrap is a stamp older than the
+/// last (a loopback or send-done stamp), which takes the count back by that much instead of a whole wrap forward. A bus
+/// that is heard at all makes steps far smaller than either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Unwrap {
     last: Option<u32>,
-    total: u64,
+    total: i64,
 }
 
 impl Unwrap {
-    /// The running count in microseconds since the first timestamp given (0 for the first).
-    pub fn feed(&mut self, ts: u32) -> u64 {
+    /// The running count in microseconds since the first timestamp given (0 for the first); it can fall when a stamp is
+    /// older than the one before.
+    pub fn feed(&mut self, ts: u32) -> i64 {
         if let Some(last) = self.last {
-            self.total += u64::from(ts.wrapping_sub(last));
+            // (the two's complement reading of the distance: below half a wrap forward, else backward)
+            self.total += i64::from(ts.wrapping_sub(last) as i32);
         }
         self.last = Some(ts);
         self.total
@@ -323,7 +327,8 @@ impl<D: PassThru> PassThruLink<D> {
     /// Finds the vehicle's CAN as `canlink` does (ICA-132): OBD-II's first request (01 00) on 11-bit CAN, then on 29-bit CAN
     /// (CAN_29BIT_ID, the broadcast 18DB33F1, flow-control filters for the modules at 18DAxxF1), both at 500 kbit/s, the rate
     /// of every OBD-II CAN vehicle. Nothing is tried at 250 kbit/s here (`find_at`). A device that cannot open 29-bit CAN
-    /// is left on the 11-bit channel.
+    /// is left on the 11-bit channel, and so is a vehicle that answers on neither (a bench ECM, a module-only session,
+    /// the ignition off): the connect does not fail on silence, only the requests do, as with `connect`.
     pub fn find(dev: D) -> Result<Self, ObdError> {
         Self::find_at(dev, 500_000)
     }
@@ -350,20 +355,24 @@ impl<D: PassThru> PassThruLink<D> {
             Ok((channel, pairs)) => {
                 (link.channel, link.pairs, link.can29) = (channel, pairs, true);
             }
-            Err(e) => {
+            Err(_) => {
+                // a device that cannot open 29-bit CAN stays on 11-bit, as `connect` would have left it
                 let (channel, pairs) = Self::open_channel(&mut link.dev, false, bitrate)?;
                 (link.channel, link.pairs, link.can29) = (channel, pairs, false);
-                return Err(ObdError::NoConnection(format!(
-                    "nothing answered OBD-II on 11-bit CAN, and this device cannot try 29-bit CAN ({e})"
-                )));
+                return Ok(link);
             }
         }
         match link.request(&[0x01, 0x00]) {
             Ok(a) if !a.is_empty() => Ok(link),
-            Ok(_) | Err(ObdError::NoData) => Err(ObdError::NoConnection(
-                "nothing answered OBD-II on 11-bit or 29-bit CAN (is the ignition on, and the vehicle's bit rate the one named?)"
-                    .into(),
-            )),
+            Ok(_) | Err(ObdError::NoData) => {
+                // Silence on both widths is not a refusal to connect: a bench ECM, a module-only session or the ignition
+                // off are all silent to 01 00, and the module paths used to connect and fail per request. The link goes
+                // back to the 11-bit channel `connect` opens (it costs the two answer waits above, once).
+                let _ = link.dev.disconnect(link.channel);
+                let (channel, pairs) = Self::open_channel(&mut link.dev, false, bitrate)?;
+                (link.channel, link.pairs, link.can29) = (channel, pairs, false);
+                Ok(link)
+            }
             Err(e) => Err(e),
         }
     }

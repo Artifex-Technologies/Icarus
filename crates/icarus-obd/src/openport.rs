@@ -35,8 +35,15 @@
 //! ICA-132 and ICA-133 added what raw CAN needs. J2534-1's default is that a raw CAN or K-line channel with no pass filter
 //! passes nothing (ISO 15765 channels receive through their flow-control filters), so `OpenPortCan` and the watch start
 //! with a pass filter (mask 0, pattern 0). The filter, config and error words above, and the two OEM errors below, come from
-//! J2534-1 and Tactrix's published interface (their `j2534_tactrix.h`, as shipped by Tactrix; the numbers are interface
-//! facts, written here fresh): `ats` and `atg` and `atk` are the shape the stand-in answers and have not met a cable.
+//! J2534-1 and Tactrix's interface header (`j2534_tactrix.h`), as the can-opener project's copy of it shows (not read from
+//! Tactrix's own distribution; the numbers are interface facts, written here fresh and unverified against a cable).
+//!
+//! **`ats`, `atg` and `atk` are guessed shapes** (the stand-in answers them; no source has been read for them and no cable
+//! has met them). So the driver never sends them to a cable: `get_config`, `set_config` and `stop_filter` return an error
+//! until the clone confirms the commands (ICA-95), and `PassThruLink::set_flow_control_rates` and the loopback setting
+//! fail the same way. Only the tests switch them on, against the stand-in. Likewise the catch-all filter of raw CAN is two
+//! pass filters, one with CAN_29BIT_ID in its flags and one without (J2534-1 wants the flag for a 29-bit ID); that 29-bit
+//! filter is unverified until a cable has it too (ICA-95).
 //!
 //! **Raw CAN** (`OpenPortCan`, a `canlink::Frames`): normal mode, `ato5 2048 <baud> 0` (11- and 29-bit IDs), so Icarus's
 //! own ISO-TP runs over it (`can_link`), the gateway's address byte (`set_ext`) and 29-bit IDs included, and the battery
@@ -142,7 +149,8 @@ fn error_name(n: u32) -> &'static str {
         0x18 => "not unique",
         0x19 => "invalid baud rate",
         0x1A => "invalid device ID",
-        // Tactrix's own, past J2534-1's list (their interface header, from Tactrix's distribution)
+        // Tactrix's own, past J2534-1's list: the numbers as the can-opener project's copy of their interface header has
+        // them (not read from Tactrix's own distribution, and not met on a cable)
         0x77 => "battery voltage too high (Tactrix)",
         0x78 => "battery voltage too low (Tactrix)",
         _ => "an error J2534 does not name",
@@ -249,6 +257,10 @@ pub struct OpenPort<P: Port> {
     partial: Vec<(u32, Vec<u8>)>,
     /// Channels whose loopback is on (`config::LOOPBACK`).
     loopback: Vec<u32>,
+    /// Messages dropped because `INBOX` was full, not yet reported (`take_dropped`).
+    dropped: u64,
+    /// The unchecked commands (`ats`, `atg`, `atk`) may be sent: only the tests' stand-in, never a cable.
+    unchecked: bool,
     closed: bool,
 }
 
@@ -285,6 +297,8 @@ impl<P: Port> OpenPort<P> {
             inbox: VecDeque::new(),
             partial: Vec::new(),
             loopback: Vec::new(),
+            dropped: 0,
+            unchecked: false,
             closed: false,
         };
         op.send(b"\r\n\r\nati\r\n")?;
@@ -376,6 +390,48 @@ impl<P: Port> OpenPort<P> {
         }
     }
 
+    /// The unchecked command `what` is refused (never sent to a cable) until the clone has confirmed it (ICA-95).
+    fn guarded(&self, what: &str) -> Result<(), ObdError> {
+        if self.unchecked {
+            Ok(())
+        } else {
+            Err(ObdError::Adapter(format!(
+                "{what} is not done through the {NAME} yet: its command is a guess no cable has confirmed (ICA-95)"
+            )))
+        }
+    }
+
+    /// A pass or block filter on raw CAN or the K-line with `flags` as given.
+    fn filter_with(
+        &mut self,
+        channel: u32,
+        kind: FilterKind,
+        flags: u32,
+        mask: u32,
+        pattern: u32,
+    ) -> Result<u32, ObdError> {
+        let t = match kind {
+            FilterKind::Pass => PASS_FILTER,
+            FilterKind::Block => BLOCK_FILTER,
+        };
+        let cmd = format!("atf{channel} {t} {flags} 4");
+        let mut out = format!("{cmd}\r\n").into_bytes();
+        out.extend_from_slice(&mask.to_be_bytes());
+        out.extend_from_slice(&pattern.to_be_bytes());
+        self.send(&out)?;
+        self.filter_id(&cmd)
+    }
+
+    /// Everything passes on a raw CAN channel: a pass filter with mask 0 and pattern 0 for 11-bit IDs and a second with
+    /// CAN_29BIT_ID in its flags for 29-bit ones (J2534-1 matches a 29-bit frame only against a filter that says so). The
+    /// 29-bit one is unverified against a cable (ICA-95).
+    fn pass_everything(&mut self, channel: u32) -> Result<(), ObdError> {
+        self.check(channel)?;
+        self.filter_with(channel, FilterKind::Pass, 0, 0, 0)?;
+        self.filter_with(channel, FilterKind::Pass, CAN_29BIT_ID, 0, 0)?;
+        Ok(())
+    }
+
     /// A packet from the cable: a message, a piece of one, or an indication.
     fn take(&mut self, channel: u32, kind: u8, body: &[u8]) {
         // on CAN the four-byte timestamp comes first; a K-line piece is the bytes alone
@@ -405,6 +461,17 @@ impl<P: Port> OpenPort<P> {
                 self.deliver(channel, m, ts, false);
             }
             _ => {}
+        }
+    }
+
+    /// A note of the messages dropped since this was last asked because the inbox was full (nothing read them in time), or
+    /// none.
+    fn take_dropped(&mut self) -> Vec<String> {
+        match std::mem::take(&mut self.dropped) {
+            0 => Vec::new(),
+            n => vec![format!(
+                "the {NAME} sent frames faster than they were read: {n} were dropped unread (the oldest first)"
+            )],
         }
     }
 
@@ -448,6 +515,7 @@ impl<P: Port> OpenPort<P> {
         };
         if self.inbox.len() >= INBOX {
             self.inbox.pop_front();
+            self.dropped += 1;
         }
         self.inbox.push_back((channel, msg));
     }
@@ -545,27 +613,20 @@ impl<P: Port> PassThru for OpenPort<P> {
                 "a pass or block filter is for raw CAN and the K-line; ISO 15765 channels take flow-control filters (channel {channel})"
             )));
         }
-        let t = match kind {
-            FilterKind::Pass => PASS_FILTER,
-            FilterKind::Block => BLOCK_FILTER,
-        };
         // on CAN the ID's width as it goes out: a mask or pattern past 11 bits is a 29-bit filter
         let flags = tx_flags(channel, mask.max(pattern));
-        let cmd = format!("atf{channel} {t} {flags} 4");
-        let mut out = format!("{cmd}\r\n").into_bytes();
-        out.extend_from_slice(&mask.to_be_bytes());
-        out.extend_from_slice(&pattern.to_be_bytes());
-        self.send(&out)?;
-        self.filter_id(&cmd)
+        self.filter_with(channel, kind, flags, mask, pattern)
     }
 
     fn stop_filter(&mut self, channel: u32, filter: u32) -> Result<(), ObdError> {
         self.check(channel)?;
+        self.guarded("ending a filter (atk)")?;
         self.command(&format!("atk{channel} {filter}"))
     }
 
     fn get_config(&mut self, channel: u32, param: u32) -> Result<u32, ObdError> {
         self.check(channel)?;
+        self.guarded("reading a configuration parameter (atg)")?;
         let cmd = format!("atg{channel} {param}");
         self.send(format!("{cmd}\r\n").as_bytes())?;
         let a = self.answer("arg", &cmd)?;
@@ -581,6 +642,7 @@ impl<P: Port> PassThru for OpenPort<P> {
 
     fn set_config(&mut self, channel: u32, param: u32, value: u32) -> Result<(), ObdError> {
         self.check(channel)?;
+        self.guarded("setting a configuration parameter (ats)")?;
         self.command(&format!("ats{channel} {param} {value}"))?;
         if param == config::LOOPBACK {
             self.loopback.retain(|c| *c != channel);
@@ -678,7 +740,6 @@ pub struct OpenPortCan<P: Port> {
     op: OpenPort<P>,
     channel: u32,
     clock: Unwrap,
-    first: Option<u64>,
     /// The bit rate the channel was opened at.
     pub bitrate: u32,
 }
@@ -687,12 +748,11 @@ impl<P: Port> OpenPortCan<P> {
     /// Opens raw CAN at `bitrate` on the cable.
     pub fn open(mut op: OpenPort<P>, bitrate: u32) -> Result<Self, ObdError> {
         let channel = op.connect(J2534Protocol::Can, bitrate)?;
-        op.start_filter(channel, FilterKind::Pass, 0, 0)?;
+        op.pass_everything(channel)?;
         Ok(OpenPortCan {
             op,
             channel,
             clock: Unwrap::default(),
-            first: None,
             bitrate,
         })
     }
@@ -725,11 +785,15 @@ impl<P: Port> Frames for OpenPortCan<P> {
         else {
             return Ok(None);
         };
-        Ok(Some(frame_of(m, &mut self.clock, &mut self.first)))
+        Ok(Some(frame_of(m, &mut self.clock)))
     }
 
     fn voltage(&mut self) -> Option<f64> {
         self.op.battery_voltage().ok().flatten()
+    }
+
+    fn take_dropped(&mut self) -> Vec<String> {
+        self.op.take_dropped()
     }
 
     fn wired(&self) -> bool {
@@ -738,14 +802,16 @@ impl<P: Port> Frames for OpenPortCan<P> {
 }
 
 /// A frame from a message: the cable's timestamp carried on, in seconds from the first one seen.
-fn frame_of(m: PassThruMsg, clock: &mut Unwrap, first: &mut Option<u64>) -> Frame {
-    let at = m.timestamp.map_or(0.0, |ts| {
-        let us = clock.feed(ts);
-        let t0 = *first.get_or_insert(us);
-        (us - t0) as f64 / 1e6
-    });
+fn frame_of(m: PassThruMsg, clock: &mut Unwrap) -> Frame {
+    // (the count starts at 0 with the first stamp; a stamp older than the one before, as a loopback's can be, never goes
+    // below the start)
+    let at = m
+        .timestamp
+        .map_or(0.0, |ts| clock.feed(ts).max(0) as f64 / 1e6);
     Frame {
         id: m.id,
+        // The packet carries no 29-bit flag (as learned), so the width is judged by the ID: a 29-bit ID of 0x7FF or below
+        // (0x00000123) shows as an 11-bit frame.
         ext: m.id > 0x7FF,
         data: m.data,
         at,
@@ -786,7 +852,6 @@ pub struct OpenPortWatch<P: Port> {
     path: String,
     bitrate: u32,
     clock: Unwrap,
-    first: Option<u64>,
 }
 
 /// Opens the cable in sniff mode at `bitrate`, which only the vehicle's profile gives (no default, no search).
@@ -808,14 +873,13 @@ pub fn sniff<P: Port>(port: P, path: &str, bitrate: u32) -> Result<OpenPortWatch
             other => other,
         })?;
     // (a filter is not a frame: the cable takes in nothing without one)
-    op.start_filter(channel, FilterKind::Pass, 0, 0)?;
+    op.pass_everything(channel)?;
     Ok(OpenPortWatch {
         op,
         channel,
         path: path.to_string(),
         bitrate,
         clock: Unwrap::default(),
-        first: None,
     })
 }
 
@@ -827,11 +891,15 @@ impl<P: Port> Watch for OpenPortWatch<P> {
             .op
             .read(self.channel, timeout)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        Ok(m.map(|m| frame_of(m, &mut self.clock, &mut self.first)))
+        Ok(m.map(|m| frame_of(m, &mut self.clock)))
     }
 
     fn close(&mut self) -> Result<(), String> {
         self.op.disconnect(self.channel).map_err(|e| e.to_string())
+    }
+
+    fn take_dropped(&mut self) -> Vec<String> {
+        self.op.take_dropped()
     }
 
     fn words(&self) -> String {
@@ -885,8 +953,8 @@ mod tests {
         bus: Option<SimBus>,
         /// Frames on the bus that no request asked for: (ID, data).
         chatter: VecDeque<(u32, Vec<u8>)>,
-        /// Pass and block filters: (channel, filter ID, type, mask, pattern).
-        pass: Vec<(u32, u32, u32, u32, u32)>,
+        /// Pass and block filters: (channel, filter ID, type, flags, mask, pattern).
+        pass: Vec<(u32, u32, u32, u32, u32, u32)>,
         next_filter: u32,
         /// Configuration parameters set, by (channel, parameter).
         configs: std::collections::BTreeMap<(u32, u32), u32>,
@@ -949,12 +1017,16 @@ mod tests {
             (c, sent)
         }
 
-        /// Whether the cable takes `id` in on `channel` (J2534-1: no pass filter, nothing; a block filter drops).
-        fn admits(&self, channel: u32, id: u32) -> bool {
+        /// Whether the cable takes `id` in on `channel` (J2534-1: no pass filter, nothing; a block filter drops). A filter
+        /// matches only IDs of its own width: CAN_29BIT_ID in its flags for a 29-bit `long` ID, none for an 11-bit one.
+        fn admits(&self, channel: u32, id: u32, long: bool) -> bool {
             let on = |kind| {
-                self.pass
-                    .iter()
-                    .any(|(c, _, k, m, p)| *c == channel && *k == kind && id & m == p & m)
+                self.pass.iter().any(|(c, _, k, fl, m, p)| {
+                    *c == channel
+                        && *k == kind
+                        && (*fl & CAN_29BIT_ID != 0) == long
+                        && id & m == p & m
+                })
             };
             on(1) && !on(2)
         }
@@ -965,7 +1037,7 @@ mod tests {
                 return;
             }
             self.clock = self.clock.wrapping_add(self.step);
-            if self.admits(5, f.id) {
+            if self.admits(5, f.id, f.ext) {
                 let kind = if own { 0x20 } else { 0x00 };
                 let body = [&self.clock.to_be_bytes()[..], &f.id.to_be_bytes(), &f.data].concat();
                 self.out.extend(packet(5, kind, &body));
@@ -1055,7 +1127,7 @@ mod tests {
                         } else {
                             let mask = u32::from_be_bytes(rest[..4].try_into().unwrap());
                             let pat = u32::from_be_bytes(rest[size..size + 4].try_into().unwrap());
-                            self.pass.push((ch, n, kind, mask, pat));
+                            self.pass.push((ch, n, kind, flags, mask, pat));
                         }
                         rest = &rest[blocks * size..];
                         self.say(&format!("arf{ch} {n}"));
@@ -1156,7 +1228,7 @@ mod tests {
                         .iter()
                         .take(4)
                         .fold(0u32, |a, b| a << 8 | u32::from(*b));
-                    if self.admits(ch, first << (8 * (4 - bytes.len().min(4)) as u32)) {
+                    if self.admits(ch, first << (8 * (4 - bytes.len().min(4)) as u32), false) {
                         self.out.extend(packet(ch as u8, 0x00, &bytes));
                         self.out.extend(packet(ch as u8, 0x40, &[]));
                     }
@@ -1402,6 +1474,7 @@ mod tests {
     fn a_pass_filter_round_trip() {
         let (cable, sent) = Cable::on_bus(SimCar::new());
         let mut op = OpenPort::open(cable).unwrap();
+        op.unchecked = true;
         let ch = op.connect(J2534Protocol::Can, 500_000).unwrap();
         assert_eq!(ch, 5);
         let ask = |op: &mut OpenPort<Cable>| {
@@ -1459,6 +1532,7 @@ mod tests {
     fn a_config_round_trip() {
         let (cable, sent) = Cable::on_bus(SimCar::new());
         let mut op = OpenPort::open(cable).unwrap();
+        op.unchecked = true;
         op.connect(J2534Protocol::Can, 500_000).unwrap();
         assert_eq!(op.get_config(5, config::ISO15765_BS).unwrap(), 0);
         op.set_config(5, config::ISO15765_BS, 8).unwrap();
@@ -1471,11 +1545,121 @@ mod tests {
         assert!(op.get_config(9, 1).is_err(), "a channel that is not open");
     }
 
+    /// ICA-132: `ats`, `atg` and `atk` are guessed shapes no cable has confirmed (ICA-95), so a real cable is never sent
+    /// them: each is refused before any byte goes out, and so are the things built on them.
+    #[test]
+    fn the_unchecked_commands_never_reach_a_cable() {
+        let (cable, sent) = Cable::on_bus(SimCar::new());
+        let mut op = OpenPort::open(cable).unwrap();
+        op.connect(J2534Protocol::Can, 500_000).unwrap();
+        let before = log_len(&sent);
+        let f = op.start_filter(5, FilterKind::Pass, 0, 0).unwrap();
+        let after_filter = log_len(&sent);
+        for e in [
+            op.get_config(5, config::ISO15765_BS).unwrap_err(),
+            op.set_config(5, config::LOOPBACK, 1).unwrap_err(),
+            op.stop_filter(5, f).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("ICA-95"), "{e}");
+        }
+        assert_eq!(log_len(&sent), after_filter, "nothing was sent for them");
+        assert!(after_filter > before);
+        let log = log(&sent);
+        assert!(
+            log.iter()
+                .all(|l| !l.starts_with("ats") && !l.starts_with("atg") && !l.starts_with("atk")),
+            "{log:?}"
+        );
+        // the loopback setting did not take hold either
+        assert!(op.loopback.is_empty());
+        // and the flow-control rates of a PassThruLink, on top of them
+        let (cable, sent) = Cable::new(SimCar::new());
+        let mut l = PassThruLink::find(OpenPort::open(cable).unwrap()).unwrap();
+        assert!(l.set_flow_control_rates(0, 0).is_err());
+        assert!(sent.lock().unwrap().iter().all(|l| !l.starts_with("ats")));
+    }
+
+    /// ICA-132, ICA-133: J2534-1 matches a 29-bit frame only against a filter with CAN_29BIT_ID set, so the catch-all is
+    /// two pass filters, one each; the stand-in is as strict, and a channel with only the 11-bit one hears no 29-bit frame.
+    /// (Unverified against a cable until the clone, ICA-95.)
+    #[test]
+    fn a_29_bit_frame_needs_a_filter_that_says_so() {
+        let (mut cable, sent) = Cable::on_bus(SimCar::new());
+        cable.chatter.push_back((0x18DA_F110, vec![1]));
+        let mut op = OpenPort::open(cable).unwrap();
+        op.connect(J2534Protocol::Can, 500_000).unwrap();
+        op.start_filter(5, FilterKind::Pass, 0, 0).unwrap();
+        assert_eq!(op.read(5, Duration::from_millis(20)).unwrap(), None);
+        op.port.chatter.push_back((0x18DA_F110, vec![2]));
+        op.port.chatter.push_back((0x2C4, vec![3]));
+        // the 11-bit frame comes, the 29-bit one does not
+        let m = op.read(5, Duration::from_millis(20)).unwrap().unwrap();
+        assert_eq!((m.id, m.data), (0x2C4, vec![3]));
+        assert_eq!(op.read(5, Duration::from_millis(20)).unwrap(), None);
+        assert!(log(&sent).contains(&"atf5 1 0 4".to_string()));
+        // `pass_everything` adds the one with the flag, and both widths come
+        op.pass_everything(5).unwrap();
+        op.port.chatter.push_back((0x18DA_F110, vec![4]));
+        let m = op.read(5, Duration::from_millis(20)).unwrap().unwrap();
+        assert_eq!((m.id, m.data), (0x18DA_F110, vec![4]));
+        assert!(log_len(&sent) > 0 && sent.lock().unwrap().contains(&"atf5 1 256 4".to_string()));
+    }
+
+    /// ICA-133: the pass-everything filters go out when raw CAN and a watch open, 11-bit then 29-bit, and 29-bit traffic
+    /// arrives through each of them.
+    #[test]
+    fn raw_can_and_the_watch_start_both_catch_all_filters() {
+        let (mut cable, sent) = Cable::on_bus(SimCar::new());
+        cable.chatter.push_back((0x18DA_F110, vec![9]));
+        let mut w = sniff(cable, "/dev/ttyACM0", 500_000).unwrap();
+        let f = w.read(Duration::from_millis(30), 0.0).unwrap().unwrap();
+        assert_eq!((f.id, f.ext), (0x18DA_F110, true));
+        let log = log(&sent);
+        let pos = |s: &str| log.iter().position(|l| l == s).unwrap_or(usize::MAX);
+        assert!(pos("atf5 1 0 4") < pos("atf5 1 256 4"), "{log:?}");
+        let (cable, sent) = Cable::on_bus(SimCar::honda());
+        let _ = can_link(OpenPort::open(cable).unwrap(), "/dev/ttyACM0", 500_000).unwrap();
+        assert!(sent.lock().unwrap().contains(&"atf5 1 256 4".to_string()));
+    }
+
+    /// ICA-133: a 29-bit ID of 0x7FF or below cannot be told from an 11-bit one (the packet carries no 29-bit flag as
+    /// learned), so it shows as 11-bit: the documented limit of `frame_of`.
+    #[test]
+    fn a_small_29_bit_id_shows_as_11_bit() {
+        let f = frame_of(
+            PassThruMsg::new(0x0000_0123, vec![1]),
+            &mut Unwrap::default(),
+        );
+        assert_eq!((f.id, f.ext), (0x123, false));
+    }
+
+    /// ICA-133: frames dropped because the inbox was full are counted and said, not lost silently: the oldest go first.
+    #[test]
+    fn dropped_frames_are_counted_and_reported() {
+        let (cable, _) = Cable::new(SimCar::new());
+        let mut op = OpenPort::open(cable).unwrap();
+        op.connect(J2534Protocol::Can, 500_000).unwrap();
+        assert!(op.take_dropped().is_empty());
+        let mut stream = Vec::new();
+        for i in 0..(INBOX as u32 + 7) {
+            let body = [&ts()[..], &0x2C4u32.to_be_bytes(), &i.to_be_bytes()].concat();
+            stream.extend(packet(5, 0x00, &body));
+        }
+        op.buf = stream;
+        let first = op.read(5, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(first.data, 7u32.to_be_bytes(), "the oldest seven are gone");
+        let notes = op.take_dropped();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("7 were dropped"), "{notes:?}");
+        assert!(op.take_dropped().is_empty(), "said once");
+    }
+
     /// ICA-132: loopback is off until asked for; then each frame sent comes back marked as ours.
     #[test]
     fn loopback_comes_back_only_when_asked_for() {
         let (cable, _) = Cable::on_bus(SimCar::new());
         let mut op = OpenPort::open(cable).unwrap();
+        op.unchecked = true;
         op.connect(J2534Protocol::Can, 500_000).unwrap();
         op.start_filter(5, FilterKind::Pass, 0, 0).unwrap();
         let q = PassThruMsg::new(0x7E0, vec![0x02, 0x01, 0x0C]);
@@ -1492,8 +1676,9 @@ mod tests {
     }
 
     /// ICA-132: Tactrix's own errors past J2534-1's list are named. Their numbers, 0x77 for a battery voltage too high and
-    /// 0x78 for one too low, are in Tactrix's own distribution of its interface header (`j2534_tactrix.h`), first seen in the
-    /// copy the can-opener project ships; nothing of the header's text is here.
+    /// 0x78 for one too low, are as the can-opener project's copy of Tactrix's interface header (`j2534_tactrix.h`) has them:
+    /// that copy is the only source checked, not Tactrix's own distribution, and no cable has said them; nothing of the
+    /// header's text is here.
     #[test]
     fn tactrixs_voltage_errors_are_named() {
         for (n, words) in [(0x77, "voltage too high"), (0x78, "voltage too low")] {
@@ -1519,6 +1704,35 @@ mod tests {
         let mut u = Unwrap::default();
         assert_eq!(u.feed(1_000_000), 0);
         assert_eq!(u.feed(1_500_000), 500_000);
+    }
+
+    /// ICA-133: a stamp older than the last (a loopback or send-done stamp) steps back by its distance, not forward by a
+    /// whole wrap (2^32 us, about 71.6 minutes), and the count carries on from where the newest frame left it.
+    #[test]
+    fn an_older_timestamp_steps_back_not_a_wrap_forward() {
+        let mut u = Unwrap::default();
+        assert_eq!(u.feed(1_000_000), 0);
+        assert_eq!(u.feed(1_000_500), 500);
+        assert_eq!(u.feed(1_000_200), 200, "300 us older");
+        assert_eq!(u.feed(1_000_900), 900);
+        // across the wrap, both ways
+        let mut u = Unwrap::default();
+        assert_eq!(u.feed(10), 0);
+        assert_eq!(
+            u.feed(u32::MAX - 4),
+            -15,
+            "older, before the counter's start"
+        );
+        assert_eq!(u.feed(5), -5, "and forward across the wrap");
+        // a frame's `at` never goes below the first
+        let mut c = Unwrap::default();
+        let msg = |t| PassThruMsg {
+            timestamp: Some(t),
+            ..PassThruMsg::new(0x2C4, vec![1])
+        };
+        assert_eq!(frame_of(msg(1_000), &mut c).at, 0.0);
+        assert_eq!(frame_of(msg(500), &mut c).at, 0.0);
+        assert!((frame_of(msg(2_000), &mut c).at - 0.001).abs() < 1e-12);
     }
 
     /// ICA-132: the OpenPort finds the vehicle on 11-bit CAN as it did, and on 29-bit CAN (CAN_29BIT_ID, 18DB33F1,
@@ -1569,18 +1783,21 @@ mod tests {
         assert!(log.contains(&"atf6 3 64 4".to_string()), "{log:?}");
     }
 
-    /// ICA-132: nothing answering on either width ends with why, after the two tries at 500 kbit/s and none at 250.
+    /// ICA-132: nothing answering on either width still connects (a bench ECM, a module-only session, the ignition off),
+    /// on the 11-bit channel `connect` opens, after the two tries at 500 kbit/s and none at 250; the requests fail one by
+    /// one as they did.
     #[test]
-    fn a_silent_vehicle_is_not_tried_at_250_kbit() {
+    fn a_silent_vehicle_still_connects_on_11_bit_and_is_not_tried_at_250_kbit() {
         let (mut cable, sent) = Cable::new(SimCar::new());
         cable.deaf = true;
         cable.accept_250 = true;
-        let e = PassThruLink::find(OpenPort::open(cable).unwrap())
-            .err()
-            .expect("no vehicle");
-        assert!(matches!(e, ObdError::NoConnection(_)), "{e}");
+        let mut l = PassThruLink::find(OpenPort::open(cable).unwrap()).expect("connects");
+        assert_eq!(l.protocol(), crate::elm::Protocol::Can11At500);
+        assert!(l.request_to(0x7E0, 0x7E8, &[0x3E, 0x00]).is_err());
         let log = log(&sent);
         assert!(log.contains(&"ato6 256 500000 0".to_string()), "{log:?}");
+        let last_open = log.iter().rposition(|l| l.starts_with("ato6")).unwrap();
+        assert_eq!(log[last_open], "ato6 0 500000 0", "ends on 11-bit: {log:?}");
         assert!(log.iter().all(|l| !l.contains("250000")), "{log:?}");
     }
 
@@ -1604,7 +1821,9 @@ mod tests {
     #[test]
     fn flow_control_rates_are_set_on_the_channel() {
         let (cable, sent) = Cable::new(SimCar::new());
-        let mut l = PassThruLink::find(OpenPort::open(cable).unwrap()).unwrap();
+        let mut op = OpenPort::open(cable).unwrap();
+        op.unchecked = true;
+        let mut l = PassThruLink::find(op).unwrap();
         l.set_flow_control_rates(0, 0).unwrap();
         let log = log(&sent);
         assert!(log.contains(&"ats6 30 0".to_string()), "{log:?}");
@@ -1742,6 +1961,7 @@ mod tests {
         let (cable, _) = Cable::on_bus(SimCar::new());
         let wrote = cable.wrote.clone();
         let mut l = can_link(OpenPort::open(cable).unwrap(), "/dev/ttyACM0", 500_000).unwrap();
+        let before = wrote.lock().unwrap().len();
         crate::lock::switch_for_test(&[crate::sim::VIN]);
         let r = l.request(&[0x04]);
         let r2 = l.request_to(0x7E0, 0x7E8, &[0x2E, 0xA0, 0x01, 0x00]);
@@ -1754,6 +1974,21 @@ mod tests {
         assert!(
             wrote.iter().all(|(_, d)| d[1] != 0x04 && d[1] != 0x2E),
             "{wrote:?}"
+        );
+        // by their whole frames too: neither the clear (single frame 01 04) nor the write (04 2E A0 01 00) went out
+        assert!(
+            wrote.iter().all(|(_, d)| !d.starts_with(&[0x01, 0x04])
+                && !d.starts_with(&[0x04, 0x2E, 0xA0, 0x01, 0x00])),
+            "{wrote:?}"
+        );
+        // since the switch went to Read-Only only the VIN read (02 09 02) and flow control (30..) left, both before
+        // either refusal came back: the two requests themselves sent nothing
+        let since = &wrote[before..];
+        assert!(
+            since
+                .iter()
+                .all(|(_, d)| d.starts_with(&[0x02, 0x09, 0x02]) || d[0] >> 4 == 3),
+            "{since:?}"
         );
     }
 
@@ -1833,6 +2068,7 @@ mod tests {
                 ("ata", 0, b"aro\r\n".to_vec()),
                 ("ato5 268437504 500000 0", 0, b"aro\r\n".to_vec()),
                 ("atf5 1 0 4", 8, b"arf5 1\r\n".to_vec()),
+                ("atf5 1 256 4", 8, b"arf5 2\r\n".to_vec()),
             ]),
             out: b"noise before\r\n".iter().copied().collect(),
             tail,

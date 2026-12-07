@@ -89,6 +89,9 @@ impl Frames for Locked {
     fn fd_len(&self) -> Option<usize> {
         self.frames.fd_len()
     }
+    fn take_dropped(&mut self) -> Vec<String> {
+        self.frames.take_dropped()
+    }
 }
 
 /// This computer's SocketCAN interface `ifn`, with its bit rate from the kernel (ICA-68).
@@ -204,6 +207,10 @@ pub trait Watch {
     }
     /// What is watched, in words: "the CAN interface can0", "the SLCAN adapter /dev/ttyACM0".
     fn words(&self) -> String;
+    /// Notes on frames the source lost before they were read (an OpenPort's inbox that overflowed), taken. None by default.
+    fn take_dropped(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// The bit rate the bus runs at, when it is known (ICA-248: the interface's, or the SLCAN adapter's).
     fn bitrate(&self) -> Option<u32> {
         None

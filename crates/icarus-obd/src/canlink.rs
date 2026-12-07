@@ -68,6 +68,11 @@ pub trait Frames {
     fn fd_len(&self) -> Option<usize> {
         None
     }
+    /// Notes on frames the source lost before they were read (a cable's inbox that overflowed), taken: the link adds them
+    /// to its own `take_dropped`. None by default: a source that loses none, or cannot tell.
+    fn take_dropped(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The frames of a source held elsewhere (a test keeps its simulated bus to look at after the link is gone).
@@ -96,6 +101,9 @@ impl<F: Frames + ?Sized> Frames for &mut F {
     fn fd_len(&self) -> Option<usize> {
         (**self).fd_len()
     }
+    fn take_dropped(&mut self) -> Vec<String> {
+        (**self).take_dropped()
+    }
 }
 
 /// A boxed frame source (`connect::Devices` hands over a SocketCAN socket, or a test's simulated bus, so).
@@ -123,6 +131,9 @@ impl<F: Frames + ?Sized> Frames for Box<F> {
     }
     fn fd_len(&self) -> Option<usize> {
         (**self).fd_len()
+    }
+    fn take_dropped(&mut self) -> Vec<String> {
+        (**self).take_dropped()
     }
 }
 
@@ -1007,7 +1018,9 @@ impl<F: Frames> Link for CanLink<F> {
     }
 
     fn take_dropped(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.unseen)
+        let mut notes = std::mem::take(&mut self.unseen);
+        notes.extend(self.bus.take_dropped());
+        notes
     }
 
     fn take_sent(&mut self) -> Vec<(Instant, u32, Vec<u8>)> {
@@ -1814,6 +1827,30 @@ mod tests {
         );
         assert!(l.request(&[0x01, 0x0C]).is_ok(), "reads go");
         crate::lock::switch_for_test(&[]);
+    }
+
+    /// The frame source's own notes of frames it lost (an OpenPort's inbox that overflowed) come out with the link's own
+    /// `take_dropped`, once.
+    #[test]
+    fn a_frame_sources_lost_frames_are_among_the_links_notes() {
+        struct Losing(SimBus, bool);
+        impl Frames for Losing {
+            fn send(&mut self, f: &Frame) -> io::Result<()> {
+                self.0.send(f)
+            }
+            fn recv(&mut self, t: Duration) -> io::Result<Option<Frame>> {
+                self.0.recv(t)
+            }
+            fn take_dropped(&mut self) -> Vec<String> {
+                std::mem::take(&mut self.1)
+                    .then(|| "3 frames were lost unread".to_string())
+                    .into_iter()
+                    .collect()
+            }
+        }
+        let mut l = CanLink::connect(Losing(SimBus::new(SimCar::new()), true), "x").unwrap();
+        assert_eq!(l.take_dropped(), ["3 frames were lost unread"]);
+        assert!(l.take_dropped().is_empty());
     }
 
     #[test]
