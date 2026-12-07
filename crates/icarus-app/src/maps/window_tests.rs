@@ -172,6 +172,9 @@ fn page(maps: Maps) -> Harness<'static, Maps> {
     let pal = theme::palette_for(true, None);
     Harness::builder()
         .with_size(vec2(1280.0, 1100.0))
+        // egui 0.38 panics on a glyph no font has: its bundled test fonts lack the live marker (U+25CF) that the
+        // window's own system font draws
+        .allow_missing_glyphs()
         .build_ui_state(
             move |ui: &mut egui::Ui, m: &mut Maps| m.page(ui, &pal),
             maps,

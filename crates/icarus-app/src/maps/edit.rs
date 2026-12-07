@@ -104,7 +104,8 @@ pub(crate) fn edit_bar(
                     egui::TextEdit::singleline(value_text)
                         .id(value_box())
                         .desired_width(90.0),
-                );
+                )
+                .accessible_name("Value");
                 ui.label(RichText::new(&sh.unit).weak()).on_hover_text(if sh.converts() {
                     format!(
                         "Shown and typed in {}; the image keeps {}, and each value is stored as the nearest one \
@@ -266,11 +267,13 @@ pub(crate) fn axis_bar(
             index + 1,
             side.name()
         ));
-        let resp = ui.add(
-            egui::TextEdit::singleline(text)
-                .id(egui::Id::new("maps axis box"))
-                .desired_width(90.0),
-        );
+        let resp = ui
+            .add(
+                egui::TextEdit::singleline(text)
+                    .id(egui::Id::unique("maps axis box"))
+                    .desired_width(90.0),
+            )
+            .accessible_name("Breakpoint value");
         ui.label(RichText::new(&sh.unit).weak());
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let changed = text.trim() != filled.trim();
@@ -384,7 +387,7 @@ pub(crate) fn box_value(
 
 /// The value box's id: `*` takes its value, and its focus keeps the map's keys out of the way of typing.
 fn value_box() -> egui::Id {
-    egui::Id::new("maps value box")
+    egui::Id::unique("maps value box")
 }
 
 /// The Maps page's keys, while no text box has the keyboard. Steps and `*` are read as the characters typed, whatever

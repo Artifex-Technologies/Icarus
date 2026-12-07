@@ -376,12 +376,7 @@ struct MapRow<'a> {
 fn map_row(ui: &mut egui::Ui, pal: &theme::Palette, rh: f32, row: &MapRow) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), rh), Sense::click());
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            true,
-            row.chosen,
-            row.title,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, true, row.chosen, row.title)
     });
     if ui.is_rect_visible(rect) {
         if row.chosen {
@@ -507,22 +502,25 @@ impl Maps {
             .num_columns(3)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
-                ui.label("Definition (.xdf, .a2l, .xml)");
-                ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0));
+                let name = ui.label("Definition (.xdf, .a2l, .xml)");
+                ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0))
+                    .labelled_by(name.id);
                 toggle(ui, "Definitions...", Pick::Definition);
                 ui.end_row();
-                ui.label("Image (.bin)");
-                ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(520.0));
+                let name = ui.label("Image (.bin)");
+                ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(520.0))
+                    .labelled_by(name.id);
                 toggle(ui, "Images...", Pick::Image);
                 ui.end_row();
-                ui.label("Compare with");
+                let name = ui.label("Compare with");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cmp_path)
                         .hint_text(
                             "optional: a modified image or a .version.toml, to see what it changed",
                         )
                         .desired_width(520.0),
-                );
+                )
+                .labelled_by(name.id);
                 toggle(ui, "Images and versions...", Pick::Compare);
                 ui.end_row();
             });
@@ -675,8 +673,9 @@ impl Maps {
         history_rows(ui, def, history, &mut edit, us);
         ui.label(RichText::new(specs_note.as_str()).small().weak());
         ui.horizontal(|ui| {
-            ui.label("Save as");
-            ui.add(egui::TextEdit::singleline(save_path).desired_width(440.0));
+            let name = ui.label("Save as");
+            ui.add(egui::TextEdit::singleline(save_path).desired_width(440.0))
+                .labelled_by(name.id);
             if ui
                 .add_enabled(!edits.is_empty() && !review_missing, egui::Button::new("Save"))
                 .on_hover_text("A save for a module needs the Review first")

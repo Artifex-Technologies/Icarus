@@ -366,8 +366,9 @@ pub(crate) fn review_ui(
             ));
         }
         ui.horizontal(|ui| {
-            ui.label("Note for the version file");
-            ui.add(egui::TextEdit::singleline(&mut g.review_note).desired_width(360.0));
+            let name = ui.label("Note for the version file");
+            ui.add(egui::TextEdit::singleline(&mut g.review_note).desired_width(360.0))
+                .labelled_by(name.id);
         });
     });
     // visited means on screen: a Review scrolled out of view does not count

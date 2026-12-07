@@ -315,7 +315,7 @@ behind its text, and uses it while the text is still the one shown (`edit::box_v
 at no decimals, * or Enter with the box untouched stores the first cell's 10.75, not the 11 the box shows.
 
 **The Maps page is tested as I use it** (ICA-136, `crates/icarus-app/src/maps/window_tests.rs`). egui_kittest (egui's
-own test harness, a dev-dependency at eframe's egui version, 0.36.2) runs the page's drawing code in-process
+own test harness, a dev-dependency at eframe's egui version, 0.38.0) runs the page's drawing code in-process
 (`Maps::page`) and drives it through what the accessibility tree says of its widgets: Open, a map in the list (each row
 names itself and whether it is chosen), a cell, the - and + buttons, a value typed into the box and Enter, and (ICA-137)
 a rectangle chosen with a click and a Shift-click or a drag, the page's keys pressed (+, = and - typed, + with Shift
@@ -324,6 +324,10 @@ read from the page's output), and the edit history's Revert, Undo all and Undo. 
 `cargo test --workspace` without a display or a GPU. The definition and image are tiny files written for the tests into
 a scratch home (`TestHome`). Each step's stored byte is checked, a value past the limits and an edit refused while a check
 is open are shown where the page shows edit errors, and nothing else of the image changes.
+Since eframe/egui 0.38 (ICA-244) the harness also checks that every text box and drop-down in a page has an accessible name
+(a screen reader reads it), and panics on a glyph no font has: the text boxes are named by their label (`labelled_by`) or
+a short name, and the Maps page's tests allow the live marker (U+25CF) that egui's bundled test fonts lack and the window's
+system font draws.
 
 **Finding maps** (ICA-138, `crates/icarus-app/src/maps/find.rs`). The list is a tree: a heading per category in the order
 the definition first uses them (a map in several is under each), the maps with none under "Other", last. A map's level

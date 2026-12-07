@@ -761,7 +761,7 @@ fn drive_overlay(
         }
         ui.horizontal(|ui| {
             let unit = def.axis_units(axis);
-            ui.label(format!(
+            let name = ui.label(format!(
                 "{label} ({}):",
                 if unit.is_empty() { "no unit" } else { unit }
             ));
@@ -771,7 +771,9 @@ fn drive_overlay(
                     for (i, n) in names.iter().enumerate() {
                         ui.selectable_value(slot, Some(i), n);
                     }
-                });
+                })
+                .response
+                .labelled_by(name.id);
         });
     }
     if (t.z.cols > 1 && drive.x.is_none()) || (t.z.rows > 1 && drive.y.is_none()) {
