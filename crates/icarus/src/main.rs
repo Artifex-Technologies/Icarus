@@ -2511,6 +2511,13 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             "secs",
             "variant",
             "maker-min",
+            "step",
+            "at",
+            "who",
+            "speed",
+            "reads",
+            "frames",
+            "store",
         ],
     )?;
     // a read-only session refuses a write before the adapter is even opened (ICA-192): nothing is sent, not a read
@@ -2597,7 +2604,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         Some("module") => with(&|e| obd_module(e, &args)),
         Some("asbuilt") => with(&|e| obd_asbuilt(e, &args)),
         Some(w @ ("discover" | "find")) => with(&|e| obd_sweep(e, &args, w == "find")),
-        Some("checklist") => obd_checklist(),
+        Some("checklist") => obd_checklist(&args),
         Some("dbc") => obd_dbc(&args),
         Some("data") => data::obd_data(&args),
         Some("suggest") => data::obd_suggest(&args, &from),
@@ -3334,45 +3341,178 @@ fn module_arg(id: &str) -> Result<vehicles::ModuleAddr, String> {
     })
 }
 
-/// `icarus obd checklist` (ICA-129): prints the fixed, safe list of marks to enter while reading (`labels::STEPS`). It
-/// reads nothing from the vehicle and enters no mark: the lock on speed is the rule of `Checklist::enter`, which no screen
-/// or command calls yet (ICA-129 is partial).
-fn obd_checklist() -> Result<(), String> {
-    say!("Marks for labeling what an unnamed identifier is (enter them with obd suggest's marks):");
-    for (i, s) in icarus_obd::labels::STEPS.iter().enumerate() {
+/// `icarus obd checklist` (ICA-129): prints the fixed, safe list of marks to enter while reading (`labels::STEPS`), and
+/// with `--step N` enters one (`Checklist::enter`): `--speed MPH` is the road speed the screen reads, and a mark is refused
+/// while it is above 0 or none is given (the screen is locked); `--who passenger` marks during a drive and `--who afterward`
+/// adds one from the timeline. The mark comes out as the `# mark:` line a run of timed reads (`obd suggest`) keeps. Nothing
+/// is read from the vehicle or sent to it.
+fn obd_checklist(args: &Args) -> Result<(), String> {
+    use icarus_obd::labels;
+    let Some(step) = args.opt("step") else {
         say!(
-            "  {}. {:<18} {}{}",
-            i + 1,
-            s.mark,
-            s.words,
-            if s.parked_only {
-                ""
-            } else {
-                " (a passenger may mark it during a drive)"
-            }
+            "Marks for labeling what an unnamed identifier is (enter them with obd suggest's marks, or here with --step N):"
         );
+        for (i, s) in labels::STEPS.iter().enumerate() {
+            say!(
+                "  {}. {:<18} {}{}",
+                i + 1,
+                s.mark,
+                s.words,
+                if s.parked_only {
+                    ""
+                } else {
+                    " (a passenger may mark it during a drive)"
+                }
+            );
+        }
+        say!(
+            "Shift with a foot on the brake, the parking brake set and the wheels chocked. Entering a mark takes the road speed \
+             (--speed MPH) and is locked while it is above 0 or not given: a passenger marks during a drive (--who passenger), \
+             or marks are added afterward from the timeline (--who afterward --at SECONDS)."
+        );
+        return Ok(());
+    };
+    let n: usize = step
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=labels::STEPS.len()).contains(n))
+        .ok_or_else(|| format!("--step needs a number from 1 to {}", labels::STEPS.len()))?;
+    let t = args
+        .opt("at")
+        .map(|v| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|t| t.is_finite() && *t >= 0.0)
+                .ok_or_else(|| "--at needs seconds, 0 or more".to_string())
+        })
+        .transpose()?
+        .unwrap_or(0.0);
+    let mut list = labels::Checklist::default();
+    if args.opt("who") == Some("afterward") {
+        list.add_afterward(n - 1, t)?;
+    } else {
+        let who = match args.opt("who").unwrap_or("driver") {
+            "driver" => labels::Who::Driver,
+            "passenger" => labels::Who::Passenger,
+            other => {
+                return Err(format!(
+                    "--who is driver, passenger or afterward, not {other}"
+                ))
+            }
+        };
+        let speed = match args.opt("speed") {
+            Some(v) => Some(labels::mph_to_kmh(v).ok_or("--speed needs miles per hour")?),
+            None => None,
+        };
+        list.enter(n - 1, t, who, speed)?;
     }
-    say!(
-        "Shift with a foot on the brake, the parking brake set and the wheels chocked; the shifts and the door are for a standing vehicle only. This command only lists the steps: it reads no speed and enters no mark (the speed lock is a rule of the library, not yet of a screen)."
-    );
+    for (t, name) in list.for_naming() {
+        say!("# mark: {t:.3} {name}");
+    }
     Ok(())
 }
 
-/// `icarus obd dbc FILE` (ICA-129): checks a DBC file I downloaded (opendbc's Toyota file): outside any working tree of a
-/// repository, its license known (named in its own header, or in an opendbc license file in its folder), then counts what
-/// it names. It is read from my own copy only, never bundled. No command yet maps frames with it (`labels::map_frames`).
+/// `icarus obd dbc [FILE] [--reads RUN] [--frames CAPTURE] [--store NAME]` (ICA-129): checks a DBC file I downloaded
+/// (opendbc's Toyota file): outside any working tree of a repository, its license known, then counts what it names. It is
+/// read from my own copy only, never bundled. With `--reads` (a run `obd suggest` kept: the standard values and the
+/// answers of the requests with unnamed bytes) each unnamed byte is labeled from its features and scalings; with
+/// `--frames` (a candump or ASC capture of the bus, read passively) the broadcast frames are mapped, by the DBC's names
+/// where it names them. Every result is a proposal, shown with its evidence and stored unverified in Icarus's state
+/// folder (`labels::proposals_dir`); nothing is written into a vehicle's profile, and nothing is sent to a vehicle.
 fn obd_dbc(args: &Args) -> Result<(), String> {
-    let [file] = args.pos.as_slice() else {
-        return Err("usage: icarus obd dbc FILE".into());
+    use icarus_obd::labels;
+    let dbc = match args.pos.as_slice() {
+        [file] => {
+            let d = labels::load_dbc(std::path::Path::new(file))?;
+            say!(
+                "{}: license {}; {} messages, {} signals (sha256 {}; read from this copy only; nothing is kept or bundled)",
+                d.file,
+                d.license,
+                d.messages.len(),
+                d.messages.iter().map(|m| m.signals.len()).sum::<usize>(),
+                d.sha256
+            );
+            Some(d)
+        }
+        [] if args.opt("reads").is_some() || args.opt("frames").is_some() => None,
+        _ => {
+            return Err(
+                "usage: icarus obd dbc [FILE] [--reads RUN] [--frames CAPTURE] [--store NAME]"
+                    .into(),
+            )
+        }
     };
-    let d = icarus_obd::labels::load_dbc(std::path::Path::new(file))?;
+    if args.opt("reads").is_none() && args.opt("frames").is_none() {
+        return Ok(());
+    }
+    if args.opt("frames").is_some() && args.opt("reads").is_none() {
+        return Err(
+            "--frames needs --reads too: the standard values of the same drive to compare with"
+                .into(),
+        );
+    }
+    let run =
+        icarus_obd::naming::read_file(std::path::Path::new(args.opt("reads").unwrap_or_default()))
+            .map_err(|e| format!("--reads: {e}"))?;
+    let refs = labels::refs_of(
+        &run.session
+            .standard
+            .iter()
+            .map(|s| (s.pid, s.reads.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let mut found = Vec::new();
+    for u in &run.session.unknown {
+        found.extend(labels::label_reads(
+            &format!("{} {}", u.module, u.request),
+            &u.named,
+            &u.reads,
+            &refs,
+        ));
+    }
+    if let Some(cap) = args.opt("frames") {
+        let frames: Vec<labels::Frame> = icarus_obd::canlog::read_file(cap)
+            .map_err(|e| format!("--frames: {e}"))?
+            .into_iter()
+            .filter(|r| !r.remote)
+            .map(|r| labels::Frame {
+                t: r.at,
+                id: r.id,
+                data: r.data,
+            })
+            .collect();
+        found.extend(labels::map_frames(&frames, &refs, dbc.as_ref()));
+    }
+    if found.is_empty() {
+        say!("Nothing to propose: no field showed a kind or a scaling that fits over enough samples.");
+        return Ok(());
+    }
+    say!("Proposals (unverified guesses to check; none is written into a profile):");
+    for p in &found {
+        say!(
+            "  {}: {}{} [{}; source: {}]{}",
+            p.place,
+            p.what,
+            p.scaling
+                .as_ref()
+                .map(|s| format!(" as {s} {}", p.unit))
+                .unwrap_or_default(),
+            p.status,
+            p.source,
+            if p.ambiguous { " (ambiguous)" } else { "" }
+        );
+        for e in &p.evidence {
+            say!("      {e}");
+        }
+    }
+    // a guest session saves nothing, proposals included
+    icarus_obd::guest::writes("the proposals")?;
+    let dir = labels::proposals_dir().ok_or("no state folder to keep proposals in")?;
+    let path = labels::store_in(&dir, args.opt("store").unwrap_or("latest"), &found)?;
     say!(
-        "{}: license {}; {} messages, {} signals (sha256 {}; read from this copy only; nothing is kept or bundled)",
-        d.file,
-        d.license,
-        d.messages.len(),
-        d.messages.iter().map(|m| m.signals.len()).sum::<usize>(),
-        d.sha256
+        "{} proposal(s) kept, unverified, in {} (outside the repository). They stay unverified until I confirm each by typing it; nothing here changes a vehicle's profile.",
+        found.len(),
+        path.display()
     );
     Ok(())
 }

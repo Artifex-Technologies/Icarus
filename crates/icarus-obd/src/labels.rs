@@ -1,12 +1,12 @@
 //! Labels for identifiers nothing has named (ICA-129): what the identifiers a sweep found (ICA-126, `discover::sweep`) are,
 //! without another tool.
 //!
-//! **State (partial).** This file is a library, tested but not yet called by a command: `icarus obd checklist` prints
-//! `STEPS` and `icarus obd dbc FILE` loads a DBC file and counts what it names. Nothing yet feeds `obd suggest` or `icarus
-//! learn` output through `features`, `guess_scalings` and `propose` into `store_in`, nothing enters marks through
-//! `Checklist::enter` (so no command reads the speed for the lock), and `map_frames` has no caller. The wiring is the
-//! remaining part of ICA-129. On top of what is already built (typed marks while reading, `icarus obd suggest` and `icarus
-//! learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7) this adds
+//! **State.** `icarus obd checklist --step N --speed MPH` enters marks through `Checklist::enter` (the speed lock), and
+//! `icarus obd dbc [FILE] --reads RUN --frames CAPTURE` runs `label_reads` (features, `guess_scalings`, `propose`) over the
+//! unnamed bytes of a run kept by `obd suggest` and `map_frames` over a capture, shows the proposals and keeps them with
+//! `store_in`. Confirming a proposal (ICA-73) and Norn's ranking are not built. On top of what is already built (typed
+//! marks while reading, `icarus obd suggest` and `icarus learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7)
+//! this adds
 //!
 //! - **per-field features** (`features`): how often a field changes, whether it only rises or only falls, whether it counts
 //!   by a fixed step and wraps (a message counter), whether it is zero while the engine is off, and the lag at which it
@@ -1233,6 +1233,71 @@ pub fn map_frames(frames: &[Frame], refs: &[(u8, Series)], dbc: Option<&Dbc>) ->
         }
     }
     out
+}
+
+/// The standard values of a run as `refs` for `features`, `guess_scalings` and `map_frames`: (PID, its reads as (seconds,
+/// value in the units the PID decodes to)).
+pub fn refs_of(standard: &[(u8, Vec<(f64, f64)>)]) -> Vec<(u8, Series)> {
+    standard
+        .iter()
+        .map(|(pid, reads)| (*pid, Series::new(reads)))
+        .collect()
+}
+
+/// Proposals for the bytes of one request's answers that nothing names (`named`: first byte and count of each named
+/// value, left out), `reads` being (seconds, the answer's data). Each byte and each aligned pair of bytes is a field of its
+/// own, run through `features`, `guess_scalings` and `propose`. `place` is "7E0 22 1F06"; nothing is sent.
+pub fn label_reads(
+    place: &str,
+    named: &[(usize, usize)],
+    reads: &[(f64, Vec<u8>)],
+    refs: &[(u8, Series)],
+) -> Vec<Proposal> {
+    let rpm = refs.iter().find(|(p, _)| *p == 0x0C).map(|(_, s)| s);
+    let width = reads.iter().map(|r| r.1.len()).min().unwrap_or(0);
+    let covered = |b: usize| named.iter().any(|(s, n)| b >= *s && b < s + n);
+    let mut out = Vec::new();
+    for b in 0..width {
+        for w in [1usize, 2] {
+            if b + w > width || (w == 2 && b % 2 == 1) || (b..b + w).any(covered) {
+                continue;
+            }
+            let s = Series::new(
+                &reads
+                    .iter()
+                    .map(|(t, d)| {
+                        let v = if w == 1 {
+                            f64::from(d[b])
+                        } else {
+                            f64::from(u16::from_be_bytes([d[b], d[b + 1]]))
+                        };
+                        (*t, v)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let Some(f) = features(&s, rpm, None) else {
+                continue;
+            };
+            let g = guess_scalings(&s, refs);
+            let at = if w == 1 {
+                format!("byte {b}")
+            } else {
+                format!("bytes {b}-{}", b + 1)
+            };
+            out.extend(propose(&format!("{place} {at}"), &f, &g));
+        }
+    }
+    out
+}
+
+/// A road speed in km/h from what is typed in mph (US units for the person at the wheel); None for text that is not a
+/// number.
+pub fn mph_to_kmh(mph: &str) -> Option<f64> {
+    mph.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v * 1.609_344)
 }
 
 #[cfg(test)]

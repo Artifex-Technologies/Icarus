@@ -444,3 +444,49 @@ fn a_license_is_matched_whole_and_only_where_it_belongs_to_the_file() {
     .unwrap();
     assert!(dbc_license(&down.join("a.dbc")).is_err());
 }
+
+/// ICA-129: the bytes of an unnamed request, read over a drive with known fields, get the right kind and scaling, and a
+/// byte a named value covers is left alone.
+#[test]
+fn the_bytes_of_an_unnamed_request_get_their_kind_and_scaling() {
+    let d = drive();
+    // bytes 0-1 are engine speed as x/4, byte 2 a counter of 16, byte 3 coolant as x-40 (named: left out)
+    let reads: Vec<(f64, Vec<u8>)> = (0..N)
+        .map(|i| {
+            let rpm = (d.rpm[i] * 4.0) as u16;
+            (
+                d.t[i],
+                vec![
+                    (rpm >> 8) as u8,
+                    (rpm & 0xFF) as u8,
+                    (i % 16) as u8,
+                    (d.coolant[i] + 40.0) as u8,
+                ],
+            )
+        })
+        .collect();
+    let refs = d.refs();
+    let props = label_reads("7E0 22 1F06", &[(3, 1)], &reads, &refs);
+    let at = |place: &str| props.iter().find(|p| p.place.ends_with(place));
+    let rpm = at("bytes 0-1").expect("engine speed");
+    assert_eq!(rpm.what, "engine speed");
+    assert_eq!(rpm.scaling.as_deref(), Some("x/4"));
+    assert_eq!(rpm.status, UNVERIFIED);
+    assert_eq!(at("byte 2").unwrap().what, "message counter");
+    assert!(props.iter().all(|p| !p.place.ends_with("byte 3")));
+    let again = refs_of(&[(0x0C, vec![(0.0, 1.0)])]);
+    assert_eq!(again[0].1.len(), 1);
+}
+
+/// ICA-129: the checklist's lock holds for what a command passes: no speed, or a speed above 0, locks the driver's screen.
+#[test]
+fn a_speed_typed_in_mph_locks_the_checklist_above_zero() {
+    assert_eq!(mph_to_kmh("0"), Some(0.0));
+    assert!((mph_to_kmh("10").unwrap() - 16.09344).abs() < 1e-6);
+    assert_eq!(mph_to_kmh("fast"), None);
+    assert_eq!(mph_to_kmh("-3"), None);
+    let mut c = Checklist::default();
+    assert!(c.enter(0, 1.0, Who::Driver, mph_to_kmh("10")).is_err());
+    assert!(c.enter(0, 1.0, Who::Driver, None).is_err());
+    assert!(c.enter(0, 1.0, Who::Driver, mph_to_kmh("0")).is_ok());
+}
