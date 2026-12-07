@@ -1001,7 +1001,8 @@ mod tests {
     /// is kept by VIN, and a bench make is kept on the link alone, for that connection.
     #[test]
     fn a_bench_session_keeps_nothing_as_a_vehicles_fact() {
-        let lib = crate::TestDir::new("bench-lib");
+        let base = crate::TestDir::new("bench-lib");
+        let lib = base.join("lib");
         let profiles = crate::vehicles::builtin();
         let mut e = on("sim:bench");
         let vin = j1979::vin(&mut e).unwrap().unwrap();
