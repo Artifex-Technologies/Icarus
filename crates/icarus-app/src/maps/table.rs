@@ -275,7 +275,7 @@ pub(crate) fn element_view(
                 look,
                 last_log,
             );
-            live_trace(ui, def, rom, t, look);
+            live_trace(ui, def, rom, e, t, look);
             let all: Vec<f64> = v.z.concat();
             let chosen_block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
             // a drag that chooses cells ends when the button is let go; Shift as held, or as the click itself carries it
@@ -518,6 +518,7 @@ fn live_trace(
     ui: &mut egui::Ui,
     def: &Definition,
     rom: &Rom,
+    e: &icarus_core::def::Element,
     t: &icarus_core::def::Table,
     look: &mut Look,
 ) {
@@ -532,23 +533,48 @@ fn live_trace(
         look.trace.clear();
         return;
     }
-    let key = t as *const _ as usize;
+    // a trail is of one table of one loaded definition
+    let key = (e.id, e.title.clone(), look.def_gen);
     let (xu, yu) = (def.axis_units(&t.x), def.axis_units(&t.y));
-    let (xs, ys) = (trace::source_for(xu), trace::source_for(yu));
+    // the table's title and, for a linked axis, the title of the element it takes its breakpoints from
+    let title = |a: &icarus_core::def::Axis| match a {
+        icarus_core::def::Axis::Link { id, .. } => {
+            format!("{} {}", e.title, def.by_id(*id).map_or("", |l| &l.title))
+        }
+        _ => e.title.clone(),
+    };
+    let (xs, ys) = (
+        trace::source_for(xu, &title(&t.x)),
+        trace::source_for(yu, &title(&t.y)),
+    );
     let (wide_x, wide_y) = (t.z.cols > 1, t.z.rows > 1);
+    let (xs_ok, ys_ok) = (xs.as_ref().ok().copied(), ys.as_ref().ok().copied());
     // two axes in one unit would follow one value on both: a diagonal, not a place
-    let twin = wide_x && wide_y && xs.is_some_and(|a| ys.is_some_and(|b| a.pid == b.pid));
-    let missing = (wide_x && xs.is_none()) || (wide_y && ys.is_none()) || twin;
+    let twin = wide_x && wide_y && xs_ok.is_some_and(|a| ys_ok.is_some_and(|b| a.pid == b.pid));
+    let missing = (wide_x && xs_ok.is_none()) || (wide_y && ys_ok.is_none()) || twin;
+    let (xs, ys) = (xs_ok, ys_ok);
     let Ok(map) = def.map(rom, t) else {
+        look.trace.clear();
+        ui.label(
+            RichText::new("The live trace cannot place this table (its cells could not be read).")
+                .weak(),
+        );
         return;
     };
     if missing {
         look.trace.clear();
+        let why = [
+            (wide_x, trace::source_for(xu, &title(&t.x))),
+            (wide_y, trace::source_for(yu, &title(&t.y))),
+        ]
+        .into_iter()
+        .find_map(|(w, r)| r.err().filter(|_| w));
         ui.label(
-            RichText::new(
-                "No live value follows these axes (engine speed for rpm, engine load for %, road speed, intake \
+            RichText::new(format!(
+                "No live value follows these axes{} (engine speed for rpm, engine load for %, road speed, intake \
                  pressure, coolant temperature).",
-            )
+                why.map_or(String::new(), |w| format!(": {w}"))
+            ))
             .weak(),
         );
         return;

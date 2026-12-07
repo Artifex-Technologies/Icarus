@@ -546,7 +546,10 @@ bytes as opened, not a stock file you choose (the command takes `--stock`).
 On the Maps page, a table's "Live trace" (ICA-145) puts a green cursor on the cell the engine is working in, with a short
 fading trail of the cells before it, while the window is connected and reading live values (start Live data first). An axis
 follows the live value of its unit: engine speed for rpm, engine load for %, road speed, intake pressure or coolant
-temperature; the nearest breakpoint is the cell. It only displays readings; nothing is written to a vehicle.
+temperature; the nearest breakpoint is the cell. Engine speed and road speed follow by unit alone; a %, temperature or
+kPa axis follows only when the table's title names it (load, coolant or ECT, MAP or manifold), since those units are
+shared by throttle, duty cycle and compensation tables, and the page says when no value follows. A reading the vehicle
+stopped answering for more than 2 seconds is dropped (the page waits for live values). It only displays readings; nothing is written to a vehicle.
 
 ### A drive on a table's own axes
 

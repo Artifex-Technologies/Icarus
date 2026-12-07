@@ -1135,7 +1135,7 @@ fn the_page_refuses_a_backups_eeprom() {
 fn the_drive_overlay_shows_hit_counts_and_flags_an_edit_nothing_visited() {
     let home = TestHome::new("maps-drive");
     let table = r#"  <XDFTABLE uniqueid="0x7">
-    <title>Drive spark</title>
+    <title>Drive spark by load</title>
     <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x26" mmedelementsizebits="8" mmedcolcount="2" /><indexcount>2</indexcount>
       <units>rpm</units><decimalpl>0</decimalpl><MATH equation="X*100"><VAR id="X" /></MATH></XDFAXIS>
     <XDFAXIS id="y"><EMBEDDEDDATA mmedaddress="0x28" mmedelementsizebits="8" mmedrowcount="2" /><indexcount>2</indexcount>
@@ -1159,7 +1159,7 @@ fn the_drive_overlay_shows_hit_counts_and_flags_an_edit_nothing_visited() {
     let mut last = super::find::LastLog::of("drive.csv", &[]);
     last.path = Some(log);
     h.state_mut().last_log = Some(last);
-    h.get_by_label("Drive spark").click();
+    h.get_by_label("Drive spark by load").click();
     h.run();
     h.get_by_label("Drive overlay").click();
     h.run();
@@ -1199,7 +1199,7 @@ fn the_drive_overlay_shows_hit_counts_and_flags_an_edit_nothing_visited() {
 fn the_live_trace_marks_the_cell_in_use_and_follows_the_readings() {
     let home = TestHome::new("maps-trace");
     let table = r#"  <XDFTABLE uniqueid="0x7">
-    <title>Drive spark</title>
+    <title>Drive spark by load</title>
     <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x26" mmedelementsizebits="8" mmedcolcount="2" /><indexcount>2</indexcount>
       <units>rpm</units><decimalpl>0</decimalpl><MATH equation="X*100"><VAR id="X" /></MATH></XDFAXIS>
     <XDFAXIS id="y"><EMBEDDEDDATA mmedaddress="0x28" mmedelementsizebits="8" mmedrowcount="2" /><indexcount>2</indexcount>
@@ -1214,7 +1214,7 @@ fn the_live_trace_marks_the_cell_in_use_and_follows_the_readings() {
         &def,
         &[(0x26, &[10, 20]), (0x28, &[20, 60]), (0x2A, &[1, 2, 3, 4])],
     );
-    h.get_by_label("Drive spark").click();
+    h.get_by_label("Drive spark by load").click();
     h.run();
     assert_eq!(h.query_all_by_label_contains("\u{25CF} live").count(), 0);
     h.state_mut().look.trace_on = true;
@@ -1234,4 +1234,35 @@ fn the_live_trace_marks_the_cell_in_use_and_follows_the_readings() {
     h.run_steps(3);
     assert_eq!(h.state().look.trace.now(), None);
     h.get_by_label_contains("Waiting for live values");
+}
+
+/// ICA-145 review: a percent axis that is not engine load (throttle) gets no cursor, whatever the readings, and the
+/// page says why; a trail from another loaded definition is not kept.
+#[test]
+fn a_throttle_table_gets_no_live_cursor() {
+    let home = TestHome::new("maps-trace-throttle");
+    let table = r#"  <XDFTABLE uniqueid="0x7">
+    <title>Throttle follower</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x26" mmedelementsizebits="8" mmedcolcount="2" /><indexcount>2</indexcount>
+      <units>rpm</units><decimalpl>0</decimalpl><MATH equation="X*100"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="y"><EMBEDDEDDATA mmedaddress="0x28" mmedelementsizebits="8" mmedrowcount="2" /><indexcount>2</indexcount>
+      <units>%</units><decimalpl>0</decimalpl><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x2A" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="2" />
+      <decimalpl>0</decimalpl></XDFAXIS>
+  </XDFTABLE>
+"#;
+    let def = DEF.replace("</XDFFORMAT>", &format!("{table}</XDFFORMAT>"));
+    let mut h = opened_with(
+        &home,
+        &def,
+        &[(0x26, &[10, 20]), (0x28, &[20, 60]), (0x2A, &[1, 2, 3, 4])],
+    );
+    h.get_by_label("Throttle follower").click();
+    h.run();
+    h.state_mut().look.trace_on = true;
+    h.state_mut().look.live = [(0x0C, 1050.0), (0x04, 22.0)].into();
+    h.run_steps(3);
+    assert_eq!(h.state().look.trace.now(), None);
+    h.get_by_label_contains("No live value follows these axes");
+    assert_eq!(h.query_all_by_label_contains("\u{25CF} live").count(), 0);
 }

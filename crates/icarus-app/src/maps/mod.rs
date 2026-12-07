@@ -13,14 +13,19 @@ mod load;
 mod surface;
 mod table;
 mod trace;
-
-/// The live values the trace reads (ICA-145).
-pub(crate) fn trace_pids() -> [u8; 5] {
-    trace::PIDS
-}
 mod versions;
 #[cfg(test)]
 mod window_tests;
+
+/// The live values the trace reads (ICA-145).
+pub(crate) fn trace_readings(
+    on: bool,
+    history: &std::collections::HashMap<u8, std::collections::VecDeque<(f64, f64)>>,
+    seen: &std::collections::HashMap<u8, std::time::Instant>,
+    now: std::time::Instant,
+) -> trace::Readings {
+    trace::readings(on, history, seen, now)
+}
 
 use edit::{box_value, edit_bar, map_keys, show_value, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
@@ -183,6 +188,7 @@ impl Maps {
                 trace_on: false,
                 live: Default::default(),
                 trace: Default::default(),
+                def_gen: 0,
             },
             versions: Vec::new(),
             version_shown: None,
@@ -434,6 +440,8 @@ pub(crate) struct Look {
     pub(crate) trace_on: bool,
     pub(crate) live: trace::Readings,
     pub(crate) trace: trace::Trace,
+    /// Counts the definitions loaded: a trail belongs to one table of one definition.
+    pub(crate) def_gen: u64,
 }
 
 type AxisShared = (
