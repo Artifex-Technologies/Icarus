@@ -98,7 +98,8 @@ pub fn find_lines(a: &[String]) -> Result<Vec<String>, String> {
                 le,
                 tolerance,
             },
-        );
+        )
+        .map_err(|e| format!("--cell u{bits}: {e}"))?;
         let order = match (bits, le) {
             (8, _) => "",
             (_, true) => ", little-endian",
@@ -141,7 +142,11 @@ pub fn cmd_find_maps(a: &[String]) -> Result<(), String> {
     let img = image(path)?;
     let maps: Vec<Candidate> = match args.opt("vs") {
         None => {
-            let maps = hunt::find_maps(&img);
+            let h = hunt::Hunt::default();
+            let maps = hunt::find_maps_with(&img, &h);
+            if h.truncated() {
+                eprintln!("note: the search stopped at its work limit; the list may be missing candidates");
+            }
             println!(
                 "{} candidate map(s) in {path} (guesses from the data: rising breakpoints, then smooth cells; nothing is edited)",
                 maps.len()
@@ -158,6 +163,9 @@ pub fn cmd_find_maps(a: &[String]) -> Result<(), String> {
                 );
             }
             let p = hunt::propose(&img, &t, 8);
+            if p.truncated {
+                eprintln!("note: the search or the list of changed runs was cut short at its limit; the lists may be missing some");
+            }
             println!(
                 "{} candidate map(s) changed between {path} and {tuned}, and {} changed run(s) in none",
                 p.maps.len(),

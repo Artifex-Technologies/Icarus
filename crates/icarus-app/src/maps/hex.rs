@@ -5,11 +5,53 @@
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
 use icarus_core::def::{Definition, Kind};
-use icarus_core::hunt::{self, Candidate, Search};
+use icarus_core::hunt::{self, Candidate, Hunt, Proposal, Search};
 use icarus_core::rom::Rom;
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
 
 const ROW: usize = 16;
 const ROWS: usize = 24;
+
+/// A candidate search running on its own thread (it can take a while on a big image): its control, its answer.
+struct Job {
+    hunt: Arc<Hunt>,
+    done: mpsc::Receiver<Found>,
+    /// A diff of two images rather than a search of one.
+    diff: bool,
+}
+
+enum Found {
+    Maps(Vec<Candidate>),
+    Diff(Proposal),
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // a page closed or an image replaced: the thread stops at its next check
+        self.hunt.cancel();
+    }
+}
+
+impl Job {
+    fn start(rom: &[u8], cmp: Option<&[u8]>) -> Job {
+        let hunt = Arc::new(Hunt::default());
+        let (tx, done) = mpsc::channel();
+        let (h, a) = (hunt.clone(), rom.to_vec());
+        let b = cmp.map(<[u8]>::to_vec);
+        std::thread::spawn(move || {
+            let _ = tx.send(match b {
+                Some(b) => Found::Diff(hunt::propose_with(&a, &b, 8, &h)),
+                None => Found::Maps(hunt::find_maps_with(&a, &h)),
+            });
+        });
+        Job {
+            hunt,
+            done,
+            diff: cmp.is_some(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct HexView {
@@ -27,6 +69,7 @@ pub(crate) struct HexView {
     pub(super) candidates: Option<(Vec<Candidate>, &'static str)>,
     xdf_path: String,
     xdf_note: String,
+    job: Option<Job>,
 }
 
 /// A color for the element at index `i`: the golden ratio around the hue wheel, so neighbors differ.
@@ -92,7 +135,7 @@ impl HexView {
         };
         self.hits.clear();
         for le in orders {
-            self.hits.extend(hunt::find(
+            let found = hunt::find(
                 rom.bytes(),
                 &Search {
                     values: values.clone(),
@@ -100,7 +143,15 @@ impl HexView {
                     le: *le,
                     tolerance,
                 },
-            ));
+            );
+            match found {
+                Ok(f) => self.hits.extend(f),
+                Err(e) => {
+                    self.said = e;
+                    self.hits.clear();
+                    return;
+                }
+            }
         }
         self.hits.sort_unstable();
         self.hits.dedup();
@@ -240,17 +291,21 @@ impl HexView {
                 self.search(rom);
             }
             // a map kept twice: the bytes of the chosen map's cells, found again
+            // (a map whose cells are strided or interleaved has bytes in its span that are not its cells: no block)
             let block = chosen
                 .zip(def)
                 .and_then(|(i, d)| match &d.elements[i].kind {
-                    Kind::Table(t) => d.span(&t.z),
-                    Kind::Constant(z) => d.span(z),
+                    Kind::Table(t) => d.packed_block(&t.z),
+                    Kind::Constant(z) => d.packed_block(z),
                     Kind::Flag(_) => None,
                 });
             if ui
                 .add_enabled(
                     block.is_some(),
                     egui::Button::new("Find copies of this map"),
+                )
+                .on_disabled_hover_text(
+                    "Needs a chosen table or constant whose cells are one packed block (not strided or interleaved)",
                 )
                 .clicked()
             {
@@ -289,36 +344,93 @@ impl HexView {
         self.candidates_ui(ui, rom, cmp);
     }
 
-    fn candidates_ui(&mut self, ui: &mut egui::Ui, rom: &Rom, cmp: Option<&Rom>) {
-        ui.horizontal(|ui| {
-            if ui
-                .button("Find candidate maps")
-                .on_hover_text("Rising breakpoints followed by a block of smooth cells: guesses to look at, never edited")
-                .clicked()
-            {
-                self.candidates = Some((hunt::find_maps(rom.bytes()), "in the image"));
+    /// Takes the answer of a search that has finished.
+    fn poll(&mut self) {
+        let Some(job) = &self.job else { return };
+        let Ok(found) = job.done.try_recv() else {
+            return;
+        };
+        let cut = job.hunt.cancelled();
+        let limit = job.hunt.truncated();
+        self.job = None;
+        if cut {
+            self.said = "Search cancelled".into();
+            return;
+        }
+        match found {
+            Found::Maps(list) => {
+                self.candidates = Some((
+                    list,
+                    if limit {
+                        "in the image (the search stopped at its work limit: some may be missing)"
+                    } else {
+                        "in the image"
+                    },
+                ));
             }
-            if let Some(c) = cmp.filter(|c| c.len() == rom.len()) {
+            Found::Diff(p) => {
+                self.said = format!(
+                    "{} changed run(s) in no candidate{}",
+                    p.runs.len(),
+                    p.runs
+                        .iter()
+                        .take(6)
+                        .map(|r| format!(" 0x{:X}..0x{:X}", r.start, r.end))
+                        .collect::<String>()
+                );
+                self.hits = p.runs.iter().map(|r| r.start).collect();
+                self.candidates = Some((
+                    p.maps,
+                    if p.truncated {
+                        "changed in the second image (the search stopped at its limit: some may be missing)"
+                    } else {
+                        "changed in the second image"
+                    },
+                ));
+            }
+        }
+    }
+
+    fn candidates_ui(&mut self, ui: &mut egui::Ui, rom: &Rom, cmp: Option<&Rom>) {
+        self.poll();
+        if let Some(job) = &self.job {
+            let (done, total) = (
+                job.hunt.done.load(Ordering::Relaxed),
+                job.hunt.total.load(Ordering::Relaxed),
+            );
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "Searching{}: {}%",
+                    if job.diff { " both images" } else { "" },
+                    (done * 100).checked_div(total).unwrap_or(0).min(100)
+                ));
+                if ui.button("Cancel").clicked() {
+                    job.hunt.cancel();
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            ui.horizontal(|ui| {
                 if ui
-                    .button("Candidates the second image changed")
-                    .on_hover_text("Candidate maps (of either image) where the second image differs, with the changed runs in none")
+                    .button("Find candidate maps")
+                    .on_hover_text("Rising breakpoints followed by a block of smooth cells: guesses to look at, never edited")
                     .clicked()
                 {
-                    let p = hunt::propose(rom.bytes(), c.bytes(), 8);
-                    self.said = format!(
-                        "{} changed run(s) in no candidate{}",
-                        p.runs.len(),
-                        p.runs
-                            .iter()
-                            .take(6)
-                            .map(|r| format!(" 0x{:X}..0x{:X}", r.start, r.end))
-                            .collect::<String>()
-                    );
-                    self.hits = p.runs.iter().map(|r| r.start).collect();
-                    self.candidates = Some((p.maps, "changed in the second image"));
+                    self.job = Some(Job::start(rom.bytes(), None));
                 }
-            }
-        });
+                if let Some(c) = cmp.filter(|c| c.len() == rom.len()) {
+                    if ui
+                        .button("Candidates the second image changed")
+                        .on_hover_text("Candidate maps (of either image) where the second image differs, with the changed runs in none")
+                        .clicked()
+                    {
+                        self.job = Some(Job::start(rom.bytes(), Some(c.bytes())));
+                    }
+                }
+            });
+        }
         let Some((list, what)) = self.candidates.take() else {
             return;
         };
@@ -418,5 +530,39 @@ mod tests {
         h.order = 2;
         h.search(&rom);
         assert!(h.hits.is_empty());
+    }
+
+    #[test]
+    fn a_number_the_cell_cannot_hold_says_so() {
+        let rom = Rom::new(vec![0u8; 0x100]);
+        let mut h = HexView::new();
+        h.find = "70000".into();
+        h.cell_bits = 16;
+        h.search(&rom);
+        assert!(h.hits.is_empty());
+        assert!(h.said.contains("70000"), "{}", h.said);
+        h.cell_bits = 8;
+        h.find = "-1".into();
+        h.search(&rom);
+        assert!(h.said.contains("-1"), "{}", h.said);
+    }
+
+    #[test]
+    fn a_search_runs_off_the_ui_thread_and_can_be_cancelled() {
+        let img: Vec<u8> = (0..(1usize << 18)).map(|i| i as u8).collect();
+        let mut h = HexView::new();
+        h.job = Some(Job::start(&img, None));
+        // cancelled at once: the answer is dropped, not shown
+        h.job.as_ref().unwrap().hunt.cancel();
+        for _ in 0..2000 {
+            h.poll();
+            if h.job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(h.job.is_none());
+        assert!(h.candidates.is_none());
+        assert_eq!(h.said, "Search cancelled");
     }
 }

@@ -107,6 +107,12 @@ fn find_and_find_maps_on_written_images() {
     let (ok, out, _) = h.run(&["def", "c.xdf", "--find", "Candidate"]);
     assert!(ok && out.contains("Candidate 0x212"), "{out}");
 
+    // a value the cell cannot hold is refused, not searched as another number
+    let (ok, _, err) = h.run(&["find", "a.bin", "70000", "--cell", "u16"]);
+    assert!(!ok && err.contains("70000") && err.contains("u16"), "{err}");
+    let (ok, _, err) = h.run(&["find", "a.bin", "-1", "--cell", "u8"]);
+    assert!(!ok && err.contains("-1"), "{err}");
+
     // what a tune changed
     let mut tuned = img.clone();
     tuned[0x213] = tuned[0x213].wrapping_add(3);
@@ -116,6 +122,16 @@ fn find_and_find_maps_on_written_images() {
     assert!(ok);
     assert!(
         out.contains("0x212: 4x5") && out.contains("run 0xF00..0xF01"),
+        "{out}"
+    );
+
+    // the same proposal saved as a new XDF: only the table the tune changed
+    let (ok, out, err) = h.run(&["find-maps", "a.bin", "--vs", "b.bin", "--xdf", "d.xdf"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Wrote d.xdf: 1 candidate"), "{out}");
+    let (ok, out, _) = h.run(&["def", "d.xdf", "--find", "Candidate"]);
+    assert!(
+        ok && out.matches("Candidate 0x").count() == 1 && out.contains("Candidate 0x212"),
         "{out}"
     );
 }

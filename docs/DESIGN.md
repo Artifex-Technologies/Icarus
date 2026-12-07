@@ -1717,8 +1717,17 @@ lists the changed runs in none. A candidate is read only and becomes a definitio
 The Maps page opens an image with no definition (leave the definition box empty). Its "Bytes, Find and candidate maps"
 panel shows the bytes with go-to-address, each defined element's own cells shaded (`Definition::owners`) and bytes
 changed against stock in amber, Find, and "Find copies of this map"; the Raw checkbox shows each cell's stored number in
-decimal and hex under its value. Images stay outside the repository; the tests use small made-up ones. Checking it on a
-real Denso image waits for a real image (M8).
+decimal and hex of the stored bits under its value (a signed cell: `-2 / 0xFE`, the two's-complement bits the image
+holds; a float cell: `bits 0x3F800000`). A Find value the cell cannot hold (70000 in u16, a negative number) is refused,
+not searched as another number. Bounds: the candidate search spends at most `WORK_BUDGET` cell reads (a third for each
+reading) and a fixed share at any one start, skips starts inside a candidate already found, and stops with what it has
+(a note says so) when out of budget; on the Maps page it runs on a worker thread with a progress line and Cancel. The
+hex view walks only the elements whose bounds reach the 384 bytes shown. "Find copies" takes only a packed block of
+cells (`Definition::packed_block`), never a strided or interleaved table's span. `propose` looks changes up by position
+and lists at most `MAX_RUNS` changed runs. Images stay outside the repository; the tests use small made-up ones. The
+false-positive bounds in the tests (a few candidates in 8 KiB or 64 KiB of one fixed pseudo-random filler) say nothing
+about real code or data, where the 8-bit reading may list far more; checking it on a real Denso image waits for a real
+image (M8).
 
 ## EcuFlash and RomRaider definitions (ICA-147)
 

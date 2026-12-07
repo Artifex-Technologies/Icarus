@@ -1074,7 +1074,14 @@ fn an_image_with_no_definition_opens_for_looking_into() {
         .click();
     h.run();
     h.get_by_label("Find candidate maps").click();
-    h.run();
+    // the search runs on its own thread: wait for it
+    for _ in 0..400 {
+        h.run();
+        if h.state().hex.candidates.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let (list, _) = h.state().hex.candidates.clone().expect("a list");
     assert!(list.iter().any(|c| c.data == 0x109), "{list:?}");
     assert_eq!(std::fs::read(&image).unwrap(), img, "nothing written");

@@ -356,12 +356,18 @@ pub(crate) fn element_view(
                                                 if let Some(raw) = def
                                                     .cell_offset(&t.z, r, c)
                                                     .ok()
-                                                    .and_then(|at| rom.read(at, t.z.cell).ok())
+                                                    .and_then(|at| {
+                                                        icarus_core::hunt::read(
+                                                            rom.bytes(),
+                                                            at,
+                                                            t.z.cell.bits,
+                                                            t.z.cell.little_endian,
+                                                        )
+                                                    })
                                                 {
                                                     text.push('\n');
                                                     text.push_str(&icarus_core::hunt::raw_text(
-                                                        raw,
-                                                        t.z.cell.bits,
+                                                        raw, &t.z.cell,
                                                     ));
                                                 }
                                             }
