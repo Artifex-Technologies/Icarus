@@ -25,6 +25,10 @@ miniz_oxide = "0.8"
 # only there, and no sleep lock asked of logind. Turned on only by icarus-app's and icarus's [dev-dependencies], so only
 # their test builds have it (resolver 2); never turn it on for a build that is run or packaged.
 test-home = []
+# ICA-157, ICA-152: the simulator-only flash code (`flash.rs`): the transfer path, the restore gate and a simulated bench ECU
+# to write to. NOT a default feature, never turned on by the `icarus-git` recipe or any other crate: the installed build
+# holds no transfer code at all (a test builds it for itself through cfg(test)). Every path in it refuses a real link.
+flash-sim = []
 
 [dev-dependencies]
 # the RealDash channel file test parses what it writes (MIT/Apache-2.0; already a dependency of icarus-core)

@@ -40,6 +40,11 @@ pub mod ecuswap;
 pub mod elm;
 pub mod extflash;
 pub mod fence;
+// The simulator-only flash code (ICA-157): built only for this crate's tests or with the `flash-sim` feature, which no
+// default build turns on.
+#[cfg(any(test, feature = "flash-sim"))]
+pub mod flash;
+
 pub mod fuel;
 pub mod fuel_correction;
 pub mod garage;
@@ -86,11 +91,13 @@ pub mod sessionread;
 pub mod settings;
 pub mod sim;
 pub mod simecu;
+pub mod simtime;
 pub mod slcan;
 pub mod snapshot;
 pub mod socketcan;
 pub mod systree;
 pub mod taskrun;
+pub mod timing;
 pub mod uds;
 pub mod units;
 pub mod vehicledata;

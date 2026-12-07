@@ -825,6 +825,48 @@ mod tests {
         );
     }
 
+    /// ICA-157: nothing that flashes or restores is offered: no tool names or describes a flash, a restore, a transfer or
+    /// a backup's image, asking for one is refused as a tool that is not there, and CONTRACTS.md says so.
+    #[test]
+    fn no_flash_or_restore_tool_is_offered() {
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        for t in r["result"]["tools"].as_array().unwrap() {
+            let said = t.to_string().to_lowercase();
+            for word in [
+                "flash",
+                "reflash",
+                "firmware",
+                "restore a backup",
+                "restore the backup",
+                "restore the ecu",
+                "write memory",
+            ] {
+                assert!(!said.contains(word), "{word}: {said}");
+            }
+        }
+        for name in [
+            "flash",
+            "calibration_write",
+            "restore",
+            "backup_restore",
+            "ecu_flash",
+            "recover",
+        ] {
+            let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {}}})).unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name}");
+        }
+        let contracts = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/CONTRACTS.md"
+        ))
+        .unwrap()
+        .to_lowercase();
+        assert!(
+            contracts.contains("flash or restore"),
+            "CONTRACTS.md says no flash or restore tool is offered"
+        );
+    }
+
     /// ICA-106: vehicle_check hands a model the VIN without its serial number unless show_vin asks for it whole.
     #[test]
     fn vehicle_check_hides_the_vins_serial_number_unless_asked() {

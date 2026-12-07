@@ -33,6 +33,12 @@ holds the session's Read-Only floor as for any command. The definition file for 
 assistant and the tools in full: [README.md](../README.md), "Sarina (or another assistant)".
 Used by: Sarina (through a definition file named by `SARINA_MCP_FILE`, opt-in).
 
+No flash or restore tool is offered either (ICA-157): nothing that writes a module's memory, writes a calibration, restores a
+backup or recovers an ECU is an `icarus mcp` tool, and no tool names or describes one. The simulator-only write path
+(`crates/icarus-obd/src/flash.rs`) is built only for tests or with the non-default `flash-sim` feature, which the `icarus-git`
+recipe never turns on, so the installed build holds no transfer code at all (a test fails if a tool's name or description
+mentions a flash or a restore, or if this file stops saying so).
+
 ### The build for packages
 
 `cargo build --release -p icarus -p icarus-app` gives `icarus` (the command) and `icarus-app` (the window); `cargo test

@@ -106,6 +106,24 @@ pub trait PassThru {
 /// longer it may take each time (P2*).
 const P2: Duration = Duration::from_millis(1000);
 const P2_STAR: Duration = Duration::from_millis(5000);
+
+/// The waits of a J2534 link (ICA-152: fields, as `canlink::Timing`, no longer constants): `answer` is P2, how long a
+/// module has to start answering, `pending` how long after each "response pending" (P2*, the module's own when it gave
+/// one: `PassThruLink::note_session_answer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    pub answer: Duration,
+    pub pending: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            answer: P2,
+            pending: P2_STAR,
+        }
+    }
+}
 const OBD_FUNCTIONAL: u32 = 0x7DF;
 
 /// A J2534 device as Icarus's link to the vehicle (11-bit CAN at 500 kbit/s, ISO 15765).
@@ -115,11 +133,42 @@ pub struct PassThruLink<D: PassThru> {
     name: String,
     /// (tx, rx) pairs that have a flow-control filter.
     pairs: Vec<(u32, u32)>,
+    pub timing: Timing,
+    /// P2* learned per (tx, rx) module pair from `10 xx` answers (never below `timing.pending`, at least 5 s).
+    learned: std::collections::BTreeMap<(u32, u32), Duration>,
+    /// `note_session_answer` was called: the caller chose the wait link-wide, so nothing is learned on top of it.
+    explicit_wait: bool,
 }
 
 impl<D: PassThru> PassThruLink<D> {
     /// Opens an ISO 15765 channel and the filters for OBD-II's eight engine-side modules (7E0-7E7 answered from 7E8-7EF).
-    pub fn connect(mut dev: D) -> Result<Self, ObdError> {
+    pub fn connect(dev: D) -> Result<Self, ObdError> {
+        Self::with_timing(dev, Timing::default())
+    }
+
+    /// Reads P2* from a module's positive answer to a session change (`50 xx P2 P2*`) and waits that long (plus
+    /// `policy`'s margin, at most its cap) after each "response pending" from now on; without the record, the policy's
+    /// fallback (5 s by default). Returns the wait now in force (ICA-152).
+    pub fn note_session_answer(
+        &mut self,
+        answer: &[u8],
+        policy: &crate::timing::Policy,
+    ) -> Duration {
+        let times = crate::timing::SessionTimes::from_session_answer(answer);
+        self.explicit_wait = true;
+        self.learned.clear();
+        self.timing.pending = policy.pending(times);
+        self.timing.pending
+    }
+
+    /// The wait learned for the module `tx`/`rx` from its session answer, if any.
+    #[cfg(test)]
+    pub(crate) fn learned_wait(&self, tx: u32, rx: u32) -> Option<Duration> {
+        self.learned.get(&(tx, rx)).copied()
+    }
+
+    /// `connect` with other waits.
+    pub fn with_timing(mut dev: D, timing: Timing) -> Result<Self, ObdError> {
         let v = dev.version()?;
         let channel = dev.connect(J2534Protocol::Iso15765, 500_000)?;
         let mut pairs = Vec::new();
@@ -139,6 +188,9 @@ impl<D: PassThru> PassThruLink<D> {
             channel,
             name,
             pairs,
+            timing,
+            learned: std::collections::BTreeMap::new(),
+            explicit_wait: false,
         })
     }
 
@@ -186,10 +238,10 @@ impl<D: PassThru> PassThruLink<D> {
                 id: to,
                 data: data.to_vec(),
             },
-            P2,
+            self.timing.answer,
         )?;
         let mut answers = Vec::new();
-        let mut deadline = Instant::now() + P2;
+        let mut deadline = Instant::now() + self.timing.answer;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             let Some(m) = self.dev.read(self.channel, left)? else {
                 break;
@@ -198,7 +250,7 @@ impl<D: PassThru> PassThruLink<D> {
                 continue;
             }
             if m.data.len() >= 3 && m.data[0] == 0x7F && m.data[2] == 0x78 {
-                deadline = Instant::now() + P2_STAR;
+                deadline = Instant::now() + self.timing.pending;
                 continue;
             }
             answers.push(Answer {
@@ -249,7 +301,27 @@ impl<D: PassThru> Link for PassThruLink<D> {
             self.dev.flow_control(self.channel, tx, rx)?;
             self.pairs.push((tx, rx));
         }
-        self.exchange(tx, |id| id == rx, data, true)
+        let saved = self.timing.pending;
+        if let Some(l) = self.learned.get(&(tx, rx)) {
+            self.timing.pending = saved.max(*l);
+        }
+        let r = self.exchange(tx, |id| id == rx, data, true);
+        self.timing.pending = saved;
+        let answers = r?;
+        // ICA-152: a positive answer to a session change (`10 xx`) with its record lengthens this module's wait after
+        // "response pending" to its P2*: never below the link's own, at least 5 s, no other module, a short answer nothing
+        if !self.explicit_wait && data.first() == Some(&0x10) {
+            for a in answers.iter().filter(|a| a.data.first() == Some(&0x50)) {
+                if let Some(t) = crate::timing::SessionTimes::from_session_answer(&a.data) {
+                    let w = crate::timing::Policy::default()
+                        .pending(Some(t))
+                        .max(crate::timing::DEFAULT_PENDING);
+                    self.learned.insert((tx, rx), w);
+                    break;
+                }
+            }
+        }
+        Ok(answers)
     }
 
     fn protocol(&self) -> Protocol {
@@ -287,6 +359,8 @@ pub struct SimPassThru {
     inbox: std::collections::VecDeque<PassThruMsg>,
     /// Every message written to the device, for the tests to look at.
     pub sent: Vec<PassThruMsg>,
+    /// A module with a clock on this device (`with_timed`, ICA-152).
+    timed: Option<crate::simtime::Timed>,
 }
 
 impl SimPassThru {
@@ -297,7 +371,21 @@ impl SimPassThru {
             filters: Vec::new(),
             inbox: Default::default(),
             sent: Vec::new(),
+            timed: None,
         }
+    }
+
+    /// Puts a module with a clock on the device (ICA-152): a message to `timed.tx` goes to it, not to the simulated
+    /// car, and its answers (from `timed.rx`, which must have a filter) come out of `read` at scaled real times, a
+    /// silent module taking the whole of a `read`'s timeout.
+    pub fn with_timed(mut self, timed: crate::simtime::Timed) -> SimPassThru {
+        self.timed = Some(timed);
+        self
+    }
+
+    /// The module with a clock, to look at.
+    pub fn timed(&self) -> Option<&crate::simtime::Timed> {
+        self.timed.as_ref()
     }
 
     fn open(&self, channel: u32) -> Result<(), ObdError> {
@@ -349,6 +437,10 @@ impl PassThru for SimPassThru {
     ) -> Result<(), ObdError> {
         self.open(channel)?;
         self.sent.push(msg.clone());
+        if let Some(t) = self.timed.as_mut().filter(|t| t.tx == msg.id) {
+            t.request(&msg.data);
+            return Ok(());
+        }
         let answers: Vec<(u32, Vec<u8>)> = if msg.id == OBD_FUNCTIONAL {
             self.car
                 .broadcast_answers(&msg.data)
@@ -370,9 +462,17 @@ impl PassThru for SimPassThru {
         Ok(())
     }
 
-    fn read(&mut self, channel: u32, _timeout: Duration) -> Result<Option<PassThruMsg>, ObdError> {
+    fn read(&mut self, channel: u32, timeout: Duration) -> Result<Option<PassThruMsg>, ObdError> {
         self.open(channel)?;
-        Ok(self.inbox.pop_front())
+        if let Some(m) = self.inbox.pop_front() {
+            return Ok(Some(m));
+        }
+        match self.timed.as_mut() {
+            Some(t) if self.filters.contains(&t.rx) => Ok(t
+                .next(timeout)
+                .map(|(_, data)| PassThruMsg { id: t.rx, data })),
+            _ => Ok(None),
+        }
     }
 
     fn battery_voltage(&mut self) -> Result<Option<f64>, ObdError> {
