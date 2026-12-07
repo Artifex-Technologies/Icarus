@@ -106,14 +106,19 @@ pub struct Identity {
 
 impl Identity {
     /// Fills what is empty from `new`; a value that differs from one already kept is refused (a backup is of one ECU).
-    fn merge(&mut self, new: &Identity) -> Result<(), String> {
+    /// Returns the names of the fields it filled.
+    fn merge(&mut self, new: &Identity) -> Result<Vec<&'static str>, String> {
+        let mut filled = Vec::new();
         macro_rules! m {
             ($($f:ident),*) => {$(
                 match (&self.$f, &new.$f) {
                     (Some(a), Some(b)) if a != b => {
                         return Err(format!("{} is already kept differently for this backup", stringify!($f)))
                     }
-                    (None, Some(b)) => self.$f = Some(b.clone()),
+                    (None, Some(b)) => {
+                        self.$f = Some(b.clone());
+                        filled.push(stringify!($f));
+                    }
                     _ => {}
                 }
             )*};
@@ -129,7 +134,7 @@ impl Identity {
             mcu_marking,
             bench_label
         );
-        Ok(())
+        Ok(filled)
     }
 }
 
@@ -349,7 +354,23 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
             ));
         }
     }
-    manifest.identity.merge(&req.identity)?;
+    let was_verified = !manifest.reads.is_empty()
+        && Backup {
+            dir: dir.clone(),
+            manifest: manifest.clone(),
+        }
+        .status()
+        .verified;
+    let filled = manifest.identity.merge(&req.identity)?;
+    // the restore gate trusts these typed fields: completing a backup's identity after it was verified is shown and logged
+    // (the field names only, never the values)
+    let late_fill = (was_verified && !filled.is_empty()).then(|| {
+        format!(
+            "identity field(s) {} filled after the backup was verified: the restore gate trusts them, check each against \
+             the ECU's label",
+            filled.join(", ")
+        )
+    });
     std::fs::create_dir_all(lib).map_err(|e| format!("{}: {e}", lib.display()))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for d in [lib, dir.as_path()] {
@@ -363,6 +384,7 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
     let mut seen: Vec<((u64, u64), PathBuf)> = Vec::new();
     let mut given: Vec<(Part, String, i64)> = Vec::new();
     let mut warnings = Vec::new();
+    warnings.extend(late_fill.clone());
     let result = (|| {
         for (part, path) in &req.parts {
             let canon = path
@@ -432,6 +454,9 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
         req.label,
         parts.join(",")
     ));
+    if let Some(w) = &late_fill {
+        crate::audit::log(&format!("{IMPORT_LOG}: label {} {w}", req.label));
+    }
     let mut st = Backup { dir, manifest }.status();
     st.warnings = warnings;
     Ok(st)
@@ -815,6 +840,37 @@ mod tests {
         assert!(export_in(&lib, "spare-1", Part::Main, &out).is_err());
         // the identity record round-trips through the file
         assert_eq!(load_in(&lib, "spare-1").unwrap().manifest, backup.manifest);
+    }
+
+    /// An identity field filled after the backup was verified is shown as a warning and logged (names only).
+    #[test]
+    fn an_identity_field_filled_after_verification_is_warned_about() {
+        let d = Dir::new("late");
+        let lib = d.0.join("vault");
+        let main = flash(3, 1024);
+        let (a, b) = (d.file("a.bin", &main), d.file("b.bin", &main));
+        let st = import_in(
+            &lib,
+            &req("spare-1", vec![(Part::Main, a), (Part::Main, b)]),
+        )
+        .unwrap();
+        assert!(st.verified, "{st:?}");
+        let eep = flash(9, 64);
+        let (e1, e2) = (d.file("e1.bin", &eep), d.file("e2.bin", &eep));
+        let mut more = req("spare-1", vec![(Part::Eeprom, e1), (Part::Eeprom, e2)]);
+        more.identity.mcu_marking = Some("SIMMCU-A".into());
+        let st = import_in(&lib, &more).unwrap();
+        assert!(
+            st.warnings
+                .iter()
+                .any(|w| w.contains("mcu_marking") && w.contains("after the backup was verified")),
+            "{:?}",
+            st.warnings
+        );
+        assert!(
+            st.warnings.iter().all(|w| !w.contains("SIMMCU")),
+            "no value"
+        );
     }
 
     /// A second read one bit different leaves the backup unverified, and both reads are kept. Adding a matching read

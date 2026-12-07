@@ -45,14 +45,6 @@ pub mod fence;
 #[cfg(any(test, feature = "flash-sim"))]
 pub mod flash;
 
-/// A build without the `flash-sim` feature has no flash code at all (ICA-157): no transfer path, no restore gate, no
-/// simulated ECU to write to.
-///
-/// ```compile_fail
-/// use icarus_obd::flash;
-/// ```
-#[cfg(not(feature = "flash-sim"))]
-pub const NO_FLASH_CODE: () = ();
 pub mod fuel;
 pub mod fuel_correction;
 pub mod garage;

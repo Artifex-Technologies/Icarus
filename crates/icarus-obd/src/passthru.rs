@@ -287,7 +287,14 @@ impl<D: PassThru> Link for PassThruLink<D> {
             self.dev.flow_control(self.channel, tx, rx)?;
             self.pairs.push((tx, rx));
         }
-        self.exchange(tx, |id| id == rx, data, true)
+        let answers = self.exchange(tx, |id| id == rx, data, true)?;
+        // ICA-152: a positive answer to a session change (`10 xx`) sets the wait after "response pending" from its record
+        if data.first() == Some(&0x10) {
+            if let Some(a) = answers.iter().find(|a| a.data.first() == Some(&0x50)) {
+                self.note_session_answer(&a.data, &crate::timing::Policy::default());
+            }
+        }
+        Ok(answers)
     }
 
     fn protocol(&self) -> Protocol {

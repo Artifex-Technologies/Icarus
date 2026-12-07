@@ -615,10 +615,12 @@ The immobilizer rules (my decisions, 2026-11-27), which every later write and to
 
 `crates/icarus-obd/src/flash.rs` is the write path built and tried before any real ECU is written to. It compiles only for the
 crate's tests or with the non-default `flash-sim` feature, which the `icarus-git` recipe never enables and no other crate turns
-on, so `cargo build --release` holds no transfer code, restore gate or simulated ECU (a `compile_fail` doctest on
-`icarus_obd::flash` and a test that no `icarus mcp` tool names a flash or a restore). Every path in it refuses a real link:
-`allowed_target` takes only `sim`, `sim:bench` and `sim:j2534`, `allowed_family` only the string `SIM` (a real family is added
-only under ICA-22, M9, after M8 and ICA-161), and a link whose `kind()` is not `Simulator` is refused before a frame.
+on, so `cargo build --release` holds no transfer code, restore gate or simulated ECU (a test checks that the feature is not
+a default and that no other crate's manifest turns it on, and another that no `icarus mcp` tool names a flash or a restore).
+Every path in it refuses a real link: `allowed_family` takes only the string `SIM` (a real family is added only under ICA-22,
+M9, after M8 and ICA-161), and a link whose `kind()` is not `Simulator` is refused before a frame. `allowed_target` (`sim`,
+`sim:bench`, `sim:j2534` only) is a predicate no entry point calls yet, because nothing opens a link from a `Target` for this
+path; the entry that does (M9) must call it before the first frame, as the flow trusts the link's own `kind()` until then.
 
 - **The flow**, each step in the action log with no VIN (`flash-write ecu=<bench label> step=...`): the session floor and the
   Read-Only switch; a verified vault backup (ICA-156); the whole main flash read twice, compared with each other and with the
@@ -626,13 +628,20 @@ only under ICA-22, M9, after M8 and ICA-161), and a link whose `kind()` is not `
   the calibration area written (the boot loader never, the EEPROM and immobilizer region only by a whole restore, unchanged);
   read back and compared; the backup written back on any doubt; a dropped link or lost power leaves the made-up ECU in boot
   mode (no identity), and `recover` writes the stock image from the backup, matched by the identity recorded before the
-  interrupted write and my confirmation, until the ECU reports that identity again. A tuned calibration is an image made for the
+  interrupted write and my confirmation, until the ECU reports that identity again. `recover` runs the vehicle, power and
+  link gates (battery, mains, wired link, Read-Only) before its first erase; a rollback in the middle of a write that already
+  passed every gate does not (stopping it would leave the module half-written). A backup or image that is not the ECU's size
+  (4 KiB main flash and a 64-byte EEPROM region in the simulator) is refused before any frame, and a whole restore checks all
+  four of its regions against its scope before the first erase. A whole restore whose read-back hash differs has no automatic
+  way back (the backup is what was written, and the ECU may still report a sound calibration, so `recover` finds nothing to
+  do): the log says to restore again from the same backup or use the outside tool. One request is given up on after ten times
+  the policy's cap in all, however many "pending" answers come. A tuned calibration is an image made for the
   module: it carries the stock calibration ID it was made from, and that is what the identity gate compares.
 - **The restore gate** (`restore_gate`, my decision of 2026-11-27): only the vehicle's own verified whole backup, unmodified
   (the image hashes to what the vault stored, the read-back hash is compared afterwards); (a) to the ECU it came from (VIN as
   read, MCU marking, part number, both calibration IDs and CVNs, and the bench label for a bench ECU, no garage vehicle needed
-  there; on a vehicle, a garage vehicle I name and confirm); a calibration ID or CVN changed by a write the action log
-  recorded is shown and waits for my confirmation, one nothing explains is refused; a boot-mode ECU is matched by the identity
+  there; on a vehicle, a garage vehicle I name and confirm); a calibration ID or CVN (main or sub, compared without regard to case) changed by a write the action log
+  recorded (its line ends on all four values the ECU reports now) is shown, main and sub, and waits for my confirmation, one nothing explains is refused; a boot-mode ECU is matched by the identity
   recorded in the session plus my confirmation; (b) a same-part replacement for the same vehicle (the same label number while
   the family is unconfirmed, `family_confirmed` false until ICA-197 and ICA-193; then a number on ICA-195's list with the same MCU
   marking), unproven, so refused until a bench rehearsal has shown it (`rehearsal_proven`, false); it refuses another vehicle's
@@ -645,7 +654,9 @@ only under ICA-22, M9, after M8 and ICA-161), and a link whose `kind()` is not `
   failure. It sends nothing and is never a permission.
 - **Timing** (ICA-152, `timing.rs`, `simtime.rs`): a session answer's P2 and P2* record (`50 xx` and four bytes, P2 in 1 ms and P2*
   in 10 ms units) sets the wait after "response pending" to P2* plus a margin (250 ms), at most 60 s, else 5 s as before
-  (`CanLink::note_session_answer`, `PassThruLink::note_session_answer`; `passthru::Timing` replaces its constants). The flash
+  (`CanLink::note_session_answer`, `PassThruLink::note_session_answer`; `passthru::Timing` replaces its constants). Both links
+  call it themselves: a positive answer (`50 xx`) to a `10 xx` sent through `request_to` sets the wait, with the default
+  policy; a caller with another policy calls the method itself. The flash
   loop sends a request once, waits on 78 and never sends it again (service.rs's re-send after a 78 or a 21 is not copied: a
   re-sent 36 breaks the block counter and the ECU refuses it), and sends a tester present (3E 80) while it waits, so an erase
   longer than S3 keeps its session. The simulated module (`simtime::TimedEcu`) answers after half of P2, repeats 7F xx 78 about

@@ -320,6 +320,16 @@ impl<F: Frames> CanLink<F> {
         self.timing.pending
     }
 
+    /// The client's own call (ICA-152): a positive answer to a session change (`10 xx`, answer `50 xx`) sets the wait after
+    /// "response pending" from the module's record, as `note_session_answer` does, with no caller opting in.
+    fn learn_session_wait(&mut self, request: &[u8], answers: &[Answer]) {
+        if request.first() == Some(&0x10) {
+            if let Some(a) = answers.iter().find(|a| a.data.first() == Some(&0x50)) {
+                self.note_session_answer(&a.data, &crate::timing::Policy::default());
+            }
+        }
+    }
+
     /// `connect` with other waits.
     pub fn with_timing(mut bus: F, name: &str, timing: Timing) -> Result<Self, ObdError> {
         // ICA-107, before the first frame: the bus's error reports asked for, and an interface already in trouble (or
@@ -881,6 +891,7 @@ impl<F: Frames> Link for CanLink<F> {
         if answers.is_empty() {
             return Err(ObdError::NoData);
         }
+        self.learn_session_wait(data, &answers);
         Ok(answers)
     }
 

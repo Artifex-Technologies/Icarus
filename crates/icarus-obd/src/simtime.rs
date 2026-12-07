@@ -15,6 +15,9 @@ use crate::timing::SessionTimes;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// The most "response pending" answers the simulated module queues for one request.
+const MAX_PENDING: usize = 10_000;
+
 /// What the module declares and keeps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Profile {
@@ -251,9 +254,12 @@ impl TimedEcu {
                         .unwrap_or(self.profile.times.p2_star.mul_f64(0.75))
                         .max(Duration::from_millis(1));
                     let mut t = first;
-                    while t < done {
+                    // a busy of hours at a 1 ms gap would queue millions of entries: a request gets at most MAX_PENDING
+                    let mut n = 0;
+                    while t < done && n < MAX_PENDING {
                         self.put(t, vec![0x7F, sid, 0x78]);
                         t += gap;
+                        n += 1;
                     }
                 }
                 self.busy_until = done;
@@ -292,7 +298,14 @@ pub struct Timed {
 }
 
 impl Timed {
+    /// `scale` is kept to 1e-6 ... 1e6 (0, a negative or a non-number would divide by zero or panic in `Duration`); a
+    /// non-number is 1.
     pub fn new(tx: u32, rx: u32, ecu: TimedEcu, scale: f64) -> Timed {
+        let scale = if scale.is_finite() {
+            scale.clamp(1e-6, 1e6)
+        } else {
+            1.0
+        };
         Timed {
             tx,
             rx,
@@ -584,6 +597,46 @@ mod tests {
         assert_eq!(w, Duration::from_secs(5).mul_f64(scale));
         let e = l.request_to(TX, RX, &[0x31, 0x01]).unwrap_err();
         assert!(matches!(e, crate::elm::ObdError::NoData), "{e:?}");
+    }
+
+    /// The client itself reads the session answer's P2* record: no caller has to call `note_session_answer`.
+    #[test]
+    fn the_links_take_p2_star_from_the_session_answer_themselves() {
+        let profile = Profile {
+            times: SessionTimes {
+                p2: ms(50),
+                p2_star: Duration::from_secs(10),
+            },
+            ..scaled()
+        };
+        let mut l = can(profile, ms(0), 1.0);
+        assert_eq!(l.timing.pending, Duration::from_secs(5));
+        unlock(&mut can_ask(&mut l));
+        assert_eq!(l.timing.pending, ms(10_250));
+        let mut p = pass(profile, ms(0), 1.0);
+        assert_eq!(p.timing.pending, Duration::from_secs(5));
+        unlock(&mut pass_ask(&mut p));
+        assert_eq!(p.timing.pending, ms(10_250));
+    }
+
+    /// A busy of hours queues a bounded number of pending answers, and a scale of 0 does not panic.
+    #[test]
+    fn a_busy_of_hours_and_a_zero_scale_are_bounded() {
+        let mut e = TimedEcu::with_backend(
+            Profile {
+                pending_gap: Some(ms(0)),
+                ..scaled()
+            },
+            Box::new(Slow(Duration::from_secs(36_000))),
+        );
+        open(&mut e, 0);
+        e.handle(ms(10), &[0x31, 0x01]);
+        assert!(e.queue.len() <= MAX_PENDING + 8, "{}", e.queue.len());
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let ecu = TimedEcu::new(scaled());
+            let mut t = Timed::new(TX, RX, ecu, scale);
+            t.request(&[0x10, 0x03]);
+        }
     }
 
     /// Frames of the timed bus carry the time they were released.

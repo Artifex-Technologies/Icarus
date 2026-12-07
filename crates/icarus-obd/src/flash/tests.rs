@@ -59,9 +59,27 @@ struct Vault {
 }
 
 fn vault(label: &str, bench: Option<&str>, vin: &str, part: &str, mcu: &str) -> Vault {
+    vault_of(
+        label,
+        bench,
+        vin,
+        part,
+        mcu,
+        sim_main(&stock_cal(), 1),
+        sim_eeprom(vin, 7),
+    )
+}
+
+fn vault_of(
+    label: &str,
+    bench: Option<&str>,
+    vin: &str,
+    part: &str,
+    mcu: &str,
+    main: Vec<u8>,
+    eeprom: Vec<u8>,
+) -> Vault {
     let dir = TestDir::new("flash");
-    let main = sim_main(&stock_cal(), 1);
-    let eeprom = sim_eeprom(vin, 7);
     let mut parts = Vec::new();
     for (i, (p, bytes)) in [
         (Part::Main, &main),
@@ -805,8 +823,11 @@ fn a_changed_cvn_is_shown_and_waits_for_my_confirmation() {
     ));
     assert!(w.contains("no recorded write"), "{w}");
     // a write the action log recorded
-    let log =
-        vec!["2026-12-06 10:00:00 flash-write ecu=spare-1 result=ok cvn=be4c0009".to_string()];
+    let log = vec![
+        "2026-12-06 10:00:00 flash-write ecu=spare-1 result=ok cal=BENCH-CAL-TUNE01 cvn=be4c0009 \
+         sub=BENCH-CAL-SUB01 sub_cvn=be4c0002"
+            .to_string(),
+    ];
     let mut f = facts(&v, &img, Some(&t), Some("spare-1"));
     f.log = &log;
     let Verdict::NeedsConfirmation(lines) = restore_gate(&f, &Answers::default()) else {
@@ -1310,4 +1331,339 @@ fn p2_star_of_ten_seconds_with_78s_eight_seconds_apart_is_waited_out_and_without
         FlashError::TimedOut { service: 0x31 },
         "5 s default is shorter than the 8 s between 78s"
     );
+}
+
+// ---- review fixes ------------------------------------------------------------------------------------------------
+
+/// A link that answers from a script, for answers a real module could give and the simulator never does.
+struct Script {
+    replies: std::collections::VecDeque<Vec<u8>>,
+    now: Duration,
+}
+
+impl EcuLink for Script {
+    fn kind(&self) -> LinkKind {
+        LinkKind::Simulator
+    }
+    fn wired(&self) -> bool {
+        true
+    }
+    fn send(&mut self, _request: &[u8]) -> Result<(), LinkError> {
+        Ok(())
+    }
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, LinkError> {
+        match self.replies.pop_front() {
+            Some(r) => Ok(Some(r)),
+            None => {
+                self.now += timeout;
+                Ok(None)
+            }
+        }
+    }
+    fn now(&self) -> Duration {
+        self.now
+    }
+    fn reconnect(&mut self) -> Result<(), LinkError> {
+        Ok(())
+    }
+}
+
+fn script(replies: &[&[u8]]) -> Script {
+    Script {
+        replies: replies.iter().map(|r| r.to_vec()).collect(),
+        now: Duration::ZERO,
+    }
+}
+
+#[test]
+fn a_backup_of_another_size_is_refused_before_any_frame_or_erase() {
+    let good = fx();
+    for (main_len, eeprom_len) in [
+        (MAIN_LEN, 32),
+        (MAIN_LEN + 256, EEPROM_LEN),
+        (100, EEPROM_LEN),
+    ] {
+        let mut main = sim_main(&stock_cal(), 1);
+        main.resize(main_len, 0x11);
+        let mut eeprom = sim_eeprom(DONOR, 7);
+        eeprom.resize(eeprom_len, 0x22);
+        let v = vault_of("spare-1", Some("spare-1"), DONOR, PART, MCU, main, eeprom);
+        let img = Image::from_vault(&v.backup).unwrap();
+        // the gate alone
+        let w = why(restore_gate(
+            &facts(&v, &img, Some(&identity_of(&good.v)), Some("spare-1")),
+            &Answers::default(),
+        ));
+        assert!(w.contains("another size"), "{w}");
+        // the flow: nothing is sent
+        let mut f = Fx {
+            link: SimLink::new(ecu_of(&good.v), profile()),
+            s: session("spare-1"),
+            v,
+        };
+        let w = refused(restore(
+            &mut f.link,
+            &mut f.s,
+            &f.v.backup,
+            &img,
+            Some("spare-1"),
+            &RestoreContext::default(),
+            &Answers::default(),
+        ));
+        assert!(w.contains("another size"), "{w}");
+        assert!(f.link.sent.is_empty() && nothing_written(&f));
+        // whole_restore itself, called with the image a gate might have passed, still erases nothing
+        let w = refused(whole_restore(
+            &mut f.link,
+            &mut f.s,
+            &f.v.backup,
+            &img,
+            Route::SameEcu,
+        ));
+        assert!(w.contains("another size"), "{w}");
+        assert!(f.link.sent.is_empty() && nothing_written(&f));
+        // recover: in boot mode, the backup of another size is refused before the first erase
+        f.link.ecu().main[CAL.clone()].fill(0xFF);
+        f.s.remember(identity_of(&good.v));
+        let w = refused(recover(
+            &mut f.link,
+            &mut f.s,
+            &f.v.backup,
+            &RestoreContext::default(),
+            &Answers {
+                boot_identity: true,
+                ..Answers::default()
+            },
+            Some("spare-1"),
+        ));
+        assert!(w.contains("another size"), "{w}");
+        assert!(nothing_written(&f));
+    }
+}
+
+#[test]
+fn a_whole_restore_checks_all_four_regions_before_the_first_erase() {
+    let mut f = fx();
+    let mut img = Image::from_vault(&f.v.backup).unwrap();
+    img.eeprom.push(0); // the EEPROM write would run past its region
+    let w = refused(whole_restore(
+        &mut f.link,
+        &mut f.s,
+        &f.v.backup,
+        &img,
+        Route::SameEcu,
+    ));
+    assert!(
+        w.contains("nothing was erased") || w.contains("another size"),
+        "{w}"
+    );
+    assert!(f.link.sent.is_empty() && nothing_written(&f));
+}
+
+#[test]
+fn a_module_repeating_pending_forever_is_given_up_on() {
+    let mut f = fx();
+    f.link.ecu().erase_per_sector = Duration::from_secs(36_000);
+    let e = calibration_write(&mut f.link, &mut f.s, &f.v.backup, &tuned_cal()).unwrap_err();
+    assert_eq!(e, FlashError::TimedOut { service: 0x31 });
+    assert!(
+        f.link.now() < Duration::from_secs(900),
+        "gave up after ten minutes, not hours: {:?}",
+        f.link.now()
+    );
+}
+
+#[test]
+fn a_too_short_answer_is_a_mismatch_not_a_panic() {
+    let mut s = session("spare-1");
+    // 67 with no seed
+    let mut l = script(&[&[0x50, 0x03], &[0x67]]);
+    assert!(matches!(open(&mut l, &mut s), Err(FlashError::Mismatch(_))));
+    // 62 with less than the identifier
+    for short in [&[0x62][..], &[0x62, 0xF1][..]] {
+        let mut l = script(&[short]);
+        assert!(matches!(
+            identity(&mut l, &mut s),
+            Err(FlashError::Mismatch(_))
+        ));
+    }
+}
+
+#[test]
+fn a_backup_imported_with_a_lowercase_cvn_is_not_a_change() {
+    let mut v = vault("spare-1", Some("spare-1"), DONOR, PART, MCU);
+    let i = &mut v.backup.manifest.identity;
+    i.main_cvn = i.main_cvn.take().map(|c| c.to_lowercase());
+    i.sub_cvn = i.sub_cvn.take().map(|c| c.to_lowercase());
+    i.main_calibration_id = i.main_calibration_id.take().map(|c| c.to_lowercase());
+    let img = Image::from_vault(&v.backup).unwrap();
+    let t = identity_of(&v);
+    assert!(matches!(
+        restore_gate(
+            &facts(&v, &img, Some(&t), Some("spare-1")),
+            &Answers::default()
+        ),
+        Verdict::Go { .. }
+    ));
+}
+
+#[test]
+fn a_sub_calibration_change_is_explained_only_by_a_write_that_ended_on_it() {
+    let v = vault("spare-1", Some("spare-1"), DONOR, PART, MCU);
+    let img = Image::from_vault(&v.backup).unwrap();
+    let t = EcuIdentity {
+        sub_cal_id: "BENCH-CAL-SUB09".into(),
+        sub_cvn: "BE4C00AA".into(),
+        ..identity_of(&v)
+    };
+    // an earlier write that ended on the same main CVN and another sub calibration does not explain it
+    let unrelated = vec![
+        "x flash-write ecu=spare-1 result=ok cal=BENCH-CAL-MAIN01 cvn=be4c0001 sub=BENCH-CAL-SUB01 sub_cvn=be4c0002"
+            .to_string(),
+    ];
+    let mut f = facts(&v, &img, Some(&t), Some("spare-1"));
+    f.log = &unrelated;
+    let w = why(restore_gate(&f, &Answers::default()));
+    assert!(w.contains("no recorded write"), "{w}");
+    // one that ended on all four values does, and the confirmation shows both calibrations
+    let own = vec![
+        "x flash-write ecu=spare-1 result=ok cal=BENCH-CAL-MAIN01 cvn=BE4C0001 sub=BENCH-CAL-SUB09 sub_cvn=be4c00aa"
+            .to_string(),
+    ];
+    f.log = &own;
+    let Verdict::NeedsConfirmation(lines) = restore_gate(&f, &Answers::default()) else {
+        panic!("expected a confirmation")
+    };
+    for want in [
+        "BENCH-CAL-SUB09",
+        "BE4C00AA",
+        "BENCH-CAL-SUB01",
+        "BE4C0002",
+        "BENCH-CAL-MAIN01",
+    ] {
+        assert!(lines[0].contains(want), "{want} in {:?}", lines[0]);
+    }
+}
+
+#[test]
+fn a_reused_session_does_not_match_a_boot_mode_ecu_to_the_first_ecus_identity() {
+    let mut f = fx();
+    calibration_write(&mut f.link, &mut f.s, &f.v.backup, &tuned_cal()).unwrap();
+    assert!(f.s.pre_identity.is_some());
+    // a second ECU in boot mode, the same session now naming it
+    let mut boot = ecu_of(&f.v);
+    boot.main[CAL.clone()].fill(0xFF);
+    f.link = SimLink::new(boot, profile());
+    f.s.who = "spare-2".into();
+    let img = Image::from_vault(&f.v.backup).unwrap();
+    let w = refused(restore(
+        &mut f.link,
+        &mut f.s,
+        &f.v.backup,
+        &img,
+        Some("spare-1"),
+        &RestoreContext::default(),
+        &Answers {
+            boot_identity: true,
+            ..Answers::default()
+        },
+    ));
+    assert!(w.contains("cannot be matched"), "{w}");
+    assert!(nothing_written(&f));
+}
+
+#[test]
+fn a_recovery_runs_the_power_link_and_read_only_gates_before_it_erases() {
+    for case in 0..3 {
+        let mut f = fx();
+        f.link.fault = Fault::LinkDrop { at_block: 6 };
+        calibration_write(&mut f.link, &mut f.s, &f.v.backup, &tuned_cal()).unwrap_err();
+        assert!(f.link.ecu().boot_mode());
+        let touched = f.link.ecu().touched.len();
+        match case {
+            0 => f.s.base.link.wired = Reading::Got(false),
+            1 => {
+                f.s.base.link.read_only = Reading::Got(preflight::ReadOnlyState {
+                    session_floor: false,
+                    vehicle_switch: true,
+                })
+            }
+            _ => {
+                f.s.base.power.laptop = Reading::Got(preflight::LaptopPower {
+                    percent: 5,
+                    on_ac: false,
+                })
+            }
+        }
+        let w = refused(recover(
+            &mut f.link,
+            &mut f.s,
+            &f.v.backup,
+            &RestoreContext::default(),
+            &Answers {
+                boot_identity: true,
+                ..Answers::default()
+            },
+            Some("spare-1"),
+        ));
+        assert!(w.contains("preflight blocked the recovery"), "{case}: {w}");
+        assert_eq!(
+            f.link.ecu().touched.len(),
+            touched,
+            "{case}: nothing erased"
+        );
+        assert!(f.link.ecu().boot_mode());
+    }
+}
+
+#[test]
+fn the_after_check_compares_every_identity_field_without_regard_to_case() {
+    let v = vault("spare-1", Some("spare-1"), DONOR, PART, MCU);
+    let t = identity_of(&v);
+    let good = [
+        (Part::Main, v.backup.stored_sha(Part::Main).unwrap()),
+        (Part::Eeprom, v.backup.stored_sha(Part::Eeprom).unwrap()),
+    ];
+    let lower = EcuIdentity {
+        main_cvn: t.main_cvn.to_lowercase(),
+        vin: t.vin.to_lowercase(),
+        ..t.clone()
+    };
+    assert!(outside_after(&v.backup, Some(&lower), &good).ok);
+    for bad in [
+        EcuIdentity {
+            sub_cvn: "00000000".into(),
+            ..t.clone()
+        },
+        EcuIdentity {
+            sub_cal_id: "OTHER".into(),
+            ..t.clone()
+        },
+        EcuIdentity {
+            mcu: "OTHER-MCU".into(),
+            ..t.clone()
+        },
+        EcuIdentity {
+            part: "89661-0XXXX".into(),
+            ..t.clone()
+        },
+    ] {
+        assert!(!outside_after(&v.backup, Some(&bad), &good).ok, "{bad:?}");
+    }
+}
+
+/// ICA-157: the installed build holds no flash code. The feature is off by default and no crate of the workspace turns
+/// it on (a `cargo build --release` of the installed crates therefore compiles `flash.rs` out).
+#[test]
+fn the_flash_sim_feature_is_off_by_default_and_no_crate_turns_it_on() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let own = std::fs::read_to_string(root.join("icarus-obd/Cargo.toml")).unwrap();
+    assert!(own.contains("flash-sim = []"));
+    assert!(!own.contains("default ="), "no default features at all");
+    for krate in ["icarus", "icarus-app", "icarus-core"] {
+        let t = std::fs::read_to_string(root.join(krate).join("Cargo.toml")).unwrap();
+        assert!(!t.contains("flash-sim"), "{krate} turns flash-sim on");
+    }
+    let ws = std::fs::read_to_string(root.join("../Cargo.toml")).unwrap();
+    assert!(!ws.contains("flash-sim"));
 }

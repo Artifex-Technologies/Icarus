@@ -57,6 +57,10 @@ pub const WRITE_LOG: &str = "flash-write";
 // What may be written to.
 
 /// Whether `t` is a link type the write path takes: the simulator's own. Everything else is refused, with why.
+///
+/// Not called by any entry point yet: the flow takes an `&mut dyn EcuLink` and trusts its own `kind()` (`guard`) and the
+/// family string of the evidence base, and only tests call this. The entry that opens a link from a `Target` (a CLI or window
+/// path, none yet) must call it before the first frame; ICA-22 (M9) wires it in with the first real family.
 pub fn allowed_target(t: &Target) -> Result<(), String> {
     use crate::port::J2534Device;
     match t {
@@ -701,6 +705,20 @@ impl Image {
     }
 }
 
+/// Whether `image` has the ECU's geometry: the main flash exactly `MAIN_LEN` bytes and the EEPROM and immobilizer region
+/// exactly `EEPROM_LEN`. A backup of another size is refused before any frame is sent or anything erased.
+pub fn image_geometry(image: &Image) -> Result<(), String> {
+    if image.main.len() != MAIN_LEN || image.eeprom.len() != EEPROM_LEN {
+        return Err(format!(
+            "the backup's parts are {} and {} bytes, the ECU's are {MAIN_LEN} and {EEPROM_LEN}: a backup of another size \
+             is not restored",
+            image.main.len(),
+            image.eeprom.len()
+        ));
+    }
+    Ok(())
+}
+
 /// How a restore reaches its ECU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -767,6 +785,17 @@ fn norm(s: &str) -> String {
         .to_uppercase()
 }
 
+/// Whether a kept value (if any) equals what the ECU reports, ignoring case and outer spaces.
+fn same_opt_text(kept: &Option<String>, have: &str) -> bool {
+    kept.as_deref()
+        .is_some_and(|k| k.trim().eq_ignore_ascii_case(have.trim()))
+}
+
+/// A calibration ID as a token of an action-log line: no spaces.
+fn log_text(s: &str) -> String {
+    s.trim().replace(char::is_whitespace, "_")
+}
+
 fn same_text(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
 }
@@ -802,6 +831,9 @@ pub fn restore_gate(f: &Facts, a: &Answers) -> Verdict {
             "the backup is not verified ({}): a restore takes the vehicle's own verified whole backup only",
             st.why.unwrap_or_default()
         ));
+    }
+    if let Err(w) = image_geometry(f.image) {
+        return Refused(w);
     }
     for (part, bytes) in [(Part::Main, &f.image.main), (Part::Eeprom, &f.image.eeprom)] {
         match f.backup.stored_sha(part) {
@@ -881,10 +913,11 @@ pub fn restore_gate(f: &Facts, a: &Answers) -> Verdict {
             &crate::ecuswap::normal_part(&t.part),
             &crate::ecuswap::normal_part(b_part),
         );
-    let cal_same = Some(&t.main_cal_id) == b.main_calibration_id.as_ref()
-        && Some(&t.main_cvn) == b.main_cvn.as_ref()
-        && Some(&t.sub_cal_id) == b.sub_calibration_id.as_ref()
-        && Some(&t.sub_cvn) == b.sub_cvn.as_ref();
+    let same_opt = |have: &str, kept: &Option<String>| same_opt_text(kept, have);
+    let cal_same = same_opt(&t.main_cal_id, &b.main_calibration_id)
+        && same_opt(&t.main_cvn, &b.main_cvn)
+        && same_opt(&t.sub_cal_id, &b.sub_calibration_id)
+        && same_opt(&t.sub_cvn, &b.sub_cvn);
     if rehearsal {
         return Verdict::Go {
             route: Route::BenchRehearsal,
@@ -897,11 +930,21 @@ pub fn restore_gate(f: &Facts, a: &Answers) -> Verdict {
     if identical {
         // (a), the ECU it came from
         if !cal_same {
+            // a recorded write explains the change only when it ended on all four values the ECU reports now
+            let want = [
+                format!("cal={}", log_text(&t.main_cal_id)),
+                format!("cvn={}", t.main_cvn.to_ascii_lowercase()),
+                format!("sub={}", log_text(&t.sub_cal_id)),
+                format!("sub_cvn={}", t.sub_cvn.to_ascii_lowercase()),
+            ];
             let recorded = f.log.iter().any(|l| {
+                let l = l.to_ascii_lowercase();
                 l.contains(WRITE_LOG)
                     && l.contains("result=ok")
-                    && l.to_ascii_lowercase()
-                        .contains(&format!("cvn={}", t.main_cvn.to_ascii_lowercase()))
+                    && want.iter().all(|w| {
+                        l.split_whitespace()
+                            .any(|tok| tok == w.to_ascii_lowercase())
+                    })
             });
             if !recorded {
                 return Refused(
@@ -910,12 +953,16 @@ pub fn restore_gate(f: &Facts, a: &Answers) -> Verdict {
             }
             if !a.cvn_change {
                 return NeedsConfirmation(vec![format!(
-                    "the calibration ID or CVN changed by a recorded write: the backup has {} / {}, the ECU reports {} / {}; \
-                     confirm to restore the backup over it",
+                    "the calibration IDs or CVNs changed by a recorded write: the backup has main {} / {}, sub {} / {}; the ECU \
+                     reports main {} / {}, sub {} / {}; confirm to restore the backup over it",
                     b.main_calibration_id.as_deref().unwrap_or("?"),
                     b.main_cvn.as_deref().unwrap_or("?"),
+                    b.sub_calibration_id.as_deref().unwrap_or("?"),
+                    b.sub_cvn.as_deref().unwrap_or("?"),
                     t.main_cal_id,
-                    t.main_cvn
+                    t.main_cvn,
+                    t.sub_cal_id,
+                    t.sub_cvn
                 )]);
             }
             notes.push("calibration ID or CVN changed by a recorded write: confirmed".into());
@@ -1048,11 +1095,18 @@ pub fn outside_after(
         }
     }
     let b = &backup.manifest.identity;
+    let is = |kept: &Option<String>, have: &str| same_opt_text(kept, have);
     match identity {
         Some(t)
-            if b.vin.as_deref() == Some(&t.vin)
-                && b.main_calibration_id.as_deref() == Some(&t.main_cal_id)
-                && b.main_cvn.as_deref() == Some(&t.main_cvn) =>
+            if is(&b.vin, &t.vin)
+                && is(&b.main_calibration_id, &t.main_cal_id)
+                && is(&b.main_cvn, &t.main_cvn)
+                && is(&b.sub_calibration_id, &t.sub_cal_id)
+                && is(&b.sub_cvn, &t.sub_cvn)
+                && is(&b.mcu_marking, &t.mcu)
+                && b.part_number.as_deref().is_some_and(|p| {
+                    crate::ecuswap::normal_part(p) == crate::ecuswap::normal_part(&t.part)
+                }) =>
         {
             lines.push("identity over OBD matches the backup's record".into())
         }
@@ -1191,6 +1245,8 @@ pub struct Session {
     pub who: String,
     pub log: Vec<String>,
     pub pre_identity: Option<EcuIdentity>,
+    /// Whose identity `pre_identity` is (`who`, when the flow recorded it).
+    pre_for: Option<String>,
     times: Option<SessionTimes>,
     /// The hash of each region written, with its address, in order: what was sent.
     pub sent: Vec<(usize, String)>,
@@ -1207,9 +1263,24 @@ impl Session {
             who: who.into(),
             log: Vec::new(),
             pre_identity: None,
+            pre_for: None,
             times: None,
             sent: Vec::new(),
         }
+    }
+
+    /// Keeps `pre_identity` only for the ECU it was recorded for: a Session reused for another target (another `who`) must
+    /// not match that one in boot mode against the first one's identity.
+    fn forget_other_target(&mut self) {
+        if self.pre_identity.is_some() && self.pre_for.as_deref() != Some(self.who.as_str()) {
+            self.pre_identity = None;
+            self.pre_for = None;
+        }
+    }
+
+    fn remember(&mut self, id: EcuIdentity) {
+        self.pre_identity = Some(id);
+        self.pre_for = Some(self.who.clone());
     }
 
     fn note(&mut self, what: &str) {
@@ -1241,7 +1312,8 @@ fn is_pending(r: &[u8], sid: u8) -> bool {
 }
 
 /// Sends `req` once and waits for its answer: a "response pending" extends the wait to P2* (from the module's own record, else
-/// 5 s) and the request is never sent again; a tester present goes out while waiting. A negative answer is an error.
+/// 5 s) and the request is never sent again; a tester present goes out while waiting. A negative answer is an error. A
+/// module that keeps saying "pending" is given up on after ten times the policy's cap (10 minutes by default) in all.
 fn ask(link: &mut dyn EcuLink, s: &mut Session, req: &[u8]) -> Result<Vec<u8>, FlashError> {
     let sid = req[0];
     link.send(req)?;
@@ -1249,6 +1321,8 @@ fn ask(link: &mut dyn EcuLink, s: &mut Session, req: &[u8]) -> Result<Vec<u8>, F
     let start = link.now();
     let mut deadline = start + first;
     let mut next_tp = start + s.tp_every;
+    // the whole wait for one request, however many "pending" answers come: ten times the longest wait a module's word buys
+    let total = s.policy.cap.mul_f64(10.0 * s.policy.scale).max(first);
     loop {
         let now = link.now();
         if now >= deadline {
@@ -1256,7 +1330,15 @@ fn ask(link: &mut dyn EcuLink, s: &mut Session, req: &[u8]) -> Result<Vec<u8>, F
         }
         let until = deadline.min(next_tp);
         match link.recv(until.saturating_sub(now))? {
-            Some(r) if is_pending(&r, sid) => deadline = link.now() + s.policy.pending(s.times),
+            Some(r) if is_pending(&r, sid) => {
+                if link.now().saturating_sub(start) >= total {
+                    s.note(&format!(
+                        "step=wait result=gave up (service {sid:02X} kept answering pending past {total:?})"
+                    ));
+                    return Err(FlashError::TimedOut { service: sid });
+                }
+                deadline = link.now() + s.policy.pending(s.times);
+            }
             Some(r) if r.len() == 3 && r[0] == 0x7F && r[1] == sid => {
                 return Err(FlashError::Negative {
                     service: sid,
@@ -1280,6 +1362,11 @@ fn open(link: &mut dyn EcuLink, s: &mut Session) -> Result<(), FlashError> {
     let a = ask(link, s, &[0x10, 0x03])?;
     s.times = SessionTimes::from_session_answer(&a);
     let seed = ask(link, s, &[0x27, 0x01])?;
+    if seed.len() < 3 {
+        return Err(FlashError::Mismatch(
+            "the seed answer (67 01) carries no seed".into(),
+        ));
+    }
     let key = key_for(&seed[2..]);
     ask(link, s, &[&[0x27, 0x02][..], &key].concat())?;
     s.note("step=session result=ok");
@@ -1290,7 +1377,10 @@ fn open(link: &mut dyn EcuLink, s: &mut Session) -> Result<(), FlashError> {
 fn identity(link: &mut dyn EcuLink, s: &mut Session) -> Result<Option<EcuIdentity>, FlashError> {
     let mut get = |hi: u8, lo: u8| -> Result<Option<Vec<u8>>, FlashError> {
         match ask(link, s, &[0x22, hi, lo]) {
-            Ok(r) => Ok(Some(r[3..].to_vec())),
+            Ok(r) if r.len() >= 3 => Ok(Some(r[3..].to_vec())),
+            Ok(_) => Err(FlashError::Mismatch(
+                "a data identifier answer (62) is too short".into(),
+            )),
             Err(FlashError::Negative { code: 0x31, .. }) => Ok(None),
             Err(e) => Err(e),
         }
@@ -1545,6 +1635,49 @@ fn run_gates(
     }
 }
 
+/// The gates that still mean something with the ECU in boot mode (no identity, no image to compare): the vehicle, power and
+/// link groups, which hold the battery, the mains, the wired link and the Read-Only switch. Before the first erase of a
+/// recovery. (A rollback, in the middle of a write that already passed every gate, is exempt: stopping it would leave the
+/// ECU half-written.)
+fn run_boot_gates(s: &mut Session) -> Result<(), FlashError> {
+    use preflight::*;
+    const WHY: &str = "the ECU is in boot mode";
+    let e = Evidence {
+        subject: s.base.subject.clone(),
+        image: ImageEvidence {
+            reads: Reading::unread(WHY),
+            module: Reading::unread(WHY),
+            image: Reading::unread(WHY),
+            checksums_trusted: Reading::unread(WHY),
+            areas: Reading::unread(WHY),
+            way_back: Reading::unread(WHY),
+        },
+        vehicle: s.base.vehicle.clone(),
+        power: s.base.power.clone(),
+        link: s.base.link.clone(),
+        bench: s.base.bench.clone(),
+    };
+    let blocked: Vec<_> = evaluate(&e)
+        .blocked()
+        .into_iter()
+        .filter(|g| matches!(g.group, "vehicle" | "power" | "link"))
+        .map(|g| format!("{}: {} ({})", g.name, g.reason, g.evidence))
+        .collect();
+    if blocked.is_empty() {
+        s.note("step=preflight result=ok (boot mode: vehicle, power and link gates)");
+        Ok(())
+    } else {
+        s.note(&format!(
+            "step=preflight result=refused gates={} (boot mode)",
+            blocked.len()
+        ));
+        Err(FlashError::Refused(format!(
+            "preflight blocked the recovery: {}",
+            blocked.join("; ")
+        )))
+    }
+}
+
 fn cal_identity(cal: &[u8]) -> preflight::ModuleId {
     let t = |a: usize, n: usize| String::from_utf8_lossy(&cal[a..a + n]).trim().to_string();
     preflight::ModuleId {
@@ -1587,7 +1720,7 @@ pub fn calibration_write(
             "the ECU is in boot mode: recover it from the backup first".into(),
         ));
     };
-    s.pre_identity = Some(id.clone());
+    s.remember(id.clone());
     let st = backup.status();
     if !st.verified {
         s.note("step=backup result=refused (not verified)");
@@ -1649,11 +1782,22 @@ pub fn calibration_write(
         );
     }
     s.note(&format!("step=readback result=ok sha={}", &want[..12]));
-    let new = identity(link, s)?;
-    let cvn = new
-        .map(|i| i.main_cvn.to_ascii_lowercase())
-        .unwrap_or_default();
-    s.note(&format!("result=ok cvn={cvn}"));
+    let new_id = identity(link, s)?.unwrap_or_else(|| EcuIdentity {
+        vin: String::new(),
+        part: String::new(),
+        mcu: String::new(),
+        main_cal_id: String::new(),
+        main_cvn: String::new(),
+        sub_cal_id: String::new(),
+        sub_cvn: String::new(),
+    });
+    let cvn = new_id.main_cvn.to_ascii_lowercase();
+    s.note(&format!(
+        "result=ok cal={} cvn={cvn} sub={} sub_cvn={}",
+        log_text(&new_id.main_cal_id),
+        log_text(&new_id.sub_cal_id),
+        new_id.sub_cvn.to_ascii_lowercase()
+    ));
     Ok(Outcome::Written { main_sha: want })
 }
 
@@ -1690,6 +1834,10 @@ fn rollback(
 
 /// The ECU's main flash and EEPROM through a whole restore: erase, write, validate, read back, compare. `image` is what the
 /// gate passed.
+///
+/// A read-back whose hash differs from the vault's is a `Mismatch` with no retry and no rollback: the backup is what was
+/// being written, so there is nothing older to go back to, and the ECU may still report a sound calibration (so `recover`
+/// finds nothing to do). The way on is a new `restore` from the same backup, or the outside tool; the log line says so.
 fn whole_restore(
     link: &mut dyn EcuLink,
     s: &mut Session,
@@ -1697,6 +1845,31 @@ fn whole_restore(
     image: &Image,
     route: Route,
 ) -> Result<Outcome, FlashError> {
+    // every region the four steps touch is checked before the first erase: a refusal halfway would leave the ECU erased
+    image_geometry(image).map_err(FlashError::Refused)?;
+    for (what, addr, len) in [
+        ("erase of the main flash", BOOT.end, MAIN_LEN - BOOT.end),
+        (
+            "write of the main flash",
+            BOOT.end,
+            image.main.len() - BOOT.end,
+        ),
+        ("erase of the EEPROM region", EEPROM_BASE, EEPROM_LEN),
+        (
+            "write of the EEPROM region",
+            EEPROM_BASE,
+            image.eeprom.len(),
+        ),
+    ] {
+        if !Scope::Whole.allows(addr, len) {
+            s.note(&format!(
+                "step=restore result=refused ({what} at {addr:#X}, {len} bytes, is outside a whole restore)"
+            ));
+            return Err(FlashError::Refused(format!(
+                "the {what} ({len} bytes at {addr:#X}) is outside what a whole restore may touch: nothing was erased"
+            )));
+        }
+    }
     erase_region(link, s, Scope::Whole, BOOT.end, MAIN_LEN - BOOT.end)?;
     write_region(link, s, Scope::Whole, BOOT.end, &image.main[BOOT.end..])?;
     erase_region(link, s, Scope::Whole, EEPROM_BASE, EEPROM_LEN)?;
@@ -1707,7 +1880,10 @@ fn whole_restore(
     if Some(&main) != backup.stored_sha(Part::Main).as_ref()
         || Some(&eeprom) != backup.stored_sha(Part::Eeprom).as_ref()
     {
-        s.note("step=readback result=FAILED (differs from the vault's hashes)");
+        s.note(
+            "step=readback result=FAILED (differs from the vault's hashes): no automatic way back, restore again from \
+             the same backup (or use the outside tool) before anything else",
+        );
         return Err(FlashError::Mismatch(
             "the read-back hash differs from the vault's".into(),
         ));
@@ -1732,10 +1908,17 @@ pub fn restore(
     answers: &Answers,
 ) -> Result<Outcome, FlashError> {
     guard(link, s, "restore")?;
+    if let Err(w) = image_geometry(image) {
+        s.note("step=restore-gate result=refused (the image is not the ECU's size)");
+        return Err(FlashError::Refused(w));
+    }
+    s.forget_other_target();
     open(link, s)?;
     let id = identity(link, s)?;
     if let Some(i) = &id {
-        s.pre_identity.get_or_insert_with(|| i.clone());
+        if s.pre_identity.is_none() {
+            s.remember(i.clone());
+        }
     }
     let facts = Facts {
         backup,
@@ -1807,6 +1990,7 @@ pub fn recover(
     label: Option<&str>,
 ) -> Result<Outcome, FlashError> {
     guard(link, s, "recover")?;
+    s.forget_other_target();
     link.reconnect()?;
     open(link, s)?;
     if identity(link, s)?.is_some() {
@@ -1814,6 +1998,7 @@ pub fn recover(
         return Ok(Outcome::NothingToRecover);
     }
     let image = Image::from_vault(backup).map_err(FlashError::Refused)?;
+    image_geometry(&image).map_err(FlashError::Refused)?;
     let facts = Facts {
         backup,
         image: &image,
@@ -1832,6 +2017,7 @@ pub fn recover(
         Verdict::NeedsConfirmation(w) => return Ok(Outcome::NeedsConfirmation(w)),
         Verdict::Go { route, .. } => route,
     };
+    run_boot_gates(s)?;
     let eeprom_ok = sha256_hex(&read_region(link, s, EEPROM_BASE, EEPROM_LEN)?)
         == backup.stored_sha(Part::Eeprom).unwrap_or_default();
     s.note(&format!("step=recover eeprom_intact={eeprom_ok}"));
