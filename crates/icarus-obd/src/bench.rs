@@ -203,7 +203,7 @@ pub fn target(spec: Option<&str>, pc: &dyn Computer) -> Result<Target, String> {
     )?;
     let t = Target::parse(spec)?;
     match &t {
-        Target::Bluetooth { .. } | Target::Tcp(_) => Err(format!(
+        Target::Bluetooth { .. } | Target::Ble { .. } | Target::Tcp(_) => Err(format!(
             "{spec}: Bluetooth and Wi-Fi are never used on a bench ECM (a dropped link mid-session is how a module is \
              left half-done); a cable on USB is"
         )),

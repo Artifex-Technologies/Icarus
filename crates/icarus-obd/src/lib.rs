@@ -16,6 +16,7 @@ pub mod audit;
 pub mod backup;
 pub mod bench;
 pub mod benchmake;
+pub mod ble;
 pub mod bus;
 pub mod busload;
 pub mod cables;

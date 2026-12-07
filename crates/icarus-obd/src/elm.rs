@@ -136,6 +136,7 @@ fn adapter_only(target: &crate::port::Target) -> Result<(Elm, Option<String>), S
         ),
         Target::Sim { .. }
         | Target::Bluetooth { .. }
+        | Target::Ble { .. }
         | Target::Tcp(_)
         | Target::Replay(_)
         | Target::SimReplay(_)
@@ -251,6 +252,7 @@ pub fn protocol_reset_refused(target: &crate::port::Target) -> Option<&'static s
     match target {
         Target::Serial { .. }
         | Target::Bluetooth { .. }
+        | Target::Ble { .. }
         | Target::Tcp(_)
         | Target::Sim { .. }
         | Target::SimReplay(_)
@@ -348,9 +350,11 @@ pub fn listen_target(
 pub fn open_quiet(target: &crate::port::Target, protocol: u8) -> Result<Elm, String> {
     use crate::port::Target;
     match target {
-        Target::Serial { .. } | Target::Bluetooth { .. } | Target::Tcp(_) | Target::Sim { .. } => {
-            listen_target(target, protocol).map(|(e, _)| e)
-        }
+        Target::Serial { .. }
+        | Target::Bluetooth { .. }
+        | Target::Ble { .. }
+        | Target::Tcp(_)
+        | Target::Sim { .. } => listen_target(target, protocol).map(|(e, _)| e),
         _ => Err("only an ELM327 or STN adapter is opened with the vehicle not answering".into()),
     }
 }
