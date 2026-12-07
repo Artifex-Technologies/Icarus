@@ -596,8 +596,7 @@ mod tests {
             [0xDE00, 0xDE01, 0xDE02],
             "until the first identifier the module does not have"
         );
-        let dir = std::env::temp_dir().join(format!("icarus-asbuilt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("asbuilt");
         let p1 = save_in(&dir, 0x7C0, "2026-11-21 20:00", &b).unwrap();
         let p2 = save_in(&dir, 0x7C0, "2026-11-21 20:00", &b).unwrap();
         assert_ne!(p1, p2, "never over an earlier backup");
@@ -613,6 +612,5 @@ mod tests {
         )
         .unwrap_err()
         .contains("no as-built block"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

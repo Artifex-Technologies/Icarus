@@ -99,8 +99,7 @@ mod tests {
     /// flock on it) holds nothing.
     #[test]
     fn one_recording_at_a_time_and_a_dead_ones_file_holds_nothing() {
-        let d = std::env::temp_dir().join(format!("icarus-reclock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::TestDir::new("reclock");
         let p = d.join("icarus/recording.lock");
         assert!(!held_in(&p), "no file: free");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -111,15 +110,13 @@ mod tests {
         assert!(take_in(&p).is_err(), "one recording at a time");
         drop(held);
         assert!(!held_in(&p), "let go");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The third review: a look at the lock (a shared lock held for a moment, as `held_in` takes one) does not keep a
     /// recording from taking it: `take_in` asks again while it is busy, for up to `TAKE_WAIT`.
     #[test]
     fn a_look_at_the_lock_does_not_keep_a_recording_from_it() {
-        let d = std::env::temp_dir().join(format!("icarus-reclock-look-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::TestDir::new("reclock-look");
         let p = d.join("icarus/recording.lock");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, "").unwrap();
@@ -139,6 +136,5 @@ mod tests {
         });
         assert!(take_in(&p).is_ok(), "taken once the look is over");
         looking.join().unwrap();
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

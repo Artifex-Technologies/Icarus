@@ -7294,6 +7294,8 @@ pub(crate) struct Recording {
 #[cfg(test)]
 pub(crate) struct TestHome {
     pub(crate) dir: std::path::PathBuf,
+    /// Removes the folder when the test ends, a failed one included.
+    _folder: icarus_obd::TestDir,
     /// The variables as they were before, put back when it ends (the next test, or a test not using it, sees them).
     before: Vec<(&'static str, Option<std::ffi::OsString>)>,
     _one_at_a_time: std::sync::MutexGuard<'static, ()>,
@@ -7314,16 +7316,8 @@ impl TestHome {
     pub(crate) fn new(tag: &str) -> TestHome {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-app-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let guard = icarus_obd::TestDir::new(&format!("app-{tag}"));
+        let dir = guard.to_path_buf();
         let before = TEST_HOME_VARS
             .iter()
             .map(|v| (*v, std::env::var_os(v)))
@@ -7336,6 +7330,7 @@ impl TestHome {
         std::env::remove_var(icarus_obd::lock::SESSION_ENV);
         TestHome {
             dir,
+            _folder: guard,
             before,
             _one_at_a_time: one,
         }

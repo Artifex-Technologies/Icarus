@@ -1205,7 +1205,7 @@ mod tests {
             crate::service::to_toml(&a.services[0]),
             to_toml(&a.learned[0]),
         ];
-        let dir = std::env::temp_dir().join(format!("icarus-bus-ica200-{}", std::process::id()));
+        let dir = crate::TestDir::new("bus-ica200");
         for e in &entries {
             let why = crate::vehicles::add_test_to_user_file("gm", e).unwrap_err();
             assert!(why.contains("could be the airbag module"), "{why}");
@@ -1242,7 +1242,6 @@ mod tests {
             );
             std::fs::remove_file(dir.join("toyota.toml")).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

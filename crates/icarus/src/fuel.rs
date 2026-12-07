@@ -478,9 +478,7 @@ mod tests {
     /// A recording with no rows, or one that does not read, is skipped and named.
     #[test]
     fn only_recordings_that_read_are_scanned() {
-        let root = std::env::temp_dir().join(format!("icarus-scan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = icarus_obd::TestDir::new("scan");
         let rows = "# adapter: test\ntime_s,\"Engine speed [rpm]\"\n0,800\n0.5,810\n";
         std::fs::write(root.join("drive-1.csv"), rows).unwrap();
         std::fs::write(
@@ -500,7 +498,6 @@ mod tests {
         let w = left_out(&unread, Some("2 recordings of other vehicles left out"));
         assert!(w.contains("Skipped, not readable or with no rows: drive-3.csv, gone.csv"));
         assert!(w.contains("Note: 2 recordings of other vehicles left out."));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The leftover stated on the first fill-up (--before): the blend named, and said as stated.

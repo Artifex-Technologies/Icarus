@@ -704,8 +704,7 @@ mod tests {
         assert_eq!(label("VIN1", None, &mine), "Old Blue");
         assert_eq!(label("VIN1", None, &Details::default()), "VIN1");
 
-        let dir = std::env::temp_dir().join(format!("icarus-details-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("details");
         let f = dir.join("details.toml");
         assert_eq!(
             details_in(&f, "1m8gdm9axkp042788"),
@@ -741,13 +740,11 @@ mod tests {
         assert!(!std::fs::read_to_string(&f)
             .unwrap()
             .contains("1M8GDM9AXKP042788"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn tire_settings_by_vin() {
-        let dir = std::env::temp_dir().join(format!("icarus-tires-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("tires");
         let f = dir.join("tires.toml");
         let t = TireSetting {
             stock: "P265/65R17".into(),
@@ -773,7 +770,6 @@ mod tests {
         );
         set_tires_in(&f, "1ABCDEFGH12345678", None).unwrap();
         assert!(tires_in(&f).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
@@ -797,8 +793,7 @@ mod tests {
     #[test]
     fn vehicle_folders() {
         use std::os::unix::fs::PermissionsExt;
-        let lib = std::env::temp_dir().join(format!("icarus-garage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&lib);
+        let lib = crate::TestDir::new("garage");
         let a = ensure_in(
             &lib,
             "3TMCZ5AN0HM000000",
@@ -863,7 +858,6 @@ mod tests {
             p.set_mode(0o644);
             std::fs::set_permissions(f, p).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&lib);
     }
 
     /// A VIN that names no vehicle gets no folder and no entry (ICA-127 review): a blank one (a bench ECU's zeros
@@ -872,8 +866,7 @@ mod tests {
     /// folder goes to Icarus's state folder; and an entry there before can still be taken out.
     #[test]
     fn a_vin_that_names_no_vehicle_gets_no_folder_and_no_entry() {
-        let home = std::env::temp_dir().join(format!("icarus-garage-novin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::TestDir::new("garage-novin");
         let lib = home.join("Vehicles");
         std::fs::create_dir_all(&lib).unwrap();
         assert!(storable("1M8GDM9AXKP042788") && storable(" 1m8gdm9axkp042788 "));
@@ -970,6 +963,5 @@ mod tests {
         // a real one still gets its folder
         let dir = ensure_in(&lib, "1M8GDM9AXKP042788", None).unwrap();
         assert_eq!(dir, lib.join("1M8GDM9AXKP042788"));
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -110,8 +110,7 @@ mod tests {
             l,
             "2026-12-01 08:00 connected sim (a made-up vehicle, VIN *****************)"
         );
-        let dir = std::env::temp_dir().join(format!("icarus-app-connlog-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = icarus_obd::TestDir::new("app-connlog");
         let p = dir.join("icarus/connections.log");
         for i in 0..200 {
             append_in(
@@ -127,15 +126,13 @@ mod tests {
         assert_eq!(last.len(), 3);
         assert!(last[2].contains("try 199"), "{last:?}");
         assert!(tail_in(&dir.join("none.log"), 3).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The review's finding: a sleeping adapter's tries, the same line again and again, are one line with a count and
     /// the newest time, so the line explaining a switch is not pushed out; a different line starts anew.
     #[test]
     fn the_same_line_again_is_counted() {
-        let dir = std::env::temp_dir().join(format!("icarus-app-connfold-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = icarus_obd::TestDir::new("app-connfold");
         let p = dir.join("icarus/connections.log");
         append_in(
             &p,
@@ -164,6 +161,5 @@ mod tests {
         fold(&mut shown, "2026-12-01 08:00 a".into());
         fold(&mut shown, "2026-12-01 08:01 a".into());
         assert_eq!(shown, ["2026-12-01 08:01 a (2 times)"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

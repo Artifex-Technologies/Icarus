@@ -1032,8 +1032,7 @@ mod tests {
     /// summarized without a name, that one by its name, and a name outside the folders refused.
     #[test]
     fn drive_logs_reads_a_recording() {
-        let dir = std::env::temp_dir().join(format!("icarus-mcp-logs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("mcp-logs");
         let head = "time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\",\"Coolant temperature [°C]\",\"Short-term fuel trim, bank 1 [%]\",\"Long-term fuel trim, bank 1 [%]\",\"Short-term fuel trim, bank 2 [%]\",\"Long-term fuel trim, bank 2 [%]\",\"Engine load [%]\",\"Control module voltage [V]\"";
         let mut csv = format!(
             "{}\n{head}\n",
@@ -1049,7 +1048,7 @@ mod tests {
             ));
         }
         std::fs::write(dir.join("drive-2026-11-24_070000.csv"), &csv).unwrap();
-        let dirs = [dir.clone()];
+        let dirs = [dir.to_path_buf()];
         let all = drive_logs_in(&dirs, None).unwrap();
         assert!(
             all.contains("- drive-2026-11-24_070000.csv") && all.contains("idle"),
@@ -1077,7 +1076,6 @@ mod tests {
         assert!(drive_logs_in(&[dir.join("none")], None)
             .unwrap()
             .starts_with("No recorded drives yet"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

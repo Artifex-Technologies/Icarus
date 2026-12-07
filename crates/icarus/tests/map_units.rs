@@ -2,7 +2,7 @@
 //! in the definition's. In a folder of the test's own (HOME and the XDG folders there too, removed after); the
 //! definition and the image are tiny ones written here, nothing from a vehicle.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// A speed limit in "kph" at 0x00 (one a step), its columns at coolant temperatures stored at 0x04 in "degC" (the
@@ -55,14 +55,11 @@ const DEF: &str = r#"<XDFFORMAT version="1.70">
   </XDFCONSTANT>
 </XDFFORMAT>"#;
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-map-units-cli-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new(&format!("map-units-cli-{tag}"));
         let mut img = vec![0u8; 0x10];
         img[0x00..0x02].copy_from_slice(&[100, 112]); // 100 and 112 km/h
         img[0x04..0x06].copy_from_slice(&[100, 130]); // at 60 and 90 °C
@@ -83,7 +80,7 @@ impl Home {
     fn run(&self, units: &str, args: &[&str]) -> (bool, String, String) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_icarus"));
         c.args(args)
-            .env("HOME", &self.0)
+            .env("HOME", self.0.path())
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_DATA_HOME", self.0.join("data"))

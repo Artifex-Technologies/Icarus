@@ -2,26 +2,17 @@
 //! removed after), so nothing of the real home is read or written. The VINs are made up (the first is the textbook example
 //! from the check-digit rules), not vehicles of mine.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const VIN: &str = "1M8GDM9AXKP042788";
 const OTHER: &str = "1ABCDEFGH12345678";
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new() -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-fuel-cli-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("fuel-cli");
         Home(dir)
     }
 

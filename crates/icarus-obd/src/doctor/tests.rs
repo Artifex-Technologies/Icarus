@@ -628,8 +628,7 @@ fn the_stored_protocol_is_set_back_only_on_an_elm327_that_may_talk() {
 /// real adapter; the simulated vehicle is never kept off; with the lock let go, both go ahead.
 #[test]
 fn a_held_recording_lock_keeps_the_doctor_off_a_real_adapter() {
-    let d = std::env::temp_dir().join(format!("icarus-doctor-reclock-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = crate::TestDir::new("doctor-reclock");
     let lock = d.join("recording.lock");
     let held = crate::reclock::take_in(&lock).unwrap();
     let t = healthy();

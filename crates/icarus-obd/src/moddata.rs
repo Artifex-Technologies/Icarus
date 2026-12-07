@@ -2854,8 +2854,7 @@ mod tests {
     fn a_key_module_only_a_set_names_is_fenced_in_every_set_and_from_the_sweep() {
         use crate::sim::recording::Recorder;
         let profiles = crate::vehicles::builtin();
-        let dir = std::env::temp_dir().join(format!("icarus-moddata-keys-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("moddata-keys");
         let request = "[[request]]\nservice = 0x22\nident = 0x1F21\n\
                        [[request.value]]\nid = \"X\"\nname = \"x\"\nbyte = 0\nbits = 8\n";
         for (set, kind) in [("keys", "smart-key"), ("body", "body")] {
@@ -2930,7 +2929,6 @@ mod tests {
         .unwrap_err();
         assert!(!e.contains("identity only"), "{e}");
         assert!(!sent(&log.lock().unwrap()).is_empty(), "DE00 was asked");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3310,8 +3308,7 @@ mod tests {
 
     #[test]
     fn sets_match_the_vehicle_and_the_simulation_keeps_its_own() {
-        let dir = std::env::temp_dir().join(format!("icarus-moddata-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("moddata");
         let profiles = crate::vehicles::builtin();
         let imp = Imported {
             set: Some(SetInfo {
@@ -3395,7 +3392,6 @@ mod tests {
             .refused
             .iter()
             .any(|(w, why)| w.ends_with("7A0.toml") && why.contains("not one Icarus reads with")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

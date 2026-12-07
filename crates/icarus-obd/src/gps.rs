@@ -1087,8 +1087,7 @@ mod tests {
     /// ICA-234: an interface's driver read from a made-up sysfs tree in the temporary folder (its `device/driver` link).
     #[test]
     fn a_network_interface_is_known_by_its_driver() {
-        let root = std::env::temp_dir().join(format!("icarus-gps-net-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::TestDir::new("gps-net");
         let class_net = root.join("class/net");
         std::fs::create_dir_all(class_net.join("usb0/device")).unwrap();
         std::fs::create_dir_all(root.join("bus/usb/drivers/rndis_host")).unwrap();
@@ -1108,7 +1107,6 @@ mod tests {
             "no device: no driver"
         );
         assert_eq!(net_driver_in(&class_net, "../usb0"), None);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-234: the phone's stream read over TCP (a stand-in on this computer's loopback, sending made-up sentences at

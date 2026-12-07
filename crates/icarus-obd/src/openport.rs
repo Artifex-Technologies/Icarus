@@ -1424,8 +1424,7 @@ mod tests {
 
     #[test]
     fn the_cable_is_found_by_its_ids() {
-        let root = std::env::temp_dir().join(format!("icarus-openport-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::TestDir::new("openport");
         assert!(find(&root)
             .unwrap_err()
             .starts_with("no Tactrix OpenPort 2.0"));
@@ -1442,7 +1441,6 @@ mod tests {
         assert!(find(&root).unwrap_err().contains("cdc_acm"));
         std::fs::create_dir_all(root.join("1-2:1.0/tty/ttyACM0")).unwrap();
         assert_eq!(find(&root).unwrap(), "/dev/ttyACM0");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-104: the udev rule that gives the person at the seat the cable's ttyACM port also tells ModemManager to leave

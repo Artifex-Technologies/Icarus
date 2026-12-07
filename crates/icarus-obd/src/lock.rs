@@ -282,8 +282,7 @@ mod tests {
 
     #[test]
     fn the_list() {
-        let dir = std::env::temp_dir().join(format!("icarus-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("lock");
         let f = dir.join("read-only.toml");
         assert!(list_in(&f).is_empty(), "no file: no vehicle is switched");
         set_in(&f, " 1abcdefgh12345678 ", true).unwrap();
@@ -294,7 +293,6 @@ mod tests {
         );
         set_in(&f, SWITCHED, false).unwrap();
         assert_eq!(list_in(&f).len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// While any vehicle is switched, a bench ECU's blank VIN (17 zeros, 17 F's, none at all) is refused: it cannot be

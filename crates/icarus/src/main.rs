@@ -6384,13 +6384,11 @@ mod tests {
         obd_health(&mut link).unwrap();
         obd_report(&mut link, &parse_args(&[], &["out"]).unwrap()).unwrap();
         keep_record(&mut link);
-        let out =
-            std::env::temp_dir().join(format!("icarus-guest-report-{}.md", std::process::id()));
-        let _ = std::fs::remove_file(&out);
+        let scratch = icarus_obd::TestDir::new("guest-report");
+        let out = scratch.join("report.md");
         let by_hand = line(&["--out", &out.to_string_lossy()]);
         obd_report(&mut link, &parse_args(&by_hand, &["out"]).unwrap()).unwrap();
         assert!(std::fs::read_to_string(&out).unwrap().contains("P0171"));
-        let _ = std::fs::remove_file(&out);
         assert!(!garage::library().join(FRIEND).exists(), "no folder for it");
         assert!(icarus_obd::history::load(FRIEND).is_empty());
         assert!(
@@ -6429,9 +6427,7 @@ mod tests {
     /// a file of the test's own).
     #[test]
     fn a_recording_with_and_without_gps() {
-        let dir = std::env::temp_dir().join(format!("icarus-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("rec");
         for (gps, file) in [(true, "with.csv"), (false, "without.csv")] {
             let path = dir.join(file).display().to_string();
             let mut a: Vec<String> = ["0C", "--count", "2", "--every", "100", "--csv", &path]
@@ -6451,7 +6447,6 @@ mod tests {
             // ICA-234: elevation with the position
             assert_eq!(header.contains("GPS elevation [m]"), gps, "{header}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A 2x2 map, written for this test.
@@ -6546,9 +6541,7 @@ mod tests {
     /// refused and nothing is written.
     #[test]
     fn set_axis_writes_a_shared_axis_once_and_keeps_it_rising() {
-        let dir = std::env::temp_dir().join(format!("icarus-cli-setaxis-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("cli-setaxis");
         let image = dir.join("stock.bin");
         let mut stock = vec![0u8; 0x30];
         stock[..3].copy_from_slice(&[10, 20, 30]);
@@ -6613,7 +6606,6 @@ mod tests {
         let shared = def.axis_sharers(e, icarus_core::def::Side::X, 1).unwrap();
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].title, "Boost limit");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-141 review: a block of cells changed 5 % is listed whole with `--percent` (past the plain limit of 12), what is
@@ -6729,10 +6721,7 @@ mod tests {
     /// version rename` and `delete` then act on that file only.
     #[test]
     fn set_keeps_a_version_and_version_renames_and_deletes_it() {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-cli-setversion-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("cli-setversion");
         let image = dir.join("stock.bin");
         let mut stock = vec![0u8; 0x20];
         stock[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]);
@@ -6800,13 +6789,11 @@ mod tests {
         assert!(cmd_version(&s(&["delete", img]))
             .unwrap_err()
             .contains("not a version file"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn diff_shows_what_a_saved_version_changes() {
-        let dir = std::env::temp_dir().join(format!("icarus-cli-version-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = icarus_obd::TestDir::new("cli-version");
         let oem = dir.join("Truck").join("OEM tunes");
         std::fs::create_dir_all(&oem).unwrap();
         let image = oem.join("stock.bin");
@@ -6850,7 +6837,6 @@ mod tests {
             stock,
             "stock stays as it was"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use icarus_obd::canlink::{serve, CanLink, SimBus};
@@ -7167,9 +7153,7 @@ mod tests {
             listening: false,
         };
         let port = std::cell::RefCell::new(Some(port));
-        let dir = std::env::temp_dir().join(format!("icarus-learn-lost-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("learn-lost");
         let (mtx, mrx) = std::sync::mpsc::channel();
         mtx.send("Seat belt chime off".to_string()).unwrap();
         let a: Vec<String> = ["--adapter", "slcan:/dev/ttyACM0", "--seconds", "20"]
@@ -7182,7 +7166,7 @@ mod tests {
             &|_, _| Ok(Box::new(port.borrow_mut().take().unwrap())),
             &|vin| {
                 assert_eq!(vin, None);
-                Ok(dir.clone())
+                Ok(dir.to_path_buf())
             },
             mrx,
         );
@@ -7200,7 +7184,6 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want} in\n{text}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The same through `--adapter vcan0` on a real virtual CAN interface, when one exists (made once with root:
@@ -7237,9 +7220,7 @@ mod tests {
     /// this test's own).
     #[test]
     fn obd_commands_never_talk_through_a_listening_device() {
-        let d = std::env::temp_dir().join(format!("icarus-cli-obd-listen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = icarus_obd::TestDir::new("cli-obd-listen");
         let port = d.join("ttyUSB0");
         std::fs::write(&port, "").unwrap();
         let link = d.join("usb-made-up-OBDLink_SX-if00-port0");
@@ -7255,7 +7236,6 @@ mod tests {
             connect_as(&sim, &roles, Search::ObdIi).is_ok(),
             "another adapter as before"
         );
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// ICA-233's fourth review: `obd live --csv` of a real vehicle is refused before its adapter is opened while another
@@ -7263,8 +7243,7 @@ mod tests {
     /// off, and with the lock free it goes ahead.
     #[test]
     fn a_csv_waits_for_no_recording_and_says_so_before_connecting() {
-        let d = std::env::temp_dir().join(format!("icarus-cli-csv-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = icarus_obd::TestDir::new("cli-csv-lock");
         let lock = d.join("recording.lock");
         let real = "bt:AA:BB:CC:DD:EE:01";
         assert_eq!(free_to_record(real, Some(&lock)), Ok(()));
@@ -7274,6 +7253,5 @@ mod tests {
         assert_eq!(free_to_record("sim:drive", Some(&lock)), Ok(()));
         drop(other);
         assert_eq!(free_to_record(real, Some(&lock)), Ok(()));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

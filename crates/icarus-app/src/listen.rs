@@ -233,9 +233,8 @@ mod tests {
     /// that request, and the capture file holds it in the bus-watch format.
     #[test]
     fn a_listener_sees_what_the_talking_device_asks() {
-        let dir = std::env::temp_dir().join(format!("icarus-listen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let l = start("sim:listen", 6, Some(dir.clone()), || {});
+        let dir = icarus_obd::TestDir::new("listen");
+        let l = start("sim:listen", 6, Some(dir.to_path_buf()), || {});
         let mut talker =
             icarus_obd::elm::connect_target(&icarus_obd::port::Target::parse("sim").unwrap())
                 .unwrap()
@@ -285,7 +284,6 @@ mod tests {
             text.starts_with("# adapter:") && text.contains("7DF  02 01 0C"),
             "{text}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-172, the listener's own guard (the window stops it too): a capture being written when a guest session
@@ -293,9 +291,8 @@ mod tests {
     /// the window; a listener started in a guest session makes no file and no folder.
     #[test]
     fn a_capture_is_not_written_in_a_guest_session() {
-        let dir = std::env::temp_dir().join(format!("icarus-listen-guest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let l = start("sim:listen", 6, Some(dir.clone()), || {});
+        let dir = icarus_obd::TestDir::new("listen-guest");
+        let l = start("sim:listen", 6, Some(dir.to_path_buf()), || {});
         let file = l.file.clone().unwrap();
         let mut talker =
             icarus_obd::elm::connect_target(&icarus_obd::port::Target::parse("sim").unwrap())
@@ -367,6 +364,5 @@ mod tests {
             }
         }
         assert!(!other.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

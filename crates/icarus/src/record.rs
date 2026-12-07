@@ -461,9 +461,7 @@ mod tests {
     /// in this test run's own home).
     #[test]
     fn a_listen_only_device_is_not_recorded_through_by_its_link() {
-        let d = std::env::temp_dir().join(format!("icarus-cli-listen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = icarus_obd::TestDir::new("cli-listen");
         let port = d.join("ttyUSB0");
         std::fs::write(&port, "").unwrap();
         let link = d.join("usb-made-up-OBDLink_EX-if00-port0");
@@ -494,7 +492,6 @@ mod tests {
             assert!(e.contains("set to listen only"), "{e}");
         }
         let _ = std::fs::remove_file(icarus_obd::roles::Roles::path().unwrap());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// ICA-233 review: the service's remembered adapter is opened only while the device at it names itself an OBD
@@ -624,9 +621,7 @@ mod tests {
                 self.1 |= line.starts_with("Recording ");
             }
         }
-        let dir = std::env::temp_dir().join(format!("icarus-cli-simlock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("cli-simlock");
         let spec = "sim:drive".to_string();
         let cfg = Config {
             lock: lock_for(&spec),
@@ -642,7 +637,7 @@ mod tests {
                 settings_error: None,
                 watch: WatchList::default(),
                 profiles: vehicles::builtin(),
-                dir: dir.clone(),
+                dir: dir.to_path_buf(),
                 pending: vec![],
                 how: None,
                 by_itself: false,
@@ -664,7 +659,6 @@ mod tests {
         let mut n = Notifier::new(true, Box::new(Nowhere));
         let files = drive::run(&cfg, &mut run, &mut n).unwrap();
         assert_eq!(files.len(), 1, "recorded on the simulated vehicle");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The third review: with no real adapter to use (none named, none remembered, or only a stand-in remembered), the

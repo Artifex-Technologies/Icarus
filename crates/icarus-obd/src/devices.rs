@@ -1662,8 +1662,7 @@ mod tests {
 
     #[test]
     fn a_scan_finds_tuners_and_their_ports() {
-        let root = std::env::temp_dir().join(format!("icarus-usb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::TestDir::new("usb");
         usb(&root, "1-9", "5059", "4040", ("SCT LLC", "SCT MB103"), 1, 8);
         usb(&root, "1-4", "046d", "c52b", ("Logitech", "Receiver"), 1, 3);
         usb(
@@ -1692,7 +1691,6 @@ mod tests {
         // ICA-233: an OBD cable's chip is an adapter, at its kind's speed; a tuner is not
         assert_eq!(cp.adapter().as_deref(), Some("/dev/ttyUSB0@38400"));
         assert_eq!(sct.adapter(), None);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-233's second review: by itself, a port is opened only while the device on it names itself an OBD adapter in
@@ -1702,8 +1700,7 @@ mod tests {
     /// folder.
     #[test]
     fn only_an_obd_adapter_is_opened_by_itself() {
-        let root = std::env::temp_dir().join(format!("icarus-usb-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::TestDir::new("usb-gate");
         let sys = root.join("sys");
         usb(
             &sys,
@@ -1778,7 +1775,6 @@ mod tests {
         );
         assert!(gate(format!("mongoose:{acm0}")).is_err());
         assert!(gate(format!("slcan:{acm0}@115200#500k")).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-241: the Bus page's SLCAN watch refuses a serial port whose device is an ELM327/STN adapter or a J2534 cable
@@ -1900,8 +1896,7 @@ mod tests {
     /// EX, a CP210x), and the uucp group's otherwise (an FT232R cable, a 0403:6015 that is not OBDLink's).
     #[test]
     fn a_cable_the_rule_does_not_cover_gets_the_uucp_group() {
-        let root = std::env::temp_dir().join(format!("icarus-usb-uucp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::TestDir::new("usb-uucp");
         for (dev, vendor, product, label, num) in [
             ("1-1", "0403", "6015", ("OBDLink", "OBDLink EX"), 2),
             ("1-2", "0403", "6015", ("FTDI", "FT231X USB UART"), 3),
@@ -1949,7 +1944,6 @@ mod tests {
                 ),
             }
         }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The rule file's lines, each as (vendor, products: empty for any, product string prefix: empty for any).

@@ -1,23 +1,14 @@
 //! ICA-195 and ICA-196: `icarus ecu swap before|after` and `icarus ecu recover` through the command itself, on the simulated
 //! bench ECM (`sim:bench`). Each test gets a home of its own (HOME and the XDG folders in a temp folder, removed after).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-ecu-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new(&format!("ecu-{tag}"));
         Home(dir)
     }
 

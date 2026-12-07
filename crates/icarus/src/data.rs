@@ -2696,8 +2696,7 @@ mod tests {
     /// mid-drive; and a part that cannot be opened ends the watch with the reason, the state saved first.
     #[test]
     fn a_part_takes_the_next_free_name_and_a_failure_still_saves() {
-        let dir = std::env::temp_dir().join(format!("icarus-data-parts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("data-parts");
         let file = dir.join("doors.csv").display().to_string();
         std::fs::write(dir.join("doors-part2.csv"), "an earlier run's\n").unwrap();
         let (_, name) = csv_part(&file, 2).unwrap();
@@ -2887,9 +2886,7 @@ mod tests {
     /// not verified" once every placeholder is named; a hand-written attribution is never changed.
     #[test]
     fn the_attribution_says_when_every_value_is_named() {
-        let root = std::env::temp_dir().join(format!("icarus-attr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = icarus_obd::TestDir::new("attr");
         let all = vehicles::builtin();
         let l = learn(CAPTURE.as_bytes(), "truck.log", None, None, false, &all).unwrap();
         moddata::write_set(&root, &l.imp, false).unwrap();
@@ -2946,14 +2943,11 @@ mod tests {
         std::fs::write(&set, text).unwrap();
         named_attribution(&root.join("truck")).unwrap();
         assert_eq!(attribution(), "my own notes");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_placeholder_of_a_capture_set_is_named_and_decodes_its_samples() {
-        let root = std::env::temp_dir().join(format!("icarus-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = icarus_obd::TestDir::new("name");
         let all = vehicles::builtin();
         let l = learn(CAPTURE.as_bytes(), "truck.log", None, None, false, &all).unwrap();
         moddata::write_set(&root, &l.imp, false).unwrap();
@@ -3057,16 +3051,13 @@ mod tests {
         assert!(e(&["name", "hand", "7E0", "X", "--name", "y"]).contains("not from a capture"));
         let again = moddata::load_set("truck", Some(&root), &all).unwrap();
         assert_eq!(again.modules, s.modules, "a refused naming changes nothing");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-128: a number obd suggest names "low byte first" is named so (`--low-byte-first`), and decodes its sample that
     /// way; one byte has no order and is refused.
     #[test]
     fn a_value_is_named_low_byte_first() {
-        let root = std::env::temp_dir().join(format!("icarus-name-lsb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = icarus_obd::TestDir::new("name-lsb");
         let all = vehicles::builtin();
         let l = learn(CAPTURE.as_bytes(), "truck.log", None, None, false, &all).unwrap();
         moddata::write_set(&root, &l.imp, false).unwrap();
@@ -3161,7 +3152,6 @@ mod tests {
         assert_eq!((v.order, v.signed), (md::Order::Msb, false));
         let lines = sample_lines(r, &["SPEED"], false).unwrap();
         assert!(lines.iter().any(|l| l.contains("2571 rpm")), "{lines:?}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// ICA-128: `icarus data SET --sample` puts each byte of a request's sample answers in a class: a constant, a counter

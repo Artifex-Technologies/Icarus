@@ -2247,12 +2247,11 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("icarus-can-key-off-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("can-key-off");
         let bus = Arc::new(Mutex::new(SimBus::new(SimCar::new())));
         let mut bench = Bench {
             bus: bus.clone(),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             phase: AtomicU8::new(0),
             mark: AtomicUsize::new(0),
             tries: Vec::new(),
@@ -2291,7 +2290,6 @@ mod tests {
             .filter(|l| !l.starts_with('#'))
             .count();
         assert!(rows > 4, "{rows} rows");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-107: an interface at the wrong bit rate still stops for good. Its first request brings protocol errors (the

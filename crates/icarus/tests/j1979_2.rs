@@ -5,24 +5,15 @@
 //! a temp folder, removed after), so nothing of the real home is read or written.
 
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// `icarus ARGS` run in a home of its own, with `stdin` given and `env` added: (whether it succeeded, what it printed,
 /// what it said on stderr).
 fn run(args: &[&str], env: &[(&str, &str)], stdin: &str) -> (bool, String, String) {
-    let home: PathBuf = std::env::temp_dir().join(format!(
-        "icarus-j1979-2-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&home).unwrap();
+    let home = icarus_obd::TestDir::new("j1979-2");
     let mut child = Command::new(env!("CARGO_BIN_EXE_icarus"))
         .args(args)
-        .env("HOME", &home)
+        .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_DATA_HOME", home.join("data"))

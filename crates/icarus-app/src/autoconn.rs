@@ -471,8 +471,7 @@ mod tests {
     /// which names none: the product decides); a tuner is none.
     #[test]
     fn usb_adapters_are_the_obd_cables_plugged_in() {
-        let root = std::env::temp_dir().join(format!("icarus-app-usb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = icarus_obd::TestDir::new("app-usb");
         for (dev, vendor, product, maker, name, port) in [
             (
                 "1-1",
@@ -532,7 +531,6 @@ mod tests {
                 }
             ]
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -743,9 +741,7 @@ mod tests {
             "bt:AA:BB:CC:DD:EE:01#2",
             "bt:AA:BB:CC:DD:EE:01"
         ));
-        let dir = std::env::temp_dir().join(format!("icarus-app-port-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("app-port");
         let port = dir.join("ttyUSB9");
         std::fs::write(&port, "").unwrap();
         let by_id = dir.join("usb-made-up-gps-if00-port0");
@@ -758,6 +754,5 @@ mod tests {
             "/dev/ttyUSB0@115200",
             &by_id.display().to_string()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

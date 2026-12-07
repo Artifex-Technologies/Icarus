@@ -1300,19 +1300,10 @@ mod tests {
                 kmh / 0.95
             ));
         }
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-limits-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("limits");
         let file = dir.join("drive-made-up.csv");
         std::fs::write(&file, &text).unwrap();
         let out = crate::drivelog::summarize_file(&file).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         let at = |part: &str| {
             out.find(part)
                 .unwrap_or_else(|| panic!("{part:?} is missing from:\n{out}"))

@@ -1236,8 +1236,7 @@ mod tests {
     /// The tires and fill-ups of the recording's own vehicle, from its folder (all made up, in a temporary folder).
     #[test]
     fn the_basis_is_the_vehicle_s_own() {
-        let dir = std::env::temp_dir().join(format!("icarus-trip-basis-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("trip-basis");
         let truck = dir.join("Made-up Truck");
         std::fs::create_dir_all(&truck).unwrap();
         std::fs::write(
@@ -1275,6 +1274,5 @@ mod tests {
             "{}",
             b.fuel.note
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

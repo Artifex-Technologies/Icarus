@@ -831,8 +831,7 @@ gallons = 12.5
         assert_eq!(back.sorted(), log.sorted());
 
         // through the folder
-        let dir = std::env::temp_dir().join(format!("icarus-fuel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("fuel");
         assert_eq!(FuelLog::load(&dir).unwrap(), FuelLog::default());
         let mut l = FuelLog::default();
         l.add(fill("2026-11-02 7:05", 87.0, 10.0, 15.0)).unwrap();
@@ -997,12 +996,7 @@ gallons = 12.5
         .unwrap_err();
         assert!(e.contains("ethonal"), "{e}");
         assert!(FuelLog::parse("tank_galons = 21\n").is_err());
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-fuel-VINFOLDERX1234567-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("fuel-VINFOLDERX1234567");
         std::fs::write(dir.join(FILE), "[[fill]]\nethonal = 10\n").unwrap();
         // the recording's line names neither the folder (it may be the VIN) nor the path
         let line = line_in(&dir, None, "2026-11-02").unwrap();
@@ -1029,7 +1023,6 @@ gallons = 12.5
         assert_eq!(FuelLog::load(&dir).unwrap(), log2);
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "{left:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1075,8 +1068,7 @@ gallons = 12.5
     /// whose vehicle or log is not found keeps the line it has.
     #[test]
     fn a_recordings_tank_is_worked_out_when_it_is_read() {
-        let lib = std::env::temp_dir().join(format!("icarus-fuel-read-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&lib);
+        let lib = crate::TestDir::new("fuel-read");
         let truck = lib.join("Made-up Truck");
         std::fs::create_dir_all(truck.join("Logs")).unwrap();
         std::fs::create_dir_all(lib.join("Other Car")).unwrap();
@@ -1155,6 +1147,5 @@ gallons = 12.5
             with_line_at_read(&lib, None, rec("# vehicle: ../x\n")),
             rec("# vehicle: ../x\n")
         );
-        let _ = std::fs::remove_dir_all(&lib);
     }
 }

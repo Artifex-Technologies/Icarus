@@ -761,16 +761,10 @@ pub fn refuse_secret(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    struct Dir(PathBuf);
+    struct Dir(crate::TestDir);
     impl Dir {
         fn new(tag: &str) -> Dir {
-            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let d = std::env::temp_dir()
-                .join(format!("icarus-backup-{tag}-{}-{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&d);
-            std::fs::create_dir_all(&d).unwrap();
-            Dir(d)
+            Dir(crate::TestDir::new(&format!("backup-{tag}")))
         }
         fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let p = self.0.join(name);
@@ -929,7 +923,7 @@ mod tests {
         assert!(e.contains("given twice"), "{e}");
         assert!(!lib.join("z").exists());
         for bad in [
-            d.0.clone(),
+            d.0.to_path_buf(),
             d.file("empty.bin", b""),
             PathBuf::from("/dev/null"),
         ] {

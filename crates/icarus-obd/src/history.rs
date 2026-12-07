@@ -190,8 +190,7 @@ mod tests {
 
     #[test]
     fn codes_come_and_go() {
-        let dir = std::env::temp_dir().join(format!("icarus-history-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("history");
         let f = dir.join(FILE);
         append(
             &f,
@@ -244,18 +243,15 @@ mod tests {
             describe(&s[1])
         );
         assert!(describe(&s[0]).contains("there now"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hostile_text_stays_in_its_field() {
-        let dir = std::env::temp_dir().join(format!("icarus-history-h-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("history-h");
         let f = dir.join(FILE);
         append(&f, "now", &[r("stored", &[("a\tb;c|d\ne", "P0171")])]).unwrap();
         let s = spans(&std::fs::read_to_string(&f).unwrap());
         assert_eq!((s.len(), s[0].module.as_str()), (1, "a b c d e"));
         assert!(spans("garbage\n\tno kind\n").is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

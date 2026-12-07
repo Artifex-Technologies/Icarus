@@ -2593,9 +2593,7 @@ mod tests {
     /// ICA-128: `--from` reads only a regular text file of a bounded size, and says why it reads nothing else.
     #[test]
     fn a_file_named_is_read_only_when_it_is_a_small_text_file() {
-        let dir = std::env::temp_dir().join(format!("icarus-naming-from-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("naming-from");
         assert_eq!(read_file(&dir).unwrap_err(), "not a regular file");
         assert!(read_file(&dir.join("missing")).is_err());
         std::fs::write(dir.join("binary"), [0xFF, 0xFE, 0x00]).unwrap();
@@ -2611,7 +2609,6 @@ mod tests {
         let ok = dir.join("ok.txt");
         std::fs::write(&ok, format!("{COLUMNS}\n1,,7E0,x,22 1F 06,62 1F 06 01\n")).unwrap();
         assert_eq!(read_file(&ok).unwrap().session.unknown.len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-128: a run's timed reads are kept in the vehicle's Logs folder only for a VIN that names a vehicle: not for the
