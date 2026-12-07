@@ -2174,10 +2174,13 @@ the adapter's memory).
   that follows a failed remembered protocol is the adapter's own and may initialize those lines itself. Nothing answering
   says "the adapter answers, but no vehicle does", after the OBD-over-UDS probe where the caller reads such a vehicle.
   **Wired:** every adapter the window and the command open goes through `elm::connect_target_as`, which passes
-  `record::last_used_hint()`: the VIN is not known before connecting, so a small pointer (`last-vehicle.json` in the state
-  folder, beside the action log) names the last vehicle whose record was kept (`record::merge` writes it), and its record
-  gives the hint. With no pointer, no record, a guest or bench session, or a record naming no protocol, the hint is the
-  default and a connection is `ATSP0` alone, exactly as before (`Elm::connect` itself never takes a hint).
+  `record::last_used_hint()`: the VIN is not known before connecting, so a small pointer (`.last-vehicle.json` at the top of the vehicle library, in the garage where VINs
+  are kept, never printed) names the last vehicle a connection answered on (`record::merge` writes it: not for a silent
+  or failed connect, not for the simulated vehicle). The next vehicle plugged in may not be that one, so only its
+  500 kbit/s CAN protocol (6 or 7) is tried first, falling back to `ATSP0`; never an older protocol, never the older
+  protocols' one-by-one tries, never a 250 kbit/s one. With no pointer, no record, a guest or bench session, or a record
+  naming no such protocol, the hint is the default and a connection is `ATSP0` alone, exactly as before (`Elm::connect`
+  itself never takes a hint). The full hint (`Record::hint`) is for a connection known to be to that vehicle.
   With the adapter's memory function on, a protocol found valid may be stored as its default as before
   (ICA-238); nothing here sets one or changes that function.
 

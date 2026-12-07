@@ -3381,7 +3381,9 @@ fn obd_checklist(args: &Args) -> Result<(), String> {
         .opt("at")
         .map(|v| {
             v.parse::<f64>()
-                .map_err(|_| "--at needs seconds".to_string())
+                .ok()
+                .filter(|t| t.is_finite() && *t >= 0.0)
+                .ok_or_else(|| "--at needs seconds, 0 or more".to_string())
         })
         .transpose()?
         .unwrap_or(0.0);
@@ -3503,6 +3505,8 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
             say!("      {e}");
         }
     }
+    // a guest session saves nothing, proposals included
+    icarus_obd::guest::writes("the proposals")?;
     let dir = labels::proposals_dir().ok_or("no state folder to keep proposals in")?;
     let path = labels::store_in(&dir, args.opt("store").unwrap_or("latest"), &found)?;
     say!(

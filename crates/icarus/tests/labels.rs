@@ -58,6 +58,16 @@ fn the_checklist_is_locked_while_the_vehicle_moves() {
     assert!(o.status.success(), "{}", out(&o));
     let o = run(&["--step", "1", "--speed", "30", "--who", "passenger"]);
     assert!(!o.status.success(), "{}", out(&o));
+    // a time that is not a plain number of seconds, or a speed that is not a number, is refused
+    for bad in [
+        &["--at", "inf"][..],
+        &["--at", "-3"][..],
+        &["--at", "NaN"][..],
+        &["--speed", "fast"][..],
+    ] {
+        let o = run(&[&["--step", "1", "--speed", "0"], bad].concat());
+        assert!(!o.status.success(), "{bad:?}: {}", out(&o));
+    }
     // afterward, from the timeline: no speed needed
     let o = run(&["--step", "1", "--who", "afterward", "--at", "12.5"]);
     assert!(o.status.success(), "{}", out(&o));
@@ -132,10 +142,14 @@ fn a_dbc_proposal_names_its_file_and_is_kept_unverified_outside_the_repository()
         "{text}"
     );
     // no vehicle profile or garage folder was written
-    assert!(
-        !home.path().join("config").exists()
-            || !home.path().join("config/icarus/vehicles").exists()
-    );
+    assert!(!home.path().join("config").exists());
+    assert!(!home.path().join("Documents").exists());
+    let wrote: Vec<_> = std::fs::read_dir(home.path().join("state/icarus"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(wrote, ["proposals"], "{wrote:?}");
     // without --reads, frames have nothing to compare with
     let o = icarus(
         home.path(),

@@ -370,14 +370,21 @@ pub fn merge(vin: &str, outcomes: &[Outcome], adapter: &str, protocol: &str) -> 
         .map(|d| d.as_secs())
         .unwrap_or(0);
     merge_in(&path(vin)?, outcomes, adapter, protocol, now)?;
-    // the vehicle a next connection is most likely to meet again (ICA-171); a pointer that cannot be written costs only the hint
-    let _ = note_last_used(vin);
+    // the vehicle a next connection is most likely to meet again (ICA-171), named only when a vehicle answered on this
+    // connection (data or a refusal): a failed or silent one moves nothing. A pointer that cannot be written costs only the hint.
+    if outcomes
+        .iter()
+        .any(|o| matches!(o.got, Got::Data(_) | Got::Refused(_)))
+    {
+        let _ = note_last_used(vin);
+    }
     Ok(())
 }
 
-/// The small pointer to the last-used vehicle (ICA-171): `last-vehicle.json` in Icarus's state folder, beside the action
-/// log. The garage record is keyed by VIN, which is not known before the adapter connects, so the next connection takes
-/// its protocol hint from the vehicle named here. It holds a VIN, so it stays on this computer and outside the repository.
+/// The small pointer to the last-used vehicle (ICA-171): `.last-vehicle.json` at the top of the vehicle library (the
+/// garage folder, where VINs are kept). The garage record is keyed by VIN, which is not known before the adapter connects,
+/// so the next connection takes its protocol hint from the vehicle named here. It holds a VIN whole, so it stays in the
+/// garage on this computer, never in the repository and never printed.
 ///
 /// Where tests run (`cargo test`, or a build with the `test-home` feature) there is none unless a test names one (a test's
 /// own file, `POINTER`), so tests running side by side never leak a vehicle into each other's connections.
@@ -391,7 +398,8 @@ pub fn last_used_path() -> Option<PathBuf> {
         if crate::test_home_active() {
             return None;
         }
-        crate::audit::path().and_then(|p| p.parent().map(|d| d.join("last-vehicle.json")))
+        crate::env("HOME")?;
+        Some(crate::garage::library().join(".last-vehicle.json"))
     }
 }
 
@@ -403,7 +411,8 @@ thread_local! {
 
 /// Names `vin` as the last-used vehicle, when its record is kept at all (`kept_for`'s rule).
 pub fn note_last_used(vin: &str) -> Result<(), String> {
-    if !kept_for(vin) {
+    // the simulated vehicle is nobody's: it never becomes the vehicle a real adapter's first connection is hinted by
+    if !kept_for(vin) || crate::garage::no_vehicle(vin) {
         return Ok(());
     }
     let file = last_used_path().ok_or("no state folder")?;
@@ -431,13 +440,27 @@ pub fn last_used_hint() -> crate::elm::ProtocolHint {
     }
 }
 
+/// What of a last-used vehicle's hint may steer the connection to whatever vehicle is plugged in next: that vehicle may
+/// not be the one the record is of. So only a 500 kbit/s CAN protocol (6, 7) is tried first, and it falls back to the
+/// automatic search as before; never an older protocol (a K-line or J1850 try on a CAN vehicle's pin 7), never the older
+/// protocols' one-by-one tries, never a 250 kbit/s one (a wrong-rate transmission, ICA-107). A record's own full hint
+/// (`Record::hint`) is for a connection known to be to that vehicle.
+fn pointer_hint(h: crate::elm::ProtocolHint) -> crate::elm::ProtocolHint {
+    crate::elm::ProtocolHint {
+        last: h.last.filter(|n| matches!(n, 6 | 7)),
+        allowed: Vec::new(),
+    }
+}
+
 fn hint_from(pointer: &Path) -> crate::elm::ProtocolHint {
     let vin = std::fs::read(pointer)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v.get("vin")?.as_str().map(str::to_string));
     match vin {
-        Some(vin) if kept_for(&vin) => path(&vin).map(|f| load_in(&f).hint()).unwrap_or_default(),
+        Some(vin) if kept_for(&vin) && !crate::garage::no_vehicle(&vin) => path(&vin)
+            .map(|f| pointer_hint(load_in(&f).hint()))
+            .unwrap_or_default(),
         _ => Default::default(),
     }
 }
@@ -475,6 +498,8 @@ mod tests {
 
     /// A made-up vehicle for the pointer tests, its record and the pointer in a folder of their own.
     const MADE_UP: &str = "ZZFICARUSLASTUS01";
+    /// A second one, for the test that runs beside it.
+    const OTHER_MADE_UP: &str = "ZZFICARUSLASTUS02";
 
     fn answered() -> Outcome {
         Outcome {
@@ -520,6 +545,66 @@ mod tests {
         assert!(crate::elm::connect_target_as(&target, crate::elm::Search::ObdIi).is_ok());
         POINTER.with(|p| *p.borrow_mut() = None);
         assert_eq!(last_used_hint(), Default::default());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// ICA-171: what the pointer lets steer another vehicle's connection is a 500 kbit/s CAN protocol and nothing else; the
+    /// pointer is moved only by a connection a vehicle answered on, and never to the simulated vehicle.
+    #[test]
+    fn the_pointer_hints_only_a_500_kbit_protocol_and_moves_only_on_an_answer() {
+        let dir = crate::TestDir::new("last-used-bounds");
+        let pointer = dir.path().join("last-vehicle.json");
+        let file = path(OTHER_MADE_UP).unwrap();
+        for (n, kept) in [
+            (1u8, None),
+            (4, None),
+            (8, None),
+            (9, None),
+            (6, Some(6)),
+            (7, Some(7)),
+        ] {
+            let _ = std::fs::remove_file(&file);
+            note_last_used_in(&pointer, OTHER_MADE_UP).unwrap();
+            save_in(
+                &file,
+                &Record {
+                    last_protocol: Some(n),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(hint_from(&pointer).last, kept, "protocol {n}");
+            assert!(hint_from(&pointer).allowed.is_empty(), "protocol {n}");
+        }
+        let _ = std::fs::remove_file(&file);
+        // a silent connection (every request timed out) does not name the vehicle; an answered one does
+        POINTER.with(|p| *p.borrow_mut() = Some(pointer.clone()));
+        let _ = std::fs::remove_file(&pointer);
+        let silent = Outcome {
+            got: Got::Silent,
+            ..answered()
+        };
+        merge(OTHER_MADE_UP, &[silent], "sim", "CAN").unwrap();
+        assert!(!pointer.exists());
+        merge(
+            OTHER_MADE_UP,
+            &[answered()],
+            "sim",
+            crate::elm::Protocol::Can11At500.describe(),
+        )
+        .unwrap();
+        assert!(pointer.exists());
+        // the simulated vehicle is kept a record but is never the one a connection is hinted by
+        let _ = std::fs::remove_file(&pointer);
+        merge(
+            crate::sim::VIN,
+            &[answered()],
+            "sim",
+            crate::elm::Protocol::Can11At500.describe(),
+        )
+        .unwrap();
+        assert!(!pointer.exists());
+        POINTER.with(|p| *p.borrow_mut() = None);
         let _ = std::fs::remove_file(&file);
     }
 
