@@ -692,7 +692,7 @@ pub fn capability_of(spec: &str, label: Option<&str>, wired: Option<bool>) -> Op
         | Target::J2534(J2534Device::Sim) => STAND_IN,
         Target::Replay(_) => REPLAY,
         Target::Bluetooth { .. } if named("obdlink mx") => OBDLINK_MX_PLUS,
-        Target::Bluetooth { .. } => ELM327_BLUETOOTH,
+        Target::Bluetooth { .. } | Target::Ble { .. } => ELM327_BLUETOOTH,
         Target::Tcp(_) => ELM327_WIFI,
         Target::Serial { .. } if named("obdlink ex") => OBDLINK_EX,
         Target::Serial { .. } => ELM327_USB,

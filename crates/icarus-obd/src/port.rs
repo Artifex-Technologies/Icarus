@@ -81,6 +81,8 @@ impl<P: Port + ?Sized> Port for Box<P> {
 ///   `replay:FILE`                  a capture played back: a real vehicle's recorded answers, no vehicle (ICA-127)
 ///   `/dev/ttyUSB0` or `/dev/ttyUSB0@115200`   a USB adapter (38400 baud unless given)
 ///   `bt:AA:BB:CC:DD:EE:FF` or `...#2`         a paired Bluetooth adapter, RFCOMM channel 1 unless given
+///   `ble:AA:BB:CC:DD:EE:FF[#unconfirmed]`     a Bluetooth LE-only adapter (GATT serial; `#unconfirmed` also tries the
+///                                             services no maker document confirms yet, `ble.rs`, ICA-187)
 ///   `tcp:192.168.0.10:35000`       a Wi-Fi adapter
 ///   `can:can0`, or just `can0`/`vcan0`        a Linux CAN interface (SocketCAN: a CANable), spoken to directly
 ///   `slcan:/dev/ttyACM0[@baud][#bitrate]`     an SLCAN adapter on a serial port, for watching the bus listen-only
@@ -120,6 +122,12 @@ pub enum Target {
     Bluetooth {
         addr: [u8; 6],
         channel: u8,
+    },
+    /// A Bluetooth LE-only adapter (OBDLink CX, Vgate iCar Pro BLE, Veepeak BLE; `ble.rs`, ICA-187). `unconfirmed` also tries
+    /// the serial services no maker document or real adapter confirms yet.
+    Ble {
+        addr: [u8; 6],
+        unconfirmed: bool,
     },
     Tcp(String),
     /// A Linux CAN interface by name (`can0`): diagnostics over SocketCAN (`canlink`), or watching the bus.
@@ -364,7 +372,9 @@ impl Target {
             }
             Target::Can(ifn) => usb_can(pc, ifn),
             // an Ethernet cable is a cable, but a network address can lead anywhere (a switch, Wi-Fi beyond it)
-            Target::Bluetooth { .. } | Target::Tcp(_) | Target::Doip(_) => false,
+            Target::Bluetooth { .. } | Target::Ble { .. } | Target::Tcp(_) | Target::Doip(_) => {
+                false
+            }
         }
     }
 
@@ -518,6 +528,29 @@ impl Target {
                 .ok_or("RFCOMM channel must be 1-30")?;
             return Ok(Target::Bluetooth { addr, channel });
         }
+        if let Some(rest) = s.strip_prefix("ble:") {
+            let (mac, opt) = match rest.split_once('#') {
+                Some((m, o)) => (m, Some(o)),
+                None => (rest, None),
+            };
+            let unconfirmed = match opt {
+                None => false,
+                Some("unconfirmed") => true,
+                Some(_) => return Err("ble: takes only #unconfirmed after the address".into()),
+            };
+            let parts: Vec<&str> = mac.split(':').collect();
+            if parts.len() != 6 {
+                return Err(format!(
+                    "ble: needs a Bluetooth address like AA:BB:CC:DD:EE:FF, not {mac}"
+                ));
+            }
+            let mut addr = [0u8; 6];
+            for (i, p) in parts.iter().enumerate() {
+                addr[i] = u8::from_str_radix(p, 16)
+                    .map_err(|_| format!("bad Bluetooth address {mac}"))?;
+            }
+            return Ok(Target::Ble { addr, unconfirmed });
+        }
         if s.starts_with('/') {
             let (path, baud) = s.split_once('@').unwrap_or((s, "38400"));
             let baud = baud
@@ -528,7 +561,7 @@ impl Target {
                 baud,
             });
         }
-        Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport, mongoose:/dev/ttyACM0, doip:HOST or replay:FILE"))
+        Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], ble:AA:BB:CC:DD:EE:FF, tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport, mongoose:/dev/ttyACM0, doip:HOST or replay:FILE"))
     }
 
     /// The byte stream to an ELM327/STN adapter. A CAN interface is not one: it is reached frame by frame
@@ -582,6 +615,7 @@ impl Target {
             Target::SimBench(setup) => Box::new(crate::sim::SimCar::bench(setup.clone())),
             Target::Serial { path, baud } => Box::new(open_serial(path, *baud)?),
             Target::Bluetooth { addr, channel } => Box::new(open_rfcomm(*addr, *channel)?),
+            Target::Ble { addr, unconfirmed } => Box::new(crate::ble::open(*addr, *unconfirmed)?),
             Target::Tcp(hostport) => {
                 let s = connect_tcp(hostport, TCP_LIMIT)?;
                 s.set_nodelay(true)?;

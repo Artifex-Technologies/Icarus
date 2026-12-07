@@ -58,7 +58,7 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
 - Icarus is packaged as `icarus-git` (the recipe is in Labyrinth_OS `packages/pkgbuilds/icarus-git`, with the store's copy in
   `profile/airootfs/usr/share/labyrinth/pkgbuilds`), published in Labyrinth's `[labyrinth]` package repository and listed in
   Agora's catalog, so it updates through Agora and pacman like the other apps.
-- Adapters: `sim`, `bt:MAC[#channel]`, `/dev/ttyUSB0[@baud]`, `tcp:HOST:PORT`, `can:can0` (SocketCAN, `canlink`'s own
+- Adapters: `sim`, `bt:MAC[#channel]`, `ble:MAC[#unconfirmed]` (LE-only adapters, `ble.rs`, ICA-187; tests use its scripted peripheral), `/dev/ttyUSB0[@baud]`, `tcp:HOST:PORT`, `can:can0` (SocketCAN, `canlink`'s own
   ISO-TP; tests use `canlink::SimBus`), `slcan:/dev/ttyACM0[@baud][#bitrate]` (bus watching only, listen-only `L`, never
   `O`; tests use `slcan::recorded::Session`), `openport[:/dev/ttyACM0]` (a Tactrix OpenPort 2.0 J2534 cable, `openport.rs`
   under `passthru::PassThruLink`; tests use its stand-in `Cable`), `mongoose:/dev/ttyACM0` (a Drewtech Mongoose Pro,
