@@ -177,6 +177,8 @@ pub static PIDS: &[Pid] = &[
     pid!(0x63, "Engine reference torque", "Nm", ab, "The torque that the two percentages above are shares of."),
     pid!(0x66, "Mass air flow, sensor A", "g/s", |b| ab(after_support(b)).map(|v| v / 32.0), "Air flow from the first MAF sensor, on engines that report it this way (a first byte says which sensors there are)."),
     pid!(0x67, "Coolant temperature, sensor 1", "°C", |b| temp(after_support(b)), "The first of two coolant temperature sensors."),
+    pid!(0x69, "Commanded EGR A (diesel)", "%", |b| crate::egr::parse_69(b).iter().find(|v| v.name == "EGR valve A").and_then(|v| v.commanded), "How far the ECU opens EGR valve A. The answer also holds the actual opening and the error of valves A and B: icarus obd egr and the EGR card read them all."),
+    pid!(0x6B, "EGR temperature, bank 1 sensor 1", "°C", |b| crate::egr::parse_6b(b).first().filter(|t| t.0 == "bank 1 sensor 1").map(|t| t.1), "Exhaust gas temperature after the EGR cooler: it should rise well above coolant when the valve is open."),
     pid!(0x78, "Exhaust gas temperature, bank 1 sensor 1", "°C", |b| cat_temp(after_support(b)), "Exhaust temperature at bank 1's first sensor (turbo and diesel engines): watch it under load."),
     pid!(0x79, "Exhaust gas temperature, bank 2 sensor 1", "°C", |b| cat_temp(after_support(b)), "As bank 1."),
     pid!(0x84, "Manifold surface temperature", "°C", temp, "The intake manifold's surface temperature."),
@@ -256,6 +258,8 @@ pub fn data_len(pid: u8) -> Option<usize> {
         | 0x9E
         | 0xA2 => 2,
         0x67 => 3,
+        0x6B => 5,
+        0x69 => 13,
         0x24..=0x2B | 0x34..=0x3B | 0x4F | 0x50 | 0x9D | 0xA6 => 4,
         0x64 | 0x66 => 5,
         0x78 | 0x79 => 9,

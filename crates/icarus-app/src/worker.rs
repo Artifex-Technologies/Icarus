@@ -75,6 +75,9 @@ pub enum Cmd {
     /// A health check (ICA-214: `icarus_obd::health`): codes, monitors, misfires and fuel trims beside this vehicle's
     /// earlier checks, kept in its folder. Reads only.
     Health,
+    /// EGR diagnosis (ICA-96: `icarus_obd::egr`): commanded against actual, the temperature, Mode 06's EGR results and
+    /// the EGR codes explained. Reads only.
+    Egr,
     /// A definition-free task of the Tasks home that reads the connected vehicle (ICA-144: `icarus_obd::taskrun`), answered
     /// with `Event::Task`. Reads only.
     Task(icarus_core::tasks::TaskKind),
@@ -357,6 +360,8 @@ pub enum Event {
     SelfTests(Vec<icarus_obd::mode06::TestResult>),
     /// A health check as kept and compared (ICA-214), or why it could not be read.
     Health(Result<Box<icarus_obd::health::Health>, String>),
+    /// The EGR diagnosis (ICA-96), or why it could not be read.
+    Egr(Result<Box<icarus_obd::egr::Check>, String>),
     /// What a task read, in lines of words (ICA-144).
     Task(icarus_core::tasks::TaskKind, Vec<String>),
     Charging(icarus_obd::charging::Check),
@@ -1253,6 +1258,16 @@ pub(crate) fn run_paced(
                 send(Event::Health(
                     icarus_obd::health::check(e, profile, values.as_ref(), &mut said)
                         .map(|c| Box::new(icarus_obd::health::keep(c)))
+                        .map_err(|x| x.to_string()),
+                ));
+            }
+            Some(Cmd::Egr) => {
+                let Some(e) = elm.as_mut() else { continue };
+                live.clear();
+                send(Event::Status("Reading the EGR system...".into()));
+                send(Event::Egr(
+                    icarus_obd::egr::check(e)
+                        .map(Box::new)
                         .map_err(|x| x.to_string()),
                 ));
             }

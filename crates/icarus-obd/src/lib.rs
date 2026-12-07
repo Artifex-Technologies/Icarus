@@ -37,6 +37,7 @@ pub mod drivelog;
 pub mod dtc;
 pub mod dyno;
 pub mod ecuswap;
+pub mod egr;
 pub mod elm;
 pub mod extflash;
 pub mod fence;

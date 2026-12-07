@@ -2051,6 +2051,18 @@ it appears, and says to use a closed course and never run past the limiter.
 description). It binds only the address named (loopback by default), reads and discards what a client sends, and its only
 traffic towards the vehicle is the ordinary service 01 reads (tested: every request recorded on a simulated vehicle is a 01).
 
+## EGR diagnosis (ICA-96)
+
+`crates/icarus-obd/src/egr.rs`: reads only, through service 01 (2C, 2D, 69, 6B with coolant and engine speed), Mode 06
+(MIDs 31-34) and the code services. Each part is judged by a named rule of thumb (`FOLLOW_POINTS`, `ERROR_OK`,
+`ERROR_BAD`, `NEAR_LIMIT`, `HEAT_RISE_C`), said as such: the engine computer's monitor decides pass or fail. Each EGR code
+has a note (`CODES`) saying what the computer checks and where to look first. The answer feeds `icarus obd egr` and the EGR
+card on Live data (`Cmd::Egr`). The test-stand checklist (`STAND_CHECKLIST`, kept in step with docs/EGR-STAND.md by a test)
+lists what a factory computer expects outside its vehicle. `sim:diesel` (`SimCar::diesel`) is the test vehicle.
+
+No EGR delete, disable, bypass or monitor suppression exists in any form (public, gated or private), and no EGR valve
+actuator test: declined (my decision, 2026-11-27). The row's mention of a valve test is not built.
+
 ## Known limitations
 
 - OBD on UDS (ICA-188) is tested on the simulated vehicle only, and written from memory of J1979-2 rather than its text.

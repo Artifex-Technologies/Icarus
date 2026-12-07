@@ -110,6 +110,8 @@ pub enum Target {
         /// `sim:j1979-2`: the vehicle on OBD over UDS (SAE J1979-2, `SimCar::on_uds_obd`, ICA-188): it answers `22 F4xx`,
         /// `22 F8xx` and service 19's emissions-group reads, and nothing to `01 00`.
         j1979_2: bool,
+        /// `sim:diesel`: a diesel engine with EGR (`SimCar::diesel`, ICA-96) for `icarus obd egr` and the EGR card.
+        diesel: bool,
     },
     Serial {
         path: String,
@@ -425,6 +427,7 @@ impl Target {
                 | "sim:engine"
                 | "sim:revving"
                 | "sim:j1979-2"
+                | "sim:diesel"
         ) {
             return Ok(Target::Sim {
                 engine_on: s != "sim:off",
@@ -434,6 +437,7 @@ impl Target {
                 engine_only: s == "sim:engine",
                 revving: s == "sim:revving",
                 j1979_2: s == "sim:j1979-2",
+                diesel: s == "sim:diesel",
             });
         }
         if let Some(rest) = s.strip_prefix("slcan:") {
@@ -559,6 +563,7 @@ impl Target {
                 ))
             }
             Target::Sim { j1979_2: true, .. } => Box::new(crate::sim::SimCar::on_uds_obd()),
+            Target::Sim { diesel: true, .. } => Box::new(crate::sim::SimCar::diesel()),
             Target::Sim { j1939: true, .. } => Box::new(crate::sim::SimCar::truck()),
             Target::Sim {
                 engine_only: true, ..
@@ -1653,6 +1658,7 @@ pub(crate) mod tests {
             "sim:engine",
             "sim:revving",
             "sim:j1939",
+            "sim:diesel",
             "sim:listen",
             "sim:j2534",
             "tcp:127.0.0.1:35000",
@@ -1686,6 +1692,7 @@ pub(crate) mod tests {
                 engine_only: false,
                 revving: false,
                 j1979_2: false,
+                diesel: false,
             }
         );
         assert_eq!(
@@ -1698,6 +1705,7 @@ pub(crate) mod tests {
                 engine_only: false,
                 revving: false,
                 j1979_2: false,
+                diesel: false,
             }
         );
         // ICA-188: the simulated vehicle on OBD over UDS, a stand-in like every `sim:` form
@@ -1711,6 +1719,7 @@ pub(crate) mod tests {
                 engine_only: false,
                 revving: false,
                 j1979_2: true,
+                diesel: false,
             }
         );
         assert!(stands_in("sim:j1979-2") && is_simulated("sim:j1979-2"));

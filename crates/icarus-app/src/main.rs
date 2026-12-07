@@ -428,6 +428,9 @@ struct App {
     misfire: Option<icarus_obd::misfire::Summary>,
     /// The last health check (ICA-214), and whether one is under way.
     health: Option<Result<icarus_obd::health::Health, String>>,
+    /// The EGR card on Live data (ICA-96): the last diagnosis, and whether one is being read.
+    egr: Option<Result<icarus_obd::egr::Check, String>>,
+    reading_egr: bool,
     /// The Tasks home (ICA-144).
     tasks: tasks::TasksPage,
     checking_health: bool,
@@ -771,6 +774,8 @@ impl App {
             confirms: Default::default(),
             selftests: None,
             misfire: None,
+            egr: None,
+            reading_egr: false,
             health: None,
             tasks: Default::default(),
             checking_health: false,
@@ -1574,6 +1579,14 @@ impl App {
                 Event::Task(kind, lines) => {
                     self.tasks.running = None;
                     self.tasks.said = Some((kind, lines));
+                }
+                Event::Egr(r) => {
+                    self.reading_egr = false;
+                    self.status = match &r {
+                        Ok(c) => format!("EGR read: {} thing(s) to look at.", c.problems()),
+                        Err(_) => "The EGR system could not be read.".into(),
+                    };
+                    self.egr = Some(r.map(|b| *b));
                 }
                 Event::Health(h) => {
                     self.checking_health = false;
@@ -3730,6 +3743,7 @@ impl App {
                 );
             }
         }
+        self.egr_card(ui, pal);
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             // every value at once, or none: the same as ticking or clearing each box (a recording keeps its own values)
@@ -3820,6 +3834,63 @@ impl App {
                     }
                 });
         });
+    }
+
+    /// The EGR card (ICA-96, icarus-obd's `egr`): commanded against actual (2C/2D, or 69), the EGR temperature (6B), the
+    /// engine computer's EGR test results (Mode 06) judged, and each EGR code explained. Read on a button (it asks for the
+    /// codes and test results too, so it stops the live values while it reads); reads only.
+    fn egr_card(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        use icarus_obd::egr::Kind;
+        let mut read = false;
+        card(ui, pal, "EGR", |ui| {
+            ui.label(RichText::new("Commanded against actual EGR opening, the EGR temperature, the engine computer's own EGR test results and each EGR code in plain words, with what it checks. Reads only; the limits are rules of thumb, the computer's monitor decides pass or fail. On an engine stand: icarus obd egr --stand (docs/EGR-STAND.md).").weak());
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.reading_egr && !self.scanning,
+                        egui::Button::new(if self.egr.is_some() {
+                            "Read again"
+                        } else {
+                            "Read EGR"
+                        }),
+                    )
+                    .clicked()
+                {
+                    read = true;
+                }
+                if self.reading_egr {
+                    ui.spinner();
+                }
+            });
+            match &self.egr {
+                None => {}
+                Some(Err(why)) => {
+                    ui.colored_label(pal.amber, why);
+                }
+                Some(Ok(c)) => {
+                    for (title, list) in c.sections() {
+                        ui.label(RichText::new(title).strong());
+                        for x in list {
+                            ui.horizontal_wrapped(|ui| {
+                                let (col, on) = match x.kind {
+                                    Kind::Problem => (pal.red, true),
+                                    Kind::Watch => (pal.amber, true),
+                                    Kind::Ok => (pal.green, false),
+                                    Kind::Info => (pal.text, false),
+                                };
+                                dot(ui, col, on);
+                                ui.label(&x.text);
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        if read {
+            self.live_on = false;
+            self.reading_egr = true;
+            let _ = self.tx.send(Cmd::Egr);
+        }
     }
 
     /// What the values chosen give when put together (ICA-119, icarus-obd's `derived`): manifold vacuum, AFR as lambda x

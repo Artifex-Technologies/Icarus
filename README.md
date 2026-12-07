@@ -214,6 +214,22 @@ sim:j1979-2`): the readiness groups' numbers and names especially are from memor
 (a code's snapshot records), Mode 06 and the in-use counters; nor does Icarus clear such a vehicle's codes (the clear
 J1979-2 has is not on `obd clear`'s list).
 
+## EGR diagnosis (ICA-96)
+
+`icarus obd egr --adapter A` (or the EGR card on the Live data page) reads the EGR system and says what it finds: commanded
+against actual opening (service 01 PIDs 2C and 2D, or 69 on newer diesels: commanded, actual and error of valves A and B),
+the EGR temperature (6B, judged against coolant: hot exhaust should lift it well above coolant when the valve is open; a
+reading at an end of its range says the sensor is unplugged or shorted), the engine computer's own EGR test results
+(Mode 06, MIDs 31-34) as passing, close to a limit, or failed, and each stored, pending or permanent EGR code (P0400-P0409,
+P0487-P0490, P2141, P2142, P2413, P2457) in plain words with what the computer checks to set it and where to look first.
+The limits (10 points between commanded and actual, the last tenth of a test's range) are my rules of thumb: the computer's
+monitor decides pass or fail. The PID 69 and 6B layouts are from memory of SAE J1979 and tried only on `sim:diesel`.
+Reads only: Icarus builds no EGR delete, bypass or monitor suppression, and no EGR valve test.
+
+`icarus obd egr --stand` (no adapter) prints, and [docs/EGR-STAND.md](docs/EGR-STAND.md) holds, a checklist for running a
+factory engine computer on an engine stand: the power, immobilizer, other modules' CAN messages, sensors, signals, EGR
+wiring and plumbing it expects, so the EGR works there instead of being held closed.
+
 ## Health check
 
 `icarus obd health --adapter A` (or the Health check card on the Vehicle page) answers "how does everything look?" in one
@@ -1892,6 +1908,7 @@ export stops and lists them; `--partial` writes the XDF without them.
 icarus obd info  --adapter A    # adapter, protocol, VIN, modules, calibration IDs, check-engine light, readiness monitors
                                 # (since the clear and this drive cycle), the OBD standard, a recent clear, in-use counters
 icarus obd codes --adapter A    # stored, pending and permanent trouble codes per module
+icarus obd egr --adapter A      # EGR: commanded against actual, temperature, Mode 06 EGR results, EGR codes explained (--stand: the test-stand checklist)
 icarus obd health --adapter A   # codes, monitors, misfires and fuel trims beside this vehicle's earlier checks
 icarus obd bench --adapter A    # how fast this adapter logs: values and requests a second, answer times (below)
 icarus obd pids  --adapter A    # the live values each module offers, and what each one means
@@ -2202,6 +2219,7 @@ The adapter `A` is one of:
 | `sim:replay=FILE` | the simulated vehicle answering its live values from a drive recording |
 | `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
 | `sim:j1979-2` | the simulated vehicle on OBD over UDS (SAE J1979-2): no answer to `01 00`, `22 F400` instead (see Trouble codes) |
+| `sim:diesel` | the simulated vehicle as a diesel with EGR: PIDs 2C, 2D, 69, 6B, Mode 06 MID 31 and P0401/P0404 (see EGR diagnosis) |
 | `doip:HOST[:PORT][#TARGET]` | a vehicle over Ethernet (DoIP, ISO 13400-2: newer VW and Audi, Volvo), read-only (see Vehicles over Ethernet) |
 
 `ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
