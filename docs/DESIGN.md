@@ -326,8 +326,8 @@ a scratch home (`TestHome`). Each step's stored byte is checked, a value past th
 is open are shown where the page shows edit errors, and nothing else of the image changes.
 Since eframe/egui 0.38 (ICA-244) the harness also checks that every text box and drop-down in a page has an accessible name
 (a screen reader reads it), and panics on a glyph no font has: the text boxes are named by their label (`labelled_by`) or
-a short name, and the Maps page's tests allow the live marker (U+25CF) that egui's bundled test fonts lack and the window's
-system font draws.
+a short name, and the Maps page's live-cell marker is a bullet (U+2022) that egui's bundled fonts have, so the tests keep the
+missing-glyph panic on.
 
 **Finding maps** (ICA-138, `crates/icarus-app/src/maps/find.rs`). The list is a tree: a heading per category in the order
 the definition first uses them (a map in several is under each), the maps with none under "Other", last. A map's level

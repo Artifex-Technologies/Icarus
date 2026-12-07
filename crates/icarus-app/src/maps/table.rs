@@ -399,7 +399,7 @@ pub(crate) fn element_view(
                                                 }
                                             }
                                             if look.trace.now() == Some((r, c)) {
-                                                text.push_str("\n\u{25CF} live");
+                                                text.push_str("\n\u{2022} live");
                                             }
                                             if let Some(o) = &overlay {
                                                 text.push_str(&format!(

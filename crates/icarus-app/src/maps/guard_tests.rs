@@ -64,7 +64,6 @@ fn image() -> Vec<u8> {
 fn page(maps: Maps) -> Harness<'static, Maps> {
     let pal = theme::palette_for(true, None);
     Harness::builder()
-        .allow_missing_glyphs() // as in window_tests: the bundled test fonts lack U+25CF
         .with_size(vec2(1280.0, 1400.0))
         .build_ui_state(
             move |ui: &mut egui::Ui, m: &mut Maps| m.page(ui, &pal),
