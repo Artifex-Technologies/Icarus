@@ -402,6 +402,10 @@ pub struct SimCar {
     since_clear: Option<(u16, u8, u16)>,
     /// OBD-II codes a test gives the engine in place of its own (`with_obd_codes`): (stored, pending), two bytes a code.
     obd_codes: Option<(Vec<u8>, Vec<u8>)>,
+    /// A diesel engine with EGR (`diesel`, `sim:diesel`, ICA-96): commanded EGR 40 % against 25 % actual (01 PIDs 2C, 2D, 69),
+    /// the EGR temperature (6B), two EGR results in Mode 06 (MID 31, one failing, one close to its
+    /// limit), P0401 stored and P0404 pending.
+    diesel: bool,
     /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.
     no_misfire_tests: bool,
     /// Only the engine answers OBD-II's broadcasts (`engine_only`); by default the transmission answers some too.
@@ -842,6 +846,7 @@ impl SimCar {
             since_clear: None,
             obd_codes: None,
             no_misfire_tests: false,
+            diesel: false,
             engine_only: false,
             no_count: false,
             replay: None,
@@ -1115,6 +1120,16 @@ impl SimCar {
         SimCar {
             make: Make::Gm,
             vin: GM_VIN.to_string(),
+            ..SimCar::new()
+        }
+    }
+
+    /// A diesel engine with EGR (`sim:diesel`, ICA-96): the EGR valve opens less than commanded, and the engine
+    /// computer's EGR test and codes say so. Made-up values.
+    pub fn diesel() -> SimCar {
+        SimCar {
+            diesel: true,
+            obd_codes: Some((vec![0x04, 0x01], vec![0x04, 0x04])),
             ..SimCar::new()
         }
     }
@@ -1730,14 +1745,21 @@ impl SimCar {
 
     /// On-board test results (service 06): an oxygen sensor, the catalyst (passing, at 43 % of its limit), the evaporative
     /// system, and misfire counts for six cylinders, cylinder 3 misfiring a little.
-    fn mode06(mid: u8, misfire: bool) -> Option<Vec<u8>> {
+    fn mode06(mid: u8, misfire: bool, diesel: bool) -> Option<Vec<u8>> {
         const ALL: &[u8] = &[
             0x01, 0x20, 0x21, 0x39, 0x40, 0x60, 0x80, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
             0xA7,
         ];
         // an engine that keeps no misfire tests here (`without_misfire_tests`): MIDs A1-A7 neither listed nor answered
         const NO_MISFIRE: &[u8] = &[0x01, 0x20, 0x21, 0x39];
-        let mids = if misfire { ALL } else { NO_MISFIRE };
+        const DIESEL: &[u8] = &[0x01, 0x20, 0x21, 0x31, 0x39, 0x40, 0x60, 0x80, 0xA0];
+        let mids = if diesel {
+            DIESEL
+        } else if misfire {
+            ALL
+        } else {
+            NO_MISFIRE
+        };
         if !mids.contains(&mid) && mid != 0x00 {
             return None;
         }
@@ -1760,6 +1782,12 @@ impl SimCar {
             ]
             .concat(),
             0x21 => block(0x80, 0x01, 0x0120, 0, 0x02A0),
+            // the EGR test: one result far below its minimum, one close to its maximum
+            0x31 => [
+                block(0x80, 0x01, 0x0005, 0x0010, 0x0100),
+                block(0x81, 0x01, 0x00F8, 0x0010, 0x0100),
+            ]
+            .concat(),
             0x39 => block(0x80, 0x01, 0, 0, 1),
             0xA1 => [
                 block(0x0B, 0x24, 4, 0, 0xFFFF),
@@ -1840,8 +1868,11 @@ impl SimCar {
         }
         let cleared = self.cleared.contains(&0x7E0);
         Some(match pid {
-            0x00 | 0x20 | 0x40 => {
+            0x00 | 0x20 | 0x40 | 0x60 if pid != 0x60 || self.diesel => {
                 let mut offered = ENGINE_PIDS.to_vec();
+                if self.diesel {
+                    offered.extend([0x2C, 0x2D, 0x60, 0x69, 0x6B]);
+                }
                 if self.since_clear.is_some() {
                     offered.extend(SINCE_CLEAR_PIDS);
                 }
@@ -1886,6 +1917,12 @@ impl SimCar {
             ],
             0x15 => vec![(0.62 * 200.0) as u8, 0xFF],
             0x1F => ((self.tick * 2) as u16).to_be_bytes().to_vec(),
+            0x2C if self.diesel => vec![102],
+            0x2D if self.diesel => vec![80],
+            // valve A reports commanded (40.0 %), actual (25.0 %) and error (-37.5 %)
+            0x69 if self.diesel => vec![0x07, 0x66, 0x66, 0x40, 0x00, 0x50, 0x00, 0, 0, 0, 0, 0, 0],
+            // bank 1 sensor 1 reads 180 degrees C
+            0x6B if self.diesel => vec![0x01, 220, 0, 0, 0],
             0x2F => vec![160],
             0x33 => vec![86],
             0x3C => ((520 + 40) as u16 * 10).to_be_bytes().to_vec(),
@@ -2664,7 +2701,7 @@ impl SimCar {
                 }
             }
             [0x06, mid] => {
-                if let Some(d) = Self::mode06(*mid, !self.no_misfire_tests) {
+                if let Some(d) = Self::mode06(*mid, !self.no_misfire_tests, self.diesel) {
                     msgs.push(("7E8", [&[0x46][..], &d].concat()));
                 }
             }

@@ -555,6 +555,12 @@ Trouble codes:
                                              (and at a cruise, when driving) and the gap between banks; drift said in
                                              words (a trim moved 5 points or more). Reads only; kept in the vehicle's
                                              folder (Logs/health-history.jsonl)
+  icarus obd egr --adapter A                 EGR diagnosis: commanded against actual EGR (PIDs 2C/2D, or 69 on newer
+                                             diesels), EGR temperature (6B), the engine computer's own EGR test results
+                                             (Mode 06) judged, and each stored, pending or permanent EGR code explained
+                                             in plain words with what it checks. Reads only
+  icarus obd egr --stand                     what a factory engine computer expects outside its vehicle, so its EGR
+                                             works on an engine stand (no adapter needed; docs/EGR-STAND.md)
   icarus obd bench --adapter A [--secs 30] [--digit]
                                              how fast this adapter logs: for N seconds it reads what a recording reads
                                              every sweep, then says the values and requests a second, the mean, the
@@ -1013,6 +1019,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--prefer-gps",
             "--no-limit",
             "--charger",
+            "--stand",
         ]
         .contains(&a[i].as_str())
             || flags.contains(&a[i].as_str())
@@ -2445,6 +2452,11 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         Some("suggest") => data::obd_suggest(&args, &from),
         Some("report") => with(&|e| obd_report(e, &args)),
         Some("health") => with(&obd_health),
+        Some("egr") if args.opt("stand").is_some() => {
+            print!("{}", icarus_obd::egr::stand_checklist_text());
+            Ok(())
+        }
+        Some("egr") => with(&obd_egr),
         Some("bench") => obd_bench(&args),
         Some("tests") => with(&obd_tests),
         Some("services") => with(&obd_services),
@@ -4424,6 +4436,19 @@ fn obd_health(elm: &mut dyn Link) -> Result<(), String> {
     })
     .map_err(e)?;
     print!("{}", icarus_obd::health::keep(c).text());
+    Ok(())
+}
+
+/// `icarus obd egr` (ICA-96): the EGR system read and judged: commanded against actual, the temperature, Mode 06's EGR
+/// results and each EGR code explained. Reads only.
+fn obd_egr(elm: &mut dyn Link) -> Result<(), String> {
+    let c = icarus_obd::egr::check(elm).map_err(e)?;
+    print!("{}", c.text());
+    println!(
+        "\n{} thing(s) to look at. The limits here are rules of thumb: the engine computer's own monitor decides pass or fail. \
+         On an engine stand: icarus obd egr --stand.",
+        c.problems()
+    );
     Ok(())
 }
 

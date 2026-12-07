@@ -177,6 +177,8 @@ pub static PIDS: &[Pid] = &[
     pid!(0x63, "Engine reference torque", "Nm", ab, "The torque that the two percentages above are shares of."),
     pid!(0x66, "Mass air flow, sensor A", "g/s", |b| ab(after_support(b)).map(|v| v / 32.0), "Air flow from the first MAF sensor, on engines that report it this way (a first byte says which sensors there are)."),
     pid!(0x67, "Coolant temperature, sensor 1", "°C", |b| temp(after_support(b)), "The first of two coolant temperature sensors."),
+    pid!(0x69, "Commanded EGR A (diesel)", "%", |b| crate::egr::parse_69(b).iter().find(|v| v.name == "EGR valve A").and_then(|v| v.commanded), "How far the ECU opens EGR valve A. The answer also holds the actual opening and the error of valves A and B: icarus obd egr and the EGR card read them all."),
+    pid!(0x6B, "EGR temperature, bank 1 sensor 1", "°C", |b| crate::egr::parse_6b(b).first().filter(|t| t.0 == "bank 1 sensor 1").map(|t| t.1), "EGR gas temperature (the sensor may sit before or after the cooler): before the cooler it should rise well above coolant when the valve is open."),
     pid!(0x78, "Exhaust gas temperature, bank 1 sensor 1", "°C", |b| cat_temp(after_support(b)), "Exhaust temperature at bank 1's first sensor (turbo and diesel engines): watch it under load."),
     pid!(0x79, "Exhaust gas temperature, bank 2 sensor 1", "°C", |b| cat_temp(after_support(b)), "As bank 1."),
     pid!(0x84, "Manifold surface temperature", "°C", temp, "The intake manifold's surface temperature."),
@@ -307,6 +309,10 @@ pub const PIDS_PER_REQUEST: usize = 6;
 /// at a time. Returns each PID asked (that Icarus knows) with its readings, in the order asked.
 pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading>)>, ObdError> {
     let known: Vec<u8> = pids.iter().copied().filter(|p| pid(*p).is_some()).collect();
+    // a PID whose length is not known (69 and 6B: their layouts are unchecked against a real vehicle) would mis-split a
+    // group: it is asked alone, after the others
+    let (batchable, alone): (Vec<u8>, Vec<u8>) =
+        known.iter().partition(|p| data_len(**p).is_some());
     let mut out: Vec<(u8, Vec<Reading>)> = known.iter().map(|p| (*p, Vec::new())).collect();
     fn one(elm: &mut dyn Link, p: u8, out: &mut [(u8, Vec<Reading>)]) -> Result<(), ObdError> {
         match read(elm, p) {
@@ -330,7 +336,10 @@ pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading
         }
         return Ok(out);
     }
-    for group in known.chunks(PIDS_PER_REQUEST) {
+    for &p in &alone {
+        one(elm, p, &mut out)?;
+    }
+    for group in batchable.chunks(PIDS_PER_REQUEST) {
         if group.len() == 1 {
             one(elm, group[0], &mut out)?;
             continue;
@@ -1219,9 +1228,13 @@ mod tests {
     #[test]
     fn several_values_in_one_answer() {
         assert!(
-            PIDS.iter().all(|p| data_len(p.pid).is_some()),
-            "every PID Icarus decodes has a length"
+            PIDS.iter()
+                .all(|p| data_len(p.pid).is_some() || [0x69, 0x6B].contains(&p.pid)),
+            "every PID Icarus decodes has a length, but the unchecked EGR ones (69, 6B), left out of batches"
         );
+        assert!(data_len(0x69).is_none() && data_len(0x6B).is_none());
+        assert_eq!(frames_for(&[0x69]), 0);
+        assert!(split_answer(&[0x41, 0x0C, 0x1A, 0xF8, 0x69, 1, 2, 3]).is_none());
         let parts = split_answer(&[0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x48, 0x05, 0x7B]).unwrap();
         assert_eq!(
             parts,
