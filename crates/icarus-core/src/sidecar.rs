@@ -14,6 +14,15 @@
 //!                             # by the definition's own id where it gives one (an XDF's uniqueid), else by title
 //! ```
 //!
+//! maps = [{ title = "Spark", soft_min = 10.0, soft_max = 35.0, level = "expert", live = "Spark advance",
+//!           does = "...", raise = "...", lower = "...", usual = "..." }]
+//!                             # optional (version 3, ICA-140, a sidecar's only): per map, by id where the definition
+//!                             # gives one (`id = N`) else by title, a soft band (a warning band inside the
+//!                             # definition's hard limits that needs a typed reason to cross), a sub-level inside
+//!                             # Tuning (`guided` or `expert`; a sidecar can only raise it toward `expert`), the live
+//!                             # value that traces it (a log column's name) and plain-word help. A sidecar only narrows:
+//!                             # `guard::check_sidecar` refuses a band outside the hard limits and a lowered level.
+//!
 //! Version 1 is the same without `favorites`. A file is written as the lowest version that holds it (1 with no
 //! favorites), so an Icarus that reads only version 1 still reads a file without them. Every key is checked: a newer
 //! `format_version` is refused with the reason (written by a newer Icarus, nothing in it read), and so is a key its
@@ -30,10 +39,18 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// The newest schema this Icarus reads and writes.
-pub const FORMAT_VERSION: i64 = 2;
+pub const FORMAT_VERSION: i64 = 3;
 
 /// The keys of version 1's schema; version 2 adds `favorites`.
 const KEYS_1: [&str; 4] = ["format_version", "kind", "definition_sha256", "note"];
+const KEYS_3: [&str; 6] = [
+    "format_version",
+    "kind",
+    "definition_sha256",
+    "note",
+    "favorites",
+    "maps",
+];
 const KEYS_2: [&str; 5] = [
     "format_version",
     "kind",
@@ -62,7 +79,7 @@ impl Kind {
 }
 
 /// A sidecar or recipe file as read or to be written.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct File {
     pub kind: Kind,
     /// The SHA-256 of the definition file's bytes, in lowercase hex.
@@ -70,6 +87,53 @@ pub struct File {
     pub note: Option<String>,
     /// The maps marked as favorites, in the order they were marked (version 2; a sidecar's only).
     pub favorites: Vec<Favorite>,
+    /// Per map: soft limits, sub-level, live link and help (version 3, ICA-140; a sidecar's only).
+    pub maps: Vec<MapNote>,
+}
+
+/// A map's sub-level inside Tuning (ICA-140): Guided (a verified recipe and a band exist) is the lowest; Expert is
+/// everything else and the untagged maps. A sidecar can only move a map toward Expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sublevel {
+    Guided,
+    Expert,
+}
+
+impl Sublevel {
+    pub fn word(self) -> &'static str {
+        match self {
+            Sublevel::Guided => "guided",
+            Sublevel::Expert => "expert",
+        }
+    }
+}
+
+/// What a sidecar says about one map (ICA-140).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MapNote {
+    pub id: Option<u32>,
+    pub title: String,
+    /// The warning band, in the definition's units: crossing it needs a typed reason.
+    pub soft_min: Option<f64>,
+    pub soft_max: Option<f64>,
+    pub level: Option<Sublevel>,
+    /// The name of the live value (a log column) that traces this map.
+    pub live: Option<String>,
+    /// Plain words: what the map does, what raising or lowering does, the usual range.
+    pub does: Option<String>,
+    pub raise: Option<String>,
+    pub lower: Option<String>,
+    pub usual: Option<String>,
+}
+
+impl MapNote {
+    /// Whether it is about the element with this id and title.
+    pub fn is(&self, id: Option<u32>, title: &str) -> bool {
+        match self.id {
+            Some(i) => id == Some(i),
+            None => self.title == title,
+        }
+    }
 }
 
 /// A map marked as a favorite: by the definition's own id where it gives one (titles can repeat), else by its title.
@@ -98,7 +162,13 @@ impl File {
             definition_sha256: crate::moddata::sha256_hex(definition),
             note: None,
             favorites: vec![],
+            maps: vec![],
         }
+    }
+
+    /// What this file says about the element with this id and title.
+    pub fn map_note(&self, id: Option<u32>, title: &str) -> Option<&MapNote> {
+        self.maps.iter().find(|m| m.is(id, title))
     }
 }
 
@@ -122,7 +192,11 @@ pub fn parse(text: &str) -> Result<File, String> {
             "format_version {version} is no version Icarus writes (1 is the first)"
         ));
     }
-    let keys: &[&str] = if version == 1 { &KEYS_1 } else { &KEYS_2 };
+    let keys: &[&str] = match version {
+        1 => &KEYS_1,
+        2 => &KEYS_2,
+        _ => &KEYS_3,
+    };
     if let Some(key) = table.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(format!(
             "unknown key {key:?}: format_version {version} has only {}",
@@ -157,6 +231,18 @@ pub fn parse(text: &str) -> Result<File, String> {
             .map(favorite)
             .collect::<Result<Vec<Favorite>, String>>()?,
     };
+    let maps = match table.get("maps") {
+        None => vec![],
+        Some(_) if kind == Kind::Recipe => {
+            return Err("maps belong to a definition's sidecar, not to a recipe".into())
+        }
+        Some(v) => v
+            .as_array()
+            .ok_or("maps is not a list of tables ({ title = \"...\", soft_min = N, ... })")?
+            .iter()
+            .map(map_note)
+            .collect::<Result<Vec<MapNote>, String>>()?,
+    };
     let sha = text_of("definition_sha256")?.ok_or("no definition_sha256")?;
     if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(format!(
@@ -168,6 +254,85 @@ pub fn parse(text: &str) -> Result<File, String> {
         definition_sha256: sha,
         note: text_of("note")?,
         favorites,
+        maps,
+    })
+}
+
+const MAP_KEYS: [&str; 10] = [
+    "id", "title", "soft_min", "soft_max", "level", "live", "does", "raise", "lower", "usual",
+];
+
+/// One entry of `maps` (ICA-140).
+fn map_note(v: &toml::Value) -> Result<MapNote, String> {
+    let t = v.as_table().ok_or("an entry of maps is not a table")?;
+    if let Some(key) = t.keys().find(|k| !MAP_KEYS.contains(&k.as_str())) {
+        return Err(format!(
+            "unknown key {key:?} in an entry of maps: it has only {}",
+            MAP_KEYS.join(", ")
+        ));
+    }
+    let title = t
+        .get("title")
+        .and_then(|x| x.as_str())
+        .ok_or("an entry of maps has no title")?
+        .to_string();
+    let id = match t.get("id") {
+        None => None,
+        Some(x) => Some(
+            x.as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(format!(
+                    "the map {title:?} has an id that is not a whole number of 32 bits"
+                ))?,
+        ),
+    };
+    let num = |key: &str| -> Result<Option<f64>, String> {
+        match t.get(key) {
+            None => Ok(None),
+            Some(x) => x
+                .as_float()
+                .or_else(|| x.as_integer().map(|i| i as f64))
+                .filter(|f| f.is_finite())
+                .map(Some)
+                .ok_or(format!("{key} of {title:?} is not a number")),
+        }
+    };
+    let text = |key: &str| -> Result<Option<String>, String> {
+        match t.get(key) {
+            None => Ok(None),
+            Some(x) => x
+                .as_str()
+                .map(|s| Some(s.to_string()))
+                .ok_or(format!("{key} of {title:?} is not text")),
+        }
+    };
+    let (soft_min, soft_max) = (num("soft_min")?, num("soft_max")?);
+    if let (Some(a), Some(b)) = (soft_min, soft_max) {
+        if a > b {
+            return Err(format!("the band of {title:?} has soft_min above soft_max"));
+        }
+    }
+    let level = match text("level")?.as_deref() {
+        None => None,
+        Some("guided") => Some(Sublevel::Guided),
+        Some("expert") => Some(Sublevel::Expert),
+        Some(o) => {
+            return Err(format!(
+                "level {o:?} of {title:?} is neither \"guided\" nor \"expert\""
+            ))
+        }
+    };
+    Ok(MapNote {
+        id,
+        live: text("live")?,
+        does: text("does")?,
+        raise: text("raise")?,
+        lower: text("lower")?,
+        usual: text("usual")?,
+        title,
+        soft_min,
+        soft_max,
+        level,
     })
 }
 
@@ -202,7 +367,13 @@ fn favorite(v: &toml::Value) -> Result<Favorite, String> {
 /// The file's text, as `save` writes it: the lowest version that holds it (1 without favorites).
 pub fn render(f: &File) -> String {
     let quoted = |s: &str| toml::Value::String(s.to_string()).to_string();
-    let version = if f.favorites.is_empty() { 1 } else { 2 };
+    let version = if !f.maps.is_empty() {
+        3
+    } else if f.favorites.is_empty() {
+        1
+    } else {
+        2
+    };
     let mut out = format!(
         "# Icarus: a definition's {kind} file (docs/DESIGN.md, \"A definition's sidecar and recipe files\").\n\
          format_version = {version}\nkind = {}\ndefinition_sha256 = {}\n",
@@ -223,6 +394,37 @@ pub fn render(f: &File) -> String {
             })
             .collect();
         out.push_str(&format!("favorites = [{}]\n", list.join(", ")));
+    }
+    if !f.maps.is_empty() {
+        out.push_str("maps = [\n");
+        for m in &f.maps {
+            let mut parts = vec![];
+            if let Some(id) = m.id {
+                parts.push(format!("id = {id}"));
+            }
+            parts.push(format!("title = {}", quoted(&m.title)));
+            for (k, v) in [("soft_min", m.soft_min), ("soft_max", m.soft_max)] {
+                if let Some(v) = v {
+                    parts.push(format!("{k} = {}", toml::Value::Float(v)));
+                }
+            }
+            if let Some(l) = m.level {
+                parts.push(format!("level = {}", quoted(l.word())));
+            }
+            for (k, v) in [
+                ("live", &m.live),
+                ("does", &m.does),
+                ("raise", &m.raise),
+                ("lower", &m.lower),
+                ("usual", &m.usual),
+            ] {
+                if let Some(v) = v {
+                    parts.push(format!("{k} = {}", quoted(v)));
+                }
+            }
+            out.push_str(&format!("  {{ {} }},\n", parts.join(", ")));
+        }
+        out.push_str("]\n");
     }
     out
 }
@@ -317,7 +519,7 @@ fn folder_of(definition: &Path) -> &Path {
 }
 
 /// What `load` found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Loaded {
     /// The definition's file and where it was; None when there is none.
     pub file: Option<(File, PathBuf)>,
@@ -472,6 +674,7 @@ mod tests {
                 definition_sha256: SHA.into(),
                 note: Some("made up for the test".into()),
                 favorites: vec![],
+                maps: vec![],
             }
         );
         assert_eq!(parse(&render(&f)).unwrap(), f);
@@ -489,18 +692,18 @@ mod tests {
     #[test]
     fn what_is_refused_says_why() {
         let newer =
-            parse(&text("").replace("format_version = 1", "format_version = 3")).unwrap_err();
+            parse(&text("").replace("format_version = 1", "format_version = 4")).unwrap_err();
         assert!(
-            newer.contains("format_version 3 is newer") && newer.contains("update Icarus"),
+            newer.contains("format_version 4 is newer") && newer.contains("update Icarus"),
             "{newer}"
         );
         // a newer file's own keys are not what it is refused for: its version is
         let newer = parse(&format!(
             "{}guard = 1\n",
-            text("").replace("= 1\n", "= 3\n")
+            text("").replace("= 1\n", "= 4\n")
         ))
         .unwrap_err();
-        assert!(newer.contains("format_version 3 is newer"), "{newer}");
+        assert!(newer.contains("format_version 4 is newer"), "{newer}");
         let unknown = parse(&text("guard = 1\n")).unwrap_err();
         assert!(unknown.contains("unknown key \"guard\""), "{unknown}");
         for (bad, why) in [
@@ -642,7 +845,7 @@ mod tests {
             .unwrap_err()
             .contains("made for another definition"));
         // a newer Icarus's file there: refused, and left as it is
-        let newer = text("").replace("= 1\n", "= 3\n");
+        let newer = text("").replace("= 1\n", "= 4\n");
         std::fs::write(&at, &newer).unwrap();
         assert!(save(&def, &config, &edited).unwrap_err().contains("newer"));
         assert_eq!(std::fs::read_to_string(&at).unwrap(), newer);

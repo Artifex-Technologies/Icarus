@@ -43,6 +43,10 @@ pub struct Version {
     pub original_crc32: u32,
     /// In order, none overlapping.
     pub changes: Vec<Change>,
+    /// The Review's lines kept with the version (ICA-140): every changed map, old to new, and what to know.
+    pub review: Vec<String>,
+    /// The byte ranges ("0x10-0x12") this version changes that lie in emissions-classified tables (ICA-135).
+    pub emissions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +67,10 @@ struct File {
     original: String,
     original_size: usize,
     original_crc32: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    review: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    emissions: Vec<String>,
     #[serde(default, rename = "change")]
     changes: Vec<FileChange>,
 }
@@ -157,6 +165,8 @@ impl Version {
             original_size: original.len(),
             original_crc32: image_crc(original),
             changes,
+            review: vec![],
+            emissions: vec![],
         })
     }
 
@@ -197,6 +207,8 @@ impl Version {
             original_size: f.original_size,
             original_crc32: crc,
             changes,
+            review: f.review,
+            emissions: f.emissions,
         })
     }
 
@@ -207,6 +219,8 @@ impl Version {
             original: self.original.clone(),
             original_size: self.original_size,
             original_crc32: format!("0x{:08X}", self.original_crc32),
+            review: self.review.clone(),
+            emissions: self.emissions.clone(),
             changes: self
                 .changes
                 .iter()
@@ -356,11 +370,27 @@ pub fn save_edits(
     name: &str,
     note: &str,
 ) -> Result<(PathBuf, Version), String> {
+    save_edits_with(rom, def, image, name, note, &[], &[])
+}
+
+/// `save_edits` with the Review's lines and the emissions-classified ranges the edits touch kept in the file (ICA-140,
+/// ICA-135).
+pub fn save_edits_with(
+    rom: &Rom,
+    def: Option<&Definition>,
+    image: &Path,
+    name: &str,
+    note: &str,
+    review: &[String],
+    emissions: &[std::ops::Range<usize>],
+) -> Result<(PathBuf, Version), String> {
     let file_name = image
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let v = Version::between(name, note, &file_name, rom.original(), rom.bytes(), def)?;
+    let mut v = Version::between(name, note, &file_name, rom.original(), rom.bytes(), def)?;
+    v.review = review.to_vec();
+    v.emissions = emissions.iter().map(crate::emissions::range_text).collect();
     Ok((save(&v, image)?, v))
 }
 

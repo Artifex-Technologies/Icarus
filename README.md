@@ -1543,6 +1543,11 @@ file is typed. A line under Open always says the checksums (known and right, not
 bytes are edited, and the warnings: the maps in the definition not edited while a check is open, an image of another
 size than the definition's, a sidecar that did not read (a checksum description that lists none counts as unknown).
 
+A save for a module (checksums known) needs the Review first: every changed map from old to new with the percent, the
+maps classified as emissions equipment marked, and whether the definition's limits are verified (by hash, from the Review);
+its note is kept in the version file. A definition's sidecar can add a warning band per map (crossing it needs a typed
+reason), a level, a live-value name and plain-word help, and only ever narrows the definition's limits.
+
 Every edit is listed under "Edit history (this session)" with its time, the map, what was done and the cells' values
 before and after; "Revert #n" takes one edit back alone, the later ones kept, unless a later edit changed the same
 cells (then it says which, and undoing back to it is the way). "Undo this map" and "Undo all" are edits in that history
@@ -2439,6 +2444,11 @@ Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`. The window's t
 What Icarus is built to do, the rules every write follows, and its known limitations: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## What Icarus will not do
+
+Emissions equipment is not hidden from the editor, but it is not made easy either: a table classified as emissions
+equipment or monitoring (by its name, description or category, held by bytes per image) shows a warning before an edit to
+it is saved, and the change is logged. No delete recipes, presets or one-click features, ever; Tasks and recipes never
+touch those tables.
 
 - Ship one-click emissions "delete" features. Thresholds and calibration values (what sets what off) are ordinary maps, and
   emissions readings (oxygen sensors, lambda, fuel trims, catalyst temperature, monitors) are part of the live data.

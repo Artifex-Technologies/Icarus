@@ -1635,6 +1635,31 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
    cannot be moved or replaced, so it is passed over, and said (`Loaded::passed_over`): the write goes to the config
    folder and the read takes it from there.
 
+### Guard rails between a definition's limits and a save (ICA-135, ICA-140)
+
+- **Emissions-classified tables (ICA-135, my decision: the editor stays general).** `crates/icarus-core/src/emissions.rs`
+  holds, per image (by the SHA-256 of its bytes), the byte ranges of every element a loaded definition marks as
+  emissions equipment or monitoring: by title, description and category (an A2L FUNCTION is one) with a list of words held
+  in code (EGR, DPF, particulate, catalyst, monitor, readiness, MIL, DTC, code enable, evap, secondary air). A class is only
+  ever added: a re-export that drops the category, a rename, a sidecar or a changed category never removes it. It covers
+  every byte the element reads, so a table that shares an axis, a paste and a block edit over those bytes are found by the
+  bytes they change. It catches only what something has classified. An edit that touches those bytes shows a plain-words
+  warning before it is saved and is logged (the version file's `emissions` ranges, and the action log); nothing stops
+  it, and there is no delete recipe, preset or one-click feature, ever; Tasks, recipes and presets never touch such
+  tables (ICA-144 holds that refusal and its test).
+- **Sidecar version 3 (ICA-140).** `maps = [{ title = "Spark", soft_min, soft_max, level, live, does, raise, lower,
+  usual }]` (by `id` where the definition gives one): a warning band that needs a typed reason to cross (the reason is
+  kept in the version file's note; the hard limits still hold whatever the sidecar says), a sub-level inside Tuning
+  (`guided`: a verified recipe and a band exist; `expert`: everything else and untagged maps), the live value that traces
+  the map and plain-word help. A sidecar only narrows (`guard::check_sidecar`): a band outside the hard limits or a level
+  lower than the map's base refuses the sidecar's map notes whole, said on the page.
+- **Verified by hash.** A definition's limits are untrusted until I verify it (Review's button); the mark is kept in my
+  config folder under `definitions/<sha256>/verified`, never in a file that travels with the definition. Review says
+  so for an unverified one; no Task uses it.
+- **Review.** A save for a module (checksums known) is possible only after the Review has been shown for the edits as
+  they are: every changed map, old to new and percent (`review::build`, from `Rom::changes`), emissions-classified maps
+  marked, a note kept in the version file with the Review's lines.
+
 ## OBD on UDS (ICA-188)
 
 `crates/icarus-obd/src/j1979_2.rs`: a vehicle whose emissions-related modules answer SAE J1979-2 (ISO 27145) in place

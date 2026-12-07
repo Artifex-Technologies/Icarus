@@ -154,6 +154,7 @@ impl Maps {
             m.only_last_log &= m.last_log.is_some();
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
+            m.load_guard();
             m.hex = super::hex::HexView::new();
             m.cmp = cmp.map(Rom::new);
             m.only_changed = m.cmp.is_some() && n > 0;
@@ -183,6 +184,7 @@ impl Maps {
             m.last_log = None;
             m.only_last_log = false;
             m.checksums = Checksums::Unknown;
+            m.guard = super::guard::GuardState::default();
             m.warnings.clear();
             m.note = e;
         }

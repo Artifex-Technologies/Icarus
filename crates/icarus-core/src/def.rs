@@ -1229,6 +1229,14 @@ impl Definition {
             .collect()
     }
 
+    /// Every byte range `e` reads (its cells, stored axes, linked elements and the values its formulas use): what a
+    /// classification of the element covers (ICA-135).
+    pub fn element_spans(&self, e: &Element) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        self.spans_into(e, &mut out, &mut Vec::new());
+        out
+    }
+
     /// The bytes an element's values come from: its cells, stored axes, linked axes' elements, and the values its formulas use
     /// (`seen` stops loops).
     fn spans_into(&self, e: &Element, out: &mut Vec<std::ops::Range<usize>>, seen: &mut Vec<u32>) {

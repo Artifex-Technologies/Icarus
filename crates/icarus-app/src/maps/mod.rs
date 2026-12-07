@@ -5,6 +5,9 @@
 
 mod edit;
 mod find;
+mod guard;
+#[cfg(test)]
+mod guard_tests;
 mod hex;
 mod load;
 mod surface;
@@ -93,6 +96,8 @@ pub(crate) struct Maps {
     warnings: Vec<String>,
     /// The image's bytes, Find and candidate maps (ICA-149).
     hex: hex::HexView,
+    /// Emissions classification, the sidecar's soft limits, verification and the Review (ICA-135, ICA-140).
+    guard: guard::GuardState,
 }
 
 /// The image's edits as the page shows them: the byte ranges changed and how many maps they touch, as of the edit
@@ -104,6 +109,9 @@ pub(crate) struct Edited {
     maps: usize,
     /// Per element: its bytes differ from stock (ICA-141), marked in the list when no second image is compared.
     marks: Vec<bool>,
+    /// The edited bytes that lie in emissions-classified tables (ICA-135), and the titles of the maps that read them.
+    emissions: Vec<std::ops::Range<usize>>,
+    emissions_titles: Vec<String>,
 }
 
 /// The checksums of the image as it was read, for the status line.
@@ -187,6 +195,7 @@ impl Maps {
             checksums: Checksums::Unknown,
             warnings: Vec::new(),
             hex: hex::HexView::new(),
+            guard: guard::GuardState::default(),
         }
     }
 
@@ -266,11 +275,14 @@ impl Maps {
         titles.sort_unstable();
         titles.dedup();
         let maps = titles.len();
+        let (emissions, emissions_titles) = self.emissions_in(&changes);
         self.edited = Edited {
             revision: Some(revision),
             maps,
             changes,
             marks,
+            emissions,
+            emissions_titles,
         };
     }
 
@@ -560,6 +572,7 @@ impl Maps {
             version_delete,
             edited,
             box_units,
+            guard,
             ..
         } = self;
         let (Some(def), Some(rom_mut)) = (def.as_ref(), rom.as_mut()) else {
@@ -607,15 +620,43 @@ impl Maps {
                 {
                     edit = Some(MapEdit::AllToStock);
                 }
+                if ui
+                    .button("Review")
+                    .on_hover_text("Every changed map, old to new, before a save for a module")
+                    .clicked()
+                {
+                    guard.review_open = !guard.review_open;
+                }
             }
         });
+        // ICA-135: an edit that touches emissions-classified tables is warned about before it is saved
+        if !edited.emissions_titles.is_empty() {
+            ui.label(
+                RichText::new(icarus_core::emissions::warning(&edited.emissions_titles))
+                    .small()
+                    .color(pal.amber),
+            );
+        }
+        if let Some(n) = &guard.sidecar_note {
+            ui.label(RichText::new(n.as_str()).small().color(pal.amber));
+        }
+        if guard.review_open {
+            guard::review_ui(ui, pal, def, rom, edited, guard, history.revision());
+        }
+        let review_missing = guard.review_missing(history.revision(), !specs.is_empty());
         history_rows(ui, def, history, &mut edit, us);
         ui.label(RichText::new(specs_note.as_str()).small().weak());
         ui.horizontal(|ui| {
             ui.label("Save as");
             ui.add(egui::TextEdit::singleline(save_path).desired_width(440.0));
             if ui
-                .add_enabled(!edits.is_empty(), egui::Button::new("Save"))
+                .add_enabled(!edits.is_empty() && !review_missing, egui::Button::new("Save"))
+                .on_hover_text("A save for a module needs the Review first")
+                .on_disabled_hover_text(if edits.is_empty() {
+                    "No edits to save"
+                } else {
+                    "Review the changes first: a save for a module is made only after the Review has been shown"
+                })
                 .clicked()
             {
                 *save_note = match icarus_core::edit::save(
@@ -623,10 +664,21 @@ impl Maps {
                     specs,
                     std::path::Path::new(save_path.trim()),
                 ) {
-                    Ok(saved) => saved.summary(),
+                    Ok(saved) => {
+                        let logged = log_emissions(edited, "an image");
+                        format!("{}{logged}", saved.summary())
+                    }
                     Err(e) => e,
                 };
             }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Reason for crossing a soft limit");
+            ui.add(
+                egui::TextEdit::singleline(&mut guard.reason)
+                    .hint_text("typed here before an edit that crosses a map's warning band")
+                    .desired_width(360.0),
+            );
         });
         if !save_note.is_empty() {
             ui.label(RichText::new(save_note.as_str()).small());
@@ -854,6 +906,7 @@ impl Maps {
                 {
                     fav_act = Some((i, fav));
                 }
+                guard::help_ui(ui, pal, guard, def, e);
                 edit_bar(
                     ui,
                     pal,
@@ -924,6 +977,7 @@ impl Maps {
             save_note,
             history,
             look,
+            guard,
             ..
         } = self;
         let (Some(def), Some(rom)) = (def.as_ref(), rom.as_mut()) else {
@@ -956,7 +1010,8 @@ impl Maps {
                     sh.check(&op).and_then(|()| {
                         history
                             .record(def, rom, Some(e), &what, &time, |rom| {
-                                def.edit_cells(rom, e, b, &op).map(|_| ())
+                                def.edit_cells(rom, e, b, &op)?;
+                                guard::soft_check(def, rom, e, guard, b)
                             })
                             .map(|_| String::new())
                             .map_err(|x| sh.refused(&op, d, &x.to_string()))
@@ -1011,8 +1066,8 @@ impl Maps {
                     .from_tsv(rom, t, &text)
                     .and_then(|(b, v)| {
                         let kept = history.record(def, rom, Some(e), "paste", &time, |rom| {
-                            def.edit_cells(rom, e, b, &icarus_core::block::Op::Values(v))
-                                .map(|_| ())
+                            def.edit_cells(rom, e, b, &icarus_core::block::Op::Values(v))?;
+                            guard::soft_check(def, rom, e, guard, b)
                         })?;
                         *cell = Some((b.top, b.left));
                         *sel_end = Some((b.bottom, b.right));
@@ -1077,6 +1132,20 @@ impl Maps {
             }
         }
     }
+}
+
+/// The action log's line for a save of edits that touch emissions-classified tables (ICA-135); what to add to the
+/// message said, empty when the edits touch none.
+fn log_emissions(edited: &Edited, saved_as: &str) -> String {
+    if edited.emissions.is_empty() {
+        return String::new();
+    }
+    icarus_obd::audit::log(&icarus_core::emissions::log_line(
+        &edited.emissions_titles,
+        edited.emissions.iter().map(|r| r.len()).sum(),
+        saved_as,
+    ));
+    "\nThe edits touch emissions-classified tables: logged".into()
 }
 
 /// The numbers an element stores in cells: a table's values or a single value; None for a switch.

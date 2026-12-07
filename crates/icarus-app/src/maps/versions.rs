@@ -43,6 +43,7 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
         version_note,
         version_delete,
         history,
+        guard,
         ..
     } = m;
     let (Some(def), Some(rom)) = (def.as_ref(), rom.as_mut()) else {
@@ -136,13 +137,26 @@ pub(crate) fn version_act(m: &mut Maps, a: VersionAct) -> Result<String, String>
             ))
         }
         VersionAct::Save => {
-            let (p, v) = icarus_core::version::save_edits(
+            let review = super::guard::build_review(def, rom, guard).note_lines();
+            let emissions = icarus_core::emissions::touched(&guard.image_sha, &rom.changes());
+            let note = super::guard::version_note(version_note, guard);
+            let (p, v) = icarus_core::version::save_edits_with(
                 rom,
                 Some(def),
                 &image,
                 version_name,
-                version_note,
+                &note,
+                &review,
+                &emissions,
             )?;
+            if !emissions.is_empty() {
+                let titles = icarus_core::emissions::titles_in(def, &emissions);
+                icarus_obd::audit::log(&icarus_core::emissions::log_line(
+                    &titles,
+                    emissions.iter().map(|r| r.len()).sum(),
+                    "a version",
+                ));
+            }
             *versions = icarus_core::version::list(&image, rom.original());
             *version_shown = versions
                 .iter()
