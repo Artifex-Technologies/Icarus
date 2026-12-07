@@ -2475,7 +2475,7 @@ window (13.5 V held, never below 11.8 V or above 16.0 V, T-SB-0134-16), and the 
 (a reading that cannot be taken fails). What belongs to the flashing laptop and its link (battery and AC, sleep, WiFlash on
 USB and not Wi-Fi, internet, administrator, MX+ unpaired, CAN devices and the remote-start module off, lights and HVAC,
 bare metal) is listed as confirm, never measured. After: what changed in the calibration ID and CVN, and the change in speed
-error and limiter (figures I type in; their own tools are not built). `--tires-changed` makes the saved tire factor 1.0,
+error and limiter (figures I type in, the error within 50 percent either way and the limiter 0 to 250 mph; their own tools are not built). The before keeps the VIN masked; an after under a label whose before was read from another vehicle is refused, and `--tires-changed` resets nothing unless both are known to be one vehicle. The battery window is stamped by the real clock, so a slow reading lengthens it. How far the average may sit from 13.5 V (0.5 V either way) is Icarus's own figure, not Toyota's. `--tires-changed` makes the saved tire factor 1.0,
 since the ECU's speed and odometer then read true. It never permits anything and sends nothing that changes a vehicle.
 
 ## Build

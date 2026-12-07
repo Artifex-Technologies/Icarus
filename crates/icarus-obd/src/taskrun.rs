@@ -46,10 +46,11 @@ pub fn flash_before(
     link: &mut dyn Link,
     seconds: usize,
     sleep: &mut dyn FnMut(u64),
+    now_ms: &mut dyn FnMut() -> u64,
 ) -> Vec<String> {
     let window = {
         let mut read = || -> Reading<f64> { extflash::adapter_volts(link) };
-        extflash::sample_supply(&mut read, seconds + 1, 1000, sleep)
+        extflash::sample_supply(&mut read, seconds + 1, 1000, sleep, now_ms)
     };
     extflash::before(link, &window, None, None).report.lines()
 }
@@ -87,9 +88,15 @@ mod tests {
     #[test]
     fn the_flash_task_reports_each_measured_item_and_the_rest_as_confirm() {
         let mut link = guarded();
-        let mut waited = 0;
-        let said = flash_before(&mut link, 5, &mut |ms| waited += ms).join("\n");
-        assert_eq!(waited, 5000);
+        let clock = std::cell::Cell::new(0u64);
+        let said = flash_before(
+            &mut link,
+            5,
+            &mut |ms| clock.set(clock.get() + ms),
+            &mut || clock.get(),
+        )
+        .join("\n");
+        assert_eq!(clock.get(), 5000);
         // the simulated battery is 12.6 V, not the flash-rated supply: a fail, in words
         assert!(
             said.contains("FAIL    battery level and steadiness"),

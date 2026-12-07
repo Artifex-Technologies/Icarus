@@ -28,7 +28,7 @@ pub const HELD_VOLTS: f64 = 13.5;
 pub const FLOOR_VOLTS: f64 = 11.8;
 pub const CEILING_VOLTS: f64 = 16.0;
 /// How far from the held level the window's average may sit before the flash-rated supply is called off (volts):
-/// Icarus's own figure; Toyota gives none.
+/// Icarus's own figure (stated in the README); Toyota gives none.
 pub const HELD_TOLERANCE: f64 = 0.5;
 
 /// Said under every report: what this is not.
@@ -145,21 +145,25 @@ impl Report {
 }
 
 /// Reads the battery `count` times, `interval_ms` apart (`sleep` waits that long), as the window of samples the
-/// supply is judged over. One reading that cannot be taken makes the window unreadable.
+/// supply is judged over. Each sample is stamped from `now_ms` (a clock in milliseconds), not from the nominal
+/// interval, so a slow or timed-out reading stretches the window as it did in real time. One reading that cannot be
+/// taken makes the window unreadable.
 pub fn sample_supply(
     read: &mut dyn FnMut() -> Reading<f64>,
     count: usize,
     interval_ms: u64,
     sleep: &mut dyn FnMut(u64),
+    now_ms: &mut dyn FnMut() -> u64,
 ) -> Reading<Vec<VoltSample>> {
     let mut out = Vec::with_capacity(count);
+    let start = now_ms();
     for i in 0..count {
         if i > 0 {
             sleep(interval_ms);
         }
         match read() {
             Reading::Got(volts) => out.push(VoltSample {
-                at_ms: i as u64 * interval_ms,
+                at_ms: now_ms().saturating_sub(start),
                 volts,
             }),
             Reading::Unreadable(why) => {
@@ -282,6 +286,9 @@ pub fn judge_calibration(r: &calibration::Reading) -> Item {
 pub struct Snapshot {
     #[serde(default)]
     pub taken: String,
+    /// The VIN masked (its last six characters hidden), to tell a later after is of the same vehicle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vin_masked: Option<String>,
     #[serde(default)]
     pub modules: Vec<Module>,
     /// The speedometer's error against true speed, percent (ICA-116), positive when it reads high.
@@ -335,6 +342,15 @@ pub fn after(
         speed_error_percent,
         limiter_mph,
         ..Default::default()
+    }
+}
+
+/// Whether an after belongs with a before by the masked VINs: `Some(true)` the same, `Some(false)` different, `None`
+/// when either side did not keep one (an older record, or a VIN not read).
+pub fn same_vehicle(before: &Snapshot, after: &Snapshot) -> Option<bool> {
+    match (&before.vin_masked, &after.vin_masked) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => None,
     }
 }
 
@@ -537,7 +553,7 @@ mod tests {
 
     #[test]
     fn sampling_makes_a_window_and_one_failed_reading_makes_it_unreadable() {
-        let mut slept = 0;
+        let clock = std::cell::Cell::new(0u64);
         let mut n = 0;
         let w = sample_supply(
             &mut || {
@@ -546,9 +562,10 @@ mod tests {
             },
             6,
             1000,
-            &mut |ms| slept += ms,
+            &mut |ms| clock.set(clock.get() + ms),
+            &mut || clock.get(),
         );
-        assert_eq!(slept, 5000);
+        assert_eq!(clock.get(), 5000);
         assert_eq!(judge_supply(&w).status, Status::Pass);
         let mut n = 0;
         let w = sample_supply(
@@ -563,8 +580,44 @@ mod tests {
             6,
             1000,
             &mut |_| {},
+            &mut || 0,
         );
         assert!(matches!(w, Reading::Unreadable(_)));
+        assert_eq!(judge_supply(&w).status, Status::Fail);
+    }
+
+    #[test]
+    fn an_after_of_another_vehicle_is_told_from_the_before() {
+        let mut a = Snapshot {
+            vin_masked: Some("JTE**************".into()),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        assert_eq!(same_vehicle(&a, &b), Some(true));
+        b.vin_masked = Some("1FT*********123456".into());
+        assert_eq!(same_vehicle(&a, &b), Some(false));
+        a.vin_masked = None;
+        assert_eq!(same_vehicle(&a, &b), None);
+    }
+
+    #[test]
+    fn a_slow_reading_stretches_the_window_by_the_clock_not_the_nominal_interval() {
+        // each read takes 3 s of real time on top of the 1 s wait: six samples span 20 s, not 5 s
+        let clock = std::cell::Cell::new(0u64);
+        let w = sample_supply(
+            &mut || {
+                clock.set(clock.get() + 3000);
+                Reading::Got(13.5)
+            },
+            6,
+            1000,
+            &mut |ms| clock.set(clock.get() + ms),
+            &mut || clock.get(),
+        );
+        let Reading::Got(w) = w else { panic!() };
+        assert_eq!(w.last().unwrap().at_ms - w[0].at_ms, 20_000);
+        // a clock that barely moves cannot satisfy the span check, whatever the nominal interval says
+        let w = sample_supply(&mut || Reading::Got(13.5), 6, 1000, &mut |_| {}, &mut || 0);
         assert_eq!(judge_supply(&w).status, Status::Fail);
     }
 

@@ -1247,7 +1247,13 @@ pub(crate) fn run_paced(
                 ));
             }
             Some(Cmd::Task(kind)) => {
-                let Some(e) = elm.as_mut() else { continue };
+                let Some(e) = elm.as_mut() else {
+                    send(Event::Task(
+                        kind,
+                        vec!["Not connected: connect to your vehicle first.".into()],
+                    ));
+                    continue;
+                };
                 live.clear();
                 use icarus_core::tasks::TaskKind;
                 let lines = match kind {
@@ -1256,9 +1262,18 @@ pub(crate) fn run_paced(
                         send(Event::Status(
                             "Before a flash: watching the battery for a few seconds...".into(),
                         ));
-                        icarus_obd::taskrun::flash_before(e, 6, &mut |ms| {
-                            std::thread::sleep(Duration::from_millis(ms))
-                        })
+                        let t0 = std::time::Instant::now();
+                        let mut said = icarus_obd::taskrun::flash_before(
+                            e,
+                            6,
+                            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+                            &mut || t0.elapsed().as_millis() as u64,
+                        );
+                        said.push(
+                            "The window reads only and keeps no record, so it cannot show an after: use `icarus preflight --external LABEL` (then `--after`) for that."
+                                .into(),
+                        );
+                        said
                     }
                     other => vec![format!("{} has nothing to read here.", other.title())],
                 };

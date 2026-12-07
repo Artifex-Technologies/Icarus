@@ -634,7 +634,7 @@ sends every kind of change at it and walks everything sent.
 - **`icarus preflight --external LABEL`** (ICA-117, `extflash.rs`): the read-only checks around an outside tool's flash
   (the flash is my own act, after Icarus disconnects; never a permission). Measured: the battery's level and steadiness over
   a sampled window against Toyota's window (13.5 V held, never below 11.8 V or above 16.0 V, T-SB-0134-16), and CALID/CVN;
-  each pass or fail, an unreadable reading failing. Everything that belongs to the flashing laptop and link is `confirm`.
+  each pass or fail, an unreadable reading failing (samples are stamped by the real clock; the 0.5 V tolerance around 13.5 V is Icarus's own, Toyota gives none; the before keeps the VIN masked and an after of another vehicle is refused). Everything that belongs to the flashing laptop and link is `confirm`.
   `--after` compares CALID/CVN, speed error and the limiter in words, and `--tires-changed` makes the saved tire factor 1.0
   (the ECU's own speed and odometer read true after such a flash, so a factor kept would correct twice).
 - **Nothing of it reaches a model**: no `icarus mcp` tool, so no immobilizer status or code goes to Norn or an assistant

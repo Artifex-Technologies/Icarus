@@ -325,6 +325,11 @@ impl Recipe {
             if kind == TaskKind::ChangeRevLimiter && p.redline.is_none() {
                 return Err("the rev-limiter task names no factory redline".into());
             }
+            for (name, v) in [("min", p.min), ("max", p.max), ("redline", p.redline)] {
+                if matches!(v, Some(x) if !x.is_finite() || x <= 0.0) {
+                    return Err(format!("the {word} task's {name} is not a number above 0"));
+                }
+            }
             if matches!((p.min, p.max), (Some(a), Some(b)) if a > b) {
                 return Err(format!("the {word} task's band is upside down"));
             }
@@ -433,6 +438,9 @@ pub fn cap_rev_limit(requested_rpm: f64, redline_rpm: f64, expert: bool) -> Resu
     if !requested_rpm.is_finite() || requested_rpm <= 0.0 {
         return Err("the rev limit is not a number above 0".into());
     }
+    if !redline_rpm.is_finite() || redline_rpm <= 0.0 {
+        return Err("the factory redline is not a number above 0".into());
+    }
     if requested_rpm > redline_rpm && !expert {
         return Err(format!(
             "{requested_rpm:.0} rpm is above the factory redline ({redline_rpm:.0} rpm): that is Expert only"
@@ -445,6 +453,9 @@ pub fn cap_rev_limit(requested_rpm: f64, redline_rpm: f64, expert: bool) -> Resu
 pub fn cap_speed_limit(requested_mph: f64, tire_rating_mph: f64) -> Result<f64, String> {
     if !requested_mph.is_finite() || requested_mph <= 0.0 {
         return Err("the speed limit is not a number above 0".into());
+    }
+    if !tire_rating_mph.is_finite() || tire_rating_mph <= 0.0 {
+        return Err("the tires' speed rating is not a number above 0".into());
     }
     let top = tire_rating_mph - SPEED_MARGIN_MPH;
     if requested_mph >= top {
@@ -610,7 +621,10 @@ pub fn change_rev_limiter(
     held: &[Range<usize>],
 ) -> Result<Edit, String> {
     let (e, p) = element_for(def, recipe, TaskKind::ChangeRevLimiter, held)?;
-    cap_rev_limit(rpm, p.redline.unwrap_or(f64::INFINITY), expert)?;
+    let redline = p
+        .redline
+        .ok_or("the rev-limiter task names no factory redline")?;
+    cap_rev_limit(rpm, redline, expert)?;
     set_one(def, rom, e, &p, rpm)
 }
 
@@ -901,6 +915,51 @@ mod tests {
         let err = change_rev_limiter(&def(), &mut r2, &recipe, 500.0, true, &[]).unwrap_err();
         assert!(err.contains("outside the recipe's band"), "{err}");
         assert_eq!(r2.bytes(), rom().bytes());
+    }
+
+    #[test]
+    fn the_caps_refuse_a_limit_that_is_not_a_number_above_zero() {
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -6000.0] {
+            assert!(cap_rev_limit(9000.0, bad, false).is_err(), "redline {bad}");
+            assert!(cap_rev_limit(9000.0, bad, true).is_err(), "redline {bad}");
+            assert!(cap_speed_limit(80.0, bad).is_err(), "rating {bad}");
+        }
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert!(cap_speedometer(1.0, bad).is_err(), "correction {bad}");
+        }
+        assert!(cap_speedometer(f64::NAN, 1.0).is_err());
+    }
+
+    #[test]
+    fn a_recipe_with_a_nan_or_non_positive_band_or_redline_is_refused() {
+        for (key, bad) in [
+            ("redline", "nan"),
+            ("redline", "inf"),
+            ("redline", "-1"),
+            ("min", "nan"),
+            ("max", "nan"),
+            ("max", "-5"),
+        ] {
+            let text = recipe_text("");
+            let text = if key == "redline" {
+                text.replace("redline = 6000", &format!("redline = {bad}"))
+            } else {
+                text.replacen(
+                    &format!("{key} = {}", if key == "min" { "40" } else { "120" }),
+                    &format!("{key} = {bad}"),
+                    1,
+                )
+            };
+            let r = Recipe::check(
+                text.as_bytes(),
+                DEF.as_bytes(),
+                &def(),
+                &[ID.to_string()],
+                &|_| true,
+                &[],
+            );
+            assert!(r.is_err(), "{key} = {bad} was accepted");
+        }
     }
 
     #[test]

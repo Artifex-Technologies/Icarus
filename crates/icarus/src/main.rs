@@ -959,6 +959,12 @@ struct Args {
 }
 
 fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
+    parse_args_with(a, with_value, &[])
+}
+
+/// `parse_args` with boolean flags that belong to one command only (so another command's `--after VALUE` is not
+/// swallowed as a flag).
+fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<Args, String> {
     let mut out = Args {
         pos: vec![],
         opts: vec![],
@@ -1006,11 +1012,9 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--nosave",
             "--prefer-gps",
             "--no-limit",
-            "--external",
-            "--after",
-            "--tires-changed",
         ]
         .contains(&a[i].as_str())
+            || flags.contains(&a[i].as_str())
         {
             out.opts.push((a[i][2..].to_string(), "yes".into()));
             i += 1;

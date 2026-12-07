@@ -57,7 +57,7 @@ impl TasksPage {
         if self.recipe.is_none() {
             ui.label(
                 RichText::new(
-                    "No verified recipe matches this ECU, so the tuning wizards (rev limiter, speed limiter, speedometer, fuel trims, compare, back to stock) are not offered.",
+                    "The window does not load recipes yet, and none is verified for this ECU, so the tuning wizards (rev limiter, speed limiter, speedometer, fuel trims, compare, back to stock) are not offered.",
                 )
                 .weak(),
             );
