@@ -2,10 +2,12 @@
 
 # Icarus
 
+[![License](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
+
 A vehicle tuning, learning and diagnostics tool for Linux: engine, transmission and other control modules (ECU, ECM, PCM,
 TCM). I'm building it to learn vehicle electronics hands-on while I build off-road vehicles.
 
-Part of the Artifex ecosystem (Labyrinth OS, Yggdrasil, Heimdall, Sarina, Daedalus...). Licensed MPL-2.0. Nothing from a real
+Part of the Artifex ecosystem (Labyrinth OS, Yggdrasil, Heimdall, Sarina, Daedalus...). Nothing from a real
 vehicle is ever in this repository: no VIN, ECU image, calibration or log (the VINs in the tests are made up).
 
 ## Screenshots
@@ -2548,9 +2550,9 @@ features, ever; Tasks, recipes and presets will not touch those tables (ICA-144 
 | [Daedalus_CAD](https://github.com/Artifex-Technologies/Daedalus_CAD) | 3D modelling and CAD (SketchUp-style) |
 | [Icarus](https://github.com/Artifex-Technologies/Icarus) | **this repository**: vehicle diagnostics and tuning |
 
-## Licence
+## Notices
 
-MPL-2.0, like the rest of the ecosystem. The reference projects I looked at are GPL or proprietary: Icarus takes ideas and
+The reference projects I looked at are GPL or proprietary: Icarus takes ideas and
 file formats from them, never code. The projects I share are references in the same way, whatever their license: nothing is
 copied from them, and [docs/REFERENCES.md](docs/REFERENCES.md) credits what Icarus learned from each. The one exception I
 chose is OBDex's public-domain (CC0) trouble-code texts, which Icarus bundles.
