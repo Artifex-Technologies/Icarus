@@ -1480,6 +1480,7 @@ dependencies = [
  "icarus-core",
  "libc",
  "miniz_oxide 0.8.9",
+ "roxmltree 0.20.0",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",

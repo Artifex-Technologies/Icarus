@@ -5,6 +5,11 @@ use crate::{connect, parse_args};
 use icarus_obd::realdash::{self, Packer, Server};
 use std::time::{Duration, Instant};
 
+/// The shortest time between polls: a hot loop on the link helps no dashboard.
+pub const MIN_EVERY_MS: u64 = 20;
+/// Polls that fail one after another before serving stops; until then the last values keep going out.
+const MAX_FAILURES: u32 = 5;
+
 pub const USAGE: &str =
     "usage: icarus realdash serve --adapter A [--bind ADDR[:PORT]] [--every MS] [--count N]
        icarus realdash xml [--out FILE]";
@@ -29,14 +34,35 @@ pub fn cmd_realdash(a: &[String]) -> Result<(), String> {
     }
 }
 
-fn serve(args: &crate::Args) -> Result<(), String> {
-    let addr = realdash::parse_bind(args.opt("bind").unwrap_or(""))?;
-    let every = Duration::from_millis(
+/// `--every` as a time: 100 ms without it, never under `MIN_EVERY_MS`.
+fn every(args: &crate::Args) -> Result<Duration, String> {
+    Ok(Duration::from_millis(
         args.opt("every")
             .map(|v| v.parse::<u64>().map_err(|_| "--every needs milliseconds"))
             .transpose()?
-            .unwrap_or(100),
-    );
+            .unwrap_or(100)
+            .max(MIN_EVERY_MS),
+    ))
+}
+
+/// A failed poll is said and counted; the `MAX_FAILURES`th one in a row is an error, a success starts the count over.
+fn tolerate(failures: &mut u32, r: Result<(), String>) -> Result<(), String> {
+    match r {
+        Ok(()) => *failures = 0,
+        Err(e) => {
+            *failures += 1;
+            eprintln!("a read failed ({failures} of {MAX_FAILURES}): {e}");
+            if *failures >= MAX_FAILURES {
+                return Err(format!("{MAX_FAILURES} reads in a row failed: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn serve(args: &crate::Args) -> Result<(), String> {
+    let addr = realdash::parse_bind(args.opt("bind").unwrap_or(""))?;
+    let every = every(args)?;
     let count = args
         .opt("count")
         .map(|v| v.parse::<u64>().map_err(|_| "--count needs a number"))
@@ -55,13 +81,14 @@ fn serve(args: &crate::Args) -> Result<(), String> {
     }
     let mut packer = Packer::default();
     let mut n = 0u64;
+    let mut failures = 0u32;
     loop {
         if icarus_obd::actuator::interrupted() {
             eprintln!("stopped (Ctrl+C)");
             return Ok(());
         }
         let t0 = Instant::now();
-        realdash::poll(&mut *link, &mut packer)?;
+        tolerate(&mut failures, realdash::poll(&mut *link, &mut packer))?;
         for f in packer.frames() {
             server.send(&f);
         }
@@ -72,5 +99,37 @@ fn serve(args: &crate::Args) -> Result<(), String> {
         if let Some(rest) = every.checked_sub(t0.elapsed()) {
             std::thread::sleep(rest);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_poll_interval_has_a_floor() {
+        let a = |v: &str| parse_args(&["--every".into(), v.into()], &["every"]).unwrap();
+        assert_eq!(every(&a("0")).unwrap(), Duration::from_millis(MIN_EVERY_MS));
+        assert_eq!(every(&a("5")).unwrap(), Duration::from_millis(MIN_EVERY_MS));
+        assert_eq!(every(&a("250")).unwrap(), Duration::from_millis(250));
+        assert!(every(&a("x")).is_err());
+        assert_eq!(
+            every(&parse_args(&[], &["every"]).unwrap()).unwrap(),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn a_few_failed_reads_in_a_row_are_ridden_out() {
+        let mut f = 0;
+        for _ in 0..MAX_FAILURES - 1 {
+            tolerate(&mut f, Err("timeout".into())).unwrap();
+        }
+        // one good read starts the count over
+        tolerate(&mut f, Ok(())).unwrap();
+        for _ in 0..MAX_FAILURES - 1 {
+            tolerate(&mut f, Err("timeout".into())).unwrap();
+        }
+        assert!(tolerate(&mut f, Err("timeout".into())).is_err());
     }
 }

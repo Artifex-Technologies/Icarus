@@ -7,8 +7,11 @@ use icarus_obd::dyno::{self, Run, Setup};
 use icarus_obd::{derived, drivelog, fuel, j1979, vin};
 use std::path::PathBuf;
 
+const MIN_SECONDS: f64 = 1.0;
+const MAX_SECONDS: f64 = 300.0;
+
 pub const USAGE: &str = "usage: icarus dyno setup [--vin VIN] [--weight LB --area SQFT --cd CD] [--crr 0.012] [--rotating PCT] [--limit RPM]
-       icarus dyno pull --adapter A [--vin VIN] [--label TEXT] [--gps SOURCE] [--seconds N]
+       icarus dyno pull --adapter A [--vin VIN] [--label TEXT] [--gps SOURCE] [--seconds N] [--no-limit]
        icarus dyno log FILE [--vin VIN] [--label TEXT] [--prefer-gps] [--nosave]
        icarus dyno list [--vin VIN]
        icarus dyno compare BEFORE AFTER [--vin VIN]   (a run's number from list, its label, or a file)";
@@ -133,6 +136,27 @@ fn keep(run: &Run, dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `--seconds`: 40 without it; a number from 1 to 300 (anything else is an error, a value outside is held to it).
+fn seconds(args: &crate::Args) -> Result<f64, String> {
+    let v = num(args, "seconds")?.unwrap_or(40.0);
+    if !v.is_finite() {
+        return Err("--seconds needs a number from 1 to 300".into());
+    }
+    Ok(v.clamp(MIN_SECONDS, MAX_SECONDS))
+}
+
+/// Stops a pull with no rev limit saved unless I said `--no-limit`: the recording only stops short of a limit it knows.
+fn require_limit(setup: &Setup, no_limit: bool) -> Result<(), String> {
+    if setup.rpm_limit.is_some() {
+        return Ok(());
+    }
+    if no_limit {
+        eprintln!("WARNING: no rev limit is saved, so nothing stops this recording short of it: lift well before the limiter yourself.");
+        return Ok(());
+    }
+    Err("no rev limit is saved for this vehicle, and the recording stops short of the limiter only when it knows it: icarus dyno setup --limit RPM (or --no-limit to pull without that stop, lifting well before the limiter yourself)".into())
+}
+
 fn pull(args: &crate::Args) -> Result<(), String> {
     println!("{}\n", dyno::SAFETY);
     let mut link = connect(args)?;
@@ -145,7 +169,8 @@ fn pull(args: &crate::Args) -> Result<(), String> {
     };
     let (vin, dir) = fuel::which_vehicle(Some(&vin))?;
     let (setup, drivetrain) = inputs(&vin, &dir)?;
-    let seconds = num(args, "seconds")?.unwrap_or(40.0);
+    require_limit(&setup, args.opt("no-limit").is_some())?;
+    let seconds = seconds(args)?;
     let follower = args
         .opt("gps")
         .map(icarus_obd::gps::Follower::start)
@@ -232,7 +257,9 @@ fn list(args: &crate::Args) -> Result<(), String> {
 }
 
 fn pick(which: &str, dir: &std::path::Path) -> Result<Run, String> {
-    if std::path::Path::new(which).is_file() {
+    // a file only when it is written as a path (a separator or .toml): a label like `stock` is never a file here
+    let as_path = which.contains(['/', '\\']) || which.ends_with(".toml");
+    if as_path && std::path::Path::new(which).is_file() {
         return Run::load(std::path::Path::new(which));
     }
     let runs = dyno::runs_in(dir);
@@ -305,6 +332,82 @@ mod tests {
     }
 
     #[test]
+    fn seconds_and_the_limit_are_held_to_sane_values() {
+        let a = |v: &str| parse_args(&["--seconds".into(), v.into()], &["seconds"]).unwrap();
+        assert_eq!(seconds(&a("0")).unwrap(), 1.0);
+        assert_eq!(seconds(&a("-5")).unwrap(), 1.0);
+        assert_eq!(seconds(&a("9999")).unwrap(), 300.0);
+        assert_eq!(seconds(&a("40")).unwrap(), 40.0);
+        assert!(seconds(&a("NaN")).is_err());
+        assert!(seconds(&a("inf")).is_err());
+        assert_eq!(
+            seconds(&parse_args(&[], &["seconds"]).unwrap()).unwrap(),
+            40.0
+        );
+        let mut s = Setup {
+            weight_lb: 4600.0,
+            frontal_area_ft2: 29.0,
+            cd: 0.38,
+            rolling_resistance: 0.012,
+            rotating_pct: 5.0,
+            rpm_limit: None,
+        };
+        assert!(require_limit(&s, false).unwrap_err().contains("--no-limit"));
+        assert!(require_limit(&s, true).is_ok());
+        s.rpm_limit = Some(5600.0);
+        assert!(require_limit(&s, false).is_ok());
+    }
+
+    #[test]
+    fn a_label_is_not_taken_for_a_file_in_the_current_folder() {
+        let dir = icarus_obd::TestDir::new("dyno-pick-file");
+        let mk = |label: &str| Run {
+            label: label.into(),
+            date: "2026-01-01 10:00:00".into(),
+            speed_from: "x".into(),
+            gear: None,
+            correction: 1.0,
+            corrected: true,
+            weight_lb: 4600.0,
+            points: vec![
+                icarus_obd::dyno::Point {
+                    rpm: 2000.0,
+                    hp: 100.0,
+                    lbft: 262.0,
+                },
+                icarus_obd::dyno::Point {
+                    rpm: 3000.0,
+                    hp: 150.0,
+                    lbft: 262.0,
+                },
+                icarus_obd::dyno::Point {
+                    rpm: 4000.0,
+                    hp: 190.0,
+                    lbft: 250.0,
+                },
+            ],
+            peak_hp: 190.0,
+            peak_hp_rpm: 4000.0,
+            peak_lbft: 262.0,
+            peak_lbft_rpm: 2000.0,
+            band_pct: 5.0,
+            notes: vec![],
+        };
+        let f = mk("stock").save(dir.path()).unwrap();
+        assert_eq!(
+            pick(f.to_str().unwrap(), dir.path()).unwrap().label,
+            "stock"
+        );
+        assert_eq!(pick("stock", dir.path()).unwrap().label, "stock");
+        // a bare name is looked up as a label, never as a file: a missing label stays an error
+        assert!(pick("stock.toml", dir.path()).is_err());
+        let mut bad = mk("bad");
+        bad.points.clear();
+        let g = bad.save(dir.path()).unwrap();
+        assert!(pick(g.to_str().unwrap(), dir.path()).is_err());
+    }
+
+    #[test]
     fn runs_are_picked_by_number_or_label() {
         let dir = icarus_obd::TestDir::new("dyno-pick");
         let mk = |label: &str, date: &str| Run {
@@ -315,7 +418,13 @@ mod tests {
             correction: 1.0,
             corrected: true,
             weight_lb: 4600.0,
-            points: vec![],
+            points: [2000.0, 3000.0, 4000.0]
+                .map(|rpm| icarus_obd::dyno::Point {
+                    rpm,
+                    hp: 100.0,
+                    lbft: 262.0,
+                })
+                .to_vec(),
             peak_hp: 200.0,
             peak_hp_rpm: 5000.0,
             peak_lbft: 200.0,

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RealDashCAN version="2">
+  <frames>
+    <frame id="3200" signed="true" readOnly="true" timeout="3000">
+      <value targetId="37" offset="0" length="2"></value>
+      <value name="Vehicle speed" units="km/h" offset="2" length="2" conversion="V*0.1"></value>
+      <value name="Coolant temperature" units="C" offset="4" length="2" conversion="V*0.1"></value>
+      <value name="Intake air temperature" units="C" offset="6" length="2" conversion="V*0.1"></value>
+    </frame>
+    <frame id="3201" signed="true" readOnly="true" timeout="3000">
+      <value name="Throttle position" offset="0" length="2" conversion="V*0.1"></value>
+      <value name="Engine load" offset="2" length="2" conversion="V*0.1"></value>
+      <value name="Manifold pressure" offset="4" length="2" conversion="V*0.1"></value>
+      <value name="Air flow" offset="6" length="2" conversion="V*0.01"></value>
+    </frame>
+    <frame id="3202" signed="true" readOnly="true" timeout="3000">
+      <value name="Timing advance" offset="0" length="2" conversion="V*0.1"></value>
+      <value name="Module voltage" offset="2" length="2" conversion="V*0.001"></value>
+      <value name="Barometric pressure" offset="4" length="2" conversion="V*0.1"></value>
+      <value name="Fuel level" offset="6" length="2" conversion="V*0.1"></value>
+    </frame>
+    <frame id="3203" signed="true" readOnly="true" timeout="3000">
+      <value name="Short-term fuel trim, bank 1" offset="0" length="2" conversion="V*0.1"></value>
+      <value name="Long-term fuel trim, bank 1" offset="2" length="2" conversion="V*0.1"></value>
+      <value name="Oil temperature" units="C" offset="4" length="2" conversion="V*0.1"></value>
+      <value name="Accelerator pedal position" offset="6" length="2" conversion="V*0.1"></value>
+    </frame>
+  </frames>
+</RealDashCAN>

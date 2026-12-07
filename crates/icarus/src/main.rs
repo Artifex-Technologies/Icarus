@@ -386,30 +386,10 @@ course, and never run past the rev limiter.
   icarus dyno setup [--vin VIN] [--weight LB --area SQFT --cd CD] [--crr 0.012] [--rotating PCT] [--limit RPM]
                                              the vehicle's weight with driver and fuel, frontal area, drag and rolling
                                              resistance, kept per vehicle (dyno.toml in its folder); with none given, shows them
-  icarus dyno pull --adapter A [--vin VIN] [--label TEXT] [--gps SOURCE] [--seconds N]
-                                             polls only engine speed and road speed, as fast as the link answers, and works the
-                                             pull into wheel hp and lb-ft against rpm (speed from rpm through the saved tires and
-                                             gear ratios when the gear holds), corrected for air (IAT and baro, SAE J1349 style)
-  icarus dyno log FILE [--vin VIN] [--label TEXT] [--prefer-gps] [--nosave]
-                                             the same for each pull found in a drive recording
-  icarus dyno list [--vin VIN]               the runs kept, with their error bands
-  icarus dyno compare BEFORE AFTER [--vin VIN]
-                                             two runs side by side: whether the change is larger than the bands together
-
-RealDash (live values to a dashboard app over TCP; read-only towards the vehicle, ICA-245):
-  icarus realdash serve --adapter A [--bind ADDR[:PORT]] [--every MS] [--count N]
-                                             RealDash CAN frames (0x44, ids 3200 to 3203) to RealDash on a phone, tablet or Pi dash.
-                                             Binds only the address I name, 127.0.0.1 without --bind
-  icarus realdash xml [--out FILE]           the channel description file RealDash loads
-
-Pulls (a rough dyno from the engine speed and road speed the vehicle gives; reads only; nothing is sent beyond what Icarus reads
-anyway, ICA-122): an estimate with a stated error band, for comparing runs, never for a number to quote. Pull only on a closed
-course, and never run past the rev limiter.
-  icarus dyno setup [--vin VIN] [--weight LB --area SQFT --cd CD] [--crr 0.012] [--rotating PCT] [--limit RPM]
-                                             the vehicle's weight with driver and fuel, frontal area, drag and rolling
-                                             resistance, kept per vehicle (dyno.toml in its folder); with none given, shows them
-  icarus dyno pull --adapter A [--vin VIN] [--label TEXT] [--gps SOURCE] [--seconds N]
-                                             polls only engine speed and road speed, as fast as the link answers, and works the
+  icarus dyno pull --adapter A [--vin VIN] [--label TEXT] [--gps SOURCE] [--seconds N] [--no-limit]
+                                             polls only engine speed and road speed, as fast as the link answers (1 to 300 seconds, 40 without
+                                             --seconds), stops 300 rpm under the rev limit saved with setup --limit (needed, or
+                                             --no-limit; the limit cannot stop the driver, who lifts), and works the
                                              pull into wheel hp and lb-ft against rpm (speed from rpm through the saved tires and
                                              gear ratios when the gear holds), corrected for air (IAT and baro, SAE J1349 style)
   icarus dyno log FILE [--vin VIN] [--label TEXT] [--prefer-gps] [--nosave]
@@ -980,6 +960,7 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--le",
             "--nosave",
             "--prefer-gps",
+            "--no-limit",
         ]
         .contains(&a[i].as_str())
         {

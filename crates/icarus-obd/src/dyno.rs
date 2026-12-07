@@ -20,6 +20,10 @@
 //!
 //! Only reads: the recorder asks for engine speed and road speed (`record_pull`), values Icarus already reads, and
 //! nothing is sent to the vehicle that is not a read. A pull is done on a closed course, and never past the rev limiter.
+//! The saved rev limit only stops the recording `STOP_BELOW_LIMIT_RPM` under it and leaves the points near it out of
+//! the curve: it cannot stop the driver, who lifts. The simulated pulls in the tests are a self-consistency check of
+//! the arithmetic (they share its force model), not a validation: repeat real runs agreeing within their bands, and a
+//! real pull on a known vehicle, are still to be shown.
 
 use crate::derived::Drivetrain;
 use crate::drivelog::Series;
@@ -56,6 +60,13 @@ pub const MIN_PULL_S: f64 = 2.5;
 const GAP_S: f64 = 2.0;
 /// Points this close under a set rev limit are left out (the fuel cut comes first).
 const LIMIT_MARGIN_RPM: f64 = 150.0;
+/// A pull holds at most this many rows (a real one, even at a fast link's rate, is a few hundred): more is not a pull,
+/// and keeps a hand-made or very long log from taking long.
+pub const MAX_PULL_ROWS: usize = 2000;
+/// The rev limit is kept clear of by this much when recording: the recording stops there.
+pub const STOP_BELOW_LIMIT_RPM: f64 = 300.0;
+/// Longest a label is kept in a run's file name.
+const LABEL_FILE_CHARS: usize = 40;
 const FULL_THROTTLE: f64 = 70.0;
 const FULL_PEDAL: f64 = 90.0;
 
@@ -240,6 +251,20 @@ pub fn analyze(
     if pull.samples.len() < 8 {
         return Err("too few readings in this pull (at least 8 are needed)".into());
     }
+    if pull.samples.len() > MAX_PULL_ROWS {
+        return Err(format!(
+            "too many readings in this pull ({}; at most {MAX_PULL_ROWS}): that is not one pull",
+            pull.samples.len()
+        ));
+    }
+    if pull
+        .samples
+        .iter()
+        .any(|s| !(s.t.is_finite() && s.rpm.is_finite() && s.kmh.is_finite()))
+        || pull.samples.windows(2).any(|w| w[1].t < w[0].t)
+    {
+        return Err("the readings of this pull are not numbers in time order".into());
+    }
     let mut notes = vec![ROUGH.to_string()];
     let gear = drivetrain.and_then(|d| gear_of(pull, d));
     let (speeds, speed_from, step_ms, window): (Vec<f64>, &str, f64, f64) = match (gear, drivetrain)
@@ -295,29 +320,32 @@ pub fn analyze(
     let m_eff = m * (1.0 + setup.rotating_pct / 100.0);
     let cda = setup.cd * setup.frontal_area_ft2 * FT2_M2;
     let t: Vec<f64> = pull.samples.iter().map(|s| s.t).collect();
+    let t0 = t[0];
+    // sums over a window from prefix sums (time from the first row), so each row costs a search, not a scan
+    let (mut ps_t, mut ps_v, mut ps_tt, mut ps_tv) = (vec![0.0], vec![0.0], vec![0.0], vec![0.0]);
+    for (x, v) in t.iter().zip(&speeds) {
+        let x = x - t0;
+        ps_t.push(ps_t.last().unwrap() + x);
+        ps_v.push(ps_v.last().unwrap() + v);
+        ps_tt.push(ps_tt.last().unwrap() + x * x);
+        ps_tv.push(ps_tv.last().unwrap() + x * v);
+    }
     let mut pts: Vec<(f64, f64, f64)> = vec![]; // rpm, wheel hp, acceleration
     for i in 0..t.len() {
         // acceleration: slope of speed over the window around this row
-        let idx: Vec<usize> = (0..t.len())
-            .filter(|&j| (t[j] - t[i]).abs() <= window / 2.0)
-            .collect();
-        if idx.len() < 3 {
+        let lo = t.partition_point(|&x| x < t[i] - window / 2.0);
+        let hi = t.partition_point(|&x| x <= t[i] + window / 2.0);
+        if hi < lo + 3 {
             continue;
         }
-        let n = idx.len() as f64;
-        let (mt, mv) = (
-            idx.iter().map(|&j| t[j]).sum::<f64>() / n,
-            idx.iter().map(|&j| speeds[j]).sum::<f64>() / n,
-        );
-        let var: f64 = idx.iter().map(|&j| (t[j] - mt).powi(2)).sum();
+        let n = (hi - lo) as f64;
+        let (st, sv) = (ps_t[hi] - ps_t[lo], ps_v[hi] - ps_v[lo]);
+        let (mt, mv) = (st / n, sv / n);
+        let var = ps_tt[hi] - ps_tt[lo] - n * mt * mt;
         if var <= 1e-9 {
             continue;
         }
-        let a = idx
-            .iter()
-            .map(|&j| (t[j] - mt) * (speeds[j] - mv))
-            .sum::<f64>()
-            / var;
+        let a = (ps_tv[hi] - ps_tv[lo] - n * mt * mv) / var;
         let v = mv;
         if a <= 0.0 || v < 3.0 {
             continue;
@@ -440,6 +468,7 @@ impl Run {
         let name: String = self
             .label
             .chars()
+            .take(LABEL_FILE_CHARS)
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         let mut f = runs.join(format!("{stamp}-{name}.toml"));
@@ -449,17 +478,56 @@ impl Run {
             n += 1;
         }
         let body = toml::to_string(self).map_err(|e| e.to_string())?;
+        // written whole under another name and renamed, so a failed write never leaves half a run
+        let tmp = f.with_extension("tmp");
         std::fs::write(
-            &f,
+            &tmp,
             format!("# Icarus: a rough dyno run (an estimate with a stated error band).\n{body}"),
         )
+        .and_then(|_| std::fs::rename(&tmp, &f))
         .map_err(|e| format!("{}: {e}", f.display()))?;
         Ok(f)
     }
 
+    /// A run read back must be usable: numbers that are numbers, and a curve to compare.
+    pub fn check(&self) -> Result<(), String> {
+        let ok = |v: f64| v.is_finite();
+        if self.points.len() < 3 {
+            return Err("fewer than 3 points".into());
+        }
+        if !self
+            .points
+            .iter()
+            .all(|p| ok(p.rpm) && ok(p.hp) && ok(p.lbft) && p.rpm > 0.0)
+        {
+            return Err("a point is not a number".into());
+        }
+        if !self.points.windows(2).all(|w| w[0].rpm < w[1].rpm) {
+            return Err("the points are not in rising engine speed order".into());
+        }
+        if ![
+            self.peak_hp,
+            self.peak_hp_rpm,
+            self.peak_lbft,
+            self.peak_lbft_rpm,
+            self.weight_lb,
+            self.correction,
+        ]
+        .into_iter()
+        .all(ok)
+            || !ok(self.band_pct)
+            || self.band_pct < 0.0
+        {
+            return Err("a peak, the weight, the correction or the band is not a number".into());
+        }
+        Ok(())
+    }
+
     pub fn load(file: &Path) -> Result<Run, String> {
         let t = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        toml::from_str(&t).map_err(|e| format!("{}: {e}", file.display()))
+        let r: Run = toml::from_str(&t).map_err(|e| format!("{}: {e}", file.display()))?;
+        r.check().map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(r)
     }
 }
 
@@ -565,7 +633,11 @@ pub fn pulls_in_series(s: &Series, prefer_gps: bool) -> Vec<Pull> {
         if let (Some(&a), Some(&b)) = (rows.first(), rows.last()) {
             let (r0, r1) = (s.cols[rpm][a].unwrap_or(0.0), s.cols[rpm][b].unwrap_or(0.0));
             let dt = s.t[b] - s.t[a];
-            if dt >= MIN_PULL_S && r1 - r0 >= MIN_SPAN_RPM && (r1 - r0) / dt >= MIN_RISE_RPM_S {
+            if rows.len() <= MAX_PULL_ROWS
+                && dt >= MIN_PULL_S
+                && r1 - r0 >= MIN_SPAN_RPM
+                && (r1 - r0) / dt >= MIN_RISE_RPM_S
+            {
                 out.push(Pull {
                     samples: rows
                         .iter()
@@ -634,6 +706,7 @@ fn span(p: &Pull) -> f64 {
 /// Records a pull: engine speed and road speed (GPS speed from `gps` instead, when it gives one) as fast as the link
 /// answers, until the engine speed has risen `MIN_SPAN_RPM` and fallen back 400 rpm, `stop` says so, `max_s` passes, or
 /// the engine speed gets within 300 rpm of the rev limit `limit` (it stops there: it is not for running up to it).
+/// The speed comes from one source for the whole pull (GPS if it gave one on the first row, else the vehicle's own).
 /// Only service 01 reads, which Icarus does everywhere else; nothing is written.
 pub fn record_pull(
     link: &mut dyn crate::link::Link,
@@ -653,7 +726,9 @@ pub fn record_pull(
     let start = std::time::Instant::now();
     let mut samples: Vec<Sample> = vec![];
     let (mut lo, mut hi) = (f64::MAX, 0.0f64);
-    let mut used_gps = false;
+    // one source for the whole pull, decided by the first row: GPS when it gives a speed then, else the vehicle's own;
+    // a row without the chosen source is left out, never filled from the other
+    let mut used_gps: Option<bool> = None;
     while !stop() && start.elapsed().as_secs_f64() <= max_s {
         let all = if link.obd_on_uds() {
             crate::j1979_2::read_many(link, &[0x0C, 0x0D])
@@ -668,8 +743,9 @@ pub fn record_pull(
                 .map(|x| x.value)
         };
         let from_gps = gps.and_then(|g| g());
-        if let (Some(rpm), Some(kmh)) = (value(0x0C), from_gps.or(value(0x0D))) {
-            used_gps |= from_gps.is_some();
+        let use_gps = *used_gps.get_or_insert(from_gps.is_some());
+        let speed = if use_gps { from_gps } else { value(0x0D) };
+        if let (Some(rpm), Some(kmh)) = (value(0x0C), speed) {
             samples.push(Sample {
                 t: start.elapsed().as_secs_f64(),
                 rpm,
@@ -677,7 +753,7 @@ pub fn record_pull(
             });
             lo = lo.min(rpm);
             hi = hi.max(rpm);
-            if limit.is_some_and(|l| rpm >= l - 300.0)
+            if limit.is_some_and(|l| rpm >= l - STOP_BELOW_LIMIT_RPM)
                 || (hi - lo >= MIN_SPAN_RPM && rpm < hi - 400.0)
             {
                 break;
@@ -688,7 +764,7 @@ pub fn record_pull(
         samples,
         iat_c,
         baro_kpa,
-        gps: used_gps,
+        gps: used_gps.unwrap_or(false),
     })
 }
 
@@ -825,6 +901,109 @@ mod tests {
         s.rpm_limit = Some(4500.0);
         let run = analyze(&simulate(10.0, false), &s, Some(&drivetrain()), "x", DATE).unwrap();
         assert!(run.points.iter().all(|p| p.rpm < 4400.0));
+    }
+
+    #[test]
+    fn a_very_long_or_unordered_or_non_finite_pull_is_refused_and_a_long_one_is_quick() {
+        let mut pull = simulate(10.0, false);
+        let t0 = std::time::Instant::now();
+        // the same climb at a tenth of the spacing, up to the cap
+        let fine: Vec<Sample> = (0..MAX_PULL_ROWS)
+            .map(|i| {
+                let f = i as f64 / MAX_PULL_ROWS as f64;
+                Sample {
+                    t: f * 30.0,
+                    rpm: 2000.0 + 3000.0 * f,
+                    kmh: 40.0 + 60.0 * f,
+                }
+            })
+            .collect();
+        let long = Pull {
+            samples: fine,
+            ..pull.clone()
+        };
+        let _ = analyze(&long, &setup(), None, "x", DATE);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        let mut over = long.clone();
+        over.samples.push(*over.samples.last().unwrap());
+        assert!(analyze(&over, &setup(), None, "x", DATE)
+            .unwrap_err()
+            .contains("too many"));
+        pull.samples[3].rpm = f64::NAN;
+        assert!(analyze(&pull, &setup(), None, "x", DATE).is_err());
+        let mut back = simulate(10.0, false);
+        back.samples[4].t = 0.0;
+        assert!(analyze(&back, &setup(), None, "x", DATE)
+            .unwrap_err()
+            .contains("time order"));
+        // a drive log with a climb longer than the cap has no pull in it
+        let mut s = Series {
+            names: vec!["Engine speed [rpm]".into(), "Vehicle speed [km/h]".into()],
+            cols: vec![vec![], vec![]],
+            ..Default::default()
+        };
+        for i in 0..MAX_PULL_ROWS + 500 {
+            s.t.push(i as f64 * 0.05);
+            s.cols[0].push(Some(1500.0 + i as f64 * 3.0));
+            s.cols[1].push(Some(30.0 + i as f64 * 0.01));
+        }
+        assert!(pulls_in_series(&s, false).is_empty());
+    }
+
+    #[test]
+    fn a_pull_takes_its_speed_from_one_source_only() {
+        use crate::elm::Elm;
+        use crate::sim::SimCar;
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        // GPS gives a speed for the first reads, then loses its fix
+        let calls = std::cell::Cell::new(0);
+        let gps = || {
+            calls.set(calls.get() + 1);
+            (calls.get() <= 3).then_some(777.0)
+        };
+        let seen = std::cell::Cell::new(0);
+        let stop = || {
+            seen.set(seen.get() + 1);
+            seen.get() > 8
+        };
+        let pull = record_pull(&mut elm, Some(&gps), None, 30.0, &stop).unwrap();
+        assert!(pull.gps);
+        assert_eq!(pull.samples.len(), 3);
+        assert!(pull.samples.iter().all(|s| s.kmh == 777.0));
+        // no GPS at the start: the vehicle's own speed for the whole pull
+        let none = || None;
+        let seen = std::cell::Cell::new(0);
+        let stop = || {
+            seen.set(seen.get() + 1);
+            seen.get() > 3
+        };
+        let pull = record_pull(&mut elm, Some(&none), None, 30.0, &stop).unwrap();
+        assert!(!pull.gps && !pull.samples.is_empty());
+    }
+
+    #[test]
+    fn a_long_label_keeps_a_short_file_name_and_a_bad_run_file_is_not_loaded() {
+        let dir = crate::TestDir::new("dyno-label");
+        let pull = simulate(10.0, false);
+        let mut run =
+            analyze(&pull, &setup(), Some(&drivetrain()), &"x".repeat(400), DATE).unwrap();
+        let f = run.save(dir.path()).unwrap();
+        assert!(f.file_name().unwrap().len() < 80);
+        assert_eq!(Run::load(&f).unwrap().label.len(), 400);
+        // no leftovers of the atomic write
+        assert!(std::fs::read_dir(dir.path().join(RUNS_DIR))
+            .unwrap()
+            .flatten()
+            .all(|e| e.path().extension().is_some_and(|x| x == "toml")));
+        run.points.clear();
+        let g = run.save(dir.path()).unwrap();
+        assert!(Run::load(&g).unwrap_err().contains("fewer than 3"));
+        let mut run = analyze(&pull, &setup(), Some(&drivetrain()), "n", DATE).unwrap();
+        run.points[1].hp = f64::NAN;
+        let h = run.save(dir.path()).unwrap();
+        assert!(Run::load(&h).is_err());
+        // and the ones that do not load are left out of the list
+        assert_eq!(runs_in(dir.path()).len(), 1);
     }
 
     #[test]
