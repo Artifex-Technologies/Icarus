@@ -40,6 +40,19 @@ pub mod ecuswap;
 pub mod elm;
 pub mod extflash;
 pub mod fence;
+// The simulator-only flash code (ICA-157): built only for this crate's tests or with the `flash-sim` feature, which no
+// default build turns on.
+#[cfg(any(test, feature = "flash-sim"))]
+pub mod flash;
+
+/// A build without the `flash-sim` feature has no flash code at all (ICA-157): no transfer path, no restore gate, no
+/// simulated ECU to write to.
+///
+/// ```compile_fail
+/// use icarus_obd::flash;
+/// ```
+#[cfg(not(feature = "flash-sim"))]
+pub const NO_FLASH_CODE: () = ();
 pub mod fuel;
 pub mod fuel_correction;
 pub mod garage;
@@ -86,11 +99,13 @@ pub mod sessionread;
 pub mod settings;
 pub mod sim;
 pub mod simecu;
+pub mod simtime;
 pub mod slcan;
 pub mod snapshot;
 pub mod socketcan;
 pub mod systree;
 pub mod taskrun;
+pub mod timing;
 pub mod uds;
 pub mod units;
 pub mod vehicledata;

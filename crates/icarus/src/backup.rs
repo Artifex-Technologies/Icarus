@@ -6,7 +6,7 @@ use icarus_obd::backup::{self, Part};
 
 const USAGE: &str = "usage: icarus backup import --tool NAME --label LABEL [--tool-version V] [--part-number P]
                               [--main-cal-id ID] [--main-cvn CVN] [--sub-cal-id ID] [--sub-cvn CVN] [--vin VIN]
-                              [--photo PATH] PART=FILE...
+                              [--photo PATH] [--mcu-marking TEXT] [--bench-label LABEL] PART=FILE...
            (PART is main, sub or eeprom; the same PART given twice is two independent reads; more reads
             may be added to a label later; the files are kept byte for byte, read-only)
        icarus backup list
@@ -52,6 +52,8 @@ fn import(a: &[String]) -> Result<(), String> {
             "sub-cvn",
             "vin",
             "photo",
+            "mcu-marking",
+            "bench-label",
         ],
     )?;
     let own = |k: &str| args.opt(k).map(str::to_string);
@@ -75,6 +77,8 @@ fn import(a: &[String]) -> Result<(), String> {
             sub_cvn: own("sub-cvn"),
             vin: own("vin"),
             photo: own("photo"),
+            mcu_marking: own("mcu-marking"),
+            bench_label: own("bench-label"),
         },
     };
     let st = backup::import_in(&backup::library(), &req)?;

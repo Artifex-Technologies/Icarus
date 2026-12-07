@@ -96,6 +96,12 @@ pub struct Identity {
     /// Where the photo of the MCU is (a path only; the photo is not copied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo: Option<String>,
+    /// The MCU's marking as read off the chip (ICA-157's same-hardware check; ICA-193).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcu_marking: Option<String>,
+    /// The bench label (ICA-194) of a spare ECU on the bench; None for a vehicle's own ECU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench_label: Option<String>,
 }
 
 impl Identity {
@@ -119,7 +125,9 @@ impl Identity {
             sub_calibration_id,
             sub_cvn,
             vin,
-            photo
+            photo,
+            mcu_marking,
+            bench_label
         );
         Ok(())
     }
@@ -539,6 +547,28 @@ impl Backup {
         }
     }
 
+    /// A verified part's bytes for a whole restore (`flash`): the secret part too, and only from a part verified now
+    /// (two equal reads, every file as kept). Built only with the simulator-only flash code: the default build holds no
+    /// way to read the secret part back out.
+    #[cfg(any(test, feature = "flash-sim"))]
+    pub(crate) fn restore_bytes(&self, part: Part) -> Result<Vec<u8>, String> {
+        let st = self.status();
+        match st.parts.iter().find(|p| p.part == part) {
+            None => Err(format!("no {} kept", part.name())),
+            Some(PartStatus {
+                state: State::Unverified(w),
+                ..
+            }) => Err(format!("{} is unverified ({w})", part.name())),
+            Some(_) => self.intact(self.reads_of(part)[0]),
+        }
+    }
+
+    /// The SHA-256 the vault recorded for a part (what a restore's image must hash to).
+    #[cfg(any(test, feature = "flash-sim"))]
+    pub(crate) fn stored_sha(&self, part: Part) -> Option<String> {
+        self.reads_of(part).first().map(|r| r.sha256.clone())
+    }
+
     /// What may be said of it: no secret part's hash, no VIN whole.
     pub fn lines(&self) -> Vec<String> {
         self.lines_with(&self.status())
@@ -578,6 +608,8 @@ impl Backup {
             show("sub CVN", &i.sub_cvn),
             vin,
             show("MCU photo", &i.photo),
+            show("MCU marking", &i.mcu_marking),
+            show("bench label", &i.bench_label),
         ]
         .into_iter()
         .flatten()
@@ -747,6 +779,8 @@ mod tests {
                 sub_cvn: Some("11223344".into()),
                 vin: Some(crate::sim::VIN.into()),
                 photo: Some("/photos/mcu.jpg".into()),
+                mcu_marking: None,
+                bench_label: None,
             },
         }
     }

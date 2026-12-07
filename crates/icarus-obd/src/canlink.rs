@@ -307,6 +307,19 @@ impl<F: Frames> CanLink<F> {
         &mut self.bus
     }
 
+    /// Reads P2* from a module's positive answer to a session change (`50 xx P2 P2*`, `timing::SessionTimes`) and waits
+    /// that long (plus `policy`'s margin, at most its cap) after each "response pending" from now on; an answer without
+    /// the record sets the policy's fallback (5 s by default). Returns the wait now in force (ICA-152).
+    pub fn note_session_answer(
+        &mut self,
+        answer: &[u8],
+        policy: &crate::timing::Policy,
+    ) -> Duration {
+        let times = crate::timing::SessionTimes::from_session_answer(answer);
+        self.timing.pending = policy.pending(times);
+        self.timing.pending
+    }
+
     /// `connect` with other waits.
     pub fn with_timing(mut bus: F, name: &str, timing: Timing) -> Result<Self, ObdError> {
         // ICA-107, before the first frame: the bus's error reports asked for, and an interface already in trouble (or
@@ -1002,9 +1015,24 @@ pub struct SimBus {
     /// 4000 bytes).
     pub echo: Option<u32>,
     trouble: Option<BusTrouble>,
+    /// A module with a clock on this bus (`with_timed`, ICA-152).
+    timed: Option<crate::simtime::Timed>,
 }
 
 impl SimBus {
+    /// Puts a module with a clock on the bus (ICA-152): requests to `timed.tx` go to it, not to the simulated car, and
+    /// its answers come back from `timed.rx` at scaled real times (each frame's `at` is when it was released, in seconds
+    /// from the module's start), a silent module taking the whole of a `recv`'s timeout. Single-frame requests only.
+    pub fn with_timed(mut self, timed: crate::simtime::Timed) -> SimBus {
+        self.timed = Some(timed);
+        self
+    }
+
+    /// The module with a clock, to look at.
+    pub fn timed(&self) -> Option<&crate::simtime::Timed> {
+        self.timed.as_ref()
+    }
+
     /// A report from the interface (ICA-107), as a test makes one up: taken by the link the next time it asks.
     pub fn report(&mut self, t: BusTrouble) {
         self.trouble = Some(t);
@@ -1026,6 +1054,7 @@ impl SimBus {
             fd: None,
             echo: None,
             trouble: None,
+            timed: None,
         }
     }
 
@@ -1153,6 +1182,15 @@ impl Frames for SimBus {
             self.trouble = Some(t);
             return Ok(());
         }
+        if let Some(t) = self.timed.as_mut().filter(|t| t.tx == f.id) {
+            if let Some(&pci) = f.data.first() {
+                let n = (pci & 0x0F) as usize;
+                if pci >> 4 == 0 && n > 0 && f.data.len() > n {
+                    t.request(&f.data[1..=n]);
+                }
+            }
+            return Ok(());
+        }
         let ext = match self.car.gateway() {
             Some(g) if g == f.id => f.data.first().copied(),
             _ => None,
@@ -1224,8 +1262,23 @@ impl Frames for SimBus {
         Ok(())
     }
 
-    fn recv(&mut self, _timeout: Duration) -> io::Result<Option<Frame>> {
-        Ok(self.out.pop_front())
+    fn recv(&mut self, timeout: Duration) -> io::Result<Option<Frame>> {
+        if let Some(f) = self.out.pop_front() {
+            return Ok(Some(f));
+        }
+        let Some(t) = self.timed.as_mut() else {
+            return Ok(None);
+        };
+        let Some((at, msg)) = t.next(timeout) else {
+            return Ok(None);
+        };
+        let mut frames: VecDeque<Frame> = Self::frames(t.rx, None, &msg).into();
+        for f in frames.iter_mut() {
+            f.at = at;
+        }
+        let first = frames.pop_front();
+        self.out.extend(frames);
+        Ok(first)
     }
 
     fn voltage(&mut self) -> Option<f64> {

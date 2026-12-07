@@ -72,6 +72,9 @@ docs/plans/BACKLOG.md and docs/plans/LOG.md (private; ask the owner).
   works; nothing is copied from them (no code, no data), and docs/REFERENCES.md credits what was learned from each. One
   exception, my choice (2026-11-27): OBDex's CC0 trouble-code texts stay bundled (crates/icarus-obd/data/obdex). Any other
   bundled data needs my decision the same way.
+- `crates/icarus-obd/src/flash.rs` (ICA-157) is the write path, simulator only: it compiles for tests or the non-default
+  `flash-sim` feature, never in the installed build, and refuses every real link and family. Never enable the feature in the
+  recipe, and never add an entry that reaches it from the command, the window or `icarus mcp`.
 - `crates/icarus-obd/src/uds.rs` lets only reading services out; each write lives in its own module behind its allow-list.
 - `crates/icarus-obd/src/discover.rs` (ICA-125) asks a module what it has (`09 00`, `19 0A`, `22 F180-F1FF`, the `21` bit
   maps of a make that keeps them) through a default-deny allow-list of its own (`discover::allowed`, the link

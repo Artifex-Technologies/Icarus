@@ -587,7 +587,8 @@ or adapter.
    still has its recorded SHA-256. A second read one bit different leaves it "unverified" (both kept). The same file given
    twice is not two reads.
 3. **The identity record**: the label's part number, both calibration IDs and CVNs (main and Sub), the VIN, the MCU photo's
-   path (not the photo), and the tool and its version. The VIN is shown masked.
+   path (not the photo), the MCU's marking and ICA-194's bench label (`--mcu-marking`, `--bench-label`, ICA-157), and the tool and
+   its version. The VIN is shown masked.
 4. **Secret.** The EEPROM and immobilizer area is kept byte for byte, never decoded or edited. It is stored as `eeprom-N.secret`,
    never exported, its SHA-256 never shown, and `backup::refuse_secret` is what a page asks before it opens a file: the one
    reader of a chosen image file, `identity::read`, asks it for every caller (set at the start of the window and the command by
@@ -603,12 +604,60 @@ or adapter.
 The immobilizer rules (my decisions, 2026-11-27), which every later write and tool follows:
 
 - The immobilizer region is a secret: kept, never shown or decoded.
-- It is written only by a whole restore of the vehicle's own verified backup, writing it back unchanged (ICA-157's gate; not
-  built). Nothing else ever writes it.
+- It is written only by a whole restore of the vehicle's own verified backup, writing it back unchanged (ICA-157's gate; built
+  for the simulator only, below). Nothing else ever writes it.
 - No bypass. No virginizing. No editing immobilizer or key data.
 - No creating a pairing or registering keys from scratch: that stays Toyota's Techstream/TIS.
 - No reverse-engineered immobilizer security.
 - Boot-mode writes only to calibration sectors or bench recovery.
+
+## The write path, simulator only (ICA-157) and its timing (ICA-152)
+
+`crates/icarus-obd/src/flash.rs` is the write path built and tried before any real ECU is written to. It compiles only for the
+crate's tests or with the non-default `flash-sim` feature, which the `icarus-git` recipe never enables and no other crate turns
+on, so `cargo build --release` holds no transfer code, restore gate or simulated ECU (a `compile_fail` doctest on
+`icarus_obd::flash` and a test that no `icarus mcp` tool names a flash or a restore). Every path in it refuses a real link:
+`allowed_target` takes only `sim`, `sim:bench` and `sim:j2534`, `allowed_family` only the string `SIM` (a real family is added
+only under ICA-22, M9, after M8 and ICA-161), and a link whose `kind()` is not `Simulator` is refused before a frame.
+
+- **The flow**, each step in the action log with no VIN (`flash-write ecu=<bench label> step=...`): the session floor and the
+  Read-Only switch; a verified vault backup (ICA-156); the whole main flash read twice, compared with each other and with the
+  backup before anything is erased; every `preflight` gate (ICA-155) over what was read; the battery read before each block;
+  the calibration area written (the boot loader never, the EEPROM and immobilizer region only by a whole restore, unchanged);
+  read back and compared; the backup written back on any doubt; a dropped link or lost power leaves the made-up ECU in boot
+  mode (no identity), and `recover` writes the stock image from the backup, matched by the identity recorded before the
+  interrupted write and my confirmation, until the ECU reports that identity again. A tuned calibration is an image made for the
+  module: it carries the stock calibration ID it was made from, and that is what the identity gate compares.
+- **The restore gate** (`restore_gate`, my decision of 2026-11-27): only the vehicle's own verified whole backup, unmodified
+  (the image hashes to what the vault stored, the read-back hash is compared afterwards); (a) to the ECU it came from (VIN as
+  read, MCU marking, part number, both calibration IDs and CVNs, and the bench label for a bench ECU, no garage vehicle needed
+  there; on a vehicle, a garage vehicle I name and confirm); a calibration ID or CVN changed by a write the action log
+  recorded is shown and waits for my confirmation, one nothing explains is refused; a boot-mode ECU is matched by the identity
+  recorded in the session plus my confirmation; (b) a same-part replacement for the same vehicle (the same label number while
+  the family is unconfirmed, `family_confirmed` false until ICA-197 and ICA-193; then a number on ICA-195's list with the same MCU
+  marking), unproven, so refused until a bench rehearsal has shown it (`rehearsal_proven`, false); it refuses another vehicle's
+  backup, a donor bench backup onto the truck, a backup from one bench label onto another's ECU, an edited image and a hardware
+  mismatch. The one named exception waits for my answer: with `rehearsal_yes` (not given) both spares must be bench-labeled with
+  no garage VIN, the same hardware, and each with its own verified backup to be given back.
+- **An outside tool's restore** (until a real family is added, my act in PCMflash 46 or 49): `outside_before` runs the same gate
+  and lists the vault's hash of the main file (the secret part's is not shown) and the plan; `outside_after` compares the identity
+  read over OBD with the backup's record and the tool's read-back hashes with the vault's, and a read-back that differs is a
+  failure. It sends nothing and is never a permission.
+- **Timing** (ICA-152, `timing.rs`, `simtime.rs`): a session answer's P2 and P2* record (`50 xx` and four bytes, P2 in 1 ms and P2*
+  in 10 ms units) sets the wait after "response pending" to P2* plus a margin (250 ms), at most 60 s, else 5 s as before
+  (`CanLink::note_session_answer`, `PassThruLink::note_session_answer`; `passthru::Timing` replaces its constants). The flash
+  loop sends a request once, waits on 78 and never sends it again (service.rs's re-send after a 78 or a 21 is not copied: a
+  re-sent 36 breaks the block counter and the ECU refuses it), and sends a tester present (3E 80) while it waits, so an erase
+  longer than S3 keeps its session. The simulated module (`simtime::TimedEcu`) answers after half of P2, repeats 7F xx 78 about
+  every 0.75 x P2* while busy (or at a gap a test sets), answers 7F xx 21 to a request while busy, drops the extended session
+  and the security unlock after S3 of silence, and gives P2 and P2* in its `50 xx`; `SimBus::with_timed` and
+  `SimPassThru::with_timed` release its answers at scaled real times (a frame's `at` is its release time). The existing
+  simulator, and every test that does not ask for a clock, answers as before.
+- **Not done**: no real family, no CLI or window entry (nothing reaches a real `Target`); the bench ECU's own `sim:bench`
+  answers are as they were (the flash simulator is its own made-up ECU, `FlashEcu`, not `SimCar`'s `BenchEcu`, whose services
+  stay refused); `SimCar`'s answers stay instant (the timed module sits beside it on the link); the same-hardware family list
+  stays an inference until ICA-197 and ICA-193; the rehearsal question (one spare's whole backup onto another) waits for my
+  answer.
 
 ## ECM swap checklist, recovery ladder, bench acknowledge (ICA-195, ICA-196, ICA-198)
 
