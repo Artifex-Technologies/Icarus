@@ -783,6 +783,48 @@ mod tests {
         );
     }
 
+    /// ICA-195, ICA-196: nothing of an ECM swap or the recovery ladder is offered, so no immobilizer status, code or
+    /// registration step reaches a model (or Norn, which reads this server): no tool names or describes either, asking for
+    /// one is refused as a tool that is not there, and CONTRACTS.md says so.
+    #[test]
+    fn no_ecu_swap_or_recovery_tool_is_offered_and_no_immobilizer_status_reaches_a_model() {
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        for t in r["result"]["tools"].as_array().unwrap() {
+            let said = t.to_string().to_lowercase();
+            for word in [
+                "swap",
+                "recover",
+                "b2799",
+                "immobilizer",
+                "registration",
+                "techstream",
+            ] {
+                assert!(!said.contains(word), "{word}: {said}");
+            }
+        }
+        for name in [
+            "ecu",
+            "ecu_swap",
+            "swap",
+            "ecu_recover",
+            "recover",
+            "immobilizer_status",
+        ] {
+            let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {}}})).unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name}");
+        }
+        let contracts = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/CONTRACTS.md"
+        ))
+        .unwrap()
+        .to_lowercase();
+        assert!(
+            contracts.contains("ecm swap") && contracts.contains("recovery ladder"),
+            "CONTRACTS.md speaks of the ECM swap check and the recovery ladder"
+        );
+    }
+
     /// ICA-106: vehicle_check hands a model the VIN without its serial number unless show_vin asks for it whole.
     #[test]
     fn vehicle_check_hides_the_vins_serial_number_unless_asked() {

@@ -716,6 +716,9 @@ pub struct Elm {
     /// CAN auto-formatting is off (`ATCAF0`, for watching the bus): it goes back on (`ATCAF1`) before the next request,
     /// which needs the adapter to add and strip ISO-TP's length bytes.
     raw_frames: bool,
+    /// A watch may acknowledge frames (ATCSM0): set only by `acknowledge_on_bench`, inside a bench session on the
+    /// simulator's bench ECU (ICA-198). Never set on a path that may reach a vehicle.
+    bench_ack: bool,
     /// The senders left out of the last broadcast's answers, with why (a message that did not add up): the others' answers
     /// were kept (`parse_broadcast`).
     pub dropped: Vec<(String, String)>,
@@ -1125,6 +1128,7 @@ impl Elm {
             home: None,
             no_wide: None,
             raw_frames: false,
+            bench_ack: false,
             dropped: Vec::new(),
             unseen: Vec::new(),
             seen: Default::default(),
@@ -1861,6 +1865,26 @@ impl Elm {
         Ok(())
     }
 
+    /// Lets this connection's bus watches acknowledge the frames they see (`ATCSM0`, and `STCMM1` on an STN chip), so that on a
+    /// bench the ECM's own frames are acknowledged and it does not sit error-passive (ICA-198; the ELM327 data sheet says
+    /// turning silent monitoring off is sometimes preferred for bench testing). Refused unless this run is a bench session
+    /// (`bench::on`, `--bench LABEL`) and the port is the simulator's bench ECM alone on its bus (`Port::bench_ecu`): a truck
+    /// watch is always silent, and on any adapter that may reach a vehicle this is refused, nothing sent.
+    pub fn acknowledge_on_bench(&mut self) -> Result<(), ObdError> {
+        if !crate::bench::on() {
+            return Err(ObdError::ReadOnly(
+                "a watch that acknowledges frames is for a bench session only (--bench LABEL): watches stay silent".into(),
+            ));
+        }
+        if !self.port.bench_ecu() {
+            return Err(ObdError::ReadOnly(
+                "a watch that acknowledges frames goes only to a bench ECM on its own bus, never to an adapter that may be on a vehicle: this watch stays silent".into(),
+            ));
+        }
+        self.bench_ack = true;
+        Ok(())
+    }
+
     /// Watches every frame on the bus (STMA on an STN chip, else ATMA), handing each line to `each` until it returns false or
     /// the adapter stops by itself (its buffer full, for one). Returns how it ended. Nothing is sent onto the bus.
     ///
@@ -1904,10 +1928,14 @@ impl Elm {
     ) -> Result<String, ObdError> {
         self.bus_to(Bus::Main)?;
         self.point_at_everyone()?;
-        let silent: &[&str] = if self.stn.is_some() {
-            &["ATCSM1", "STCMM0"]
-        } else {
-            &["ATCSM1"]
+        // silent, unless a bench session on the bench ECM asked for the adapter to take part (`acknowledge_on_bench`), which
+        // `bench_ack` records only after both checks passed; they are asked again here, so nothing but them can lead to ATCSM0
+        let ack = self.bench_ack && crate::bench::on() && self.port.bench_ecu();
+        let silent: &[&str] = match (self.stn.is_some(), ack) {
+            (true, false) => &["ATCSM1", "STCMM0"],
+            (false, false) => &["ATCSM1"],
+            (true, true) => &["ATCSM0", "STCMM1"],
+            (false, true) => &["ATCSM0"],
         };
         self.ok_commands(silent).map_err(|e| match e {
             ObdError::Adapter(why) => ObdError::Adapter(format!(

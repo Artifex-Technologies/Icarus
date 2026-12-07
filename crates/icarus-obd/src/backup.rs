@@ -172,7 +172,7 @@ fn work_tree_of(p: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn outside_repo(p: &Path, what: &str) -> Result<(), String> {
+pub(crate) fn outside_repo(p: &Path, what: &str) -> Result<(), String> {
     match work_tree_of(p) {
         Some(t) => Err(format!(
             "{}: {what} is inside a git repository ({}): a backup stays out of repositories",

@@ -909,6 +909,12 @@ impl SimCar {
         }
     }
 
+    /// The bench ECM's fault state (`simecu::EcuState`), shared, so a test can do what an outside tool did to it
+    /// (`EcuState::act`) after the car is handed to an adapter; None when this is no bench.
+    pub fn bench_state(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::simecu::EcuState>>> {
+        self.bench.as_ref().map(|b| b.state())
+    }
+
     /// What an adapter measures at the OBD port's battery pin now (`ATRV`, a J2534 device's battery reading): the
     /// simulated vehicle's 12.6 V, or a bench's supply (`simecu::Supply`; None when the reading fails).
     pub(crate) fn battery_volts(&mut self) -> Option<f64> {
@@ -3253,6 +3259,11 @@ impl Port for SimCar {
     fn stand_in(&self) -> Option<crate::link::StandIn> {
         Some(crate::link::StandIn::Sim)
     }
+
+    /// The `bench` variant of `sim:bench`: the engine computer alone on its bus.
+    fn bench_ecu(&self) -> bool {
+        self.bench.as_ref().is_some_and(|b| b.alone())
+    }
 }
 
 #[cfg(test)]
@@ -4315,6 +4326,10 @@ pub(crate) mod recording {
         fn wired(&self) -> bool {
             !self.unwired && self.car.wired()
         }
+
+        fn bench_ecu(&self) -> bool {
+            self.car.bench_ecu()
+        }
     }
 }
 
@@ -4464,6 +4479,81 @@ mod monitor_tests {
         );
         // requests need auto-formatting back on
         assert_eq!(crate::j1979::vin(&mut elm).unwrap().as_deref(), Some(VIN));
+    }
+
+    /// ICA-198: what a watch on `car` sends to the adapter, with `ack` asked for first (a refusal is returned too).
+    fn watch_log(car: SimCar, ack: bool) -> (Result<(), String>, Vec<String>) {
+        use crate::sim::recording::Recorder;
+        let (port, sent) = Recorder::new(car);
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        sent.lock().unwrap().clear();
+        let asked = if ack {
+            elm.acknowledge_on_bench().map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        };
+        let mut frames = 0;
+        elm.monitor(|line| {
+            frames += usize::from(!line.is_empty());
+            frames < 20
+        })
+        .unwrap();
+        let log = sent.lock().unwrap().clone();
+        (asked, log)
+    }
+
+    #[test]
+    fn a_bench_session_may_watch_acknowledging_frames_on_the_bench_ecm() {
+        let _ = crate::bench::hold("ack-bench-1");
+        assert!(crate::bench::on());
+        let (asked, log) = watch_log(SimCar::bench(crate::simecu::Bench::default()), true);
+        asked.unwrap();
+        assert!(position(&log, "ATCSM0").is_some(), "{log:?}");
+        assert!(position(&log, "ATCSM1").is_none(), "{log:?}");
+        // the adapter took part on the bus: the ECM's frames were acknowledged
+        assert!(log.iter().any(|l| l == "ACKED"), "{log:?}");
+        // and without asking, even in a bench session, a watch stays silent
+        let (_, log) = watch_log(SimCar::bench(crate::simecu::Bench::default()), false);
+        assert!(position(&log, "ATCSM1").is_some(), "{log:?}");
+        assert!(position(&log, "ATCSM0").is_none(), "{log:?}");
+        assert!(!log.iter().any(|l| l == "ACKED"), "{log:?}");
+    }
+
+    #[test]
+    fn a_watch_outside_a_bench_session_stays_silent_and_refuses_to_acknowledge() {
+        assert!(!crate::bench::on());
+        let (asked, log) = watch_log(SimCar::bench(crate::simecu::Bench::default()), true);
+        let why = asked.unwrap_err();
+        assert!(why.contains("bench session"), "{why}");
+        assert!(position(&log, "ATCSM1").is_some(), "{log:?}");
+        assert!(position(&log, "ATCSM0").is_none(), "{log:?}");
+        assert!(!log.iter().any(|l| l == "ACKED"), "{log:?}");
+        // an OBDLink (STN chip) keeps STCMM0 as well
+        let (_, log) = watch_log(SimCar::loud(true), false);
+        assert!(position(&log, "STCMM0").is_some(), "{log:?}");
+    }
+
+    #[test]
+    fn a_bench_session_never_makes_a_vehicle_path_acknowledge() {
+        let _ = crate::bench::hold("ack-bench-2");
+        // the simulated vehicle, the bench ECM fitted in it, and an OBDLink: none is the bench ECM alone on its bus
+        for car in [
+            SimCar::new(),
+            SimCar::bench(crate::simecu::Bench::parse("vehicle").unwrap()),
+            SimCar::loud(true),
+        ] {
+            let stn = car.stn;
+            let (asked, log) = watch_log(car, true);
+            let why = asked.unwrap_err();
+            assert!(
+                why.contains("never to an adapter that may be on a vehicle"),
+                "{why}"
+            );
+            assert!(position(&log, "ATCSM0").is_none(), "{log:?}");
+            assert!(position(&log, "STCMM1").is_none(), "{log:?}");
+            assert!(position(&log, "ATCSM1").is_some(), "{log:?}");
+            assert_eq!(position(&log, "STCMM0").is_some(), stn, "{log:?}");
+        }
     }
 
     /// What was sent to the adapter, and the position of the first `cmd` in it.

@@ -38,6 +38,17 @@ pub const SUB: Calibration = Calibration {
     cvn: [0xBE, 0x4C, 0x00, 0x02],
 };
 
+/// Another made-up VIN, for a truck's engine computer beside the donor's (`vin=truck`): it has an I too, so it is no real
+/// VIN, and it differs from `DONOR_VIN` in its serial part.
+pub const TRUCK_VIN: &str = "5TFICARUSTRUCK001";
+
+/// A calibration that Toyota's published list (a test's own) does not hold (`cal=other`): a donor's modified or read-locked
+/// ECM would show one like it.
+pub const OTHER: Calibration = Calibration {
+    id: "BENCH-CAL-OTHER1",
+    cvn: [0xBE, 0x4C, 0x00, 0x03],
+};
+
 /// The codes the bench keeps unless it is given others: B2799 (a maker's code: Toyota's engine immobilizer system), and
 /// three of SAE J2012's own that a harness
 /// with its sensors unplugged sets: P0113 and P0118 (the intake air and coolant temperature circuits read high, as a
@@ -67,6 +78,8 @@ pub enum Vin {
     /// Its donor vehicle's: `DONOR_VIN`.
     #[default]
     Donor,
+    /// A truck's, as an ECM still in its own vehicle gives it: `TRUCK_VIN`.
+    Truck,
     /// Never written: seventeen zero bytes, which read as no VIN.
     Blank,
     /// Seventeen bytes of FF, none of them printable, which read as no VIN.
@@ -89,6 +102,91 @@ pub enum Supply {
     Failing,
 }
 
+/// A state the bench ECM was left in by a failed outside-tool task (ICA-196's rehearsals, `fault=`). The simulator holds the
+/// state only; what puts the ECM back is an `Act` of the outside tool (`EcuState::act`), as on a real bench.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fault {
+    #[default]
+    None,
+    /// A supply that sagged below 11.8 V during a reflash: the ECM answers only tester present (a programming-only state)
+    /// until the supply is back and Toyota's reflash is run again.
+    SupplySag,
+    /// A bench read cut short: the ECM is not running (silent) until it is read again.
+    InterruptedRead,
+    /// An EEPROM task: the ECM runs, but not as the truck's (another calibration), until the main flash is read again.
+    EepromTask,
+    /// BOOT left asserted: the ECM is silent (it comes up in boot mode, not running) until BOOT is released.
+    BootAsserted,
+}
+
+/// What the ECM answers right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// Everything it has.
+    Running,
+    /// Tester present only.
+    ProgrammingOnly,
+    /// Nothing.
+    Silent,
+    /// Everything, but as another calibration (`OTHER`).
+    WrongIdentity,
+}
+
+/// What an outside tool, or I, did to the bench ECM (`EcuState::act`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// The bench supply back at 13.5 V.
+    RestoreSupply,
+    /// Toyota's reflash run again (Techstream), with the supply steady.
+    Reflash,
+    /// The main flash read again with the bench tool.
+    ReadMainFlash,
+    /// BOOT released and the ECM powered up again.
+    ReleaseBoot,
+}
+
+/// The fault state of the bench ECM, shared with whoever drives a test (`SimCar::bench_state`).
+#[derive(Clone, Debug)]
+pub struct EcuState {
+    pub fault: Fault,
+    pub condition: Condition,
+    supply_ok: bool,
+}
+
+impl EcuState {
+    fn new(fault: Fault) -> EcuState {
+        let condition = match fault {
+            Fault::None => Condition::Running,
+            Fault::SupplySag => Condition::ProgrammingOnly,
+            Fault::InterruptedRead | Fault::BootAsserted => Condition::Silent,
+            Fault::EepromTask => Condition::WrongIdentity,
+        };
+        EcuState {
+            fault,
+            condition,
+            supply_ok: fault != Fault::SupplySag,
+        }
+    }
+
+    /// Does `act`; Err (in words) when it does not help this state. Only the act that fits the fault puts the ECM back.
+    pub fn act(&mut self, act: Act) -> Result<(), String> {
+        match (act, self.fault) {
+            (Act::RestoreSupply, _) => self.supply_ok = true,
+            (Act::Reflash, Fault::SupplySag) if !self.supply_ok => {
+                return Err("the supply is still below 11.8 V: the reflash stops".into())
+            }
+            (Act::Reflash, Fault::SupplySag)
+            | (Act::ReadMainFlash, Fault::InterruptedRead | Fault::EepromTask)
+            | (Act::ReleaseBoot, Fault::BootAsserted) => {
+                self.fault = Fault::None;
+                self.condition = Condition::Running;
+            }
+            _ => return Err(format!("{act:?} does not help a {:?} ECM", self.fault)),
+        }
+        Ok(())
+    }
+}
+
 /// How the bench is set up (`sim:bench[:OPTION,...]`, `Bench::parse`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bench {
@@ -102,6 +200,8 @@ pub struct Bench {
     /// The codes the engine computer keeps, as written ("B2799"): each one `j1979::dtc_bytes` reads.
     pub codes: Vec<String>,
     pub supply: Supply,
+    /// What a failed task left it in (`fault=`).
+    pub fault: Fault,
 }
 
 impl Default for Bench {
@@ -114,6 +214,7 @@ impl Default for Bench {
             sub_calibration: SUB,
             codes: CODES.iter().map(|c| c.to_string()).collect(),
             supply: Supply::Steady,
+            fault: Fault::None,
         }
     }
 }
@@ -133,6 +234,12 @@ impl Bench {
                 ("vin", "donor") => b.vin = Vin::Donor,
                 ("vin", "blank") => b.vin = Vin::Blank,
                 ("vin", "unprintable") => b.vin = Vin::Unprintable,
+                ("vin", "truck") => b.vin = Vin::Truck,
+                ("cal", "other") => b.main = OTHER,
+                ("fault", "sag") => b.fault = Fault::SupplySag,
+                ("fault", "interrupted-read") => b.fault = Fault::InterruptedRead,
+                ("fault", "eeprom") => b.fault = Fault::EepromTask,
+                ("fault", "boot") => b.fault = Fault::BootAsserted,
                 ("volts", "steady") => b.supply = Supply::Steady,
                 ("volts", "sag") => b.supply = Supply::Sagging,
                 ("volts", "high") => b.supply = Supply::High,
@@ -153,7 +260,8 @@ impl Bench {
                 _ => {
                     return Err(format!(
                         "sim:bench: {opt:?} is not an option it takes: vehicle, bench, nosub, \
-                         vin=donor|blank|unprintable, volts=steady|sag|high|fail, codes=none or codes=CODE+CODE"
+                         vin=donor|blank|unprintable|truck, cal=other, fault=sag|interrupted-read|eeprom|boot, \
+                         volts=steady|sag|high|fail, codes=none or codes=CODE+CODE"
                     ))
                 }
             }
@@ -166,6 +274,7 @@ impl Bench {
 pub(crate) struct BenchEcu {
     pub(crate) setup: Bench,
     readings: u32,
+    state: std::sync::Arc<std::sync::Mutex<EcuState>>,
 }
 
 /// The Main CPU's addresses (OBD-II's engine, and the simulated vehicle's own engine address).
@@ -214,7 +323,21 @@ fn obd_service(sid: u8) -> bool {
 
 impl BenchEcu {
     pub(crate) fn new(setup: Bench) -> BenchEcu {
-        BenchEcu { setup, readings: 0 }
+        let state = std::sync::Arc::new(std::sync::Mutex::new(EcuState::new(setup.fault)));
+        BenchEcu {
+            setup,
+            readings: 0,
+            state,
+        }
+    }
+
+    /// The fault state, shared (`SimCar::bench_state`).
+    pub(crate) fn state(&self) -> std::sync::Arc<std::sync::Mutex<EcuState>> {
+        self.state.clone()
+    }
+
+    fn condition(&self) -> Condition {
+        self.state.lock().map_or(Condition::Silent, |s| s.condition)
     }
 
     /// Whether the address `tx` is the engine computer's (Main or Sub, fitted or not): the rest of the bus is the
@@ -250,6 +373,7 @@ impl BenchEcu {
     fn vin(&self) -> Vec<u8> {
         match self.setup.vin {
             Vin::Donor => DONOR_VIN.as_bytes().to_vec(),
+            Vin::Truck => TRUCK_VIN.as_bytes().to_vec(),
             Vin::Blank => vec![0x00; 17],
             Vin::Unprintable => vec![0xFF; 17],
         }
@@ -268,9 +392,14 @@ impl BenchEcu {
 
     /// The calibrations a CPU reports (service 09 PIDs 04 and 06): the Main CPU both when no Sub CPU is fitted.
     fn calibrations(&self, main: bool) -> Vec<Calibration> {
+        let m = if self.condition() == Condition::WrongIdentity {
+            OTHER
+        } else {
+            self.setup.main
+        };
         match (main, self.setup.sub) {
-            (true, true) => vec![self.setup.main],
-            (true, false) => vec![self.setup.main, self.setup.sub_calibration],
+            (true, true) => vec![m],
+            (true, false) => vec![m, self.setup.sub_calibration],
             (false, _) => vec![self.setup.sub_calibration],
         }
     }
@@ -284,6 +413,12 @@ impl BenchEcu {
         let Some(&sid) = req.first() else {
             return vec![];
         };
+        if matches!(
+            self.condition(),
+            Condition::Silent | Condition::ProgrammingOnly
+        ) {
+            return vec![];
+        }
         let mut out = Vec::new();
         for (id, main) in [("7E8", true), ("7E9", false)] {
             if !main && !self.setup.sub {
@@ -407,6 +542,14 @@ impl BenchEcu {
         let main = MAIN_IDS.contains(&tx);
         if !main && !self.setup.sub {
             return None;
+        }
+        match self.condition() {
+            Condition::Silent => return None,
+            // only tester present gets an answer from an ECM waiting for a programming session
+            Condition::ProgrammingOnly => {
+                return (req == [0x3E, 0x00]).then(|| vec![0x7E, 0x00]);
+            }
+            Condition::Running | Condition::WrongIdentity => {}
         }
         if obd_service(*req.first()?) {
             return self.obd(main, req);

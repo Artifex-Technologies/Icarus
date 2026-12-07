@@ -2441,6 +2441,18 @@ rate itself), and is tested on the simulated bus and on made-up kernel answers: 
 Pair a Bluetooth adapter once with `bluetoothctl` (`scan on`, `pair`, `trust`); Icarus
 connects to it directly, no `rfcomm bind` needed.
 
+### ECM swap and recovery (read-only)
+
+```sh
+icarus ecu swap before truck-ecm --adapter A --part 89661-04K50 --backup truck-ecm --replacement-part 89661-04K51 --replacement-bench spare-ecm-1
+icarus ecu swap after truck-ecm --adapter A      # VIN differs? B2799? Toyota's remaining steps, listed
+icarus ecu recover --adapter /dev/serial/by-id/usb-... --where bench --swap truck-ecm   # names the next rung
+```
+
+A checklist around an engine computer swap and the recovery ladder's advisor ([docs/RECOVERY.md](docs/RECOVERY.md)).
+Both read only; neither performs any of Toyota's steps (VIN write, ECU communication ID registration, clearing B2799) or any
+rung. Records stay in `~/Documents/Icarus/Swaps`, outside any repository.
+
 ## Build
 
 ```sh
