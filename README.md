@@ -1196,7 +1196,7 @@ two to try.
 
 ## Basic, Advanced and Tuning
 
-The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Maps; inside it, the Maps page's **Expert** level shows the maps a definition leaves without a category too (kept with the levels). The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
+The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Tasks and Maps; inside it, the Maps page's **Expert** level shows the maps a definition leaves without a category too (kept with the levels). The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
 
 ## What each vehicle answered
 
@@ -2452,6 +2452,15 @@ icarus ecu recover --adapter /dev/serial/by-id/usb-... --where bench --swap truc
 A checklist around an engine computer swap and the recovery ladder's advisor ([docs/RECOVERY.md](docs/RECOVERY.md)).
 Both read only; neither performs any of Toyota's steps (VIN write, ECU communication ID registration, clearing B2799) or any
 rung. Records stay in `~/Documents/Icarus/Swaps`, outside any repository.
+
+### Tasks (Tuning level)
+
+The window's Tasks page lists common jobs in plain words: Check my speedometer, Fuel trims by airflow, Before and after an
+outside tool's flash and Read my ECU's identity work now (none writes). Rev limiter, speed limiter, speedometer, fuel-trim and
+compare wizards appear only when a recipe whose SHA-256 I verified (and its definition's) matches the ECU, and stay inside
+caps (rev limit at the factory redline, speed limiter under the tires' rating, speedometer within about 2% of the tires'
+correction, trims at most 5% a pass). Back up my ECU and Write my tune stay grayed with what is missing. No task or recipe
+touches emissions equipment, a diagnostic switch or a monitor enable: the code refuses, whatever a recipe says.
 
 ### Around an outside tool's flash (read-only)
 

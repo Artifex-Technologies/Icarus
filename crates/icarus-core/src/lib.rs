@@ -21,6 +21,7 @@ pub mod rom;
 pub mod romxml;
 pub mod sidecar;
 pub mod table;
+pub mod tasks;
 pub mod tires;
 pub mod version;
 pub mod xdf;

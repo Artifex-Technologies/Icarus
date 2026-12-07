@@ -20,6 +20,7 @@ mod maps;
 mod scout;
 mod sigplot;
 mod single;
+mod tasks;
 mod worker;
 
 use crank::CrankCard;
@@ -48,6 +49,8 @@ enum Page {
     Learn,
     Bus,
     Maps,
+    /// The common jobs, one at a time (ICA-144).
+    Tasks,
     Garage,
     Tools,
     Logs,
@@ -68,11 +71,11 @@ fn need(p: Page) -> levels::Need {
         | Page::Tools
         | Page::App => Need::Basic,
         Page::Tests | Page::Settings | Page::Learn | Page::Bus => Need::Advanced,
-        Page::Maps => Need::Tuning,
+        Page::Maps | Page::Tasks => Need::Tuning,
     }
 }
 
-const PAGES: [(Page, &str); 12] = [
+const PAGES: [(Page, &str); 13] = [
     (Page::Vehicle, "Vehicle"),
     (Page::Modules, "Modules"),
     (Page::Live, "Live data"),
@@ -82,6 +85,7 @@ const PAGES: [(Page, &str); 12] = [
     (Page::Settings, "Module settings"),
     (Page::Learn, "Learning"),
     (Page::Bus, "Bus"),
+    (Page::Tasks, "Tasks"),
     (Page::Maps, "Maps"),
     (Page::Garage, "Garage"),
     (Page::Tools, "Tools"),
@@ -424,6 +428,8 @@ struct App {
     misfire: Option<icarus_obd::misfire::Summary>,
     /// The last health check (ICA-214), and whether one is under way.
     health: Option<Result<icarus_obd::health::Health, String>>,
+    /// The Tasks home (ICA-144).
+    tasks: tasks::TasksPage,
     checking_health: bool,
     /// Check my setup's last report (ICA-216, Settings), and whether one is under way.
     setup: Option<icarus_obd::doctor::Report>,
@@ -764,6 +770,7 @@ impl App {
             selftests: None,
             misfire: None,
             health: None,
+            tasks: Default::default(),
             checking_health: false,
             setup: None,
             checking_setup: false,
@@ -1559,6 +1566,10 @@ impl App {
                 Event::SelfTests(r) => {
                     self.status = format!("{} on-board test results read.", r.len());
                     self.selftests = Some(r);
+                }
+                Event::Task(kind, lines) => {
+                    self.tasks.running = None;
+                    self.tasks.said = Some((kind, lines));
                 }
                 Event::Health(h) => {
                     self.checking_health = false;
@@ -5819,6 +5830,23 @@ impl App {
         }
     }
 
+    /// The Tasks home (ICA-144): the task pressed either points to the page that does it or reads the vehicle.
+    fn page_tasks(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let connected = self.link == Link::On;
+        if let Some(kind) = self.tasks.page(ui, pal, connected) {
+            use icarus_core::tasks::TaskKind;
+            match kind {
+                TaskKind::CheckSpeedometer => self.page = Page::Tools,
+                TaskKind::FuelTrimsByAirflow => self.page = Page::Logs,
+                k => {
+                    self.tasks.running = Some(k);
+                    self.tasks.said = None;
+                    let _ = self.tx.send(Cmd::Task(k));
+                }
+            }
+        }
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         card(ui, pal, "Tires and gears", |ui| {
             egui::Grid::new("tires")
@@ -6727,6 +6755,7 @@ impl eframe::App for App {
                                 Page::Bus => self.page_bus(ui, &pal),
                                 Page::Garage => self.page_garage(ui, &pal),
                                 Page::Tools => self.page_tools(ui, &pal),
+                                Page::Tasks => self.page_tasks(ui, &pal),
                                 Page::Logs => self.logs.page(ui, &pal),
                                 Page::App => self.page_app(ui, &pal),
                                 Page::Gauges => self.page_gauges(ui, &pal),
@@ -8257,6 +8286,47 @@ mod guest_window {
             None,
             "the refusal is the write's to say"
         );
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
+    }
+
+    /// ICA-144 in the window, on the simulated vehicle: the Tasks page is a Tuning page; Read my ECU's identity and Before
+    /// and after a flash run through the worker (reads only) and say what they found.
+    #[test]
+    fn the_definition_free_tasks_run_against_the_simulator() {
+        let home = TestHome::new("tasks-home");
+        let (mut app, worker) = window();
+        until(&mut app, "the connection at start", |a| a.link == Link::On);
+        assert!(!levels::Levels::default().allows(need(Page::Tasks)));
+        assert!(levels::Levels {
+            advanced: true,
+            tuning: true,
+            ..Default::default()
+        }
+        .allows(need(Page::Tasks)));
+        let _ = app
+            .tx
+            .send(Cmd::Task(icarus_core::tasks::TaskKind::ReadIdentity));
+        until(&mut app, "the identity", |a| a.tasks.said.is_some());
+        let (kind, lines) = app.tasks.said.take().unwrap();
+        assert_eq!(kind, icarus_core::tasks::TaskKind::ReadIdentity);
+        assert!(
+            lines.iter().any(|l| l.contains("ICARUS-SIM-CAL01")),
+            "{lines:?}"
+        );
+        let _ = app
+            .tx
+            .send(Cmd::Task(icarus_core::tasks::TaskKind::BeforeAfterFlash));
+        until(&mut app, "the flash report", |a| a.tasks.said.is_some());
+        let (_, lines) = app.tasks.said.take().unwrap();
+        let said = lines.join(
+            "
+",
+        );
+        assert!(said.contains("battery level and steadiness"), "{said}");
+        assert!(said.contains("pass    calibration ID and CVN"), "{said}");
+        assert!(said.contains("permits nothing"), "{said}");
         drop(app);
         worker.join().unwrap();
         drop(home);

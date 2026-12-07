@@ -88,6 +88,7 @@ pub mod slcan;
 pub mod snapshot;
 pub mod socketcan;
 pub mod systree;
+pub mod taskrun;
 pub mod uds;
 pub mod units;
 pub mod vehicledata;

@@ -2026,3 +2026,27 @@ the adapter's memory).
   and the VIN is not known before connecting (a last-used-vehicle lookup is still to do); `connect` is `ATSP0` alone, as
   before. With the adapter's memory function on, a protocol found valid may be stored as its default as before
   (ICA-238); nothing here sets one or changes that function.
+
+## Tasks (ICA-144)
+
+The **Tasks** page (Tuning level) is the easy path for common jobs, `icarus_core::tasks` and `icarus-app/src/tasks.rs`. Nothing
+on it sends a write or flashes anything.
+
+- **Definition-free tasks**, ready now: Check my speedometer (opens Tools), Fuel trims by airflow (opens Logs), Before and
+  after an outside tool's flash (ICA-117, `icarus_obd::extflash`, reads only), Read my ECU's identity. The last two read the
+  connected vehicle through the worker (`Cmd::Task`, `icarus_obd::taskrun`).
+- **Definition tasks** (Change my rev limiter, Change my speed limiter, Speedometer for tires and gears, Fix fuel trims from a
+  drive, Compare two tunes, Go back to stock) are task kinds held in code. A per-family recipe (`<definition>.taskrecipe.toml`)
+  only sets their parameters (the table, a band, the factory redline), and is offered only when the definition's SHA-256 and the
+  recipe's own SHA-256 are ones I verified (`guard::verify`), the recipe is for that definition and a calibration ID of the
+  ECU is one it names. With none, no definition task is offered. The write method is picked from the ECU's identity (the
+  recipe), never from an OK/Cancel question.
+- **Grayed**: Back up my ECU and Write my tune, each missing condition in words (whole-ECU reads and the flash gates, ICA-155
+  and ICA-156, are not built).
+- **Emissions rule**: no task kind, recipe or preset deletes or disables emissions equipment or monitoring. `tasks::refuse`
+  refuses, by code, an element whose words name emissions equipment, a diagnostic switch, a monitor enable or the odometer,
+  or whose bytes `emissions` classifies (shared axes included) or holds for the image; a recipe naming one is refused whole.
+- **Caps**: rev limit at most the factory redline (above it Expert only); speed limiter below the tires' speed rating less
+  5 mph; speedometer factor within 2% of tires.rs's correction (suggested figures); trim fill by closed-loop cells with 30
+  hits, at most 5% a pass, never leaning a cell with open-loop, knock-correction or high-load data, wide-open throttle only with
+  commanded and actual lambda. A wizard's result is a saved version, never a write.
