@@ -13,6 +13,7 @@ use icarus_obd::{
     actuator, benchmake, bus, charging, clear, dtc, garage, lock, lookup, mode06, nhtsa, report,
     settings, sim, slcan, socketcan, uds, vehicles, vin,
 };
+mod backup;
 mod bench;
 mod data;
 mod doip;
@@ -607,6 +608,7 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
   key modules' fence hold whatever it says.";
 
 fn main() -> ExitCode {
+    icarus_obd::backup::install_guard();
     icarus_obd::ifacelock::set_purpose("the icarus command line");
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // --read-only anywhere on the line: this run clears, tests and changes nothing on any vehicle (ICA-192), as with
@@ -791,6 +793,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("image") => image::cmd_image(&args[1..]),
         Some("obd") => cmd_obd(&args[1..]),
         Some("bench") => bench::cmd_bench(&args[1..]),
+        Some("backup") => backup::cmd_backup(&args[1..]),
         Some("doip") => doip::cmd_doip(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),
         Some("vehicles") => cmd_vehicles(),

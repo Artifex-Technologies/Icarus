@@ -7,3 +7,7 @@
 
 # My private plans (a link to a private checkout on my computers; no trailing slash, so the link itself matches)
 /docs/plans
+
+# a backup vault's files (ICA-156) live under ~/Documents/Icarus/Backups, never here
+*.secret
+backup.toml

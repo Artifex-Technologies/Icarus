@@ -733,6 +733,56 @@ mod tests {
         }
     }
 
+    /// ICA-156: nothing of a backup is offered: no tool names or describes the backup vault, a memory read or a flash
+    /// dump, and asking for one is refused as a tool that is not there. (CONTRACTS.md says so too.)
+    #[test]
+    fn no_backup_or_memory_read_tool_is_offered() {
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        // the allow-list is the real guard: exactly these tools, so no backup tool can be among them
+        let names: Vec<&str> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, TOOLS);
+        for t in r["result"]["tools"].as_array().unwrap() {
+            let said = t.to_string().to_lowercase();
+            for word in [
+                "backup",
+                "vault",
+                "eeprom",
+                "immobilizer",
+                "read_memory",
+                "read memory",
+            ] {
+                assert!(!said.contains(word), "{word}: {said}");
+            }
+        }
+        for name in [
+            "backup",
+            "backup_import",
+            "backup_list",
+            "backup_show",
+            "backup_export",
+            "read_memory",
+            "readmem",
+            "read_ecu",
+        ] {
+            let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {}}})).unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name}");
+        }
+        let contracts = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/CONTRACTS.md"
+        ))
+        .unwrap();
+        assert!(
+            contracts.to_lowercase().contains("backup"),
+            "CONTRACTS.md speaks of the backup vault"
+        );
+    }
+
     /// ICA-106: vehicle_check hands a model the VIN without its serial number unless show_vin asks for it whole.
     #[test]
     fn vehicle_check_hides_the_vins_serial_number_unless_asked() {

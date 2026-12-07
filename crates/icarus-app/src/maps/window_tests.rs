@@ -1086,3 +1086,45 @@ fn an_image_with_no_definition_opens_for_looking_into() {
     assert!(list.iter().any(|c| c.data == 0x109), "{list:?}");
     assert_eq!(std::fs::read(&image).unwrap(), img, "nothing written");
 }
+
+/// ICA-156: a backup's EEPROM and immobilizer area is secret: the Maps page refuses it, whether it is opened from the
+/// vault or as a copy kept anywhere else, as the image or as the image to compare with, and stays closed.
+#[test]
+fn the_page_refuses_a_backups_eeprom() {
+    let home = TestHome::new("maps-secret");
+    let dump: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(1))
+        .collect();
+    let (a, b) = (home.dir.join("e1.bin"), home.dir.join("e2.bin"));
+    std::fs::write(&a, &dump).unwrap();
+    std::fs::write(&b, &dump).unwrap();
+    let st = icarus_obd::backup::import_in(
+        &icarus_obd::backup::library(),
+        &icarus_obd::backup::Import {
+            label: "spare".into(),
+            tool: "fixture-tool".into(),
+            tool_version: None,
+            parts: vec![
+                (icarus_obd::backup::Part::Eeprom, a.clone()),
+                (icarus_obd::backup::Part::Eeprom, b),
+            ],
+            identity: Default::default(),
+        },
+    )
+    .unwrap();
+    assert!(!st.verified, "no main flash: unverified, but kept");
+    let kept = icarus_obd::backup::library().join("spare/eeprom-1.secret");
+    for secret in [kept, a] {
+        let mut h = opened(&home);
+        h.state_mut().bin_path = secret.display().to_string();
+        h.get_by_label("Open").click();
+        h.run();
+        assert!(h.state().rom.is_none(), "{}", h.state().note);
+        assert!(h.state().note.contains("secret"), "{}", h.state().note);
+        let mut h = opened(&home);
+        h.state_mut().cmp_path = secret.display().to_string();
+        h.get_by_label("Open").click();
+        h.run();
+        assert!(h.state().rom.is_none(), "{}", h.state().note);
+    }
+}

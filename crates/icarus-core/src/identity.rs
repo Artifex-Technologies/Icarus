@@ -71,8 +71,21 @@ pub struct Identity {
     pub family: Option<&'static str>,
 }
 
-/// The image at `path`, read whole: a regular file of at most `MAX_BYTES`, else refused with the reason.
+type OpenGuard = fn(&Path) -> Result<(), String>;
+static OPEN_GUARD: std::sync::OnceLock<OpenGuard> = std::sync::OnceLock::new();
+
+/// A check every `read` asks first, set once by the program (icarus-obd's `backup::install_guard`: a backup's secret
+/// part is never opened, whichever page or command asks). Later calls change nothing.
+pub fn set_open_guard(g: OpenGuard) {
+    let _ = OPEN_GUARD.set(g);
+}
+
+/// The image at `path`, read whole: a regular file of at most `MAX_BYTES`, else refused with the reason (and refused
+/// first by the open guard, when one is set).
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {
+    if let Some(g) = OPEN_GUARD.get() {
+        g(path)?;
+    }
     use std::os::unix::fs::MetadataExt;
     let named = |e: std::io::Error| format!("{}: {e}", path.display());
     let regular = |m: &std::fs::Metadata| -> Result<(), String> {

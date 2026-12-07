@@ -18,6 +18,9 @@ numbers masked (bytes as `2A`, the line marked `[VIN masked]` or `[serial number
 Nothing that clears codes, runs a test or writes is offered to a model; a test fails if a tool with such a name appears.
 Nothing of a bench ECM is offered either (ICA-194): no tool runs the bench check or reads its baselines, and a test fails
 if a tool's name or description mentions the bench.
+Nothing of a whole-ECU backup is offered either (ICA-156): no tool lists, shows, exports or reads a backup, and there is no
+read-memory tool, so no flash dump, EEPROM or immobilizer area and no VIN kept with one reaches a model (a test fails if a
+tool's name or description mentions a backup, a vault, an EEPROM or a memory read, or if this file stops saying a whole-ECU backup is offered to none).
 Nothing from an immobilizer, smart-key or certification module reaches a model: `vehicle_modules` does not ask them,
 `module_data` sends them no data request, and a learning session never holds their messages. The
 adapter comes from `--adapter` (`icarus mcp --adapter can:can0`, ICA-67), else `ICARUS_ADAPTER` in the server's

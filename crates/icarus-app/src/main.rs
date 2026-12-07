@@ -7064,6 +7064,7 @@ impl LearnSetting {
 }
 
 fn main() -> eframe::Result {
+    icarus_obd::backup::install_guard();
     icarus_obd::ifacelock::set_purpose("the Icarus window");
     let args: Vec<String> = std::env::args().skip(1).collect();
     // the session floor (ICA-192) held from the whole line, then the line read, before anything is handed over

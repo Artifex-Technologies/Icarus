@@ -2256,6 +2256,20 @@ drive, and nothing it answers is kept as a vehicle's: its donor VIN gets no vehi
 health history, no fuel log, gearing or Read-Only entry, and a blank VIN keeps nothing by VIN at all. A bench make (`--make`, the window's Bench make) is kept only on a connection whose
 VIN reads blank, as on a real bench ECM; the donor VIN names Toyota, so none is needed there.
 
+### Keeping a whole-ECU backup
+
+`icarus backup` keeps what an outside tool read out of an engine computer, in `~/Documents/Icarus/Backups/<label>/` (outside
+any repository), and sends nothing to any ECU:
+
+```sh
+icarus backup import --tool NAME --label spare-1 --part-number P --main-cal-id ID --sub-cal-id ID main=A.bin main=B.bin eeprom=E1.bin eeprom=E2.bin
+icarus backup show spare-1          # verified only when two independent reads of each part match
+icarus backup export spare-1 main --out copy.bin   # byte for byte; never the EEPROM
+```
+
+Each dump is kept as it came, read-only, with its SHA-256. The EEPROM and immobilizer area is secret: kept, never shown,
+exported, opened on the Maps page, or sent to `icarus mcp`. Icarus's own memory read is not built yet.
+
 ### Checking a bench ECM
 
 Before any work on a spare engine computer on my bench, `icarus bench check` looks at it, reading only:
