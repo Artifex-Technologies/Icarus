@@ -1341,6 +1341,8 @@ struct Script {
     now: Duration,
 }
 
+impl super::sealed::Sealed for Script {}
+
 impl EcuLink for Script {
     fn kind(&self) -> LinkKind {
         LinkKind::Simulator
@@ -1666,4 +1668,60 @@ fn the_flash_sim_feature_is_off_by_default_and_no_crate_turns_it_on() {
     }
     let ws = std::fs::read_to_string(root.join("../Cargo.toml")).unwrap();
     assert!(!ws.contains("flash-sim"));
+}
+
+#[test]
+fn a_read_that_keeps_getting_empty_blocks_stops() {
+    let mut s = session("spare-1");
+    let mut replies: Vec<Vec<u8>> = vec![vec![0x75]];
+    replies.extend((1..=40u8).map(|n| vec![0x76, n]));
+    let refs: Vec<&[u8]> = replies.iter().map(|r| r.as_slice()).collect();
+    let mut l = script(&refs);
+    let r = read_region(&mut l, &mut s, 0x1000, 8);
+    assert!(matches!(r, Err(FlashError::Mismatch(_))), "{r:?}");
+    assert!(
+        l.replies.len() > 20,
+        "it stopped early, not at the end of the script"
+    );
+}
+
+/// The write path's boundary is structural: `EcuLink` is sealed, so only `flash.rs` (`SimLink`) and its unit tests' scripted
+/// link can implement it. No other source file may say `impl EcuLink for`.
+#[test]
+fn no_type_outside_flash_implements_ecu_link() {
+    fn scan(dir: &std::path::Path, bad: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                scan(&p, bad);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.to_string_lossy().replace('\\', "/");
+                if name.ends_with("src/flash.rs") || name.ends_with("src/flash/tests.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                if text.contains(concat!("impl ", "EcuLink for"))
+                    || text.contains(concat!("impl ", "super::EcuLink for"))
+                {
+                    bad.push(name);
+                }
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    scan(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut bad,
+    );
+    assert!(
+        bad.is_empty(),
+        "EcuLink implemented outside flash.rs: {bad:?}"
+    );
+    // and in flash.rs itself, SimLink alone
+    let own = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/flash.rs"),
+    )
+    .unwrap();
+    assert_eq!(own.matches(concat!("impl ", "EcuLink for")).count(), 1);
+    assert!(own.contains(concat!("impl ", "EcuLink for SimLink")));
 }

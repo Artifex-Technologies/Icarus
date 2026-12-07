@@ -5,7 +5,7 @@
 //! What is here:
 //!
 //! - **Refusals first.** `allowed_target` takes only the simulator's own link types (`Target::Sim`, `sim:bench`,
-//!   `sim:j2534`), `allowed_family` only the family string `SIM`, and `EcuLink::kind` must say `Simulator`: a real
+//!   `sim:j2534`), `allowed_family` only the family string `SIM`, and `EcuLink` is sealed (only `SimLink` implements it, a test scans the crate for any other impl; `kind` is checked too): a real
 //!   adapter, a capture, a DoIP entity, a family string such as a real ECU's are refused before a frame is sent. A real
 //!   family is added only under ICA-22 (M9), after M8 and ICA-161.
 //! - **The flow** (DESIGN's "Never brick a module"): the session floor and the Read-Only switch asked first; the vault's
@@ -58,8 +58,8 @@ pub const WRITE_LOG: &str = "flash-write";
 
 /// Whether `t` is a link type the write path takes: the simulator's own. Everything else is refused, with why.
 ///
-/// Not called by any entry point yet: the flow takes an `&mut dyn EcuLink` and trusts its own `kind()` (`guard`) and the
-/// family string of the evidence base, and only tests call this. The entry that opens a link from a `Target` (a CLI or window
+/// Not called by any entry point yet: the flow takes an `&mut dyn EcuLink`, which only `SimLink` can be (sealed trait), and
+/// checks `kind()` (`guard`) and the family string of the evidence base; only tests call this. The entry that opens a link from a `Target` (a CLI or window
 /// path, none yet) must call it before the first frame; ICA-22 (M9) wires it in with the first real family.
 pub fn allowed_target(t: &Target) -> Result<(), String> {
     use crate::port::J2534Device;
@@ -99,8 +99,14 @@ pub enum LinkError {
     Down(String),
 }
 
-/// The tester's side of a diagnostic link to one ECU, with a clock (real or virtual).
-pub trait EcuLink {
+/// Seals `EcuLink`: the supertrait lives in a private module, so only code inside `flash` (`SimLink`, and the scripted link
+/// of the unit tests) can implement it. A real adapter's link type cannot, whatever its `kind()` would say.
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// The tester's side of a diagnostic link to one ECU, with a clock (real or virtual). Sealed (see `sealed`).
+pub trait EcuLink: sealed::Sealed {
     fn kind(&self) -> LinkKind;
     /// Whether it is a cable all the way (rule 5).
     fn wired(&self) -> bool;
@@ -599,6 +605,8 @@ impl SimLink {
         self.kind = kind;
     }
 }
+
+impl sealed::Sealed for SimLink {}
 
 impl EcuLink for SimLink {
     fn kind(&self) -> LinkKind {
@@ -1436,7 +1444,14 @@ fn read_region(
     )?;
     let mut out = Vec::with_capacity(len);
     let mut seq = 1u8;
+    let mut blocks = 0usize;
     while out.len() < len {
+        blocks += 1;
+        if blocks > len.max(1) {
+            return Err(FlashError::Mismatch(
+                "the read took more blocks than bytes asked for (empty blocks)".into(),
+            ));
+        }
         let r = ask(link, s, &[0x36, seq])?;
         if r.len() < 3 || r[1] != seq {
             return Err(FlashError::Mismatch(

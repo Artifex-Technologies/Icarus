@@ -270,6 +270,11 @@ pub struct CanLink<F: Frames> {
     /// The address byte in front of each frame to one module (`set_ext`), or None.
     ext: Option<u8>,
     pub timing: Timing,
+    /// P2* learned per (request ID, answer ID) module pair from `10 xx` answers: it lengthens that module's waits only,
+    /// never below `timing.pending`.
+    learned: std::collections::BTreeMap<(u32, u32), Duration>,
+    /// `note_session_answer` was called: the caller chose the wait link-wide, so nothing is learned on top of it.
+    explicit_wait: bool,
     /// Notes on senders left out of broadcasts, not yet taken (`take_dropped`), each (sender, why) once.
     unseen: Vec<String>,
     seen: BTreeSet<(String, String)>,
@@ -316,18 +321,55 @@ impl<F: Frames> CanLink<F> {
         policy: &crate::timing::Policy,
     ) -> Duration {
         let times = crate::timing::SessionTimes::from_session_answer(answer);
+        self.explicit_wait = true;
+        self.learned.clear();
         self.timing.pending = policy.pending(times);
         self.timing.pending
     }
 
-    /// The client's own call (ICA-152): a positive answer to a session change (`10 xx`, answer `50 xx`) sets the wait after
-    /// "response pending" from the module's record, as `note_session_answer` does, with no caller opting in.
-    fn learn_session_wait(&mut self, request: &[u8], answers: &[Answer]) {
-        if request.first() == Some(&0x10) {
-            if let Some(a) = answers.iter().find(|a| a.data.first() == Some(&0x50)) {
-                self.note_session_answer(&a.data, &crate::timing::Policy::default());
+    fn request_to_inner(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
+        self.read_only_check(data)?;
+        if tx > 0x1FFF_FFFF || rx > 0x1FFF_FFFF || (tx > 0x7FF) != (rx > 0x7FF) || tx == rx {
+            return Err(ObdError::Adapter(format!(
+                "{tx:X}/{rx:X} are not a request and an answer ID, both 11-bit or both 29-bit"
+            )));
+        }
+        self.drain()?;
+        let ext = self.ext;
+        self.send_message(tx, Some(rx), ext, data)?;
+        let (answers, bad) = self.gather(&|id| id == rx, Some(&|_| tx), ext, true)?;
+        if let Some((_, why)) = bad.into_iter().next() {
+            return Err(ObdError::Garbled(why));
+        }
+        if answers.is_empty() {
+            return Err(ObdError::NoData);
+        }
+        Ok(answers)
+    }
+
+    /// The client's own call (ICA-152): a positive answer to a session change (`10 xx`, answer `50 xx` with the record) from
+    /// the module `tx`/`rx` lengthens that module's wait after "response pending" to its P2*. Never shorter than the link's
+    /// own `timing.pending` and at least 5 s, other modules are not touched, and a short answer (no record) learns nothing.
+    fn learn_session_wait(&mut self, tx: u32, rx: u32, request: &[u8], answers: &[Answer]) {
+        if self.explicit_wait || request.first() != Some(&0x10) {
+            return;
+        }
+        for a in answers.iter().filter(|a| a.data.first() == Some(&0x50)) {
+            if let Some(t) = crate::timing::SessionTimes::from_session_answer(&a.data) {
+                let w = crate::timing::Policy::default()
+                    .pending(Some(t))
+                    .max(crate::timing::DEFAULT_PENDING);
+                let e = self.learned.entry((tx, rx)).or_insert(w);
+                *e = w;
+                return;
             }
         }
+    }
+
+    /// The wait learned for the module `tx`/`rx` from its session answer, if any.
+    #[cfg(test)]
+    pub(crate) fn learned_wait(&self, tx: u32, rx: u32) -> Option<Duration> {
+        self.learned.get(&(tx, rx)).copied()
     }
 
     /// `connect` with other waits.
@@ -379,6 +421,8 @@ impl<F: Frames> CanLink<F> {
             protocol: Protocol::Can11At500,
             ext: None,
             timing,
+            learned: std::collections::BTreeMap::new(),
+            explicit_wait: false,
             unseen: Vec::new(),
             seen: BTreeSet::new(),
             bitrate: None,
@@ -875,24 +919,16 @@ impl<F: Frames> Link for CanLink<F> {
     }
 
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
-        self.read_only_check(data)?;
-        if tx > 0x1FFF_FFFF || rx > 0x1FFF_FFFF || (tx > 0x7FF) != (rx > 0x7FF) || tx == rx {
-            return Err(ObdError::Adapter(format!(
-                "{tx:X}/{rx:X} are not a request and an answer ID, both 11-bit or both 29-bit"
-            )));
+        let saved = self.timing.pending;
+        if let Some(l) = self.learned.get(&(tx, rx)) {
+            self.timing.pending = saved.max(*l);
         }
-        self.drain()?;
-        let ext = self.ext;
-        self.send_message(tx, Some(rx), ext, data)?;
-        let (answers, bad) = self.gather(&|id| id == rx, Some(&|_| tx), ext, true)?;
-        if let Some((_, why)) = bad.into_iter().next() {
-            return Err(ObdError::Garbled(why));
+        let r = self.request_to_inner(tx, rx, data);
+        self.timing.pending = saved;
+        if let Ok(answers) = &r {
+            self.learn_session_wait(tx, rx, data, answers);
         }
-        if answers.is_empty() {
-            return Err(ObdError::NoData);
-        }
-        self.learn_session_wait(data, &answers);
-        Ok(answers)
+        r
     }
 
     /// A sweep's probe (ICA-103): tester present to `tx`, and every frame heard from `rx` and from 700-7FF (but `tx`

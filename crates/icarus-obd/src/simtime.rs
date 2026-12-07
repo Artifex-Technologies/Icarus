@@ -610,13 +610,74 @@ mod tests {
             ..scaled()
         };
         let mut l = can(profile, ms(0), 1.0);
-        assert_eq!(l.timing.pending, Duration::from_secs(5));
+        assert_eq!(l.learned_wait(TX, RX), None);
         unlock(&mut can_ask(&mut l));
-        assert_eq!(l.timing.pending, ms(10_250));
+        assert_eq!(l.learned_wait(TX, RX), Some(ms(10_250)));
+        assert_eq!(
+            l.learned_wait(TX + 1, RX),
+            None,
+            "other modules are not touched"
+        );
+        assert_eq!(
+            l.timing.pending,
+            Duration::from_secs(5),
+            "the link's own is not changed"
+        );
         let mut p = pass(profile, ms(0), 1.0);
-        assert_eq!(p.timing.pending, Duration::from_secs(5));
+        assert_eq!(p.learned_wait(TX, RX), None);
         unlock(&mut pass_ask(&mut p));
-        assert_eq!(p.timing.pending, ms(10_250));
+        assert_eq!(p.learned_wait(TX, RX), Some(ms(10_250)));
+        assert_eq!(p.timing.pending, Duration::from_secs(5));
+    }
+
+    /// P2* of 0 never shortens the wait below 5 s, and a short session answer learns nothing (ICA-152 review).
+    #[test]
+    fn a_zero_p2_star_does_not_lower_the_wait_and_a_short_answer_learns_nothing() {
+        let profile = Profile {
+            times: SessionTimes {
+                p2: ms(50),
+                p2_star: Duration::ZERO,
+            },
+            ..scaled()
+        };
+        let mut l = can(profile, ms(0), 1.0);
+        unlock(&mut can_ask(&mut l));
+        assert_eq!(l.learned_wait(TX, RX), Some(Duration::from_secs(5)));
+        let mut p = pass(profile, ms(0), 1.0);
+        unlock(&mut pass_ask(&mut p));
+        assert_eq!(p.learned_wait(TX, RX), Some(Duration::from_secs(5)));
+        // a module that gives no record: nothing learned, a custom Timing stays
+        let none = Profile {
+            record_in_50: false,
+            ..scaled()
+        };
+        let t = crate::canlink::Timing {
+            pending: ms(70),
+            ..Default::default()
+        };
+        let ecu = TimedEcu::with_backend(none, Box::new(Slow(ms(0))));
+        let bus = SimBus::new(SimCar::new()).with_timed(Timed::new(TX, RX, ecu, 1.0));
+        let mut l = CanLink::with_timing(bus, "vcan0", t).unwrap();
+        unlock(&mut can_ask(&mut l));
+        assert_eq!(l.learned_wait(TX, RX), None);
+        assert_eq!(l.timing.pending, ms(70));
+    }
+
+    /// A large P2* declared by one module lengthens that module's waits only.
+    #[test]
+    fn a_large_p2_star_on_one_module_does_not_touch_another() {
+        let profile = Profile {
+            times: SessionTimes {
+                p2: ms(50),
+                p2_star: Duration::from_secs(50),
+            },
+            ..scaled()
+        };
+        let mut l = can(profile, ms(0), 1.0);
+        unlock(&mut can_ask(&mut l));
+        assert_eq!(l.learned_wait(TX, RX), Some(ms(50_250)));
+        assert_eq!(l.learned_wait(0x7E1, 0x7E9), None);
+        assert_eq!(l.timing.pending, Duration::from_secs(5));
     }
 
     /// A busy of hours queues a bounded number of pending answers, and a scale of 0 does not panic.

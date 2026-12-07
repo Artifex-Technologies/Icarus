@@ -134,6 +134,10 @@ pub struct PassThruLink<D: PassThru> {
     /// (tx, rx) pairs that have a flow-control filter.
     pairs: Vec<(u32, u32)>,
     pub timing: Timing,
+    /// P2* learned per (tx, rx) module pair from `10 xx` answers (never below `timing.pending`, at least 5 s).
+    learned: std::collections::BTreeMap<(u32, u32), Duration>,
+    /// `note_session_answer` was called: the caller chose the wait link-wide, so nothing is learned on top of it.
+    explicit_wait: bool,
 }
 
 impl<D: PassThru> PassThruLink<D> {
@@ -151,8 +155,16 @@ impl<D: PassThru> PassThruLink<D> {
         policy: &crate::timing::Policy,
     ) -> Duration {
         let times = crate::timing::SessionTimes::from_session_answer(answer);
+        self.explicit_wait = true;
+        self.learned.clear();
         self.timing.pending = policy.pending(times);
         self.timing.pending
+    }
+
+    /// The wait learned for the module `tx`/`rx` from its session answer, if any.
+    #[cfg(test)]
+    pub(crate) fn learned_wait(&self, tx: u32, rx: u32) -> Option<Duration> {
+        self.learned.get(&(tx, rx)).copied()
     }
 
     /// `connect` with other waits.
@@ -177,6 +189,8 @@ impl<D: PassThru> PassThruLink<D> {
             name,
             pairs,
             timing,
+            learned: std::collections::BTreeMap::new(),
+            explicit_wait: false,
         })
     }
 
@@ -287,11 +301,24 @@ impl<D: PassThru> Link for PassThruLink<D> {
             self.dev.flow_control(self.channel, tx, rx)?;
             self.pairs.push((tx, rx));
         }
-        let answers = self.exchange(tx, |id| id == rx, data, true)?;
-        // ICA-152: a positive answer to a session change (`10 xx`) sets the wait after "response pending" from its record
-        if data.first() == Some(&0x10) {
-            if let Some(a) = answers.iter().find(|a| a.data.first() == Some(&0x50)) {
-                self.note_session_answer(&a.data, &crate::timing::Policy::default());
+        let saved = self.timing.pending;
+        if let Some(l) = self.learned.get(&(tx, rx)) {
+            self.timing.pending = saved.max(*l);
+        }
+        let r = self.exchange(tx, |id| id == rx, data, true);
+        self.timing.pending = saved;
+        let answers = r?;
+        // ICA-152: a positive answer to a session change (`10 xx`) with its record lengthens this module's wait after
+        // "response pending" to its P2*: never below the link's own, at least 5 s, no other module, a short answer nothing
+        if !self.explicit_wait && data.first() == Some(&0x10) {
+            for a in answers.iter().filter(|a| a.data.first() == Some(&0x50)) {
+                if let Some(t) = crate::timing::SessionTimes::from_session_answer(&a.data) {
+                    let w = crate::timing::Policy::default()
+                        .pending(Some(t))
+                        .max(crate::timing::DEFAULT_PENDING);
+                    self.learned.insert((tx, rx), w);
+                    break;
+                }
             }
         }
         Ok(answers)

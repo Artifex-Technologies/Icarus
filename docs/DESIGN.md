@@ -629,7 +629,9 @@ path; the entry that does (M9) must call it before the first frame, as the flow 
   read back and compared; the backup written back on any doubt; a dropped link or lost power leaves the made-up ECU in boot
   mode (no identity), and `recover` writes the stock image from the backup, matched by the identity recorded before the
   interrupted write and my confirmation, until the ECU reports that identity again. `recover` runs the vehicle, power and
-  link gates (battery, mains, wired link, Read-Only) before its first erase; a rollback in the middle of a write that already
+  link gates (battery, mains, wired link, Read-Only) before its first erase. When the EEPROM region is intact (`eeprom_ok`), `recover` writes the calibration only and runs those
+  boot gates but not the image gates (`preflight`, the backup-versus-image checks of a whole restore); the restore gate and the
+  backup's identity match still apply. A rollback in the middle of a write that already
   passed every gate does not (stopping it would leave the module half-written). A backup or image that is not the ECU's size
   (4 KiB main flash and a 64-byte EEPROM region in the simulator) is refused before any frame, and a whole restore checks all
   four of its regions against its scope before the first erase. A whole restore whose read-back hash differs has no automatic
