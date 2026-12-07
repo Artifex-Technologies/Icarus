@@ -12,6 +12,12 @@ mod hex;
 mod load;
 mod surface;
 mod table;
+mod trace;
+
+/// The live values the trace reads (ICA-145).
+pub(crate) fn trace_pids() -> [u8; 5] {
+    trace::PIDS
+}
 mod versions;
 #[cfg(test)]
 mod window_tests;
@@ -174,6 +180,9 @@ impl Maps {
                 pitch: 0.9,
                 raw: false,
                 drive: None,
+                trace_on: false,
+                live: Default::default(),
+                trace: Default::default(),
             },
             versions: Vec::new(),
             version_shown: None,
@@ -420,6 +429,11 @@ pub(crate) struct Look {
     pub(crate) raw: bool,
     /// ICA-150: the drive overlay on the table shown, when it is on.
     pub(crate) drive: Option<table::Drive>,
+    /// ICA-145: the live trace on the table shown, when it is on; the window's latest live readings, by PID, and the
+    /// cursor and trail kept from them.
+    pub(crate) trace_on: bool,
+    pub(crate) live: trace::Readings,
+    pub(crate) trace: trace::Trace,
 }
 
 type AxisShared = (

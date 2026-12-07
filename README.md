@@ -543,6 +543,11 @@ each cell shows its points, flagged cells are outlined red and say why when poin
 the overlay does not check a limiter (that is `--limiter` on the command only), and its "stock" is the image's original
 bytes as opened, not a stock file you choose (the command takes `--stock`).
 
+On the Maps page, a table's "Live trace" (ICA-145) puts a green cursor on the cell the engine is working in, with a short
+fading trail of the cells before it, while the window is connected and reading live values (start Live data first). An axis
+follows the live value of its unit: engine speed for rpm, engine load for %, road speed, intake pressure or coolant
+temperature; the nearest breakpoint is the cell. It only displays readings; nothing is written to a vehicle.
+
 ### A drive on a table's own axes
 
 ```sh

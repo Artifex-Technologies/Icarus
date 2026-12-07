@@ -6747,6 +6747,15 @@ impl eframe::App for App {
                         self.maps.vin = self.info.as_ref().and_then(|i| i.vin.clone());
                         // the level for maps is the window's, changed on the page (ICA-138)
                         self.maps.expert = self.levels.expert;
+                        // ICA-145: the live trace's readings: the latest of each, only while they are being read
+                        self.maps.look.live = if self.live_on && self.link == Link::On {
+                            maps::trace_pids()
+                                .into_iter()
+                                .filter_map(|p| Some((p, self.history.get(&p)?.back()?.1)))
+                                .collect()
+                        } else {
+                            Default::default()
+                        };
                         self.maps.page(ui, &pal);
                         if self.maps.expert != self.levels.expert {
                             self.levels.expert = self.maps.expert;
