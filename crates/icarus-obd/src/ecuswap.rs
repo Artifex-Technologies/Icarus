@@ -53,9 +53,10 @@ pub const NOT_ICARUS: &str = "Icarus performs none of these steps, and key and p
 // The reads' guard.
 
 /// The link a swap check speaks through: every request is put to the floor, the allow-list and the addresses allowed
-/// before it reaches the link under it, and a refused one is never sent.
-pub struct ReadLink {
-    inner: Box<dyn Link>,
+/// before it reaches the link under it, and a refused one is never sent. It owns the link under it (`new`) or borrows
+/// one (`over`, ICA-258: the window's worker keeps its adapter and lends it for a task's reads), the same guard either way.
+pub struct ReadLink<L = Box<dyn Link>> {
+    inner: L,
     ids: Vec<u32>,
     sent: Vec<(Option<u32>, Vec<u8>)>,
 }
@@ -74,9 +75,23 @@ fn hex(data: &[u8]) -> String {
         .join(" ")
 }
 
-impl ReadLink {
+impl ReadLink<Box<dyn Link>> {
     /// A guarded link that also lets requests go to the request IDs `more` (modules named by the caller).
     pub fn new(inner: Box<dyn Link>, more: &[u32]) -> ReadLink {
+        ReadLink::wrap(inner, more)
+    }
+}
+
+impl<'a> ReadLink<&'a mut (dyn Link + 'a)> {
+    /// The same guard over a link that is only borrowed: what it lets through reaches `inner`, and `inner` is the
+    /// caller's again when the guard is dropped.
+    pub fn over(inner: &'a mut (dyn Link + 'a), more: &[u32]) -> Self {
+        ReadLink::wrap(inner, more)
+    }
+}
+
+impl<L> ReadLink<L> {
+    fn wrap(inner: L, more: &[u32]) -> ReadLink<L> {
         ReadLink {
             inner,
             ids: ECM_IDS.iter().chain(more).copied().collect(),
@@ -115,7 +130,10 @@ impl ReadLink {
 
 use crate::elm::{Answer, ObdError, Protocol};
 
-impl Link for ReadLink {
+impl<'a, L> Link for ReadLink<L>
+where
+    L: std::ops::DerefMut<Target = dyn Link + 'a>,
+{
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         self.pass(None, data)?;
         self.inner.request(data)
@@ -1029,6 +1047,30 @@ mod tests {
     use crate::sim::SimCar;
 
     const PUBLISHED: [&str; 2] = ["BENCH-CAL-MAIN01", "BENCH-CAL-SUB01"];
+
+    /// ICA-258: the guard over a link that is only borrowed refuses what the owning one refuses (nothing reaches the
+    /// link under it), lets a read through, and gives the link back to its keeper.
+    #[test]
+    fn a_guard_over_a_borrowed_link_refuses_changes_and_returns_the_link() {
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        {
+            let mut guard = ReadLink::over(&mut elm, &[]);
+            let clear = guard.request(&[0x04]);
+            assert!(
+                matches!(&clear, Err(ObdError::ReadOnly(m)) if m.contains("refused, nothing sent")),
+                "{clear:?}"
+            );
+            assert!(guard.request(&[0x09, 0x02]).is_ok(), "a read goes through");
+            let to_other = guard.request_to(0x123, 0x124, &[0x09, 0x02]);
+            assert!(
+                matches!(to_other, Err(ObdError::ReadOnly(_))),
+                "{to_other:?}"
+            );
+            assert_eq!(guard.sent().len(), 1, "only the read was let through");
+        }
+        // the keeper has its link again
+        assert!(elm.request(&[0x09, 0x02]).is_ok());
+    }
 
     fn link(spec: &str) -> ReadLink {
         let b = crate::simecu::Bench::parse(spec).unwrap();

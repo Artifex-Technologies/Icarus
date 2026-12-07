@@ -2179,6 +2179,9 @@ on it sends a write or flashes anything.
 - **Definition-free tasks**, ready now: Check my speedometer (opens Tools), Fuel trims by airflow (opens Logs), Before and
   after an outside tool's flash (ICA-117, `icarus_obd::extflash`, reads only), Read my ECU's identity. The last two read the
   connected vehicle through the worker (`Cmd::Task`, `icarus_obd::taskrun`).
+  Every read goes through `ecuswap::ReadLink` (ICA-258: `ReadLink::over` guards the adapter the worker keeps, the same
+  guard as `icarus preflight --external`), and the flash check's six seconds of battery readings are taken a second apart
+  between the worker's other commands, not by holding it.
 - **Definition tasks** (Change my rev limiter, Change my speed limiter, Speedometer for tires and gears, Fix fuel trims from a
   drive, Compare two tunes, Go back to stock) are task kinds held in code. A per-family recipe (`<definition>.taskrecipe.toml`)
   only sets their parameters (the table, a band, the factory redline), and is offered only when the definition's SHA-256 and the
