@@ -99,6 +99,8 @@ pub(crate) struct Edited {
     revision: Option<u64>,
     changes: Vec<std::ops::Range<usize>>,
     maps: usize,
+    /// Per element: its bytes differ from stock (ICA-141), marked in the list when no second image is compared.
+    marks: Vec<bool>,
 }
 
 /// The checksums of the image as it was read, for the status line.
@@ -149,6 +151,14 @@ impl Maps {
             save_note: String::new(),
             look: Look {
                 view: View::Cells,
+                compare: icarus_core::mapunits::Compare::Values,
+                axis: None,
+                axis_text: String::new(),
+                axis_filled: String::new(),
+                axis_key: (None, 0),
+                axis_shared: None,
+                stock: None,
+                ghost: None,
                 yaw: 0.6,
                 pitch: 0.9,
             },
@@ -215,6 +225,19 @@ impl Maps {
         (format!("{checksums} · {edits} · {warned}"), warn)
     }
 
+    /// Drops the breakpoint chosen for editing when what it was chosen for has changed: another map chosen, a definition or
+    /// image opened, an undo, a redo or any edit (the edit history's revision moves with each). Without it a breakpoint
+    /// clicked in one map would be set in the next one chosen.
+    fn sync_axis(&mut self) {
+        let key = (self.selected, self.history.revision());
+        if self.look.axis_key != key {
+            self.look.axis_key = key;
+            self.look.axis = None;
+            self.look.axis_text.clear();
+            self.look.axis_filled.clear();
+        }
+    }
+
     /// The edits worked out again when the edit history has changed since (every change to the image goes through
     /// it), not at every frame.
     fn refresh_edited(&mut self) {
@@ -227,17 +250,22 @@ impl Maps {
             return;
         }
         let changes = rom.changes();
-        let mut maps: Vec<&str> = changes
+        let marks = def.covered(&changes);
+        let mut titles: Vec<&str> = def
+            .elements
             .iter()
-            .flat_map(|r| def.covering(r.clone()))
-            .map(|e| e.title.as_str())
+            .zip(&marks)
+            .filter(|(_, m)| **m)
+            .map(|(e, _)| e.title.as_str())
             .collect();
-        maps.sort_unstable();
-        maps.dedup();
+        titles.sort_unstable();
+        titles.dedup();
+        let maps = titles.len();
         self.edited = Edited {
             revision: Some(revision),
-            maps: maps.len(),
+            maps,
             changes,
+            marks,
         };
     }
 
@@ -346,9 +374,36 @@ fn map_row(ui: &mut egui::Ui, pal: &theme::Palette, rh: f32, row: &MapRow) -> bo
 /// How a table is shown: its cells, a 2D graph or a 3D surface (surface.rs), and the 3D view's turn and tilt (radians).
 pub(crate) struct Look {
     pub(crate) view: View,
+    /// Values, difference (new minus old) or percent against stock or the second image (ICA-141).
+    pub(crate) compare: icarus_core::mapunits::Compare,
+    /// The stored breakpoint chosen for editing (ICA-146): which axis and its position (from 0); clicked in the table's
+    /// edge. `axis_text` is what is typed for it, `axis_filled` what the box was filled with (a value not changed is
+    /// not stored back rounded).
+    pub(crate) axis: Option<(icarus_core::def::Side, usize)>,
+    pub(crate) axis_text: String,
+    axis_filled: String,
+    /// What the axis choice was made for: the map chosen and the edit history's revision then. When either moves (another
+    /// map, an undo, a redo, any edit) the choice is dropped (`Maps::sync_axis`), so a breakpoint chosen in one map is never
+    /// set in another.
+    axis_key: (Option<usize>, u64),
+    /// The other elements that read the chosen breakpoint's bytes, worked out once for (element, side, index) and not
+    /// at every frame; or why not.
+    axis_shared: Option<AxisShared>,
+    /// The stock image as a `Rom` and the stock's table of the map shown, kept for the pictures and the difference views
+    /// (the image is copied once per opening, not at every frame); dropped when a definition or image is opened.
+    stock: Option<((usize, usize), std::rc::Rc<Rom>)>,
+    ghost: Option<Ghost>,
     yaw: f32,
     pitch: f32,
 }
+
+type AxisShared = (
+    (usize, icarus_core::def::Side, usize),
+    Result<Vec<String>, String>,
+);
+/// The stock's values of the table at this address (as shown, in these units; the last is the stock's key), or None where
+/// they would not read.
+type Ghost = ((usize, bool, usize), std::rc::Rc<Option<Vec<Vec<f64>>>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
@@ -359,15 +414,7 @@ pub(crate) enum View {
 
 /// Per element: whether its values differ between images `a` and `b` (the same size).
 fn changed_elements(def: &Definition, a: &[u8], b: &[u8]) -> Vec<bool> {
-    let mut changed = vec![false; def.elements.len()];
-    for r in rom::diff(a, b) {
-        for e in def.covering(r) {
-            if let Some(i) = def.elements.iter().position(|x| std::ptr::eq(x, e)) {
-                changed[i] = true;
-            }
-        }
-    }
-    changed
+    def.covered(&rom::diff(a, b))
 }
 
 /// Chooses map `i` in the list. Another map than the one chosen drops the chosen cell and the value typed for it, so Set
@@ -461,6 +508,7 @@ impl Maps {
             });
         }
         ui.add_space(6.0);
+        self.sync_axis();
         let mut edit: Option<MapEdit> = None;
         let mut vact: Option<VersionAct> = None;
         let us = self.customary.unwrap_or_else(crate::logs::us_first);
@@ -678,7 +726,13 @@ impl Maps {
                 Level::Tuning
             },
         };
-        let (shown, above) = find::shown(def, &filter, changed, favorites);
+        // the maps that differ (ICA-141): from the second image or version when one is compared, else from stock
+        let marks: &[bool] = if cmp.is_some() {
+            changed
+        } else {
+            &edited.marks
+        };
+        let (shown, above) = find::shown(def, &filter, marks, favorites);
         let groups = find::tree(def, &shown);
         // a search or a filter opens every heading; so does a single one
         let narrowed = !q.is_empty() || *only_changed || *only_favorites || *only_last_log;
@@ -694,7 +748,7 @@ impl Maps {
                         .desired_width(300.0),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if cmp.is_some() {
+                    if cmp.is_some() || marks.iter().any(|m| *m) {
                         ui.checkbox(only_changed, "only what changed");
                     }
                     ui.checkbox(only_favorites, "favorites");
@@ -749,7 +803,7 @@ impl Maps {
                                         let row = MapRow {
                                             title: &e.title,
                                             chosen: *selected == Some(i),
-                                            changed: changed.get(i).copied().unwrap_or(false),
+                                            changed: marks.get(i).copied().unwrap_or(false),
                                             favorite: find::is_favorite(favorites, e),
                                         };
                                         if map_row(ui, pal, rh, &row) {
@@ -797,6 +851,7 @@ impl Maps {
                     &mut edit,
                     us,
                 );
+                edit::axis_bar(ui, def, e, look, &mut edit, us);
                 element_view(
                     ui,
                     pal,
@@ -852,6 +907,7 @@ impl Maps {
             value_exact,
             save_note,
             history,
+            look,
             ..
         } = self;
         let (Some(def), Some(rom)) = (def.as_ref(), rom.as_mut()) else {
@@ -891,6 +947,18 @@ impl Maps {
                     })
                 }
                 _ => Ok(String::new()),
+            },
+            MapEdit::Axis(side, index, text) => match e {
+                Some(e) => edit::axis_edit(def, rom, history, e, side, index, &text, &time, us).inspect(|_| {
+                    // the box follows the breakpoint as stored
+                    // the edit moved the history's revision: this choice stays, for the new one
+                    look.axis_key.1 = history.revision();
+                    if let Some(t) = edit::axis_text(def, rom, e, side, index, us) {
+                        look.axis_text = t.clone();
+                        look.axis_filled = t;
+                    }
+                }),
+                None => Ok(String::new()),
             },
             MapEdit::Flag(on) => match e.map(|e| (e, &e.kind)) {
                 Some((e, Kind::Flag(f))) => kept(history.record(

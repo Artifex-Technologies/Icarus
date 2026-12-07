@@ -122,6 +122,17 @@ Editing in a table (Maps page: click a cell or choose a rectangle of them, type,
 paste; undo and redo, a map or all back to stock) and on the command line (`icarus set`, one cell or a block), saved as new files only (`icarus-core` edit.rs), checksums corrected from a per-definition description
 that must match the stock image first (`checksum.rs`: sums, XOR, CRC-16/CCITT, CRC-32; `icarus checksums`).
 
+**Stored axes and comparing** (ICA-146, ICA-141). A table's stored breakpoints are edited as cells are (Maps page: click one
+at the table's edge; `icarus set ... --axis x|y --col N`), through `Definition::set_axis`: the other elements that read the
+same bytes are named before the write (`axis_sharers`), the bytes are written once, the breakpoints must stay rising (an edit
+that would make a neighbor of the breakpoint not rise is refused, as the cell stores it too; an axis already not rising, with
+equal or descending breakpoints, is not locked: an edit that does not make it worse is made), and every gate of `set` applies (limits, ICA-199's refusals).
+Comparing: the Maps page shows values, difference (new minus old, in the unit shown, so a temperature difference converts
+as a difference) or percent (of the old value as the definition keeps it) against stock or the second image or version
+(`mapunits::compare`), cells colored by the size of the change, maps that differ marked in the list, the stock drawn faintly
+on the 2D and 3D pictures; `icarus diff --delta --percent` says the same for each changed cell, in the definition's units.
+Matching maps across images with other layouts is left out.
+
 **No edit of a value Icarus may show wrong** (ICA-199). A value shown wrong is itself a risk to the module the image goes
 to: it is edited by what it shows. So `Definition::set`, `step` (the Maps page's - and +) and `set_flag`, in icarus-core
 where every caller goes through them, refuse an edit resting on something its reader assumed and nobody has checked

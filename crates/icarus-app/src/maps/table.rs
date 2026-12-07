@@ -5,9 +5,10 @@ use super::edit::show_value;
 use super::{surface, Look, View};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Sense, Stroke};
 use icarus_core::block::Block;
-use icarus_core::def::{fmt_num, Definition, Kind};
-use icarus_core::mapunits::{self, Shown};
+use icarus_core::def::{fmt_num, Definition, Kind, Side};
+use icarus_core::mapunits::{self, Compare, Shown};
 use icarus_core::rom::Rom;
+use std::rc::Rc;
 use yggdrasil_ui::theme;
 
 #[allow(clippy::too_many_arguments)]
@@ -110,13 +111,103 @@ pub(crate) fn element_view(
                 View::Surface if !can_3d => View::Graph,
                 other => other,
             };
+            // ICA-141: the values, the difference (new minus old) or the percentage, against the stock (the image as
+            // read) or, with a second image or a version shown, that image: old is the first image then, new the second
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Show").weak());
+                for (mode, label, tip) in [
+                    (Compare::Values, "Values", "the values themselves"),
+                    (
+                        Compare::Difference,
+                        "Difference",
+                        "new minus old, in the unit shown (a temperature difference converts as a difference)",
+                    ),
+                    (
+                        Compare::Percent,
+                        "Percent",
+                        "new against old, in percent of the old value as the definition keeps it",
+                    ),
+                ] {
+                    ui.selectable_value(&mut look.compare, mode, label)
+                        .on_hover_text(tip);
+                }
+                ui.label(
+                    RichText::new(if cmp.is_some() {
+                        "old: this image, new: the second image or version"
+                    } else {
+                        "old: stock, new: the edits"
+                    })
+                    .weak(),
+                );
+            });
+            let mode = look.compare;
+            // the stock as a Rom is copied once (kept in `look`, keyed by the image's buffer), not at every frame
+            let stock_key = (rom.original().as_ptr() as usize, rom.original().len());
+            let orig_rom = (cmp.is_none() && (mode != Compare::Values || view != View::Cells))
+                .then(|| match &look.stock {
+                    Some((k, r)) if *k == stock_key => r.clone(),
+                    _ => {
+                        let r = Rc::new(Rom::new(rom.original().to_vec()));
+                        look.stock = Some((stock_key, r.clone()));
+                        r
+                    }
+                });
+            let (old_rom, new_rom): (&Rom, &Rom) = match (cmp, &orig_rom) {
+                (Some(c), _) => (rom, c),
+                (None, Some(o)) => (o, rom),
+                (None, None) => (rom, rom),
+            };
+            let diff = if mode == Compare::Values {
+                None
+            } else {
+                mapunits::compare(def, old_rom, new_rom, t, us, mode).ok()
+            };
+            let diff_dec = if mode == Compare::Percent { 1 } else { dec };
+            if mode != Compare::Values {
+                ui.label(
+                    RichText::new(if mode == Compare::Percent {
+                        "% of the old value; blue is down, red is up, gray is no change".to_string()
+                    } else {
+                        format!(
+                            "{} difference; blue is down, red is up, gray is no change",
+                            if v.values.unit.is_empty() {
+                                "value".to_string()
+                            } else {
+                                v.values.unit.clone()
+                            }
+                        )
+                    })
+                    .weak(),
+                );
+            }
             if view != View::Cells {
-                // the second image's values when comparing, as the cells show them
-                let z = w.as_ref().map_or(&v.z, |w| &w.z);
+                // values: the second image's when comparing, as the cells show them, with the old drawn faintly behind
+                // when it differs; the difference or percentage: those, on their own
+                let new_z = w.as_ref().map_or(&v.z, |w| &w.z);
+                let old_z: Rc<Option<Vec<Vec<f64>>>> = if cmp.is_some() {
+                    Rc::new(Some(v.z.clone()))
+                } else {
+                    // the stock's cells do not change while the image is open: worked out once for this map
+                    let key = (t as *const _ as usize, us, stock_key.0);
+                    match &look.ghost {
+                        Some((k, z)) if *k == key => z.clone(),
+                        _ => {
+                            let z = Rc::new(mapunits::table(def, old_rom, t, us).ok().map(|o| o.z));
+                            look.ghost = Some((key, z.clone()));
+                            z
+                        }
+                    }
+                };
+                let (z, ghost) = match &diff {
+                    Some(d) => (&d.z, None),
+                    None => (new_z, (*old_z).as_ref().filter(|o| *o != new_z)),
+                };
+                let ghost = ghost.map(|g| g.as_slice());
                 let hit = if view == View::Surface {
                     surface::draw_3d(
                         ui,
                         z,
+                        ghost,
                         &mut look.yaw,
                         &mut look.pitch,
                         pal.field,
@@ -124,16 +215,29 @@ pub(crate) fn element_view(
                         heat,
                     )
                 } else {
-                    surface::draw_2d(ui, z, pal.field, pal.hover, heat)
+                    surface::draw_2d(ui, z, ghost, pal.field, pal.hover, heat)
                 };
                 match hit {
                     Some(((r, c), clicked)) => {
                         ui.label(format!(
-                            "At {} / {}: {} {}",
+                            "At {} / {}: {} {}{}",
                             v.y.get(r).map_or("-", String::as_str),
                             v.x.get(c).map_or("-", String::as_str),
-                            fmt_num(z[r][c], dec),
-                            v.values.unit
+                            if diff.is_some() {
+                                signed(z[r][c], diff_dec)
+                            } else {
+                                fmt_num(z[r][c], dec)
+                            },
+                            if mode == Compare::Percent {
+                                "%"
+                            } else {
+                                v.values.unit.as_str()
+                            },
+                            match (ghost, mode) {
+                                (Some(g), Compare::Values) =>
+                                    format!(" (stock {})", fmt_num(g[r][c], dec)),
+                                _ => String::new(),
+                            }
                         ));
                         if clicked {
                             *cell = Some((r, c));
@@ -144,9 +248,9 @@ pub(crate) fn element_view(
                     None => {
                         ui.label(
                             RichText::new(if view == View::Surface {
-                                "Drag to turn it. Point at a value to read it; click it to change it above."
+                                "Drag to turn it (the stock, when it differs, as a faint outline). Point at a value to read it; click it to change it above."
                             } else {
-                                "The first row's line is blue, the last row's red. Point at a value to read it; click it to change it above."
+                                "The first row's line is blue, the last row's red (the stock, when it differs, faint behind). Point at a value to read it; click it to change it above."
                             })
                             .weak(),
                         );
@@ -168,6 +272,12 @@ pub(crate) fn element_view(
                 )
             });
             *dragging &= down;
+            let max_change = diff.as_ref().map_or(0.0, |d| {
+                d.z.iter()
+                    .flatten()
+                    .filter(|x| x.is_finite())
+                    .fold(0.0f64, |m, x| m.max(x.abs()))
+            });
             let (lo, hi) = all
                 .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
@@ -181,15 +291,18 @@ pub(crate) fn element_view(
                         .spacing(vec2(2.0, 2.0))
                         .show(ui, |ui| {
                             ui.label("");
-                            for x in &v.x {
-                                ui.label(RichText::new(x).small().strong());
+                            for (c, x) in v.x.iter().enumerate() {
+                                axis_label(ui, look, t, Side::X, c, x);
                             }
                             ui.end_row();
                             for (r, rowv) in v.z.iter().enumerate() {
-                                ui.label(
-                                    RichText::new(v.y.get(r).map(String::as_str).unwrap_or(""))
-                                        .small()
-                                        .strong(),
+                                axis_label(
+                                    ui,
+                                    look,
+                                    t,
+                                    Side::Y,
+                                    r,
+                                    v.y.get(r).map(String::as_str).unwrap_or(""),
                                 );
                                 for (c, n) in rowv.iter().enumerate() {
                                     let f = if hi > lo {
@@ -203,6 +316,8 @@ pub(crate) fn element_view(
                                         .copied()
                                         .filter(|o| o != n);
                                     let shown = other.unwrap_or(*n);
+                                    let change =
+                                        diff.as_ref().and_then(|d| d.z.get(r)?.get(c)).copied();
                                     let edited =
                                         def.cell_offset(&t.z, r, c).ok().is_some_and(|at| {
                                             rom.read(at, t.z.cell).ok()
@@ -211,7 +326,10 @@ pub(crate) fn element_view(
                                     let chosen = *cell == Some((r, c));
                                     let in_block = chosen_block.is_some_and(|b| b.contains((r, c)));
                                     let frame = egui::Frame::new()
-                                        .fill(heat(f))
+                                        .fill(match change {
+                                            Some(x) => change_color(x, max_change, diff_dec),
+                                            None => heat(f),
+                                        })
                                         .inner_margin(Margin::symmetric(5, 2))
                                         .stroke(if chosen {
                                             Stroke::new(2.0, Color32::WHITE)
@@ -227,9 +345,12 @@ pub(crate) fn element_view(
                                     let resp = frame
                                         .show(ui, |ui| {
                                             ui.label(
-                                                RichText::new(fmt_num(shown, dec))
-                                                    .color(Color32::WHITE)
-                                                    .small(),
+                                                RichText::new(match change {
+                                                    Some(x) => signed(x, diff_dec),
+                                                    None => fmt_num(shown, dec),
+                                                })
+                                                .color(Color32::WHITE)
+                                                .small(),
                                             )
                                         })
                                         .response
@@ -248,7 +369,13 @@ pub(crate) fn element_view(
                                     {
                                         *sel_end = Some((r, c));
                                     }
-                                    if let Some(o) = other {
+                                    if let (Some(x), None) = (change, other) {
+                                        let _ = resp.on_hover_text(format!(
+                                            "{} now; {}",
+                                            fmt_num(*n, dec),
+                                            signed(x, diff_dec)
+                                        ));
+                                    } else if let Some(o) = other {
                                         let _ = resp.on_hover_text(format!(
                                             "first image {} -> second {}",
                                             fmt_num(*n, dec),
@@ -264,9 +391,87 @@ pub(crate) fn element_view(
     }
 }
 
+/// A breakpoint at the table's edge: a click chooses it for editing (ICA-146) when the axis is stored in the image; a
+/// label otherwise (positions, labels written in the definition, another element's values).
+fn axis_label(
+    ui: &mut egui::Ui,
+    look: &mut Look,
+    t: &icarus_core::def::Table,
+    side: Side,
+    i: usize,
+    text: &str,
+) {
+    let rich = RichText::new(text).small().strong();
+    if Definition::stored_axis(t, side).is_none() {
+        ui.label(rich);
+        return;
+    }
+    let on = look.axis == Some((side, i));
+    if ui
+        .selectable_label(on, rich)
+        .on_hover_text("Click to edit this breakpoint (the axis is stored in the image)")
+        .clicked()
+    {
+        look.axis = Some((side, i));
+        look.axis_text = text.to_string();
+        look.axis_filled = text.to_string();
+    }
+}
+
+pub(crate) use icarus_core::mapunits::signed;
+
+/// A change's color by its size against the biggest change in the map: gray for none (and for a change that shows as
+/// nothing at `decimals`, so the color never says what the text does not), blue (down) or red (up) the more the bigger,
+/// dark enough for white text; amber-gray where there is no number. The size is on a square-root scale, with a floor, so
+/// one large change does not turn the real smaller ones gray.
+pub(crate) fn change_color(x: f64, biggest: f64, decimals: u8) -> Color32 {
+    if !x.is_finite() {
+        return Color32::from_rgb(110, 90, 40);
+    }
+    if !mapunits::shows_change(x, decimals) || biggest <= 0.0 {
+        return Color32::from_gray(58);
+    }
+    let f = (x.abs() / biggest).clamp(0.0, 1.0).sqrt().max(0.3) as f32;
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f) as u8;
+    if x > 0.0 {
+        Color32::from_rgb(lerp(70, 200), lerp(58, 50), lerp(58, 45))
+    } else {
+        Color32::from_rgb(lerp(58, 40), lerp(62, 100), lerp(70, 200))
+    }
+}
+
 /// Blue (low) to red (high), dark enough for white text.
 fn heat(f: f32) -> Color32 {
     let f = f.clamp(0.0, 1.0);
     let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f) as u8;
     Color32::from_rgb(lerp(40, 190), lerp(86, 60), lerp(150, 50))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_are_signed_and_colored_by_size() {
+        assert_eq!(signed(5.0, 1), "+5.0");
+        assert_eq!(signed(-2.04, 1), "-2.0");
+        assert_eq!(signed(0.0, 1), "0.0");
+        assert_eq!(signed(0.001, 1), "0.0", "rounds to nothing: no plus sign");
+        assert_eq!(signed(f64::NAN, 1), "n/a");
+        let none = change_color(0.0, 10.0, 1);
+        let small = change_color(1.0, 10.0, 1);
+        let big = change_color(10.0, 10.0, 1);
+        let down = change_color(-10.0, 10.0, 1);
+        assert!(
+            small.r() > none.r() && big.r() > small.r(),
+            "redder with size"
+        );
+        assert!(down.b() > down.r(), "down is blue");
+        assert_ne!(none, big);
+        // 0.04 shows as 0.0: gray, as the text says; 5 beside an outlier of 500 is still plainly a change
+        assert_eq!(change_color(0.04, 10.0, 1), none);
+        assert_ne!(change_color(5.0, 500.0, 1), none);
+        let near = change_color(5.0, 500.0, 1);
+        assert!(near.r() > 90, "{near:?}");
+    }
 }

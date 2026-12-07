@@ -11,6 +11,10 @@ impl Maps {
         let m = self;
         m.note.clear();
         m.selected = None;
+        m.look.axis = None;
+        m.look.axis_shared = None;
+        m.look.stock = None;
+        m.look.ghost = None;
         let result = (|| -> Result<(), String> {
             let p = icarus_core::def::load(std::path::Path::new(m.def_path.trim()))
                 .map_err(|e| format!("definition: {e}"))?;
