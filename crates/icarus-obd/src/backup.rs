@@ -22,11 +22,15 @@
 use icarus_core::moddata::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// The most one dump may be: a flash is a few MiB; a larger file is not one.
 pub const MAX_PART: u64 = 64 << 20;
+
+/// The most reads of one part one import may give, and the most a part may keep: a dump is read a few times, not hundreds.
+pub const MAX_READS_PER_IMPORT: usize = 4;
+pub const MAX_READS_PER_PART: usize = 8;
 
 /// What the action log gets for an import: nothing was sent to a module.
 pub const IMPORT_LOG: &str = "backup-import (files kept only, nothing sent to any module)";
@@ -263,6 +267,9 @@ pub struct Status {
     pub verified: bool,
     /// Why not, when not.
     pub why: Option<String>,
+    /// Things an import noticed but did not refuse (two files that look like copies of one dump). Independence of two
+    /// reads is, in the end, my attestation: nothing here can see how a file was made.
+    pub warnings: Vec<String>,
 }
 
 /// A backup in the vault.
@@ -294,24 +301,9 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
     }
     outside_repo(lib, "the backup folder")?;
     crate::bench::label_free_in(lib, &req.label).map_err(|e| e.replace("bench", "backup"))?;
-    // every file read and hashed before anything is written
-    let mut seen = Vec::new();
-    let mut reads = Vec::new();
-    for (part, path) in &req.parts {
-        let canon = path
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if seen.contains(&canon) {
-            return Err(format!(
-                "{}: given twice: two reads of a part must be two files, or they prove nothing",
-                path.display()
-            ));
-        }
-        seen.push(canon);
-        let bytes = read_file(path)?;
-        reads.push((*part, sha256_hex(&bytes), bytes));
-    }
     let dir = lib.join(&req.label);
+    // only a backup.toml that is not there makes a new backup: any other failure (permissions, a folder, bad text)
+    // aborts, so the real manifest is never replaced and the read numbering never restarts
     let mut manifest = match std::fs::read_to_string(dir.join("backup.toml")) {
         Ok(t) => {
             let m: Manifest = toml::from_str(&t).map_err(|e| format!("backup.toml: {e}"))?;
@@ -323,7 +315,7 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
             }
             m
         }
-        Err(_) => Manifest {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Manifest {
             format: 1,
             label: req.label.clone(),
             tool: req.tool.clone(),
@@ -332,7 +324,23 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
             identity: Identity::default(),
             reads: vec![],
         },
+        Err(e) => return Err(format!("{}: {e}", dir.join("backup.toml").display())),
     };
+    for part in Part::ALL {
+        let kept = manifest
+            .reads
+            .iter()
+            .filter(|r| r.part == part.name())
+            .count();
+        let given = req.parts.iter().filter(|p| p.0 == part).count();
+        if given > MAX_READS_PER_IMPORT || kept + given > MAX_READS_PER_PART {
+            return Err(format!(
+                "{}: too many reads ({given} given, {kept} kept): at most {MAX_READS_PER_IMPORT} at a time and \
+                 {MAX_READS_PER_PART} kept for a part",
+                part.name()
+            ));
+        }
+    }
     manifest.identity.merge(&req.identity)?;
     std::fs::create_dir_all(lib).map_err(|e| format!("{}: {e}", lib.display()))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -340,10 +348,42 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    // one file at a time: read, hash, write (never every dump in memory at once); a failure removes what this call made
     let mut made = Vec::new();
     let stamp = crate::bench::utc_now().1;
+    // what each given file is, to refuse one file twice (path or inode) and to warn about two copies of one dump
+    let mut seen: Vec<((u64, u64), PathBuf)> = Vec::new();
+    let mut given: Vec<(Part, String, i64)> = Vec::new();
+    let mut warnings = Vec::new();
     let result = (|| {
-        for (part, sha, bytes) in &reads {
+        for (part, path) in &req.parts {
+            let canon = path
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let meta = std::fs::metadata(&canon).map_err(|e| format!("{}: {e}", path.display()))?;
+            let id = (meta.dev(), meta.ino());
+            if seen.iter().any(|s| s.0 == id || s.1 == canon) {
+                return Err(format!(
+                    "{}: given twice (the same file, or a hard link to it): two reads of a part must be two files, or \
+                     they prove nothing",
+                    path.display()
+                ));
+            }
+            seen.push((id, canon));
+            let bytes = read_file(path)?;
+            let sha = sha256_hex(&bytes);
+            if given
+                .iter()
+                .any(|g| g.0 == *part && g.1 == sha && g.2 == meta.mtime())
+            {
+                warnings.push(format!(
+                    "{}: the same bytes and the same modification time as another {} file in this import: if it is a \
+                     copy of one dump, it is not a second read",
+                    path.display(),
+                    part.name()
+                ));
+            }
+            given.push((*part, sha.clone(), meta.mtime()));
             let n = manifest
                 .reads
                 .iter()
@@ -351,14 +391,14 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
                 .count() as u32
                 + 1;
             let file = part.file(n);
-            put(&dir.join(&file), bytes, 0o400)?;
+            put(&dir.join(&file), &bytes, 0o400)?;
             made.push(dir.join(&file));
             manifest.reads.push(Read {
                 part: part.name().into(),
                 n,
                 file,
                 size: bytes.len() as u64,
-                sha256: sha.clone(),
+                sha256: sha,
                 imported: stamp.clone(),
             });
         }
@@ -368,12 +408,14 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
         for f in made {
             let _ = std::fs::remove_file(f);
         }
+        // a folder this call made and left empty goes too (it only goes when empty)
+        let _ = std::fs::remove_dir(&dir);
         return Err(e);
     }
     let parts: Vec<String> = Part::ALL
         .iter()
         .filter_map(|p| {
-            let n = reads.iter().filter(|r| r.0 == *p).count();
+            let n = given.iter().filter(|r| r.0 == *p).count();
             (n > 0).then(|| format!("{}:{n}", p.name()))
         })
         .collect();
@@ -382,7 +424,9 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
         req.label,
         parts.join(",")
     ));
-    Ok(Backup { dir, manifest }.status())
+    let mut st = Backup { dir, manifest }.status();
+    st.warnings = warnings;
+    Ok(st)
 }
 
 /// The labels kept in `lib`, in order.
@@ -420,6 +464,14 @@ impl Backup {
 
     /// The bytes of a read, when the file on the disk is still the one kept (its SHA-256 is).
     fn intact(&self, r: &Read) -> Result<Vec<u8>, String> {
+        // `file` comes from backup.toml, which can be edited by hand: only the plain name this vault gives is read
+        let ok = Part::parse(&r.part).is_ok_and(|p| p.file(r.n) == r.file);
+        if !ok {
+            return Err(format!(
+                "{:?} is not a file name this vault keeps (part-N.bin or part-N.secret)",
+                r.file
+            ));
+        }
         let bytes = read_file(&self.dir.join(&r.file))?;
         if sha256_hex(&bytes) == r.sha256 {
             Ok(bytes)
@@ -463,6 +515,7 @@ impl Backup {
             verified: why.is_none(),
             parts,
             why,
+            warnings: Vec::new(),
         }
     }
 
@@ -488,9 +541,13 @@ impl Backup {
 
     /// What may be said of it: no secret part's hash, no VIN whole.
     pub fn lines(&self) -> Vec<String> {
+        self.lines_with(&self.status())
+    }
+
+    /// `lines` for a status already taken (an import's), so the files are not read and hashed again.
+    pub fn lines_with(&self, st: &Status) -> Vec<String> {
         let m = &self.manifest;
         let i = &m.identity;
-        let st = self.status();
         let mut v = vec![format!(
             "{}: {}",
             m.label,
@@ -564,23 +621,49 @@ pub fn export_in(lib: &Path, label: &str, part: Part, out: &Path) -> Result<Stri
     Ok(sha256_hex(&bytes))
 }
 
-/// Whether `path` is a secret part of a backup in `lib`: a vault file named `.secret`, or a file of the same SHA-256 as
-/// a secret read anywhere in the vault (a copy made elsewhere).
+/// How far a copy of a secret read may be shifted (trimmed or padded) and still be taken for it, in bytes.
+const SHIFT: usize = 16;
+
+/// Whether `cand` is a secret read `sec` kept whole, trimmed, padded or edited a little: of nearly the same length, and
+/// at some small shift at least 90% of the bytes alike.
+fn resembles(sec: &[u8], cand: &[u8]) -> bool {
+    if sec.is_empty() || sec.len().abs_diff(cand.len()) > SHIFT {
+        return false;
+    }
+    (-(SHIFT as isize)..=SHIFT as isize).any(|d| {
+        let mut same = 0usize;
+        for (i, b) in sec.iter().enumerate() {
+            let j = i as isize + d;
+            if j >= 0 && (j as usize) < cand.len() && cand[j as usize] == *b {
+                same += 1;
+            }
+        }
+        same * 10 >= sec.len() * 9
+    })
+}
+
+/// Whether opening `path` must be refused for a vault in `lib`: any file inside the vault folder, whatever its name
+/// (the vault is not an image folder: an exported part is opened from where it was exported), or a copy made elsewhere
+/// of a secret read: the same SHA-256, or the same bytes trimmed or padded by a few bytes or edited a little
+/// (`resembles`). A file that cannot be examined is not called secret here (it cannot be read either).
 pub fn is_secret_in(lib: &Path, path: &Path) -> bool {
     let Ok(canon) = path.canonicalize() else {
         return false;
     };
     if let Ok(l) = lib.canonicalize() {
-        if canon.starts_with(&l) && canon.extension().is_some_and(|e| e == "secret") {
+        if canon.starts_with(&l) {
             return true;
         }
     }
-    let secrets: Vec<(u64, String)> = list_in(lib)
+    let secrets: Vec<Vec<u8>> = list_in(lib)
         .iter()
         .filter_map(|l| load_in(lib, l).ok())
-        .flat_map(|b| b.manifest.reads)
-        .filter(|r| r.part == Part::Eeprom.name())
-        .map(|r| (r.size, r.sha256))
+        .flat_map(|b| {
+            b.reads_of(Part::Eeprom)
+                .into_iter()
+                .filter_map(|r| b.intact(r).ok())
+                .collect::<Vec<_>>()
+        })
         .collect();
     if secrets.is_empty() {
         return false;
@@ -588,13 +671,20 @@ pub fn is_secret_in(lib: &Path, path: &Path) -> bool {
     let Ok(m) = std::fs::metadata(&canon) else {
         return false;
     };
-    if !m.is_file() || !secrets.iter().any(|s| s.0 == m.len()) {
+    if !m.is_file()
+        || !secrets
+            .iter()
+            .any(|s| (s.len() as u64).abs_diff(m.len()) <= SHIFT as u64)
+    {
         return false;
     }
-    read_file(&canon).is_ok_and(|b| {
-        let h = sha256_hex(&b);
-        secrets.iter().any(|s| s.1 == h)
-    })
+    read_file(&canon).is_ok_and(|b| secrets.iter().any(|s| *s == b || resembles(s, &b)))
+}
+
+/// Makes the check `refuse_secret` the one every open of a user-chosen image file goes through (`identity::read`): the
+/// window and the command call it once at the start. Safe to call again.
+pub fn install_guard() {
+    icarus_core::identity::set_open_guard(refuse_secret);
 }
 
 /// The check every page that opens a file asks first (the Maps page and its hex view): Err, in words, for a secret part.
@@ -839,8 +929,11 @@ mod tests {
         assert!(!said.contains(crate::sim::VIN), "VIN masked: {said}");
         assert!(is_secret_in(&lib, &b.dir.join("eeprom-1.secret")));
         assert!(is_secret_in(&lib, &e1), "a copy elsewhere");
-        assert!(!is_secret_in(&lib, &b.dir.join("main-1.bin")));
+        // any file in the vault is refused, whatever its name
+        assert!(is_secret_in(&lib, &b.dir.join("main-1.bin")));
+        assert!(is_secret_in(&lib, &b.dir.join("backup.toml")));
         assert!(!is_secret_in(&lib, &d.0.join("nothing")));
+        assert!(!is_secret_in(&lib, &d.file("other.bin", &flash(99, 300))));
     }
 
     /// The real vault is under the home's Documents/Icarus, a test's own home in tests.
@@ -849,5 +942,171 @@ mod tests {
         assert!(library().ends_with("Documents/Icarus/Backups"));
         assert!(library().starts_with(std::env::temp_dir()));
         refuse_secret(Path::new("/nonexistent")).unwrap();
+    }
+
+    fn eeprom_import(d: &Dir, lib: &Path, label: &str, ee: &[u8]) {
+        let (m, e1, e2) = (
+            d.file("m.bin", &flash(3, 256)),
+            d.file("e1.bin", ee),
+            d.file("e2.bin", ee),
+        );
+        import_in(
+            lib,
+            &req(
+                label,
+                vec![(Part::Main, m), (Part::Eeprom, e1), (Part::Eeprom, e2)],
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A copy of the EEPROM that was trimmed, padded or edited by a byte is still refused.
+    #[test]
+    fn a_trimmed_padded_or_edited_eeprom_copy_is_refused() {
+        let d = Dir::new("sec2");
+        let lib = d.0.join("vault");
+        let ee = flash(11, 512);
+        eeprom_import(&d, &lib, "s", &ee);
+        let mut padded = ee.clone();
+        padded.push(0);
+        let trimmed = ee[..ee.len() - 1].to_vec();
+        let mut edited = ee.clone();
+        edited[100] ^= 0xFF;
+        let mut shifted = vec![0xFF];
+        shifted.extend_from_slice(&ee);
+        for (name, bytes) in [
+            ("padded", padded),
+            ("trimmed", trimmed),
+            ("edited", edited),
+            ("shifted", shifted),
+        ] {
+            assert!(
+                is_secret_in(&lib, &d.file(&format!("{name}.bin"), &bytes)),
+                "{name}"
+            );
+        }
+        // an unrelated file of the same size, and a flash image, are not
+        assert!(!is_secret_in(&lib, &d.file("x.bin", &flash(77, 512))));
+        assert!(!is_secret_in(&lib, &d.file("big.bin", &flash(3, 4096))));
+    }
+
+    /// `identity::read`, the one reader of a chosen image file, asks the guard: a vault file, an EEPROM copy with a byte
+    /// appended and a sidecar-style read all fail, in the real vault of this test's home.
+    #[test]
+    fn the_shared_image_reader_refuses_a_secret_copy() {
+        install_guard();
+        let d = Dir::new("sec3");
+        let lib = library();
+        let ee = flash(21, 300);
+        let (e1, e2) = (d.file("e1.bin", &ee), d.file("e2.bin", &ee));
+        let st = import_in(
+            &lib,
+            &Import {
+                label: "guardtest".into(),
+                tool: "fixture-tool".into(),
+                tool_version: None,
+                parts: vec![(Part::Eeprom, e1), (Part::Eeprom, e2)],
+                identity: Identity::default(),
+            },
+        )
+        .unwrap();
+        assert!(!st.verified);
+        let kept = lib.join("guardtest/eeprom-1.secret");
+        let mut plus = ee.clone();
+        plus.push(7);
+        let extra = d.file("plus.bin", &plus);
+        let plain = d.file("plain.bin", &flash(5, 300));
+        let r = [
+            icarus_core::identity::read(&kept),
+            icarus_core::identity::read(&extra),
+            icarus_core::identity::read(&lib.join("guardtest/backup.toml")),
+        ];
+        let ok = icarus_core::identity::read(&plain);
+        let _ = std::fs::remove_dir_all(lib.join("guardtest"));
+        for e in r {
+            assert!(e.unwrap_err().contains("secret"));
+        }
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn an_unreadable_manifest_aborts_an_import_instead_of_starting_over() {
+        let d = Dir::new("mf");
+        let lib = d.0.join("vault");
+        eeprom_import(&d, &lib, "k", &flash(11, 512));
+        let man = lib.join("k/backup.toml");
+        let before = std::fs::read(&man).unwrap();
+        std::fs::set_permissions(&man, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&man).is_ok() {
+            return; // running with powers that ignore the mode: nothing to show
+        }
+        let r = import_in(
+            &lib,
+            &req("k", vec![(Part::Main, d.file("m2.bin", &flash(3, 256)))]),
+        );
+        std::fs::set_permissions(&man, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&man).unwrap(), before);
+        assert!(!lib.join("k/main-3.bin").exists());
+    }
+
+    #[test]
+    fn too_many_reads_are_refused_and_a_file_name_from_the_manifest_is_checked() {
+        let d = Dir::new("cap");
+        let lib = d.0.join("vault");
+        let files: Vec<_> = (0..=MAX_READS_PER_IMPORT)
+            .map(|i| {
+                (
+                    Part::Main,
+                    d.file(&format!("f{i}.bin"), &flash(i as u8, 64)),
+                )
+            })
+            .collect();
+        let e = import_in(&lib, &req("c", files)).unwrap_err();
+        assert!(e.contains("too many"), "{e}");
+        assert!(!lib.join("c").exists() || !lib.join("c/backup.toml").exists());
+        // a hand-edited manifest pointing outside the vault is damage, never a read of that file
+        eeprom_import(&d, &lib, "k", &flash(11, 512));
+        let secretish = d.file("outside.bin", &flash(11, 256));
+        let b = load_in(&lib, "k").unwrap();
+        let mut m = b.manifest.clone();
+        let r = m.reads.iter_mut().find(|r| r.part == "main").unwrap();
+        r.file = "../../outside.bin".into();
+        let bad = Backup {
+            dir: b.dir.clone(),
+            manifest: m,
+        };
+        let st = bad.status();
+        assert!(!st.verified);
+        assert!(st.why.unwrap().contains("not a file name"), "outside read");
+        let _ = secretish;
+    }
+
+    #[test]
+    fn one_file_given_twice_by_link_is_refused_and_copies_are_warned_about() {
+        let d = Dir::new("dup");
+        let lib = d.0.join("vault");
+        let a = d.file("a.bin", &flash(3, 256));
+        let link = d.0.join("link.bin");
+        std::fs::hard_link(&a, &link).unwrap();
+        let e = import_in(
+            &lib,
+            &req("h", vec![(Part::Main, a.clone()), (Part::Main, link)]),
+        )
+        .unwrap_err();
+        assert!(e.contains("given twice"), "{e}");
+        assert!(!lib.join("h/backup.toml").exists());
+        // two copies with the same bytes and the same modification time: kept, with a warning
+        let b = d.file("b.bin", &flash(3, 256));
+        let t = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        let st = import_in(&lib, &req("w", vec![(Part::Main, a), (Part::Main, b)])).unwrap();
+        assert_eq!(st.warnings.len(), 1, "{:?}", st.warnings);
+        assert!(st.warnings[0].contains("not a second read"));
     }
 }

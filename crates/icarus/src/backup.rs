@@ -78,8 +78,11 @@ fn import(a: &[String]) -> Result<(), String> {
         },
     };
     let st = backup::import_in(&backup::library(), &req)?;
-    for l in backup::load_in(&backup::library(), &req.label)?.lines() {
+    for l in backup::load_in(&backup::library(), &req.label)?.lines_with(&st) {
         println!("{l}");
+    }
+    for w in &st.warnings {
+        eprintln!("Warning: {w}");
     }
     if !st.verified {
         eprintln!(

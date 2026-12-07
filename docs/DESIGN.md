@@ -559,10 +559,15 @@ they were, and the gates only add refusals once a write is built on them). What 
   floor included.
 - Rule 8, every first on the bench: for the truck, at least three (`BENCH_PASSES`, my figure) passing bench write runs for this
   exact part number and family, found only as action-log lines starting `bench-write-pass` with `part=`, `family=`, `image=`
-  (a SHA-256), all five screens (Review, Checks, Simulate, Write, Verify) and `result=pass` (`preflight::bench_runs`). A flag
+  (a SHA-256), all five screens (Review, Checks, Simulate, Write, Verify) and `result=pass` (`preflight::bench_runs`), the
+  tag being the token right after the log's date and time (text embedded in another line never counts). One run is one
+  (image, log time) pair: a line repeated counts once. What the write is for is one value, `Subject`: the truck (its VIN and
+  serial, which both the module and the image must carry) or a bench session; it drives both the identity gate and this one,
+  so neither can be skipped by the other's flag. A flag
   set by hand counts for nothing, nor do ICA-194's `bench-baseline` lines. ICA-22's bench write runs are what will write those
   lines; none exists yet. A bench session is recognized (`BenchSession`) when none of 7B0, 780, 7C0, 7C4 or 750 answered (all
-  five asked), I confirmed, and its VIN (09 02 or F190) is no garage vehicle's; a 7E9 answer is data, not proof of a truck.
+  five asked), I confirmed, and its VIN (09 02 or F190) is no garage vehicle's (an ECU that gives no VIN cannot show that, and is refused); a 7E9 answer is data, not proof of a
+  truck. The battery is read before each block of a transfer, not after the last.
 
 Still words, not code: rule 7's read back after writing and the writing itself, rule 9's log of a write, and the tested way
 back's own test (the gate takes its result as evidence).
@@ -584,9 +589,13 @@ or adapter.
 3. **The identity record**: the label's part number, both calibration IDs and CVNs (main and Sub), the VIN, the MCU photo's
    path (not the photo), and the tool and its version. The VIN is shown masked.
 4. **Secret.** The EEPROM and immobilizer area is kept byte for byte, never decoded or edited. It is stored as `eeprom-N.secret`,
-   never exported, its SHA-256 never shown, and `backup::refuse_secret` is what a page asks before it opens a file: the Maps
-   page and `icarus image id` ask it (a path in the vault, or a copy anywhere with the same SHA-256, is refused), and the hex
-   view (ICA-149) must. It never reaches `icarus mcp`, Norn, a report, a log or any repository (CONTRACTS.md; tests).
+   never exported, its SHA-256 never shown, and `backup::refuse_secret` is what a page asks before it opens a file: the one
+   reader of a chosen image file, `identity::read`, asks it for every caller (set at the start of the window and the command by
+   `backup::install_guard`): any file in the vault folder, whatever its name, is refused, and so is a copy anywhere with the
+   same SHA-256 or the same bytes trimmed, padded (up to 16 bytes) or edited a little (90% alike). The hex view (ICA-149)
+   must read through it, with a test when it lands. An import takes at most 4 reads of a part at a time and keeps 8, hashes and
+   writes one file at a time, refuses one file given twice (even by hard link) and warns about two files of the same bytes and
+   time; that two reads are independent is, in the end, my attestation. It never reaches `icarus mcp`, Norn, a report, a log or any repository (CONTRACTS.md; tests).
 5. **Not here yet** (ICA-156 part 2): Icarus's own memory read (`readmem.rs`) is not built; it needs services (10 03 or 10 02,
    27, 23 or 35) that `lock::changes_vehicle` counts as changes and `uds.rs` refuses, so it will have its own module and an
    allow-list of the simulator's fictional family only, until ICA-21. No CLI or window entry reaches a real target for it.

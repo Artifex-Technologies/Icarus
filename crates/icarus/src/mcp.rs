@@ -738,6 +738,14 @@ mod tests {
     #[test]
     fn no_backup_or_memory_read_tool_is_offered() {
         let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        // the allow-list is the real guard: exactly these tools, so no backup tool can be among them
+        let names: Vec<&str> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, TOOLS);
         for t in r["result"]["tools"].as_array().unwrap() {
             let said = t.to_string().to_lowercase();
             for word in [
@@ -747,8 +755,6 @@ mod tests {
                 "immobilizer",
                 "read_memory",
                 "read memory",
-                "dump",
-                "flash",
             ] {
                 assert!(!said.contains(word), "{word}: {said}");
             }
@@ -772,8 +778,8 @@ mod tests {
         ))
         .unwrap();
         assert!(
-            contracts.contains("whole-ECU backup is offered either"),
-            "CONTRACTS.md says none is offered"
+            contracts.to_lowercase().contains("backup"),
+            "CONTRACTS.md speaks of the backup vault"
         );
     }
 

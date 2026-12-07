@@ -155,8 +155,6 @@ pub struct ImageEvidence {
     pub reads: Reading<[String; 2]>,
     pub module: Reading<ModuleId>,
     pub image: Reading<ModuleId>,
-    /// The truck's identity also needs VIN and serial to match (ICA-143).
-    pub truck: bool,
     pub checksums_trusted: Reading<bool>,
     pub areas: Reading<Areas>,
     /// Whether a way back to stock has been tested for this part number: (part number, tested).
@@ -231,28 +229,26 @@ pub struct BenchRun {
     pub part_number: String,
     pub family: String,
     pub image_sha256: String,
+    /// The log's own time stamp (date and time) of the line: one run is one (image, time) pair.
+    pub at: String,
 }
 
-/// The passing bench write runs among `lines` of the action log: only lines made as `BENCH_PASS_LOG ... part=P
-/// family=F image=SHA256 screens=review+checks+simulate+write+verify result=pass` (after the log's own time), never an
-/// ICA-194 `bench-baseline` line, which says it wrote nothing.
+/// The passing bench write runs among `lines` of the action log: only lines made as `<date> <time> BENCH_PASS_LOG ...
+/// part=P family=F image=SHA256 screens=review+checks+simulate+write+verify result=pass`, with the token right after the
+/// log's own time (so user text embedded further along in another line, such as a nickname, can never forge one),
+/// never an ICA-194 `bench-baseline` line, which says it wrote nothing. Lines for the same image at the same time
+/// count once: `bench_runs` returns distinct runs only.
 pub fn bench_runs(lines: &[String]) -> Vec<BenchRun> {
-    let mut out = Vec::new();
+    let mut out: Vec<BenchRun> = Vec::new();
     for l in lines {
-        if l.contains(crate::bench::BASELINE_LOG) || l.contains("bench-baseline") {
-            continue;
-        }
-        let Some(at) = l
-            .match_indices(BENCH_PASS_LOG)
-            .map(|m| m.0)
-            .find(|i| *i == 0 || l[..*i].ends_with(' '))
-        else {
+        let mut t = l.split_whitespace();
+        let (Some(date), Some(time), Some(tag)) = (t.next(), t.next(), t.next()) else {
             continue;
         };
-        let words: Vec<(&str, &str)> = l[at + BENCH_PASS_LOG.len()..]
-            .split_whitespace()
-            .filter_map(|w| w.split_once('='))
-            .collect();
+        if tag != BENCH_PASS_LOG {
+            continue;
+        }
+        let words: Vec<(&str, &str)> = t.filter_map(|w| w.split_once('=')).collect();
         let get = |k: &str| words.iter().find(|w| w.0 == k).map(|w| w.1);
         let (Some(part), Some(family), Some(image), Some(screens), Some("pass")) = (
             get("part"),
@@ -268,11 +264,15 @@ pub fn bench_runs(lines: &[String]) -> Vec<BenchRun> {
             .iter()
             .all(|s| screens.split('+').any(|x| x.eq_ignore_ascii_case(s)));
         if hex && all && !part.is_empty() && !family.is_empty() {
-            out.push(BenchRun {
+            let run = BenchRun {
                 part_number: part.to_string(),
                 family: family.to_string(),
                 image_sha256: image.to_ascii_lowercase(),
-            });
+                at: format!("{date} {time}"),
+            };
+            if !out.contains(&run) {
+                out.push(run);
+            }
         }
     }
     out
@@ -285,18 +285,21 @@ pub struct BenchSession {
     pub presence: Vec<(u32, bool)>,
     /// My typed confirmation.
     pub confirmed: bool,
-    /// The VIN it gave (09 02 or F190); None when it gave none.
+    /// The VIN it gave (09 02 or F190). One that gave none cannot show it differs from the garage's: it blocks.
     pub vin: Reading<Option<String>>,
     /// Every garage vehicle's VIN.
     pub garage_vins: Vec<String>,
 }
 
+/// What the write is for, as one value that drives both the identity gate and the bench gate: there is no way to ask
+/// for the truck's bench passes and skip its identity match, or the reverse.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Place {
-    /// A spare ECU on the bench: the session must be recognized.
+pub enum Subject {
+    /// A spare ECU on the bench: the session must be recognized. The image needs no VIN or serial.
     Bench(BenchSession),
-    /// The truck: bench passes come first.
-    Truck,
+    /// The truck (its VIN and serial, ICA-143): the module and the image must both carry exactly these, and bench
+    /// passes come first.
+    Truck { vin: String, serial: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,11 +310,11 @@ pub struct BenchEvidence {
     pub runs: Vec<BenchRun>,
     /// A bench flag set by hand: never counted, kept only so a test can show it counts for nothing.
     pub flag_set_by_hand: bool,
-    pub place: Place,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evidence {
+    pub subject: Subject,
     pub image: ImageEvidence,
     pub vehicle: VehicleEvidence,
     pub power: PowerEvidence,
@@ -333,22 +336,26 @@ fn ranges(r: &[(u32, u32)]) -> String {
 /// Every gate over `e`.
 pub fn evaluate(e: &Evidence) -> Report {
     let mut gates = Vec::new();
-    gates.extend(image_gates(&e.image, &e.bench.part_number));
+    gates.extend(image_gates(&e.image, &e.bench.part_number, &e.subject));
     gates.extend(vehicle_gates(&e.vehicle));
     gates.extend(power_gates(&e.power));
     gates.extend(link_gates(&e.link));
-    gates.extend(bench_gates(&e.bench));
+    gates.extend(bench_gates(&e.bench, &e.subject));
     Report { gates }
 }
 
-fn image_gates(i: &ImageEvidence, part_number: &str) -> Vec<Gate> {
+fn image_gates(i: &ImageEvidence, part_number: &str, subject: &Subject) -> Vec<Gate> {
     let mut g = vec![judge("image", "double read", &i.reads, |r| {
-        if r[0].len() == 64 && r[0].eq_ignore_ascii_case(&r[1]) {
-            Ok(format!("both reads SHA-256 {}", &r[0][..12]))
+        let hex = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        if hex(&r[0]) && hex(&r[1]) && r[0].eq_ignore_ascii_case(&r[1]) {
+            Ok(format!(
+                "both reads SHA-256 {}",
+                r[0].get(..12).unwrap_or("")
+            ))
         } else {
             Err((
-                format!("{} / {}", r[0], r[1]),
-                "the two whole-module reads do not match: no verified backup".into(),
+                format!("{} / {}", r[0].chars().take(64).collect::<String>(), r[1].chars().take(64).collect::<String>()),
+                "the two whole-module reads do not match as two equal SHA-256 hashes (64 hex digits): no verified backup".into(),
             ))
         }
     })];
@@ -367,16 +374,13 @@ fn image_gates(i: &ImageEvidence, part_number: &str) -> Vec<Gate> {
         if !same(&m.calibration_id, &im.calibration_id) {
             bad.push("calibration ID");
         }
-        if i.truck {
-            let some = |a: &Option<String>, b: &Option<String>| match (a, b) {
-                (Some(a), Some(b)) => same(a, b),
-                _ => false,
-            };
-            if !some(&m.vin, &im.vin) {
-                bad.push("VIN (the truck's needs one on both sides, equal)");
+        if let Subject::Truck { vin, serial } = subject {
+            let is = |a: &Option<String>, want: &str| a.as_deref().is_some_and(|a| same(a, want));
+            if !is(&m.vin, vin) || !is(&im.vin, vin) {
+                bad.push("VIN (the truck's needs one on both sides, equal to the truck's)");
             }
-            if !some(&m.serial, &im.serial) {
-                bad.push("serial (the truck's needs one on both sides, equal)");
+            if !is(&m.serial, serial) || !is(&im.serial, serial) {
+                bad.push("serial (the truck's needs one on both sides, equal to the truck's)");
             }
         }
         let ev = format!(
@@ -600,14 +604,21 @@ fn link_gates(l: &LinkEvidence) -> Vec<Gate> {
     ]
 }
 
-fn bench_gates(b: &BenchEvidence) -> Vec<Gate> {
-    match &b.place {
-        Place::Truck => {
-            let n = b
+fn bench_gates(b: &BenchEvidence, subject: &Subject) -> Vec<Gate> {
+    match subject {
+        Subject::Truck { .. } => {
+            let mut seen: Vec<(&str, &str)> = Vec::new();
+            for r in b
                 .runs
                 .iter()
                 .filter(|r| same(&r.part_number, &b.part_number) && same(&r.family, &b.family))
-                .count();
+            {
+                let k = (r.image_sha256.as_str(), r.at.as_str());
+                if !seen.contains(&k) {
+                    seen.push(k);
+                }
+            }
+            let n = seen.len();
             let ev = format!(
                 "{n} bench pass(es) for {} / {} of {BENCH_PASSES} wanted{}",
                 b.part_number,
@@ -635,7 +646,7 @@ fn bench_gates(b: &BenchEvidence) -> Vec<Gate> {
                 reason,
             }]
         }
-        Place::Bench(s) => vec![judge(
+        Subject::Bench(s) => vec![judge(
             "bench first",
             "bench session",
             &s.vin.clone(),
@@ -679,14 +690,18 @@ fn bench_gates(b: &BenchEvidence) -> Vec<Gate> {
                 if !s.confirmed {
                     return Err((ev, "my confirmation was not given".into()));
                 }
-                if let Some(v) = vin {
-                    let n = crate::vincheck::normal(v);
-                    if s.garage_vins
-                        .iter()
-                        .any(|g| crate::vincheck::normal(g) == n)
-                    {
-                        return Err((ev, "its VIN is a garage vehicle's: not a bench ECU".into()));
-                    }
+                let Some(v) = vin else {
+                    return Err((
+                        ev,
+                        "it gave no VIN, so it cannot be shown to differ from every garage vehicle's".into(),
+                    ));
+                };
+                let n = crate::vincheck::normal(v);
+                if s.garage_vins
+                    .iter()
+                    .any(|g| crate::vincheck::normal(g) == n)
+                {
+                    return Err((ev, "its VIN is a garage vehicle's: not a bench ECU".into()));
                 }
                 Ok(ev)
             },
@@ -720,8 +735,8 @@ pub fn between_blocks(volts: &Reading<f64>) -> Result<(), String> {
     }
 }
 
-/// Runs `blocks` blocks through `block`, reading the battery with `volts` before each one (so before the first, and
-/// after the last for the record): a block under way is never cut short, and the transfer stops at the next boundary
+/// Runs `blocks` blocks through `block`, reading the battery with `volts` before each one (so before the first; none
+/// is taken after the last, and a call with no blocks reads nothing): a block under way is never cut short, and the transfer stops at the next boundary
 /// when the battery dips, rises too far or cannot be read. `block` is the caller's own step (a read in tests); this
 /// function writes nothing itself.
 pub fn run_blocks(
@@ -768,21 +783,36 @@ mod tests {
             .collect()
     }
 
+    fn truck() -> Subject {
+        Subject::Truck {
+            vin: crate::sim::VIN.into(),
+            serial: "SN1".into(),
+        }
+    }
+
     fn run() -> BenchRun {
         BenchRun {
             part_number: "89661-00000".into(),
             family: "SIM".into(),
             image_sha256: sha('a'),
+            at: "2026-12-05 10:00:00".into(),
         }
     }
 
-    fn good(place: Place) -> Evidence {
+    fn run_at(sec: u32) -> BenchRun {
+        BenchRun {
+            at: format!("2026-12-05 10:00:{sec:02}"),
+            ..run()
+        }
+    }
+
+    fn good(subject: Subject) -> Evidence {
         Evidence {
+            subject,
             image: ImageEvidence {
                 reads: Reading::Got([sha('a'), sha('a')]),
                 module: Reading::Got(id(crate::sim::VIN)),
                 image: Reading::Got(id(crate::sim::VIN)),
-                truck: true,
                 checksums_trusted: Reading::Got(true),
                 areas: Reading::Got(Areas {
                     write: vec![(0x1000, 0x2000)],
@@ -818,9 +848,8 @@ mod tests {
             bench: BenchEvidence {
                 part_number: "89661-00000".into(),
                 family: "SIM".into(),
-                runs: vec![run(), run(), run()],
+                runs: vec![run_at(1), run_at(2), run_at(3)],
                 flag_set_by_hand: false,
-                place,
             },
         }
     }
@@ -842,7 +871,7 @@ mod tests {
 
     #[test]
     fn everything_in_order_passes_and_every_gate_says_what_it_saw() {
-        let r = evaluate(&good(Place::Truck));
+        let r = evaluate(&good(truck()));
         assert!(r.passed(), "{:?}", r.lines());
         assert!(r
             .gates
@@ -945,7 +974,7 @@ mod tests {
             }),
         ];
         for (name, word, change) in cases {
-            let mut e = good(Place::Truck);
+            let mut e = good(truck());
             change(&mut e);
             let b = only(&e, name);
             assert!(b.contains(word), "{name}: {b}");
@@ -993,13 +1022,13 @@ mod tests {
             ("Read-Only", |e| e.link.read_only = Reading::unread("x")),
         ];
         for (name, change) in cases {
-            let mut e = good(Place::Truck);
+            let mut e = good(truck());
             change(&mut e);
             let b = only(&e, name);
             assert!(b.contains("cannot be read"), "{name}: {b}");
         }
         // NaN readings are no readings
-        let mut e = good(Place::Truck);
+        let mut e = good(truck());
         e.vehicle.speed_kph = Reading::Got(f64::NAN);
         only(&e, "speed 0");
         // a desktop: no battery and mains reading
@@ -1021,7 +1050,7 @@ mod tests {
     #[test]
     fn unsteady_low_and_too_high_voltage_block() {
         let try_it = |v: &[f64]| {
-            let mut e = good(Place::Truck);
+            let mut e = good(truck());
             e.power.window = Reading::Got(window(v));
             blocked(&e)
         };
@@ -1039,7 +1068,7 @@ mod tests {
         assert!(b[0].contains("fell"), "{b:?}");
         // too few readings, or too short a span
         assert!(try_it(&[13.5; 3])[0].contains("at least"));
-        let mut e = good(Place::Truck);
+        let mut e = good(truck());
         e.power.window = Reading::Got(
             (0..6)
                 .map(|i| VoltSample {
@@ -1124,7 +1153,7 @@ mod tests {
         let mut reports = Vec::new();
         for d in [Decide::Yes, Decide::No, Decide::Absent] {
             let _ = d.answer(); // asked of nobody: evaluate takes only the evidence
-            let mut e = good(Place::Truck);
+            let mut e = good(truck());
             e.power.laptop = Reading::Got(LaptopPower {
                 percent: 40,
                 on_ac: true,
@@ -1148,12 +1177,12 @@ mod tests {
             pty.as_str(),
         ] {
             let t = Target::parse(spec).unwrap();
-            let mut e = good(Place::Truck);
+            let mut e = good(truck());
             e.link.wired = wired_reading(&t, &pc);
             only(&e, "wired");
         }
         let t = Target::parse("/dev/ttyUSB0").unwrap();
-        let mut e = good(Place::Truck);
+        let mut e = good(truck());
         e.link.wired = wired_reading(&t, &pc);
         assert!(blocked(&e).is_empty());
     }
@@ -1162,25 +1191,31 @@ mod tests {
         format!("2026-12-05 10:00:00 {rest}")
     }
 
-    fn pass_line(part: &str, family: &str) -> String {
-        line(&format!(
-            "{BENCH_PASS_LOG} part={part} family={family} image={} screens=review+checks+simulate+write+verify result=pass",
+    fn pass_line_at(part: &str, family: &str, sec: u32) -> String {
+        format!(
+            "2026-12-05 10:00:{sec:02} {BENCH_PASS_LOG} part={part} family={family} image={} screens=review+checks+simulate+write+verify result=pass",
             sha('c')
-        ))
+        )
+    }
+
+    fn pass_line(part: &str, family: &str) -> String {
+        pass_line_at(part, family, 0)
     }
 
     #[test]
     fn only_action_log_records_of_passing_bench_runs_count() {
         // a hand-set flag with no record fails
-        let mut e = good(Place::Truck);
+        let mut e = good(truck());
         e.bench.runs = vec![];
         e.bench.flag_set_by_hand = true;
         let b = only(&e, "bench passes");
         assert!(b.contains("by hand"), "{b}");
         // fewer than N fail, N pass
         for (n, ok) in [(0, false), (2, false), (3, true), (4, true)] {
-            let lines: Vec<String> = (0..n).map(|_| pass_line("89661-00000", "SIM")).collect();
-            let mut e = good(Place::Truck);
+            let lines: Vec<String> = (0..n)
+                .map(|i| pass_line_at("89661-00000", "SIM", i))
+                .collect();
+            let mut e = good(truck());
             e.bench.runs = bench_runs(&lines);
             assert_eq!(blocked(&e).is_empty(), ok, "{n}");
         }
@@ -1204,7 +1239,7 @@ mod tests {
         ];
         let runs = bench_runs(&others);
         assert_eq!(runs.len(), 2);
-        let mut e = good(Place::Truck);
+        let mut e = good(truck());
         e.bench.runs = runs;
         assert!(!blocked(&e).is_empty());
     }
@@ -1212,7 +1247,7 @@ mod tests {
     #[test]
     fn a_bench_session_is_recognized_by_silence_confirmation_and_a_strange_vin() {
         let session = |answered: &[u32], confirmed: bool, vin: Option<&str>, garage: &[&str]| {
-            Place::Bench(BenchSession {
+            Subject::Bench(BenchSession {
                 presence: VEHICLE_ADDRESSES
                     .iter()
                     .map(|a| (*a, answered.contains(a)))
@@ -1222,14 +1257,15 @@ mod tests {
                 garage_vins: garage.iter().map(|s| s.to_string()).collect(),
             })
         };
-        let bench_ok = |p: Place| {
-            let mut e = good(Place::Truck);
-            e.bench.place = p;
+        let bench_ok = |p: Subject| {
+            let mut e = good(truck());
+            e.subject = p;
             blocked(&e)
         };
         let donor = "1HGCM82633A004352";
         assert!(bench_ok(session(&[], true, Some(donor), &[crate::sim::VIN])).is_empty());
-        assert!(bench_ok(session(&[], true, None, &[])).is_empty());
+        // no VIN given: it cannot be shown to differ from the garage's
+        assert!(bench_ok(session(&[], true, None, &[]))[0].contains("no VIN"));
         for a in VEHICLE_ADDRESSES {
             let b = bench_ok(session(&[a], true, Some(donor), &[]));
             assert!(b[0].contains("not a bench"), "{a:X}: {b:?}");
@@ -1250,10 +1286,105 @@ mod tests {
             vin: Reading::Got(None),
             garage_vins: vec![],
         };
-        assert!(bench_ok(Place::Bench(p.clone()))[0].contains("not asked"));
+        assert!(bench_ok(Subject::Bench(p.clone()))[0].contains("not asked"));
         // a VIN that cannot be read fails
         p.presence = VEHICLE_ADDRESSES.iter().map(|a| (*a, false)).collect();
         p.vin = Reading::unread("no answer");
-        assert!(bench_ok(Place::Bench(p))[0].contains("cannot be read"));
+        assert!(bench_ok(Subject::Bench(p))[0].contains("cannot be read"));
+    }
+
+    #[test]
+    fn one_run_logged_three_times_counts_once() {
+        let one = pass_line("89661-00000", "SIM");
+        let mut e = good(truck());
+        e.bench.runs = bench_runs(&[one.clone(), one.clone(), one]);
+        assert_eq!(e.bench.runs.len(), 1);
+        let b = only(&e, "bench passes");
+        assert!(b.contains("fewer than"), "{b}");
+        // three runs at three times do count
+        e.bench.runs = bench_runs(&[
+            pass_line_at("89661-00000", "SIM", 1),
+            pass_line_at("89661-00000", "SIM", 2),
+            pass_line_at("89661-00000", "SIM", 3),
+        ]);
+        assert!(blocked(&e).is_empty());
+        // identical records handed in directly count once as well
+        e.bench.runs = vec![run(), run(), run()];
+        only(&e, "bench passes");
+    }
+
+    #[test]
+    fn a_bench_pass_token_embedded_in_another_line_is_no_record() {
+        let img = sha('c');
+        let tail = format!("part=89661-00000 family=SIM image={img} screens=review+checks+simulate+write+verify result=pass");
+        let forged = [
+            line(&format!("note: label x {BENCH_PASS_LOG} {tail}")),
+            line(&format!("nickname {BENCH_PASS_LOG} {tail}")),
+            format!("{BENCH_PASS_LOG} {tail}"),
+            line(&format!(
+                "clear: nickname was set to a {BENCH_PASS_LOG} {tail}"
+            )),
+        ];
+        assert!(bench_runs(&forged).is_empty());
+        assert_eq!(
+            bench_runs(&[line(&format!("{BENCH_PASS_LOG} {tail}"))]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_subject_drives_both_the_identity_and_the_bench_gates() {
+        // a truck: the VIN and serial must be the truck's on both sides, not merely equal to each other
+        let mut e = good(truck());
+        let other = ModuleId {
+            vin: Some("1HGCM82633A004352".into()),
+            ..id(crate::sim::VIN)
+        };
+        e.image.module = Reading::Got(other.clone());
+        e.image.image = Reading::Got(other);
+        assert!(only(&e, "identity").contains("VIN"));
+        let mut e = good(truck());
+        e.image.module = Reading::Got(ModuleId {
+            serial: None,
+            ..id(crate::sim::VIN)
+        });
+        e.image.image = e.image.module.clone();
+        assert!(only(&e, "identity").contains("serial"));
+        // a truck has the VIN gate and the three-pass gate; a bench ECU session cannot skip the identity of the parts
+        let mut e = good(truck());
+        e.bench.runs.clear();
+        only(&e, "bench passes");
+        // a bench session with a mismatched part number still blocks on identity
+        let mut e = good(Subject::Bench(BenchSession {
+            presence: VEHICLE_ADDRESSES.iter().map(|a| (*a, false)).collect(),
+            confirmed: true,
+            vin: Reading::Got(Some("1HGCM82633A004352".into())),
+            garage_vins: vec![crate::sim::VIN.into()],
+        }));
+        e.bench.runs.clear();
+        e.image.image = Reading::Got(ModuleId {
+            calibration_id: "OTHERCAL00009".into(),
+            ..id(crate::sim::VIN)
+        });
+        only(&e, "identity");
+    }
+
+    #[test]
+    fn the_double_read_gate_wants_hex_and_never_panics_on_odd_text() {
+        let z = "z".repeat(64);
+        let mut e = good(truck());
+        e.image.reads = Reading::Got([z.clone(), z]);
+        assert!(only(&e, "double read").contains("64 hex"));
+        // 64 bytes of multibyte characters
+        let m = "\u{e9}".repeat(32);
+        assert_eq!(m.len(), 64);
+        e.image.reads = Reading::Got([m.clone(), m]);
+        only(&e, "double read");
+    }
+
+    #[test]
+    fn a_transfer_with_no_blocks_reads_nothing() {
+        let end = run_blocks(0, &mut || panic!("no reading"), &mut |_| panic!("no block"));
+        assert_eq!(end, TransferEnd::Done);
     }
 }

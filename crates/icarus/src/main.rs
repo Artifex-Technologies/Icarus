@@ -608,6 +608,7 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
   key modules' fence hold whatever it says.";
 
 fn main() -> ExitCode {
+    icarus_obd::backup::install_guard();
     icarus_obd::ifacelock::set_purpose("the icarus command line");
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // --read-only anywhere on the line: this run clears, tests and changes nothing on any vehicle (ICA-192), as with

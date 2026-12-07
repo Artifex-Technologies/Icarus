@@ -1085,6 +1085,8 @@ fn an_image_with_no_definition_opens_for_looking_into() {
     let (list, _) = h.state().hex.candidates.clone().expect("a list");
     assert!(list.iter().any(|c| c.data == 0x109), "{list:?}");
     assert_eq!(std::fs::read(&image).unwrap(), img, "nothing written");
+}
+
 /// ICA-156: a backup's EEPROM and immobilizer area is secret: the Maps page refuses it, whether it is opened from the
 /// vault or as a copy kept anywhere else, as the image or as the image to compare with, and stays closed.
 #[test]
