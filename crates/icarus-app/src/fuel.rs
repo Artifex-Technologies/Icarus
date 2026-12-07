@@ -305,9 +305,7 @@ mod tests {
 
     #[test]
     fn a_fill_up_typed_is_added_and_the_tank_asked_for_once() {
-        let dir = std::env::temp_dir().join(format!("icarus-app-fuel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("app-fuel");
         let mut c = FuelCard {
             grade: "87".into(),
             ethanol: "E10".into(),
@@ -364,6 +362,5 @@ mod tests {
             .unwrap()
             .contains("ethonal"));
         assert!(matches!(c.log, Some(Err(_))), "shown as it is now");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

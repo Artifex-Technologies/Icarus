@@ -1092,6 +1092,7 @@ pub(crate) mod tests {
     /// A made-up computer in a scratch folder: its `/dev` and `/sys` under `root`, laid out as Linux lays them out.
     pub(crate) struct Made {
         root: PathBuf,
+        _folder: crate::TestDir,
     }
 
     impl Computer for Made {
@@ -1108,13 +1109,11 @@ pub(crate) mod tests {
     impl Made {
         /// A new one, in a folder of its own: tests run side by side, and each makes its own computer.
         fn new(name: &str) -> Made {
-            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let root = std::env::temp_dir()
-                .join(format!("icarus-wired-{name}-{}-{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            Made { root }
+            let folder = crate::TestDir::new(&format!("wired-{name}"));
+            Made {
+                root: folder.to_path_buf(),
+                _folder: folder,
+            }
         }
         /// A file (its folders made first).
         fn file(&self, at: &str, text: &str) {

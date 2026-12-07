@@ -196,9 +196,7 @@ mod versions_row {
     /// stock); a rename with no name typed is refused and changes nothing; stock is never touched.
     #[test]
     fn a_version_is_renamed_and_deleted_from_the_maps_page() {
-        let dir = std::env::temp_dir().join(format!("icarus-app-versions-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("app-versions");
         let image = dir.join("stock.bin");
         let mut stock = vec![0u8; 0x20];
         stock[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]);
@@ -250,7 +248,6 @@ mod versions_row {
                 && m.cmp.is_none()
         );
         assert_eq!(std::fs::read(&image).unwrap(), stock, "stock untouched");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-199: a version is applied as it was kept, not through an edit; showing it, and taking it as the edits, name

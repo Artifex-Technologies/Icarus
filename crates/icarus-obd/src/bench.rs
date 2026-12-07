@@ -1849,8 +1849,7 @@ mod tests {
     /// online, the first battery's charge; nothing there, nothing read.
     #[test]
     fn the_laptops_power_is_read_from_a_made_up_tree() {
-        let dir = std::env::temp_dir().join(format!("icarus-bench-power-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("bench-power");
         let supply = |name: &str, files: &[(&str, &str)]| {
             let d = dir.join(name);
             std::fs::create_dir_all(&d).unwrap();
@@ -1876,17 +1875,11 @@ mod tests {
     }
 
     /// A folder of the test's own, removed when dropped.
-    struct Scratch(PathBuf);
+    struct Scratch(crate::TestDir);
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let d =
-                std::env::temp_dir().join(format!("icarus-bench-{tag}-{}-{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&d);
-            std::fs::create_dir_all(&d).unwrap();
-            Scratch(d)
+            Scratch(crate::TestDir::new(&format!("bench-{tag}")))
         }
     }
 

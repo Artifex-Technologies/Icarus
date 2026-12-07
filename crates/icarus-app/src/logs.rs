@@ -1375,15 +1375,7 @@ mod tests {
     /// drives naming none under a heading of their own; a folder of drives that name none is listed as before.
     #[test]
     fn the_page_groups_drives_by_calibration() {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-app-logs-calibration-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("app-logs-calibration");
         let drive = |name: &str, cvn: Option<&str>| {
             let cal = cvn
                 .map(|c| format!("# calibration: 7E8 MADE-UP-CAL (CVN {c})\n"))

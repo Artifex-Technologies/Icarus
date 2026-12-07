@@ -573,8 +573,8 @@ mod tests {
         let out = elm.take_outcomes();
         assert!(!out.is_empty());
         assert!(elm.take_outcomes().is_empty(), "taken once");
-        let file = std::env::temp_dir().join(format!("icarus-record-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&file);
+        let dir = crate::TestDir::new("record");
+        let file = dir.join("record.json");
         let adapter = Link::adapter(&elm);
         merge_in(&file, &out, &adapter, "ISO 15765-4 CAN", 1_800_000_000).unwrap();
         let r = load_in(&file);

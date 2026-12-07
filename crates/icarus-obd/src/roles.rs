@@ -154,9 +154,7 @@ mod tests {
     /// and a link made up in the temporary folder).
     #[test]
     fn a_listening_device_is_known_through_its_link() {
-        let d = std::env::temp_dir().join(format!("icarus-roles-link-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = crate::TestDir::new("roles-link");
         let port = d.join("ttyUSB0");
         std::fs::write(&port, "").unwrap();
         let by_id = d.join("usb-made-up-adapter-if00-port0");
@@ -176,6 +174,5 @@ mod tests {
         assert!(by_link
             .may_talk(&format!("{}@38400", port.display()))
             .is_err());
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

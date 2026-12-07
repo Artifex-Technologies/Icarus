@@ -9,20 +9,11 @@ use std::process::Command;
 const VIN: &str = "1M8GDM9AXKP042788";
 const SIM_VIN: &str = "5TFICARUSSIM00001";
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-image-cli-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new(&format!("image-cli-{tag}"));
         Home(dir)
     }
 

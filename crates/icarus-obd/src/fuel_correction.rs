@@ -778,9 +778,7 @@ mod tests {
     /// a file that does not read is refused, not replaced.
     #[test]
     fn the_tanks_follow_the_fuel_log_as_it_is() {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-fuel-correction-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("fuel-correction");
         // nothing found and no file: nothing written
         let (h, path) = keep_in(&dir, &[]).unwrap();
         assert!(h.tanks.is_empty() && !path.exists());
@@ -868,7 +866,6 @@ mod tests {
             "[[tank]]\nratio = \"high\"\n"
         );
         assert!(corrections_in(&dir).note.contains("does not read"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// From the recordings themselves: a made-up vehicle on taller tires (x1.2) with two tanks. The first counts: its
@@ -878,9 +875,7 @@ mod tests {
     /// vehicle is in the garage, is marked.
     #[test]
     fn a_vehicle_s_recordings_and_fill_ups_give_its_correction() {
-        let lib =
-            std::env::temp_dir().join(format!("icarus-fuel-correction-lib-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&lib);
+        let lib = crate::TestDir::new("fuel-correction-lib");
         let truck = lib.join("Made-up Truck");
         let shared = lib.join("shared");
         std::fs::create_dir_all(truck.join("Logs")).unwrap();
@@ -995,6 +990,5 @@ mod tests {
         );
         // worked out again: the counting tank is not read again, the two left out are
         assert_eq!(to_work_out(&log, &h).len(), 2);
-        let _ = std::fs::remove_dir_all(&lib);
     }
 }

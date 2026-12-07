@@ -2,22 +2,13 @@
 //! mph and °F first with metric after for `us`, km/h and °C alone for `metric`. Each run gets a home of its own (HOME and
 //! the XDG folders in a temp folder, removed after), so nothing of the real home is read or written.
 
-use std::path::PathBuf;
 use std::process::Command;
 
 fn codes(units: &str) -> String {
-    let home: PathBuf = std::env::temp_dir().join(format!(
-        "icarus-codes-units-{units}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&home).unwrap();
+    let home = icarus_obd::TestDir::new(&format!("codes-units-{units}"));
     let o = Command::new(env!("CARGO_BIN_EXE_icarus"))
         .args(["obd", "codes", "--adapter", "sim"])
-        .env("HOME", &home)
+        .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_DATA_HOME", home.join("data"))

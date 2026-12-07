@@ -1625,10 +1625,7 @@ mod tests {
     #[test]
     fn adding_refuses_a_taken_name_an_invisible_character_and_an_unreadable_file() {
         use crate::service::ServiceDef;
-        let dir =
-            std::env::temp_dir().join(format!("icarus-vehicles-review220-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("vehicles-review220");
         crate::fence::fence_for_test(Some(crate::fence::Fence::default()));
         let verified = "[[service]]\nname = \"Throttle relearn\"\nmodule = 0x7E0\nroutine = 0x0101\nchecked = true\n";
         let file = dir.join("toyota.toml");
@@ -1651,7 +1648,7 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         let folder = || {
             asked.set(asked.get() + 1);
-            Some(dir.clone())
+            Some(dir.to_path_buf())
         };
         // 1. the profiles as loaded know the verified routine: refused before the folder is asked for
         profiles_for_test(Some(load(Some(&dir)).0));
@@ -1790,7 +1787,6 @@ mod tests {
             .collect();
         assert_eq!(left, ["toyota.toml"]);
         crate::fence::fence_for_test(None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-220: a learned routine goes into the user's file (a scratch folder here) as an unchecked `[[service]]` entry
@@ -1801,9 +1797,7 @@ mod tests {
     fn a_learned_routine_is_added_to_the_users_file_or_refused() {
         use crate::actuator::Condition;
         use crate::service::ServiceDef;
-        let dir =
-            std::env::temp_dir().join(format!("icarus-vehicles-ica220-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("vehicles-ica220");
         profiles_for_test(None);
         crate::fence::fence_for_test(Some(crate::fence::Fence::default()));
         let learned = ServiceDef {
@@ -1833,7 +1827,7 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         let folder = || {
             asked.set(asked.get() + 1);
-            Some(dir.clone())
+            Some(dir.to_path_buf())
         };
         let p = add_service_in("toyota", &loose, folder).unwrap().path;
         assert_eq!((p.clone(), asked.get()), (dir.join("toyota.toml"), 1));
@@ -1944,7 +1938,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
         assert!(!dir.join("gm.toml").exists());
         crate::fence::fence_for_test(None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2113,10 +2106,7 @@ mod tests {
     /// before.
     #[test]
     fn entries_on_a_module_of_unknown_kind_are_refused_where_the_profile_names_no_airbag_module() {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-vehicles-ica200-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("vehicles-ica200");
         let setting = |name: &str, module: u16| {
             format!("[[setting]]\nname = \"{name}\"\nmodule = 0x{module:03X}\nprotocol = \"uds\"\nid = 0x1001\nvalues = {{ on = [1], off = [0] }}\n")
         };
@@ -2253,14 +2243,11 @@ mod tests {
         crate::actuator::stop(&mut e, &mut run, "test").unwrap();
         profiles_for_test(None);
         crate::fence::fence_for_test(None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn user_files_add_and_replace_and_bad_ones_are_reported() {
-        let dir = std::env::temp_dir().join(format!("icarus-vehicles-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("vehicles");
         std::fs::write(dir.join("toyota.toml"), "name = \"My Toyota notes\"\nwmi = [\"3TM\"]\n[[module]]\ntx = 0x7B0\nname = \"ABS\"\nchecked = true\n").unwrap();
         std::fs::write(dir.join("kart.toml"), "name = \"Kart\"\nwmi = [\"KRT\"]\n").unwrap();
         std::fs::write(
@@ -2295,7 +2282,6 @@ mod tests {
             vec![crate::actuator::Condition::Stationary]
         );
         assert!(problems.iter().any(|p| p.contains("not 11-bit")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2855,6 +2841,5 @@ P1A02 = "brake light switch"
             .settings
             .iter()
             .any(|s| s.name == "Cluster: chime volume"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

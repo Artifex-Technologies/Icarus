@@ -2,7 +2,7 @@
 //! a block of cells. In a folder of the test's own (HOME and the XDG folders there too, removed after); the definition and
 //! the image are tiny ones written here, nothing from a vehicle.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// A 3 x 3 spark map at 0x10, half a degree a step, its columns at the rpm stored at 0x00 (100 rpm a step), and a
@@ -34,14 +34,11 @@ const DEF: &str = r#"<XDFFORMAT version="1.70">
 /// Stored at 0x10: 10 20 40 / 15 25 35 / 20 30 50 deg.
 const MAP: [u8; 9] = [20, 40, 80, 30, 50, 70, 40, 60, 100];
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-cells-cli-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new(&format!("cells-cli-{tag}"));
         let mut img = vec![0u8; 0x20];
         img[..3].copy_from_slice(&[10, 20, 40]);
         img[0x10..0x19].copy_from_slice(&MAP);
@@ -57,7 +54,7 @@ impl Home {
     fn run(&self, args: &[&str]) -> (bool, String, String) {
         let o = Command::new(env!("CARGO_BIN_EXE_icarus"))
             .args(args)
-            .env("HOME", &self.0)
+            .env("HOME", self.0.path())
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_DATA_HOME", self.0.join("data"))

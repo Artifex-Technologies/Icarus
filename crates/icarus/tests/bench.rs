@@ -3,24 +3,15 @@
 //! run leaves there can be looked at whole, and the confirmations are typed on stdin as I would type them.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 /// A home of the test's own, removed when dropped.
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-bench-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new(&format!("bench-{tag}"));
         Home(dir)
     }
 
@@ -65,7 +56,7 @@ impl Home {
     /// Every file and folder in this home, as paths from it, sorted.
     fn tree(&self) -> Vec<String> {
         let mut out = Vec::new();
-        let mut todo = vec![self.0.clone()];
+        let mut todo = vec![self.0.to_path_buf()];
         while let Some(d) = todo.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 let p = e.path();

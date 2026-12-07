@@ -147,6 +147,38 @@ pub(crate) struct Identity {
 }
 
 impl Maps {
+    /// What the Tasks page's recipe was looked for with (ICA-259), cheap to ask every frame: the files open here, and the
+    /// image's size. None until a definition and an image are open.
+    pub(crate) fn task_key(&self) -> Option<String> {
+        let (_, rom) = (self.def.as_ref()?, self.rom.as_ref()?);
+        Some(format!(
+            "{}|{}|{}",
+            self.def_path.trim(),
+            self.bin_path.trim(),
+            rom.len()
+        ))
+    }
+
+    /// The files the wizards work on, cloned: asked for only when `task_key` changes.
+    pub(crate) fn task_inputs(&self) -> Option<crate::tasks::Inputs> {
+        let (def, rom) = (self.def.as_ref()?, self.rom.as_ref()?);
+        Some(crate::tasks::Inputs {
+            def: def.clone(),
+            def_path: std::path::PathBuf::from(self.def_path.trim()),
+            image: std::path::PathBuf::from(self.bin_path.trim()),
+            original: rom.original().to_vec(),
+            held: icarus_core::emissions::held(&self.guard.image_sha),
+        })
+    }
+
+    /// Opens these two files as the path boxes and Open do (for the window's tests).
+    #[cfg(test)]
+    pub(crate) fn open_paths(&mut self, def: &str, bin: &str) {
+        self.def_path = def.into();
+        self.bin_path = bin.into();
+        self.load();
+    }
+
     /// Nothing open yet.
     pub(crate) fn empty() -> Maps {
         Maps {

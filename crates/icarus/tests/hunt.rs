@@ -1,16 +1,14 @@
 //! ICA-149 through the command itself: `icarus find` and `icarus find-maps` on small images written for the test, in a
 //! home of the test's own (removed after). Nothing of the real home is read or written.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!("icarus-hunt-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new(&format!("hunt-{tag}"));
         Home(dir)
     }
     fn path(&self) -> &Path {

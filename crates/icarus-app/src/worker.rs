@@ -676,6 +676,9 @@ pub(crate) fn run_paced(
     let profiles = vehicles::load(vehicles::user_dir().as_deref()).0;
     // a command that arrived while the bus was watched, handled next
     let mut queued: Option<Cmd> = None;
+    // ICA-258: a "before a flash" check under way: its battery readings are taken a second apart between the other
+    // commands (the worker is not held for the six seconds), and its report is sent when the last is in
+    let mut flash: Option<icarus_obd::taskrun::FlashBefore> = None;
     // the bench make named for the next connection (ICA-222): taken by it, never by a later one
     let mut bench: Option<String> = None;
     // what the modules did with each request, kept in the vehicle's record (ICA-70)
@@ -733,6 +736,7 @@ pub(crate) fn run_paced(
             if let Err(why) = crate::devices::Roles::load().may_talk(&spec) {
                 if elm.is_some() || lost {
                     stop_recording(&mut recorder, &mut notifier, &send);
+                    drop_flash(&mut flash, &send);
                     elm = None;
                     connection = None;
                     lost = false;
@@ -792,6 +796,7 @@ pub(crate) fn run_paced(
         }
         let busy = test.is_some()
             || recorder.is_some()
+            || flash.is_some()
             || (!live.is_empty() && elm.is_some())
             || (lost && elm.is_none());
         // the vehicle's record: written every few seconds while busy, and whenever the worker is about to wait
@@ -813,6 +818,37 @@ pub(crate) fn run_paced(
             }
             outcomes.clear();
             last_kept = Instant::now();
+        }
+        // ICA-258: the next battery reading of a check before a flash, when due; it goes through the same read-only guard
+        // as `icarus preflight --external` (`ReadLink`, here over the adapter this loop keeps)
+        if flash.is_some() {
+            let ended = match (flash.as_mut(), elm.as_mut()) {
+                (Some(run), Some(e)) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    run.step(&mut icarus_obd::ecuswap::ReadLink::over(e, &[]), ms);
+                    run.done()
+                }
+                _ => {
+                    flash = None;
+                    send(Event::Task(
+                        icarus_core::tasks::TaskKind::BeforeAfterFlash,
+                        vec!["The connection was lost during the check: connect again and run it again.".into()],
+                    ));
+                    false
+                }
+            };
+            if let (true, Some(e)) = (ended, elm.as_mut()) {
+                let run = flash.take().expect("the check that just ended");
+                let mut said = run.finish(&mut icarus_obd::ecuswap::ReadLink::over(e, &[]));
+                said.push(
+                    "The window reads only and keeps no record, so it cannot show an after: use `icarus preflight --external LABEL` (then `--after`) for that."
+                        .into(),
+                );
+                send(Event::Task(
+                    icarus_core::tasks::TaskKind::BeforeAfterFlash,
+                    said,
+                ));
+            }
         }
         let cmd = if let Some(c) = queued.take() {
             Some(c)
@@ -898,6 +934,7 @@ pub(crate) fn run_paced(
             Some(Cmd::Connect(asked)) => {
                 // the device held stays the one the worker opens again until this one connects: a failed connection
                 // during a recording goes on with the adapter it had
+                drop_flash(&mut flash, &send);
                 elm = None;
                 connection = None;
                 live.clear();
@@ -972,6 +1009,7 @@ pub(crate) fn run_paced(
             Some(Cmd::Disconnect) => {
                 stop_recording(&mut recorder, &mut notifier, &send);
                 bench = None;
+                drop_flash(&mut flash, &send);
                 elm = None;
                 lost = false;
                 quiet = false;
@@ -1284,24 +1322,18 @@ pub(crate) fn run_paced(
                 };
                 live.clear();
                 use icarus_core::tasks::TaskKind;
+                // ICA-258: every read of a task goes through the read-only guard the command's checks use
                 let lines = match kind {
-                    TaskKind::ReadIdentity => icarus_obd::taskrun::identity(e),
+                    TaskKind::ReadIdentity => icarus_obd::taskrun::identity(
+                        &mut icarus_obd::ecuswap::ReadLink::over(e, &[]),
+                    ),
                     TaskKind::BeforeAfterFlash => {
                         send(Event::Status(
                             "Before a flash: watching the battery for a few seconds...".into(),
                         ));
-                        let t0 = std::time::Instant::now();
-                        let mut said = icarus_obd::taskrun::flash_before(
-                            e,
-                            6,
-                            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-                            &mut || t0.elapsed().as_millis() as u64,
-                        );
-                        said.push(
-                            "The window reads only and keeps no record, so it cannot show an after: use `icarus preflight --external LABEL` (then `--after`) for that."
-                                .into(),
-                        );
-                        said
+                        // the readings are taken in the loop above, a second apart, with the other commands answered between
+                        flash = Some(icarus_obd::taskrun::FlashBefore::new(6));
+                        continue;
                     }
                     other => vec![format!("{} has nothing to read here.", other.title())],
                 };
@@ -1869,6 +1901,7 @@ pub(crate) fn run_paced(
                         reopens.answered();
                         reopen_failures = 0;
                         answers_seen = e.answered();
+                        drop_flash(&mut flash, &send);
                         elm = Some(e);
                         quiet = false;
                         lost = false;
@@ -1918,6 +1951,7 @@ pub(crate) fn run_paced(
                             }
                             reopen_failures = 0;
                             answers_seen = e.answered();
+                            drop_flash(&mut flash, &send);
                             elm = Some(e);
                             quiet = true;
                             lost = false;
@@ -2396,6 +2430,17 @@ fn stop_recording(
 }
 
 /// Ends a running test: control handed back, the session left; says so either way.
+/// ICA-258: a check before a flash belongs to the connection it began on; when that is replaced or dropped the check ends
+/// with a note, so its report is never made from another adapter's readings.
+fn drop_flash(flash: &mut Option<icarus_obd::taskrun::FlashBefore>, send: &impl Fn(Event)) {
+    if flash.take().is_some() {
+        send(Event::Task(
+            icarus_core::tasks::TaskKind::BeforeAfterFlash,
+            vec!["The connection changed during the check: connect again and run it again.".into()],
+        ));
+    }
+}
+
 fn end_test(
     elm: &mut Option<Conn>,
     test: &mut Option<actuator::Running>,
@@ -5611,6 +5656,100 @@ pub(crate) mod tests {
         assert!(icarus_obd::service::battery_advice_at(12.2)
             .is_some_and(|a| a.contains("a charger on the battery is safer")));
         assert_eq!(icarus_obd::settings::battery_advice_at(11.9), None);
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-258: the check before a flash takes its six seconds without holding the worker: a battery reading asked for
+    /// meanwhile is answered at once, and the report comes after, through the same read-only guard as the command's.
+    #[test]
+    fn the_flash_check_does_not_hold_the_worker_for_its_wait() {
+        let _home = crate::TestHome::new("worker-flash-wait");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &|_: &str| -> Result<Elm, String> {
+                    Elm::connect(Box::new(icarus_obd::sim::SimCar::new()))
+                        .map_err(|e| e.to_string())
+                },
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        let t0 = Instant::now();
+        ctx.send(Cmd::Task(icarus_core::tasks::TaskKind::BeforeAfterFlash))
+            .unwrap();
+        ctx.send(Cmd::Battery).unwrap();
+        let seen = until(&erx, "the battery", &|e| matches!(e, Event::Battery(_)));
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::Task(..))),
+            "the report is not out yet"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "answered while the check was waiting, not after its six seconds"
+        );
+        let seen = until(&erx, "the report", &|e| matches!(e, Event::Task(..)));
+        let Some(Event::Task(_, lines)) = seen.last() else {
+            unreachable!()
+        };
+        let said = lines.join("\n");
+        assert!(said.contains("battery level and steadiness"), "{said}");
+        assert!(said.contains("permits nothing"), "{said}");
+        assert!(
+            t0.elapsed() >= Duration::from_secs(6),
+            "the six seconds were taken"
+        );
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-258: connecting again during the check before a flash ends it with a note, not a report from the new link.
+    #[test]
+    fn a_new_connection_ends_the_flash_check() {
+        let _home = crate::TestHome::new("worker-flash-reconnect");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &|_: &str| -> Result<Elm, String> {
+                    Elm::connect(Box::new(icarus_obd::sim::SimCar::new()))
+                        .map_err(|e| e.to_string())
+                },
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        ctx.send(Cmd::Task(icarus_core::tasks::TaskKind::BeforeAfterFlash))
+            .unwrap();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        let seen = until(&erx, "the note", &|e| matches!(e, Event::Task(..)));
+        let Some(Event::Task(_, lines)) = seen.last() else {
+            unreachable!()
+        };
+        assert!(lines.join("\n").contains("connection changed"), "{lines:?}");
+        until(&erx, "the new connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        // no report follows from the old check
+        std::thread::sleep(Duration::from_millis(300));
+        let rest: Vec<Event> = erx.try_iter().collect();
+        assert!(!rest.iter().any(|e| matches!(e, Event::Task(..))));
         drop(ctx);
         worker.join().unwrap();
     }

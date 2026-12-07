@@ -1020,6 +1020,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--no-limit",
             "--charger",
             "--stand",
+            "--emissions-ok",
         ]
         .contains(&a[i].as_str())
             || flags.contains(&a[i].as_str())
@@ -1417,6 +1418,7 @@ fn set_axis_cmd(
     args: &Args,
     axis: &str,
     value: Option<&String>,
+    defp: &str,
     specs: &[icarus_core::checksum::Spec],
     image: &str,
 ) -> Result<(), String> {
@@ -1491,7 +1493,7 @@ fn set_axis_cmd(
             " (written once; every table above shows it)".to_string()
         }
     );
-    keep_edit(rom, def, specs, image, args)
+    keep_edit(rom, def, defp, specs, image, args)
 }
 
 fn cmd_set(a: &[String]) -> Result<(), String> {
@@ -1511,6 +1513,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             "interpolate",
             "from",
             "axis",
+            "reason",
         ],
     )?;
     let (image, defp, name, value) = match args.pos.as_slice() {
@@ -1526,7 +1529,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let specs = load_checksums(defp, args.opt("checksums"), rom.len())?;
     let e = def.element(name).map_err(|e| e.to_string())?;
     if let Some(axis) = args.opt("axis") {
-        return set_axis_cmd(&def, &mut rom, e, &args, axis, value, &specs, image);
+        return set_axis_cmd(&def, &mut rom, e, &args, axis, value, defp, &specs, image);
     }
     // values said in both units (ICA-142), the units setting's first as `icarus show` gives them; a value typed must
     // name its unit for a map whose unit is converted (`Shown::read`), so a number never means one unit on one machine
@@ -1547,7 +1550,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
         if !set_block(&def, &mut rom, e, &args, op, &sh, value)? {
             return Ok(());
         }
-        return keep_edit(&rom, &def, &specs, image, &args);
+        return keep_edit(&rom, &def, defp, &specs, image, &args);
     }
     let Some(value) = value else {
         return Err("a VALUE to set, --add, --scale, --smooth, --interpolate or --from".into());
@@ -1623,7 +1626,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             }
         }
     }
-    keep_edit(&rom, &def, &specs, image, &args)
+    keep_edit(&rom, &def, defp, &specs, image, &args)
 }
 
 /// `icarus set` on a block (ICA-137): the operation asked (or the values of `--from`'s file, where its axes say) done to
@@ -1727,15 +1730,127 @@ fn set_block(
     Ok(!changes.is_empty())
 }
 
-/// What a save from the command does about the guard rails (ICA-135, ICA-140): the Review's lines printed (every changed
-/// map, old to new), and an edit that touches emissions-classified bytes said and logged in the action log, as the window
-/// does. Returns the Review's lines and the classified ranges touched, for a version file. Without a definition there is
-/// no Review; what an earlier run classified for the image is still found.
+/// What a save from the command found about the guard rails (`guard_report`).
+struct GuardOutcome {
+    /// The Review's lines.
+    review: Vec<String>,
+    /// The emissions-classified ranges the edit touches.
+    emissions: Vec<std::ops::Range<usize>>,
+    /// The soft limits crossed, each with the reason given.
+    crossings: Vec<String>,
+    /// The reason typed when emissions-classified bytes were touched (kept in the note too).
+    emissions_reason: String,
+}
+
+impl GuardOutcome {
+    /// A version's note: what was typed, then the soft limits crossed with their reasons (as the window keeps them).
+    fn note(&self, typed: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !typed.trim().is_empty() {
+            parts.push(typed.trim().to_string());
+        }
+        parts.extend(
+            self.crossings
+                .iter()
+                .map(|c| format!("Soft limit crossed: {c}")),
+        );
+        if !self.emissions.is_empty() && !self.emissions_reason.is_empty() {
+            parts.push(format!(
+                "Emissions-classified tables changed; reason: {}",
+                self.emissions_reason
+            ));
+        }
+        parts.join(" | ")
+    }
+}
+
+/// Whether the definition at `defp` is one I verified, by its SHA-256 (ICA-257): the mark lives in the config folder, as
+/// the window reads it. Also the hash's first 12 characters, for saying so. None when the file cannot be read.
+fn definition_verified(defp: &str, config: Option<&std::path::Path>) -> Option<(bool, String)> {
+    let bytes = std::fs::read(defp).ok()?;
+    let sha = icarus_core::moddata::sha256_hex(&bytes);
+    let verified = config.is_some_and(|c| icarus_core::guard::is_verified(c, &sha));
+    Some((verified, sha.chars().take(12).collect()))
+}
+
+/// The soft limits the edit crosses (ICA-257): the cells that changed and now lie outside a band the definition's
+/// sidecar gives, as the window finds them (`guard::crossing_now`). A sidecar that is there but does not read, or that
+/// widens a limit, is an error (the window refuses it whole the same way), never "no crossings".
+fn soft_crossings(
+    def: &Definition,
+    defp: &str,
+    config: Option<&std::path::Path>,
+    rom: &Rom,
+) -> Result<Vec<String>, String> {
+    let Some(config) = config else {
+        return Ok(vec![]);
+    };
+    let loaded = icarus_core::sidecar::load(
+        std::path::Path::new(defp),
+        config,
+        icarus_core::sidecar::Kind::Sidecar,
+    )
+    .map_err(|e| format!("not saved: the definition's limits file does not read, so its limits were not checked: {e}"))?;
+    let Some((file, _)) = loaded.file else {
+        return Ok(vec![]);
+    };
+    icarus_core::guard::check_sidecar(def, &file, |_| false).map_err(|e| {
+        format!("not saved: the definition's limits file is refused, so its limits were not checked: {e}")
+    })?;
+    let original = Rom::new(rom.original().to_vec());
+    Ok(def
+        .elements
+        .iter()
+        .filter_map(|e| {
+            let n = file.map_note(e.id, &e.title)?;
+            icarus_core::guard::crossing_now(def, rom, &original, e, n)
+        })
+        .collect())
+}
+
+/// What a save needs when it touches emissions-classified bytes or crosses a soft limit (ICA-257): a typed reason
+/// (`--reason TEXT`, for either), or for emissions alone the flag `--emissions-ok`. The window asks for the same: the
+/// reason box, and the Review before the save. `reason` is the text typed (blank is none).
+fn guard_gate(
+    emissions: bool,
+    crossings: &[String],
+    reason: &str,
+    emissions_ok: bool,
+) -> Result<(), String> {
+    let mut missing: Vec<String> = Vec::new();
+    if emissions && reason.is_empty() && !emissions_ok {
+        missing.push(
+            "it changes emissions-classified tables: say why with --reason TEXT, or name it with --emissions-ok"
+                .into(),
+        );
+    }
+    if !crossings.is_empty() && reason.is_empty() {
+        missing.push(format!(
+            "it crosses a soft limit ({}): say why with --reason TEXT",
+            crossings.join("; ")
+        ));
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not saved: {}", missing.join("; and ")))
+    }
+}
+
+/// What a save from the command does about the guard rails (ICA-135, ICA-140, ICA-257): the Review's lines printed
+/// (every changed map, old to new, and whether I verified the definition by its hash, as the window's Review says), an
+/// edit that touches emissions-classified bytes said and logged in the action log, and a save that touches them or
+/// crosses a soft limit refused unless it comes with a reason or the flag naming it (`guard_gate`). Returns the Review's
+/// lines, the classified ranges touched and the crossings, for a version file. Without a definition there is no Review;
+/// what an earlier run classified for the image is still found. `defp` is the definition's file, for its hash and its
+/// sidecar.
 fn guard_report(
     rom: &Rom,
     def: Option<&Definition>,
+    defp: Option<&str>,
+    args: &Args,
     saved_as: &str,
-) -> (Vec<String>, Vec<std::ops::Range<usize>>) {
+) -> Result<GuardOutcome, String> {
     use icarus_core::emissions;
     let sha = icarus_core::moddata::sha256_hex(rom.original());
     let config =
@@ -1753,48 +1868,83 @@ fn guard_report(
         (None, None) => {}
     }
     let touched = emissions::touched(&sha, &rom.changes());
-    let lines = def.map_or_else(Vec::new, |d| {
+    let state = defp.and_then(|p| definition_verified(p, config.as_deref()));
+    let mut lines = def.map_or_else(Vec::new, |d| {
         let held = emissions::held(&sha);
-        // the definition's hash is not known here: not verified, as the Review says
-        icarus_core::review::build(d, rom, &held, false).note_lines()
+        // not verified unless the definition's own hash is one I verified
+        let verified = state.as_ref().is_some_and(|s| s.0);
+        icarus_core::review::build(d, rom, &held, verified).note_lines()
     });
+    if let Some((true, short)) = &state {
+        lines.push(format!(
+            "the definition (SHA-256 {short}...) is one I verified: its limits are trusted"
+        ));
+    }
     if !lines.is_empty() {
         println!("Review:");
         for l in &lines {
             println!("  {l}");
         }
     }
+    let crossings = match (def, defp) {
+        (Some(d), Some(p)) => soft_crossings(d, p, config.as_deref(), rom)?,
+        _ => vec![],
+    };
+    let reason = args.opt("reason").unwrap_or("").trim().to_string();
+    let titles = if touched.is_empty() {
+        vec![]
+    } else {
+        def.map_or_else(Vec::new, |d| emissions::titles_in(d, &touched))
+    };
     if !touched.is_empty() {
-        let titles = def.map_or_else(Vec::new, |d| emissions::titles_in(d, &touched));
         println!("{}", emissions::warning(&titles));
-        icarus_obd::audit::log(&emissions::log_line(
-            &titles,
-            touched.iter().map(|r| r.len()).sum(),
-            saved_as,
-        ));
     }
-    (lines, touched)
+    guard_gate(
+        !touched.is_empty(),
+        &crossings,
+        &reason,
+        args.opt("emissions-ok").is_some(),
+    )?;
+    if !touched.is_empty() {
+        let mut line =
+            emissions::log_line(&titles, touched.iter().map(|r| r.len()).sum(), saved_as);
+        if !reason.is_empty() {
+            line.push_str(&format!("; reason: {reason}"));
+        }
+        icarus_obd::audit::log(&line);
+    }
+    let crossings = crossings
+        .into_iter()
+        .map(|c| format!("{c}; reason: {reason}"))
+        .collect();
+    Ok(GuardOutcome {
+        review: lines,
+        emissions: touched,
+        crossings,
+        emissions_reason: reason,
+    })
 }
 
 /// What `icarus set` made, kept: as a version with --version, else as a new image (checksums corrected).
 fn keep_edit(
     rom: &Rom,
     def: &Definition,
+    defp: &str,
     specs: &[icarus_core::checksum::Spec],
     image: &str,
     args: &Args,
 ) -> Result<(), String> {
     // ICA-58: the change kept as a version of the image (a small file of what changed against stock), not as an image
     if let Some(vname) = args.opt("version") {
-        let (review, emissions) = guard_report(rom, Some(def), "a version");
+        let g = guard_report(rom, Some(def), Some(defp), args, "a version")?;
         let (p, v) = icarus_core::version::save_edits_with(
             rom,
             Some(def),
             std::path::Path::new(image),
             vname,
-            args.opt("note").unwrap_or(""),
-            &review,
-            &emissions,
+            &g.note(args.opt("note").unwrap_or("")),
+            &g.review,
+            &g.emissions,
         )?;
         println!(
             "Kept version \"{}\": {} byte(s) changed against stock, in {}",
@@ -1808,7 +1958,7 @@ fn keep_edit(
         .opt("out")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| icarus_core::edit::default_path(std::path::Path::new(image)));
-    guard_report(rom, Some(def), "an image");
+    guard_report(rom, Some(def), Some(defp), args, "an image")?;
     let saved = icarus_core::edit::save(rom, specs, &out)?;
     println!("{}", saved.summary());
     Ok(())
@@ -2052,7 +2202,7 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
     use std::path::Path;
     let args = parse_args(
         a.get(1..).unwrap_or(&[]),
-        &["def", "note", "out", "checksums"],
+        &["def", "note", "out", "checksums", "reason"],
     )?;
     match (a.first().map(String::as_str), args.pos.as_slice()) {
         (Some("new"), [orig, tuned, name]) => {
@@ -2066,9 +2216,10 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
             let mut v = Version::between(name, args.opt("note").unwrap_or(""), &file_name, &ob, &tb, def.as_ref())?;
             let mut rom = Rom::new(ob.clone());
             rom.load_edits(&tb).map_err(|e| e.to_string())?;
-            let (review, emissions) = guard_report(&rom, def.as_ref(), "a version");
-            v.review = review;
-            v.emissions = emissions.iter().map(icarus_core::emissions::range_text).collect();
+            let g = guard_report(&rom, def.as_ref(), args.opt("def"), &args, "a version")?;
+            v.note = g.note(&v.note);
+            v.review = g.review;
+            v.emissions = g.emissions.iter().map(icarus_core::emissions::range_text).collect();
             let p = version::save(&v, Path::new(orig))?;
             println!(
                 "Saved version \"{}\": {} byte(s) in {} place(s) changed against {orig}, in {}",
@@ -2119,7 +2270,7 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
                 ))
             });
             let def = args.opt("def").map(load_def).transpose()?;
-            guard_report(&rom, def.as_ref(), "an image from a version");
+            guard_report(&rom, def.as_ref(), args.opt("def"), &args, "an image from a version")?;
             let saved = icarus_core::edit::save(&rom, &specs, &out)?;
             println!("{}", saved.summary());
             Ok(())
@@ -6384,13 +6535,11 @@ mod tests {
         obd_health(&mut link).unwrap();
         obd_report(&mut link, &parse_args(&[], &["out"]).unwrap()).unwrap();
         keep_record(&mut link);
-        let out =
-            std::env::temp_dir().join(format!("icarus-guest-report-{}.md", std::process::id()));
-        let _ = std::fs::remove_file(&out);
+        let scratch = icarus_obd::TestDir::new("guest-report");
+        let out = scratch.join("report.md");
         let by_hand = line(&["--out", &out.to_string_lossy()]);
         obd_report(&mut link, &parse_args(&by_hand, &["out"]).unwrap()).unwrap();
         assert!(std::fs::read_to_string(&out).unwrap().contains("P0171"));
-        let _ = std::fs::remove_file(&out);
         assert!(!garage::library().join(FRIEND).exists(), "no folder for it");
         assert!(icarus_obd::history::load(FRIEND).is_empty());
         assert!(
@@ -6429,9 +6578,7 @@ mod tests {
     /// a file of the test's own).
     #[test]
     fn a_recording_with_and_without_gps() {
-        let dir = std::env::temp_dir().join(format!("icarus-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("rec");
         for (gps, file) in [(true, "with.csv"), (false, "without.csv")] {
             let path = dir.join(file).display().to_string();
             let mut a: Vec<String> = ["0C", "--count", "2", "--every", "100", "--csv", &path]
@@ -6451,7 +6598,6 @@ mod tests {
             // ICA-234: elevation with the position
             assert_eq!(header.contains("GPS elevation [m]"), gps, "{header}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A 2x2 map, written for this test.
@@ -6546,9 +6692,7 @@ mod tests {
     /// refused and nothing is written.
     #[test]
     fn set_axis_writes_a_shared_axis_once_and_keeps_it_rising() {
-        let dir = std::env::temp_dir().join(format!("icarus-cli-setaxis-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("cli-setaxis");
         let image = dir.join("stock.bin");
         let mut stock = vec![0u8; 0x30];
         stock[..3].copy_from_slice(&[10, 20, 30]);
@@ -6613,7 +6757,6 @@ mod tests {
         let shared = def.axis_sharers(e, icarus_core::def::Side::X, 1).unwrap();
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].title, "Boost limit");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-141 review: a block of cells changed 5 % is listed whole with `--percent` (past the plain limit of 12), what is
@@ -6729,10 +6872,7 @@ mod tests {
     /// version rename` and `delete` then act on that file only.
     #[test]
     fn set_keeps_a_version_and_version_renames_and_deletes_it() {
-        let dir =
-            std::env::temp_dir().join(format!("icarus-cli-setversion-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("cli-setversion");
         let image = dir.join("stock.bin");
         let mut stock = vec![0u8; 0x20];
         stock[0x10..0x14].copy_from_slice(&[20, 30, 40, 50]);
@@ -6800,13 +6940,11 @@ mod tests {
         assert!(cmd_version(&s(&["delete", img]))
             .unwrap_err()
             .contains("not a version file"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn diff_shows_what_a_saved_version_changes() {
-        let dir = std::env::temp_dir().join(format!("icarus-cli-version-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = icarus_obd::TestDir::new("cli-version");
         let oem = dir.join("Truck").join("OEM tunes");
         std::fs::create_dir_all(&oem).unwrap();
         let image = oem.join("stock.bin");
@@ -6850,7 +6988,6 @@ mod tests {
             stock,
             "stock stays as it was"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use icarus_obd::canlink::{serve, CanLink, SimBus};
@@ -7167,9 +7304,7 @@ mod tests {
             listening: false,
         };
         let port = std::cell::RefCell::new(Some(port));
-        let dir = std::env::temp_dir().join(format!("icarus-learn-lost-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("learn-lost");
         let (mtx, mrx) = std::sync::mpsc::channel();
         mtx.send("Seat belt chime off".to_string()).unwrap();
         let a: Vec<String> = ["--adapter", "slcan:/dev/ttyACM0", "--seconds", "20"]
@@ -7182,7 +7317,7 @@ mod tests {
             &|_, _| Ok(Box::new(port.borrow_mut().take().unwrap())),
             &|vin| {
                 assert_eq!(vin, None);
-                Ok(dir.clone())
+                Ok(dir.to_path_buf())
             },
             mrx,
         );
@@ -7200,7 +7335,6 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want} in\n{text}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The same through `--adapter vcan0` on a real virtual CAN interface, when one exists (made once with root:
@@ -7237,9 +7371,7 @@ mod tests {
     /// this test's own).
     #[test]
     fn obd_commands_never_talk_through_a_listening_device() {
-        let d = std::env::temp_dir().join(format!("icarus-cli-obd-listen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = icarus_obd::TestDir::new("cli-obd-listen");
         let port = d.join("ttyUSB0");
         std::fs::write(&port, "").unwrap();
         let link = d.join("usb-made-up-OBDLink_SX-if00-port0");
@@ -7255,7 +7387,6 @@ mod tests {
             connect_as(&sim, &roles, Search::ObdIi).is_ok(),
             "another adapter as before"
         );
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// ICA-233's fourth review: `obd live --csv` of a real vehicle is refused before its adapter is opened while another
@@ -7263,8 +7394,7 @@ mod tests {
     /// off, and with the lock free it goes ahead.
     #[test]
     fn a_csv_waits_for_no_recording_and_says_so_before_connecting() {
-        let d = std::env::temp_dir().join(format!("icarus-cli-csv-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = icarus_obd::TestDir::new("cli-csv-lock");
         let lock = d.join("recording.lock");
         let real = "bt:AA:BB:CC:DD:EE:01";
         assert_eq!(free_to_record(real, Some(&lock)), Ok(()));
@@ -7274,6 +7404,5 @@ mod tests {
         assert_eq!(free_to_record("sim:drive", Some(&lock)), Ok(()));
         drop(other);
         assert_eq!(free_to_record(real, Some(&lock)), Ok(()));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

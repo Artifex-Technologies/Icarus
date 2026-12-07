@@ -1828,6 +1828,14 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   every frame). A soft-limit reason is used up by the edit it covered; crossings are worked out again from the image after
   any change (hex edit, undo, redo), so one whose bytes were put back is dropped and one made outside the cell box says
   no reason was typed. "Shown" means on screen for a frame at least.
+- **The command (ICA-257).** `icarus set` and `icarus version new|image` print the same Review before a save and read the
+  definition's verified mark by its file's hash, so they say whether it was verified. A save that changes
+  emissions-classified bytes needs `--reason TEXT` or `--emissions-ok`; one that crosses a sidecar's soft limit needs
+  `--reason TEXT` (the flag does not stand in). Refused saves write nothing; the reason goes in the action log and the
+  version's note (for emissions too). A limits file that is there but does not read, or widens a limit, refuses the save
+  (the limits were not checked). The window's rev-limiter wizard (ICA-259) keeps its Review in the version and logs the
+  save; the Tasks page reads the vehicle's calibration IDs once per connection, and a check before a flash ends with a
+  note when the connection is replaced or lost.
 
 ## OBD on UDS (ICA-188)
 
@@ -2174,12 +2182,21 @@ on it sends a write or flashes anything.
 - **Definition-free tasks**, ready now: Check my speedometer (opens Tools), Fuel trims by airflow (opens Logs), Before and
   after an outside tool's flash (ICA-117, `icarus_obd::extflash`, reads only), Read my ECU's identity. The last two read the
   connected vehicle through the worker (`Cmd::Task`, `icarus_obd::taskrun`).
+  Every read goes through `ecuswap::ReadLink` (ICA-258: `ReadLink::over` guards the adapter the worker keeps, the same
+  guard as `icarus preflight --external`), and the flash check's six seconds of battery readings are taken a second apart
+  between the worker's other commands, not by holding it.
 - **Definition tasks** (Change my rev limiter, Change my speed limiter, Speedometer for tires and gears, Fix fuel trims from a
   drive, Compare two tunes, Go back to stock) are task kinds held in code. A per-family recipe (`<definition>.taskrecipe.toml`)
   only sets their parameters (the table, a band, the factory redline), and is offered only when the definition's SHA-256 and the
   recipe's own SHA-256 are ones I verified (`guard::verify`), the recipe is for that definition and a calibration ID of the
   ECU is one it names. With none, no definition task is offered. The write method is picked from the ECU's identity (the
   recipe), never from an OK/Cancel question.
+  The window (ICA-259) looks for `<definition file name>.taskrecipe.toml` beside the definition open on the Maps page, for the
+  calibration ID the connection kept, through `Recipe::check` (both SHA-256s marked verified in the config folder); with none
+  the wizards stay grayed and the page says why in words ("Check again" looks again). Only the rev-limiter wizard is in the
+  window so far: a rev limit within the recipe's band and the factory redline, kept as a new version beside the image
+  (`tasks::save_version`); nothing is written to the vehicle or over a file. The other verified tasks say their wizard is not
+  in the window yet.
 - **Grayed**: Back up my ECU and Write my tune, each missing condition in words (whole-ECU reads and the flash gates, ICA-155
   and ICA-156, are not built).
 - **Emissions rule**: no task kind, recipe or preset deletes or disables emissions equipment or monitoring. `tasks::refuse`

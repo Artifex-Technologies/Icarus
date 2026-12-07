@@ -453,8 +453,7 @@ mod tests {
             Side::Files(vec!["a.csv".into(), "b.csv".into()])
         );
         assert!(Side::parse(" , ").is_err());
-        let dir = std::env::temp_dir().join(format!("icarus-experiment-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("experiment");
         assert!(load(&dir).unwrap().is_empty());
         let e = Experiment {
             a: Side::Tag("91 E0".into()),
@@ -477,6 +476,5 @@ mod tests {
         // by hand, min_seconds left out: the default
         std::fs::write(dir.join(FILE), "[x]\na = \"91 E0\"\nb = \"87 E10\"\n").unwrap();
         assert_eq!(load(&dir).unwrap()["x"].min_seconds, MIN_SECONDS);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

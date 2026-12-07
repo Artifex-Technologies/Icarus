@@ -243,9 +243,7 @@ mod tests {
     /// the versions kept beside the image, nor the checksum descriptions.
     #[test]
     fn a_failed_open_leaves_nothing_open() {
-        let dir = std::env::temp_dir().join(format!("icarus-app-maps-load-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = icarus_obd::TestDir::new("app-maps-load");
         let def = dir.join("test.xdf");
         std::fs::write(&def, DEF).unwrap();
         std::fs::write(
@@ -297,6 +295,5 @@ mod tests {
         assert!(m.changed.is_empty() && !m.only_changed);
         assert!(m.selected.is_none() && m.cell.is_none());
         assert_eq!(std::fs::read(&image).unwrap(), stock, "stock untouched");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

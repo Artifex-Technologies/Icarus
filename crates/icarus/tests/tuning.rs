@@ -7,19 +7,11 @@ use std::process::Command;
 
 const VIN: &str = "1M8GDM9AXKP042788";
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-tuning-cli-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = icarus_obd::TestDir::new(&format!("tuning-cli-{tag}"));
         std::fs::create_dir_all(dir.join("Documents/Icarus/logs")).unwrap();
         Home(dir)
     }

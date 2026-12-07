@@ -1,22 +1,14 @@
 //! ICA-148 through the command itself: `icarus def export`, in a home of the test's own (HOME and the XDG folders in a
 //! temp folder, removed after), so nothing of the real home is read or written. The A2L is written for this test.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-struct Home(PathBuf);
+struct Home(icarus_obd::TestDir);
 
 impl Home {
     fn new(tag: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "icarus-def-export-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = icarus_obd::TestDir::new(&format!("def-export-{tag}"));
         std::fs::create_dir_all(dir.join("defs")).unwrap();
         Home(dir)
     }

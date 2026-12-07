@@ -3435,9 +3435,7 @@ time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\",\"Coolant temperature [\u
         assert!(refused("time_s,\"Engine speed [rpm]\"\n").contains("no readings"));
         assert!(refused("").contains("empty"));
         assert!(refused(">ATZ\nELM327\n").contains("no readings"));
-        let dir = std::env::temp_dir().join(format!("icarus-sim-replay-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("sim-replay");
         assert!(SimCar::replaying_file(&dir)
             .err()
             .unwrap()
@@ -3454,7 +3452,6 @@ time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\",\"Coolant temperature [\u
         let mut elm = Elm::connect(Box::new(SimCar::replaying_file(&good).unwrap())).unwrap();
         // the first row, whatever the wall clock says by now: the next row is ten seconds of the recording away
         assert_eq!(value(&mut elm, 0x0D), 40.0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
