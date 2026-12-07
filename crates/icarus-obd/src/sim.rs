@@ -4221,6 +4221,8 @@ pub(crate) mod recording {
         pub unknown: Option<&'static str>,
         /// `unknown` is refused only once, then passed on like any other command.
         pub once: bool,
+        /// `unknown` is answered "BUS BUSY", a passing error, instead of "?".
+        pub busy: bool,
         /// A command whose sending fails (the link to the adapter lost), with nothing reaching the adapter.
         pub broken: Option<&'static str>,
         /// The port is not a cable (a serial line to a Bluetooth adapter, `/dev/rfcomm0`), though it has a speed.
@@ -4238,6 +4240,7 @@ pub(crate) mod recording {
                 sent: sent.clone(),
                 unknown: None,
                 once: false,
+                busy: false,
                 broken: None,
                 unwired: false,
                 pending: Vec::new(),
@@ -4260,7 +4263,11 @@ pub(crate) mod recording {
                 if self.once {
                     self.unknown = None;
                 }
-                self.pending.extend(b"?\r\r>");
+                self.pending.extend(if self.busy {
+                    &b"BUS BUSY\r\r>"[..]
+                } else {
+                    &b"?\r\r>"[..]
+                });
                 return Ok(());
             }
             let adapter = self.car.serial.as_ref().map(|s| s.adapter);

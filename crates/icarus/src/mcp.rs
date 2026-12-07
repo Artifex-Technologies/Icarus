@@ -382,13 +382,7 @@ fn check_text(d: &report::Diagnosis, notes: &str, show_vin: bool) -> String {
         .selftests
         .iter()
         .filter(|t| !t.passed())
-        .map(|t| {
-            format!(
-                "{} ({})",
-                icarus_obd::mode06::monitor_name(t.mid),
-                icarus_obd::mode06::test_name(t.mid, t.tid)
-            )
-        })
+        .map(|t| format!("{} ({})", t.monitor_label(), t.test_label()))
         .collect();
     if !d.selftests.is_empty() {
         o += &format!(

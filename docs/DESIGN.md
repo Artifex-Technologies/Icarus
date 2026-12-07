@@ -1803,18 +1803,25 @@ the adapter's memory).
 
 - **29-bit modules on an 11-bit vehicle (ICA-64).** `uds::at_module` switches an ELM327 to protocol 7 (`ATTP7`) for such a
   module and back to 6 (`ATTP6`) afterwards, also when its requests fail, as it does for Ford's MS-CAN. SocketCAN needs no
-  switch. An adapter that refuses is remembered (`Reach::switch29` goes off) and the module is reported unreachable.
-- **GMLAN (ICA-65).** A module that answered some request but gave no codes to UDS or KWP2000 is asked GMLAN's `A9 81` last,
-  its identity `1A 90`; both are reads (`lock::changes_vehicle`), no other `A9` goes out, and clearing a GMLAN module is
+  switch. An adapter that answers "?" is remembered (`Reach::switch29` goes off) and the module is reported unreachable; a passing
+  error (BUS BUSY) is not. Finding and reading a module are each a switch and its way back. With the adapter's memory on, 7
+  may stay stored if a session ends right after the module's answer (the same as MS-CAN).
+- **GMLAN (ICA-65).** A module the profile marks `kind = "gmlan"` that answered some request but gave no codes to UDS or KWP2000
+  is asked GMLAN's `A9 81` last (the exact three bytes), its identity `1A 90`; no other make's module is sent either; both are reads (`lock::changes_vehicle`), no other `A9` goes out, and clearing a GMLAN module is
   refused. The layout is from memory (unverified on hardware) and no GM module address is in any profile: the simulator
   alone has one.
 - **Older vehicles (ICA-11).** Mode 06 on J1850, ISO 9141-2 and K-line KWP2000 is one result a message (`46 TID TLT/CID value
-  limit`), read into the same `TestResult` (`mode06::parse_legacy`; unverified on hardware).
+  limit`), read into the same `TestResult` (`mode06::parse_legacy`; unverified on hardware), from the module that gave the support
+  map, shown only as "Component NN" and "test NN": CAN's monitor IDs are another identifier, so its names are not put on
+  these.
 - **Finding the protocol (ICA-171).** `Elm::connect_hinted` takes a `ProtocolHint` from the vehicle's record
   (`record::Record::hint`, the protocol that last answered, kept in the garage folder): that protocol first (`ATTP`), then
   `ATSP0`, then, only for a vehicle recorded as older than CAN, the K-line and J1850 protocols one by one with `ATPC`
-  between and 20 seconds for a K-line wake-up. A vehicle known to be on CAN never gets another CAN rate (`ATSP8`/`ATSP9` on
-  a 500 kbit/s bus is ICA-107's wrong-rate transmission) or a K-line or J1850 init. Nothing answering says "the adapter
-  answers, but no vehicle does". Whoever connects to a known vehicle passes the hint; `connect` without one is `ATSP0`
-  alone, as before. With the adapter's memory function on, a protocol found valid may be stored as its default as before
+  between and 20 seconds for a K-line wake-up. A vehicle known to be on CAN is never sent another CAN rate by Icarus's own tries (`ATSP8`/`ATSP9` on
+  a 500 kbit/s bus is ICA-107's wrong-rate transmission) or a K-line or J1850 protocol; the automatic search (`ATSP0`)
+  that follows a failed remembered protocol is the adapter's own and may initialize those lines itself. Nothing answering
+  says "the adapter answers, but no vehicle does", after the OBD-over-UDS probe where the caller reads such a vehicle.
+  **Library only for now:** no connect site in the window or the command passes a hint, since the record is kept by VIN
+  and the VIN is not known before connecting (a last-used-vehicle lookup is still to do); `connect` is `ATSP0` alone, as
+  before. With the adapter's memory function on, a protocol found valid may be stored as its default as before
   (ICA-238); nothing here sets one or changes that function.

@@ -504,8 +504,9 @@ pub struct ProtocolHint {
 impl ProtocolHint {
     /// The vehicle's record says protocol `n` last answered: it is tried first. A vehicle on CAN (6 to 9) is never tried
     /// on another CAN rate or width (`ATSP8`, `ATSP9` at 250 kbit/s on a 500 kbit/s bus is the wrong-rate transmission
-    /// ICA-107 guards against) and never gets a K-line or J1850 init (pin 7 of a CAN vehicle may be a switched line); an
-    /// older one (1 to 5) may be tried on the other older protocols if the search misses it.
+    /// ICA-107 guards against) and is sent no K-line or J1850 protocol by Icarus's own tries (pin 7 of a CAN vehicle may
+    /// be a switched line). The automatic search (`ATSP0`) that follows a failed remembered protocol is the adapter's
+    /// own and may initialize those lines itself. An older one (1 to 5) may be tried on the other older protocols if the search misses it.
     pub fn remembered(n: u8) -> ProtocolHint {
         let allowed = if (1..=5).contains(&n) {
             ProtocolHint::pre_can().allowed
@@ -845,7 +846,8 @@ impl Elm {
 
     /// `connect`, knowing what the vehicle's record says of its protocol (`ProtocolHint`, ICA-171): the protocol that
     /// last answered is tried first, then the automatic search, then (only where the record or profile allows it) the
-    /// older protocols one by one.
+    /// older protocols one by one. Nothing in the window or the command passes a hint yet: the record is kept by VIN,
+    /// which is not known before a connection, so this is a library entry until a last-used vehicle can be named.
     pub fn connect_hinted(port: Box<dyn Port>, hint: &ProtocolHint) -> Result<Elm, ObdError> {
         Elm::connect_hinted_with(port, Reset::Full, Search::ObdIi, hint)
     }
@@ -904,7 +906,8 @@ impl Elm {
                 elm.protocol_close_and("ATSP0")?;
             }
         }
-        if tried_more && nothing(&first) {
+        // a search that also reads OBD over UDS goes on to its 22 F400 probe below, as a plain connect would
+        if tried_more && nothing(&first) && search == Search::ObdIi {
             return Err(ObdError::NoConnection(
                 "the adapter answers, but no vehicle does".into(),
             ));
@@ -1515,7 +1518,9 @@ impl Elm {
                 }
                 Ok(())
             }
-            Err(ObdError::Adapter(why)) if bus == Bus::Can29 => {
+            // only an answer that says the command is not understood ("?") is "this adapter cannot": any other error
+            // (BUS BUSY, a timeout) may be passing, and the switch is tried again with the next module
+            Err(ObdError::Adapter(why)) if bus == Bus::Can29 && why.contains('?') => {
                 let why = format!("this adapter refused to switch to 29-bit CAN ({why})");
                 self.no_can29 = Some(why.clone());
                 self.want_bus = Bus::Main;
@@ -2260,9 +2265,9 @@ pub const WATCH_SPEEDS: WatchSpeeds = WatchSpeeds {
 /// Protocol 7, ISO 15765-4 CAN at 29-bit IDs and 500 kbit/s, tried (never set: `ATSP7` would write it into the adapter's
 /// memory as its default) to reach a 29-bit module on a vehicle whose OBD-II runs on protocol 6 (ICA-64); the way back
 /// is `STN_UNVERIFIED.main_bus`, `ATTP6`. With the adapter's memory function on, protocol 7 found valid by a module's
-/// answer may be stored as the default all the same (ICA-238, `MEMORY_COMMANDS`); the way back, and the next valid
-/// answer on protocol 6, store 6 again, so the adapter ends where it began. Nothing here makes that worse than the
-/// way back of the medium-speed CAN.
+/// answer may be stored as the default all the same (ICA-238, `MEMORY_COMMANDS`). The way back (`ATTP6`) only tries 6
+/// and stores it once a vehicle answers on it, so a session that ends right after the module's answer can leave 7 stored
+/// until the next one does; this is no worse than the way back of the medium-speed CAN.
 const TRY_CAN29: &str = "ATTP7";
 
 /// The adapter's header and filters are not known (after a switch of bus): any request says them again.
@@ -3443,6 +3448,31 @@ pub(crate) mod tests {
         for can in [6u8, 7, 8, 9] {
             assert!(ProtocolHint::remembered(can).allowed.is_empty());
         }
+    }
+
+    /// ICA-171: a hinted connect that finds nothing on 01 00 still gets the OBD-over-UDS probe (22 F400) where the caller
+    /// reads such a vehicle, as a plain connect does; one that does not read it says the adapter's word.
+    #[test]
+    fn a_hinted_connect_still_probes_obd_over_uds() {
+        let hint = ProtocolHint::remembered(6);
+        let elm = Elm::connect_hinted_with(
+            Box::new(SimCar::on_uds_obd()),
+            Reset::Full,
+            Search::AlsoUds,
+            &hint,
+        )
+        .unwrap();
+        assert!(elm.protocol.is_can());
+        let err = Elm::connect_hinted_with(
+            Box::new(SimCar::on_uds_obd()),
+            Reset::Full,
+            Search::ObdIi,
+            &hint,
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no vehicle does"), "{err}");
     }
 
     /// ICA-238: the adapter's memory function is never turned on or off (`MEMORY_COMMANDS`): not at a connection, a

@@ -515,6 +515,7 @@ mod tests {
             value,
             min: 0,
             max: 65535,
+            legacy: false,
         }
     }
 

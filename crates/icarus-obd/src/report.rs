@@ -500,14 +500,14 @@ pub fn markdown(d: &Diagnosis) -> String {
                     o,
                     "{}{}:\n",
                     if last.is_some() { "\n" } else { "" },
-                    crate::mode06::monitor_name(t.mid)
+                    t.monitor_label()
                 );
                 last = Some(t.mid);
             }
             let _ = writeln!(
                 o,
                 "- {}: **{}**, {}",
-                crate::mode06::test_name(t.mid, t.tid),
+                t.test_label(),
                 if t.passed() { "pass" } else { "FAIL" },
                 selftest_values(t)
             );

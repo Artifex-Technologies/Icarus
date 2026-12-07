@@ -23,9 +23,31 @@ pub struct TestResult {
     pub value: i64,
     pub min: i64,
     pub max: i64,
+    /// From a vehicle older than CAN (`parse_legacy`): its component ID is not CAN's monitor ID, so the names of the CAN
+    /// form's tables do not apply (`monitor_label`, `test_label`).
+    pub legacy: bool,
 }
 
 impl TestResult {
+    /// What to call the monitor (component) in a list: CAN's name, or for an older vehicle's result only its number, as
+    /// the two forms' IDs are not known to name the same things.
+    pub fn monitor_label(&self) -> String {
+        if self.legacy {
+            format!("Component {:02X}", self.mid)
+        } else {
+            monitor_name(self.mid)
+        }
+    }
+
+    /// What to call the test, likewise (`monitor_label`).
+    pub fn test_label(&self) -> String {
+        if self.legacy {
+            format!("test {:02X}", self.tid)
+        } else {
+            test_name(self.mid, self.tid)
+        }
+    }
+
     pub fn passed(&self) -> bool {
         self.min <= self.value && self.value <= self.max
     }
@@ -146,6 +168,7 @@ pub fn parse(data: &[u8]) -> Vec<TestResult> {
                 value: n(b[3], b[4]),
                 min: n(b[5], b[6]),
                 max: n(b[7], b[8]),
+                legacy: false,
             }
         })
         .collect()
@@ -153,7 +176,8 @@ pub fn parse(data: &[u8]) -> Vec<TestResult> {
 
 /// One result in the form before CAN: `46 <TID> <TLT and CID> <value hi> <value lo> <limit hi> <limit lo>`. The top bit
 /// of the second byte says what the limit is (0 a maximum the value must not pass, 1 a minimum it must not fall under),
-/// the others the component tested (an oxygen sensor, as CAN's monitor ID has it for the tests both forms share). The
+/// the others the component tested, kept as `mid` but only as a number: CAN's monitor IDs and this form's component IDs
+/// are different identifiers, so CAN's names are not put on it (`TestResult::monitor_label`). The
 /// value and the limit are two bytes unsigned, shown raw (no unit and scaling ID: `uasid` 0).
 ///
 /// UNVERIFIED ON HARDWARE: this layout is from my memory of J1979's text before its CAN edition, not from a vehicle's
@@ -182,6 +206,7 @@ pub fn parse_legacy(data: &[u8]) -> Option<TestResult> {
         value,
         min,
         max,
+        legacy: true,
     })
 }
 
@@ -189,6 +214,7 @@ pub fn parse_legacy(data: &[u8]) -> Option<TestResult> {
 /// `06 20`... while the map says more), each asked for (`06 <TID>`), its results one message a component. A read.
 fn read_legacy(elm: &mut dyn Link) -> Result<Vec<TestResult>, ObdError> {
     let mut tids = Vec::new();
+    let mut sender: Option<String> = None;
     let mut base = 0u8;
     loop {
         let a = match elm.request(&[0x06, base]) {
@@ -202,6 +228,8 @@ fn read_legacy(elm: &mut dyn Link) -> Result<Vec<TestResult>, ObdError> {
         else {
             break;
         };
+        // one module's results (the one that gave the map), not another's of the same test
+        sender.get_or_insert_with(|| x.from.clone());
         let found = bitmap(base, &x.data[2..6]);
         let more = found.contains(&base.wrapping_add(0x20));
         tids.extend(found.into_iter().filter(|t| t % 0x20 != 0));
@@ -215,6 +243,7 @@ fn read_legacy(elm: &mut dyn Link) -> Result<Vec<TestResult>, ObdError> {
         match elm.request(&[0x06, tid]) {
             Ok(a) => out.extend(
                 a.iter()
+                    .filter(|x| sender.as_ref().is_none_or(|s| *s == x.from))
                     .filter_map(|x| parse_legacy(&x.data))
                     .filter(|r| r.tid == tid),
             ),
@@ -344,8 +373,9 @@ mod tests {
                 "protocol {n}"
             );
             assert_eq!(
-                test_name(r[0].mid, r[0].tid),
-                "rich-to-lean switch threshold"
+                (r[0].monitor_label(), r[0].test_label()),
+                ("Component 01".to_string(), "test 01".to_string()),
+                "no CAN names on an older vehicle's results"
             );
         }
     }

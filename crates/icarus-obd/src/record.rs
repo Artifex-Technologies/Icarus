@@ -150,7 +150,11 @@ impl Record {
     /// connection did not ask again are marked so (`changed`), and asked again next time.
     pub fn add(&mut self, outcomes: &[Outcome], adapter: &str, protocol: &str, now: u64) {
         // the protocol that answered, when a session names it as the adapter's protocol does
-        if let Some(n) = protocol_number(protocol) {
+        // only when a vehicle answered something (data, or a refusal, which is an answer) on it
+        let answered = outcomes
+            .iter()
+            .any(|o| matches!(o.got, Got::Data(_) | Got::Refused(_)));
+        if let Some(n) = protocol_number(protocol).filter(|_| answered) {
             self.last_protocol = Some(n);
         }
         let mut asked = std::collections::BTreeSet::new();

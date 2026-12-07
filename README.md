@@ -301,7 +301,7 @@ tests or change settings on that vehicle, before anything is sent. Each write re
 the VIN from the vehicle on the port at that moment, so the switch follows the vehicle; while any vehicle is switched, one
 whose VIN cannot be read, or is blank (filler such as 17 zeros), is refused too. Under the write features, the adapter link itself refuses any request that would
 change a switched vehicle, whichever part of Icarus sends it: only reads (OBD-II 01-0A, KWP2000 and UDS 18, 19, 1A, 21,
-22; GMLAN's A9 81), tester present and the requests that hand control back (the default session, an output returned to its module) go,
+22; GMLAN's A9 81 with its status byte), tester present and the requests that hand control back (the default session, an output returned to its module) go,
 so a test already running can always be ended. The Vehicle page's Writes line shows the connected vehicle's switch. The list is
 `~/.config/icarus/read-only.toml`, on this computer only. The extended session that session reads open (`10 03`, below
 under module data) counts as a change here, so a switched vehicle never gets one, whatever asks for it.

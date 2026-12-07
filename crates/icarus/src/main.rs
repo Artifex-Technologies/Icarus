@@ -3875,12 +3875,12 @@ fn obd_selftests(elm: &mut dyn Link) -> Result<(), String> {
     let mut last = None;
     for t in &r {
         if last != Some(t.mid) {
-            println!("\n{}", mode06::monitor_name(t.mid));
+            println!("\n{}", t.monitor_label());
             last = Some(t.mid);
         }
         println!(
             "  {:<46} {:<4} {}",
-            mode06::test_name(t.mid, t.tid),
+            t.test_label(),
             if t.passed() { "pass" } else { "FAIL" },
             report::selftest_values(t)
         );
