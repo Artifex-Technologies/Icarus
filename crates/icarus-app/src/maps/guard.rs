@@ -33,12 +33,47 @@ pub(crate) struct GuardState {
     pub(crate) reviewed: Option<u64>,
     pub(crate) review_open: bool,
     pub(crate) review_note: String,
+    /// The Review last built, for the history revision and verified mark it was built at (not rebuilt every frame).
+    pub(crate) review_cache: Option<(u64, bool, std::sync::Arc<Review>)>,
+    /// The reason each map's soft-limit crossing was typed with, by title.
+    pub(crate) reasons: std::collections::HashMap<String, String>,
 }
 
 impl GuardState {
     /// The sidecar's note about `e`.
     pub(crate) fn note_of(&self, e: &Element) -> Option<&MapNote> {
         self.sidecar.as_ref()?.map_note(e.id, &e.title)
+    }
+
+    /// The crossings of the sidecar's bands worked out again from the image as it is (after any edit, undo or redo,
+    /// whichever way the bytes changed): a crossing whose bytes were put back is dropped, and one made outside the cell
+    /// box says that no reason was typed for it.
+    pub(crate) fn refresh_crossings(&mut self, def: &Definition, rom: &Rom) {
+        let Some(file) = &self.sidecar else {
+            self.crossings.clear();
+            self.reasons.clear();
+            return;
+        };
+        let original = Rom::new(rom.original().to_vec());
+        let mut now: Vec<String> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        for e in &def.elements {
+            let Some(n) = file.map_note(e.id, &e.title) else {
+                continue;
+            };
+            if let Some(what) = icarus_core::guard::crossing_now(def, rom, &original, e, n) {
+                let line = match self.reasons.get(&e.title) {
+                    Some(r) => format!("{what}; reason: {r}"),
+                    None => format!("{what}; no reason typed"),
+                };
+                if !now.contains(&line) {
+                    now.push(line);
+                }
+                titles.push(e.title.clone());
+            }
+        }
+        self.reasons.retain(|t, _| titles.contains(t));
+        self.crossings = now;
     }
 
     /// A save for a module (checksums known) needs the Review shown at the revision being saved.
@@ -62,7 +97,7 @@ impl Maps {
         };
         if let (Some(def), Some(rom)) = (&self.def, &self.rom) {
             g.image_sha = icarus_core::moddata::sha256_hex(rom.original());
-            emissions::register(&g.image_sha, def);
+            emissions::register_in(g.config.as_deref(), &g.image_sha, def);
             let path = std::path::Path::new(self.def_path.trim());
             if !self.def_path.trim().is_empty() {
                 if let Ok(bytes) = std::fs::read(path) {
@@ -116,8 +151,26 @@ pub(crate) fn build_review(def: &Definition, rom: &Rom, g: &GuardState) -> Revie
     review::build(def, rom, &held, g.verified)
 }
 
+/// `build_review`, kept for the history `revision` and the verified mark: the page asks every frame, the Review is
+/// worked out once per change.
+pub(crate) fn cached_review(
+    def: &Definition,
+    rom: &Rom,
+    g: &mut GuardState,
+    revision: u64,
+) -> std::sync::Arc<Review> {
+    let fresh = matches!(&g.review_cache, Some((r, v, _)) if *r == revision && *v == g.verified);
+    if !fresh {
+        let r = build_review(def, rom, g);
+        g.review_cache = Some((revision, g.verified, std::sync::Arc::new(r)));
+    }
+    g.review_cache.as_ref().expect("just built").2.clone()
+}
+
 /// After an edit of the cells of `b` in `e`: refuses (the history puts the bytes back) when a cell crossed the map's
-/// sidecar band and no reason is typed; with one, keeps the crossing and its reason for the version file.
+/// sidecar band and no reason is typed; with one, keeps the crossing and its reason for the version file. The reason is
+/// used up by the edit it covered: the next crossing needs its own. (Edits by other ways are found by
+/// `refresh_crossings`.)
 pub(crate) fn soft_check(
     def: &Definition,
     rom: &Rom,
@@ -130,6 +183,10 @@ pub(crate) fn soft_check(
         .collect();
     match icarus_core::guard::check_soft(def, rom, e, g.note_of(e), &cells, &g.reason) {
         Ok(Some(said)) => {
+            g.reasons.insert(
+                e.title.clone(),
+                std::mem::take(&mut g.reason).trim().to_string(),
+            );
             if !g.crossings.contains(&said) {
                 g.crossings.push(said);
             }
@@ -233,14 +290,13 @@ pub(crate) fn review_ui(
     g: &mut GuardState,
     revision: u64,
 ) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    let shown = egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(RichText::new("Review before saving").strong());
-        g.reviewed = Some(revision);
-        if rom.changes().is_empty() {
+        if edited.changes.is_empty() {
             ui.label("No edits to review.");
             return;
         }
-        let r = build_review(def, rom, g);
+        let r = cached_review(def, rom, g, revision);
         if !edited.emissions_titles.is_empty() {
             ui.label(RichText::new(emissions::warning(&edited.emissions_titles)).color(pal.amber));
         }
@@ -314,4 +370,8 @@ pub(crate) fn review_ui(
             ui.add(egui::TextEdit::singleline(&mut g.review_note).desired_width(360.0));
         });
     });
+    // visited means on screen: a Review scrolled out of view does not count
+    if ui.is_rect_visible(shown.response.rect) {
+        g.reviewed = Some(revision);
+    }
 }

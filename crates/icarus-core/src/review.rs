@@ -64,33 +64,16 @@ pub fn build(
         def.covered(&touched)
     };
     let mut maps = Vec::new();
-    for (e, _) in def.elements.iter().zip(&hit).filter(|(_, h)| **h) {
-        maps.push(row(def, &original, rom, e, em_hit[index_of(def, e)]));
+    for (i, e) in def.elements.iter().enumerate().filter(|(i, _)| hit[*i]) {
+        maps.push(row(def, &original, rom, e, em_hit[i]));
     }
-    let total: usize = changes.iter().map(|r| r.len()).sum();
-    let outside_bytes = changes
-        .iter()
-        .map(|r| {
-            let covered = (r.start..r.end)
-                .filter(|b| !def.covering(*b..*b + 1).is_empty())
-                .count();
-            r.len() - covered
-        })
-        .sum::<usize>()
-        .min(total);
+    let outside_bytes = def.unread_len(&changes);
     Review {
         maps,
         outside_bytes,
         places: changes.len(),
         unverified: !verified,
     }
-}
-
-fn index_of(def: &Definition, e: &Element) -> usize {
-    def.elements
-        .iter()
-        .position(|x| std::ptr::eq(x, e))
-        .unwrap_or(0)
 }
 
 fn row(def: &Definition, old: &Rom, new: &Rom, e: &Element, emissions: bool) -> MapRow {
@@ -213,6 +196,13 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("not verified")));
         // verified: no flag
         assert!(!build(&def, &rom, &held, true).unverified);
+        // many changed bytes outside every map are counted by the merged spans, not byte by byte
+        let mut big = Rom::new(vec![0; 0x40]);
+        big.put(0x34, &[1; 0x0C]).unwrap();
+        big.put(0x10, &[7]).unwrap();
+        let r = build(&def, &big, &held, true);
+        assert_eq!(r.outside_bytes, 0x0C);
+        assert_eq!(r.maps.len(), 1);
         // nothing changed: nothing listed
         let clean = Rom::new(vec![0; 0x40]);
         assert!(build(&def, &clean, &held, true).maps.is_empty());

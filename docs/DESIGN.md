@@ -1644,9 +1644,12 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   ever added: a re-export that drops the category, a rename, a sidecar or a changed category never removes it. It covers
   every byte the element reads, so a table that shares an axis, a paste and a block edit over those bytes are found by the
   bytes they change. It catches only what something has classified. An edit that touches those bytes shows a plain-words
-  warning before it is saved and is logged (the version file's `emissions` ranges, and the action log); nothing stops
-  it, and there is no delete recipe, preset or one-click feature, ever; Tasks, recipes and presets never touch such
-  tables (ICA-144 holds that refusal and its test).
+  warning before it is saved and is logged (the version file's `emissions` ranges, and the action log; the command's
+  `set` and `version` paths log and print the Review too); nothing stops it, and there is no delete recipe, preset or
+  one-click feature, ever. Tasks, recipes and presets are to refuse such tables: ICA-144 holds that refusal and its
+  test, and it is not built in this change, so nothing enforces it yet. The ranges are also appended to
+  `emissions-held.txt` in the config folder (per image hash, merged on load, 1 MiB cap), so the class outlives the
+  process; in memory at most 256 images are held. Words are matched after splitting camelCase (`KfEgrDuty`).
 - **Sidecar version 3 (ICA-140).** `maps = [{ title = "Spark", soft_min, soft_max, level, live, does, raise, lower,
   usual }]` (by `id` where the definition gives one): a warning band that needs a typed reason to cross (the reason is
   kept in the version file's note; the hard limits still hold whatever the sidecar says), a sub-level inside Tuning
@@ -1658,7 +1661,10 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   so for an unverified one; no Task uses it.
 - **Review.** A save for a module (checksums known) is possible only after the Review has been shown for the edits as
   they are: every changed map, old to new and percent (`review::build`, from `Rom::changes`), emissions-classified maps
-  marked, a note kept in the version file with the Review's lines.
+  marked, a note kept in the version file with the Review's lines. The Review is built once per change of the edits (not
+  every frame). A soft-limit reason is used up by the edit it covered; crossings are worked out again from the image after
+  any change (hex edit, undo, redo), so one whose bytes were put back is dropped and one made outside the cell box says
+  no reason was typed. "Shown" means on screen for a frame at least.
 
 ## OBD on UDS (ICA-188)
 

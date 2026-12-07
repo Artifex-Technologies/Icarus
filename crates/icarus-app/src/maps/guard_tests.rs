@@ -306,6 +306,15 @@ fn a_soft_limit_needs_a_typed_reason() {
     type_value(&mut h, "12.0", "33");
     assert_eq!(h.state().rom.as_ref().unwrap().bytes()[0x14], 66);
     assert!(h.state().guard.crossings[0].contains("reason: dyno day"));
+    // the reason was used up by that edit: the next crossing needs its own
+    assert!(h.state().guard.reason.is_empty());
+    type_value(&mut h, "33.0", "12");
+    type_value(&mut h, "12.0", "34");
+    assert_eq!(h.state().rom.as_ref().unwrap().bytes()[0x14], 24);
+    h.get_by_label_contains("needs a reason");
+    type_value(&mut h, "12.0", "33");
+    h.state_mut().guard.reason = "dyno day".into();
+    type_value(&mut h, "12.0", "33");
     let note = super::guard::version_note("", &h.state().guard);
     assert!(note.contains("Soft limit crossed") && note.contains("dyno day"));
 }
@@ -382,4 +391,50 @@ fn a_save_for_a_module_cannot_skip_the_review() {
         &super::find::config_dir().unwrap(),
         &sha
     ));
+}
+
+/// A crossing made by another way than the cell box (a hex edit, a redo) is still recorded, with no reason typed, and is
+/// dropped when its bytes are put back.
+#[test]
+fn a_crossing_by_any_edit_is_found_and_dropped_when_undone() {
+    let home = TestHome::new("guard-soft-any");
+    let mut h = opened(&home, Some(SIDECAR), false);
+    choose(&mut h, "Spark", "10.0");
+    h.run();
+    let old = h.state().rom.as_ref().unwrap().bytes()[0x14];
+    {
+        let m = h.state_mut();
+        let (def, mut rom) = (m.def.clone().unwrap(), m.rom.take().unwrap());
+        let mut b = rom.bytes().to_vec();
+        b[0x14] = 66;
+        rom.load_edits(&b).unwrap();
+        m.guard.refresh_crossings(&def, &rom);
+        assert_eq!(m.guard.crossings.len(), 1, "{:?}", m.guard.crossings);
+        assert!(m.guard.crossings[0].contains("no reason typed"));
+        b[0x14] = old;
+        rom.load_edits(&b).unwrap();
+        m.guard.refresh_crossings(&def, &rom);
+        assert!(m.guard.crossings.is_empty());
+        m.rom = Some(rom);
+    }
+}
+
+/// The Review is built once per change, not every frame.
+#[test]
+fn the_review_is_cached_per_revision() {
+    let home = TestHome::new("guard-review-cache");
+    let mut h = opened(&home, None, true);
+    choose(&mut h, "Spark", "10.0");
+    h.get_by_label("+").click();
+    h.run();
+    h.get_by_label("Review").click();
+    h.run();
+    let first = h.state().guard.review_cache.as_ref().unwrap().2.clone();
+    h.run();
+    let again = h.state().guard.review_cache.as_ref().unwrap().2.clone();
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    h.get_by_label("+").click();
+    h.run();
+    let next = h.state().guard.review_cache.as_ref().unwrap().2.clone();
+    assert!(!std::sync::Arc::ptr_eq(&first, &next));
 }

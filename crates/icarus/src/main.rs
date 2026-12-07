@@ -1667,6 +1667,55 @@ fn set_block(
     Ok(!changes.is_empty())
 }
 
+/// What a save from the command does about the guard rails (ICA-135, ICA-140): the Review's lines printed (every changed
+/// map, old to new), and an edit that touches emissions-classified bytes said and logged in the action log, as the window
+/// does. Returns the Review's lines and the classified ranges touched, for a version file. Without a definition there is
+/// no Review; what an earlier run classified for the image is still found.
+fn guard_report(
+    rom: &Rom,
+    def: Option<&Definition>,
+    saved_as: &str,
+) -> (Vec<String>, Vec<std::ops::Range<usize>>) {
+    use icarus_core::emissions;
+    let sha = icarus_core::moddata::sha256_hex(rom.original());
+    let config =
+        icarus_obd::vehicles::user_dir().and_then(|d| d.parent().map(std::path::Path::to_path_buf));
+    match (&config, def) {
+        (Some(c), Some(d)) => {
+            emissions::register_in(Some(c), &sha, d);
+        }
+        (None, Some(d)) => {
+            emissions::register(&sha, d);
+        }
+        (Some(c), None) => {
+            emissions::restore(c, &sha);
+        }
+        (None, None) => {}
+    }
+    let touched = emissions::touched(&sha, &rom.changes());
+    let lines = def.map_or_else(Vec::new, |d| {
+        let held = emissions::held(&sha);
+        // the definition's hash is not known here: not verified, as the Review says
+        icarus_core::review::build(d, rom, &held, false).note_lines()
+    });
+    if !lines.is_empty() {
+        println!("Review:");
+        for l in &lines {
+            println!("  {l}");
+        }
+    }
+    if !touched.is_empty() {
+        let titles = def.map_or_else(Vec::new, |d| emissions::titles_in(d, &touched));
+        println!("{}", emissions::warning(&titles));
+        icarus_obd::audit::log(&emissions::log_line(
+            &titles,
+            touched.iter().map(|r| r.len()).sum(),
+            saved_as,
+        ));
+    }
+    (lines, touched)
+}
+
 /// What `icarus set` made, kept: as a version with --version, else as a new image (checksums corrected).
 fn keep_edit(
     rom: &Rom,
@@ -1677,12 +1726,15 @@ fn keep_edit(
 ) -> Result<(), String> {
     // ICA-58: the change kept as a version of the image (a small file of what changed against stock), not as an image
     if let Some(vname) = args.opt("version") {
-        let (p, v) = icarus_core::version::save_edits(
+        let (review, emissions) = guard_report(rom, Some(def), "a version");
+        let (p, v) = icarus_core::version::save_edits_with(
             rom,
             Some(def),
             std::path::Path::new(image),
             vname,
             args.opt("note").unwrap_or(""),
+            &review,
+            &emissions,
         )?;
         println!(
             "Kept version \"{}\": {} byte(s) changed against stock, in {}",
@@ -1696,6 +1748,7 @@ fn keep_edit(
         .opt("out")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| icarus_core::edit::default_path(std::path::Path::new(image)));
+    guard_report(rom, Some(def), "an image");
     let saved = icarus_core::edit::save(rom, specs, &out)?;
     println!("{}", saved.summary());
     Ok(())
@@ -1950,7 +2003,12 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let v = Version::between(name, args.opt("note").unwrap_or(""), &file_name, &ob, &tb, def.as_ref())?;
+            let mut v = Version::between(name, args.opt("note").unwrap_or(""), &file_name, &ob, &tb, def.as_ref())?;
+            let mut rom = Rom::new(ob.clone());
+            rom.load_edits(&tb).map_err(|e| e.to_string())?;
+            let (review, emissions) = guard_report(&rom, def.as_ref(), "a version");
+            v.review = review;
+            v.emissions = emissions.iter().map(icarus_core::emissions::range_text).collect();
             let p = version::save(&v, Path::new(orig))?;
             println!(
                 "Saved version \"{}\": {} byte(s) in {} place(s) changed against {orig}, in {}",
@@ -2000,6 +2058,8 @@ fn cmd_version(a: &[String]) -> Result<(), String> {
                     v.name
                 ))
             });
+            let def = args.opt("def").map(load_def).transpose()?;
+            guard_report(&rom, def.as_ref(), "an image from a version");
             let saved = icarus_core::edit::save(&rom, &specs, &out)?;
             println!("{}", saved.summary());
             Ok(())

@@ -284,6 +284,9 @@ impl Maps {
             emissions,
             emissions_titles,
         };
+        if let (Some(def), Some(rom)) = (&self.def, &self.rom) {
+            self.guard.refresh_crossings(def, rom);
+        }
     }
 
     /// The vehicle folders' files listed when the box `pick`'s list was opened, each a button that puts its path in

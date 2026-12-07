@@ -58,16 +58,31 @@ pub fn check_sidecar(
     guided_ok: impl Fn(&Element) -> bool,
 ) -> Result<(), String> {
     for n in &file.maps {
-        let e = def
+        // the note applies to every element with the title (`map_note`): each is checked
+        let matching: Vec<&Element> = def
             .elements
             .iter()
-            .find(|e| n.is(e.id, &e.title) && (n.id.is_none() || e.id == n.id))
-            .ok_or_else(|| {
-                format!(
-                    "the sidecar names a map the definition does not have: {:?}",
-                    n.title
-                )
-            })?;
+            .filter(|e| n.is(e.id, &e.title) && (n.id.is_none() || e.id == n.id))
+            .collect();
+        if matching.is_empty() {
+            return Err(format!(
+                "the sidecar names a map the definition does not have: {:?}",
+                n.title
+            ));
+        }
+        for e in matching {
+            check_note(e, n, &guided_ok)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_note(
+    e: &Element,
+    n: &crate::sidecar::MapNote,
+    guided_ok: &impl Fn(&Element) -> bool,
+) -> Result<(), String> {
+    {
         if let Some(d) = data_of(e) {
             for (what, v) in [("soft_min", n.soft_min), ("soft_max", n.soft_max)] {
                 let Some(v) = v else { continue };
@@ -84,7 +99,7 @@ pub fn check_sidecar(
             return Err(format!("{:?} holds no numbers: it has no band", n.title));
         }
         if let Some(l) = n.level {
-            let base = base_sublevel(e, Some(n), &guided_ok);
+            let base = base_sublevel(e, Some(n), guided_ok);
             if l < base {
                 return Err(format!(
                     "{:?}: level {} is lower than the map's {}: a sidecar only raises a level",
@@ -146,6 +161,48 @@ pub fn check_soft(
     } else {
         Ok(Some(format!("{what}; reason: {}", reason.trim())))
     }
+}
+
+/// Whether any cell of `e` that differs from `original` now lies outside the band `note` gives, however it got there
+/// (a typed value, a hex edit, a paste elsewhere over shared bytes, a redo): what was crossed, in `check_soft`'s words
+/// without a reason. None when no cell is outside, or none of those cells was changed (so an undone edit drops out).
+pub fn crossing_now(
+    def: &Definition,
+    rom: &Rom,
+    original: &Rom,
+    e: &Element,
+    note: &MapNote,
+) -> Option<String> {
+    let d = data_of(e)?;
+    if note.soft_min.is_none() && note.soft_max.is_none() {
+        return None;
+    }
+    let (now, then) = (def.values(rom, d).ok()?, def.values(original, d).ok()?);
+    let mut outside: Vec<String> = Vec::new();
+    for (r, row) in now.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            let same = then
+                .get(r)
+                .and_then(|x| x.get(c))
+                .is_some_and(|o| o.to_bits() == v.to_bits());
+            if !same
+                && (note.soft_min.is_some_and(|m| *v < m) || note.soft_max.is_some_and(|m| *v > m))
+            {
+                outside.push(crate::def::fmt_num(*v, d.decimals));
+            }
+        }
+    }
+    if outside.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\"{}\": {} outside the usual band ({} to {} {})",
+        e.title,
+        outside.join(", "),
+        note.soft_min.map_or("no minimum".into(), |m| m.to_string()),
+        note.soft_max.map_or("no maximum".into(), |m| m.to_string()),
+        d.units
+    ))
 }
 
 /// Where the mark of a verified definition is kept: in the config folder, never in a file that travels with the

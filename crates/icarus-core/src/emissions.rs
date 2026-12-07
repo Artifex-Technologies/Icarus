@@ -1,7 +1,7 @@
 //! Which bytes of an image belong to emissions equipment or monitoring (ICA-135, the owner's decision: option (b)).
 //!
 //! "No emissions delete" stands in every form (no EGR, DPF, catalyst or monitor-suppression delete, no recipe, preset or
-//! one-click feature, and no Task, recipe or preset ever touches such a table). The editor itself stays general: an edit
+//! one-click feature, and a Task, recipe or preset is to refuse such a table: ICA-144 holds that refusal, not built here). The editor itself stays general: an edit
 //! to an emissions-classified table shows a plain-words warning before it is saved, and the change is logged (in the
 //! version file and in the action log). Nothing here is a way around a refusal that exists elsewhere.
 //!
@@ -11,7 +11,9 @@
 //! added, never removed: not by a re-export that drops the category, a rename, a sidecar or a category change. It covers
 //! every byte an element reads (cells, stored axes, linked and formula-used values), so another table that shares those
 //! bytes or an axis with an EGR table, a paste or a block edit over them, is found by the bytes it changes. It catches
-//! only what something has classified: an emissions table nothing names is not caught.
+//! only what something has classified: an emissions table nothing names is not caught. What a definition classified is also
+//! kept in the config folder (`emissions-held.txt`, append-only, merged on load, size-capped), so the class outlives the
+//! process: an image opened later with a re-exported or renamed definition is still classified.
 
 use crate::def::Definition;
 use std::collections::HashMap;
@@ -19,10 +21,12 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 /// Words (lowercase) that mark text as emissions equipment or monitoring: a word in a title, a description or a
-/// category. A word ending in `*` matches any word that begins with it.
-pub const WORDS: [&str; 10] = [
-    "egr",
-    "dpf",
+/// category. A word ending in `*` matches any word that begins with it. Text is split into words at anything that is not
+/// a letter or digit and at camelCase boundaries (`KfEgrDuty`, `EGRValve`).
+pub const WORDS: [&str; 11] = [
+    "egr*",
+    "dpf*",
+    "cat",
     "particulate*",
     "catalyst*",
     "catalytic*",
@@ -44,16 +48,43 @@ pub const PHRASES: [&[&str]; 3] = [
 /// added here after I have checked it against its definition.
 const FAMILY: &[(&str, &[(usize, usize)])] = &[];
 
+/// The words of `text`, lowercase: split at anything not a letter or digit, and inside a word where a lowercase letter
+/// or digit meets an uppercase one (`KfEgr` is `kf`, `egr`) or an acronym meets a capitalized word (`EGRValve` is `egr`,
+/// `valve`).
+fn tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in text.split(|c: char| !c.is_alphanumeric()) {
+        let cs: Vec<char> = piece.chars().collect();
+        let mut cur = String::new();
+        for (i, &c) in cs.iter().enumerate() {
+            if i > 0 && c.is_uppercase() {
+                let prev = cs[i - 1];
+                let next_lower = cs.get(i + 1).is_some_and(|n| n.is_lowercase());
+                if prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_uppercase() && next_lower)
+                {
+                    out.push(std::mem::take(&mut cur).to_lowercase());
+                }
+            }
+            cur.push(c);
+        }
+        if !cur.is_empty() {
+            out.push(cur.to_lowercase());
+        }
+    }
+    out.retain(|t| !t.is_empty());
+    out
+}
+
 /// Whether `text` holds one of the words or phrases.
 pub fn text_is_emissions(text: &str) -> bool {
-    let tokens: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_lowercase())
-        .collect();
+    let tokens = tokens(text);
     let word = |t: &str| {
         WORDS.iter().any(|w| match w.strip_suffix('*') {
-            Some(stem) => t.starts_with(stem),
+            Some(stem) => {
+                t.starts_with(stem) && !["egress", "egret"].iter().any(|x| t.starts_with(x))
+            }
             None => t == *w,
         })
     };
@@ -93,21 +124,111 @@ pub fn merge(mut v: Vec<Range<usize>>) -> Vec<Range<usize>> {
     out
 }
 
-static HELD: Mutex<Option<HashMap<String, Vec<Range<usize>>>>> = Mutex::new(None);
+/// Images held in memory at most: the oldest is dropped past it (the config folder's file restores one on its next load).
+const MAX_IMAGES: usize = 256;
+/// The file of ranges in the config folder holds at most this many bytes; a range that would pass it is not kept there.
+const MAX_FILE: u64 = 1 << 20;
+const FILE: &str = "emissions-held.txt";
+
+#[derive(Default)]
+struct Held {
+    map: HashMap<String, Vec<Range<usize>>>,
+    /// Image hashes oldest first.
+    order: Vec<String>,
+}
+
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
 /// Adds the ranges `def` classifies to what is held for the image with SHA-256 `image_sha` (lowercase hex). Only ever
-/// adds. Returns how many ranges are held for the image now.
+/// adds. Returns how many ranges are held for the image now. Held for this process only: see `register_in`.
 pub fn register(image_sha: &str, def: &Definition) -> usize {
     add(image_sha, classify(def))
+}
+
+/// `register`, and kept in `config` (`emissions-held.txt`): what an earlier run classified for this image is added
+/// first, so a definition that dropped the category or renamed the map does not take the class away.
+pub fn register_in(config: Option<&std::path::Path>, image_sha: &str, def: &Definition) -> usize {
+    let ranges = classify(def);
+    let Some(c) = config else {
+        return add(image_sha, ranges);
+    };
+    let saved = load_saved(c, image_sha);
+    let fresh: Vec<Range<usize>> = ranges
+        .iter()
+        .filter(|r| touched_in(&saved, std::slice::from_ref(*r)) != [(*r).clone()])
+        .cloned()
+        .collect();
+    append_saved(c, image_sha, &fresh);
+    add(image_sha, saved);
+    add(image_sha, ranges)
+}
+
+/// Adds what the config folder holds for the image (no definition needed); how many ranges are held now.
+pub fn restore(config: &std::path::Path, image_sha: &str) -> usize {
+    add(image_sha, load_saved(config, image_sha))
+}
+
+fn sha_ok(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn load_saved(config: &std::path::Path, image_sha: &str) -> Vec<Range<usize>> {
+    use std::io::Read;
+    let mut text = String::new();
+    let Ok(f) = std::fs::File::open(config.join(FILE)) else {
+        return vec![];
+    };
+    if f.take(MAX_FILE).read_to_string(&mut text).is_err() {
+        return vec![];
+    }
+    let v = text
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let (s, a, b) = (w.next()?, w.next()?, w.next()?);
+            (s == image_sha).then_some(())?;
+            Some(a.parse::<usize>().ok()?..b.parse::<usize>().ok()?)
+        })
+        .collect();
+    merge(v)
+}
+
+fn append_saved(config: &std::path::Path, image_sha: &str, ranges: &[Range<usize>]) {
+    use std::io::Write;
+    if ranges.is_empty() || !sha_ok(image_sha) {
+        return;
+    }
+    let path = config.join(FILE);
+    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let mut text = String::new();
+    for r in ranges {
+        text.push_str(&format!("{image_sha} {} {}\n", r.start, r.end));
+    }
+    if size + text.len() as u64 > MAX_FILE {
+        return;
+    }
+    let _ = std::fs::create_dir_all(config);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(text.as_bytes());
+    }
 }
 
 /// Adds `ranges` to what is held for `image_sha`.
 pub fn add(image_sha: &str, ranges: Vec<Range<usize>>) -> usize {
     let mut g = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    let held = g
-        .get_or_insert_with(HashMap::new)
-        .entry(image_sha.to_string())
-        .or_default();
+    let h = g.get_or_insert_with(Held::default);
+    if !h.map.contains_key(image_sha) {
+        h.order.push(image_sha.to_string());
+        while h.order.len() > MAX_IMAGES {
+            let old = h.order.remove(0);
+            h.map.remove(&old);
+        }
+    }
+    let held = h.map.entry(image_sha.to_string()).or_default();
     held.extend(ranges);
     *held = merge(std::mem::take(held));
     held.len()
@@ -121,7 +242,7 @@ pub fn held(image_sha: &str) -> Vec<Range<usize>> {
         .flat_map(|(_, r)| r.iter().map(|(a, b)| *a..*b))
         .collect();
     let g = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = g.as_ref().and_then(|m| m.get(image_sha)) {
+    if let Some(r) = g.as_ref().and_then(|h| h.map.get(image_sha)) {
         v.extend(r.iter().cloned());
     }
     merge(v)
@@ -245,10 +366,25 @@ mod tests {
             "Evap purge",
             "Code enable P0420",
             "secondary air pump",
+            "EgrDuty",
+            "EGRValve",
+            "KfDpfRegen",
+            "KfEgrDuty",
+            "EGRDuty",
+            "CatHeat",
+            "MILOnDelay",
         ] {
             assert!(text_is_emissions(yes), "{yes}");
         }
-        for no in ["Spark advance", "Boost target", "Milli volts", "Codes", ""] {
+        for no in [
+            "Spark advance",
+            "Boost target",
+            "Milli volts",
+            "Codes",
+            "Egress door",
+            "KfBoostTarget",
+            "",
+        ] {
             assert!(!text_is_emissions(no), "{no}");
         }
     }
@@ -292,6 +428,55 @@ mod tests {
         assert_eq!(held(&s2), vec![0x00..0x02, 0x10..0x12]);
         // an image nothing classified holds nothing
         assert!(held(&sha("nothing")).is_empty());
+    }
+
+    /// What one run classified is still held by the next, whatever its definition says; the file is capped.
+    #[test]
+    fn the_class_outlives_the_process() {
+        let dir = crate::TestDir::new("emissions-held");
+        let s = sha("emissions-persisted");
+        register_in(Some(&dir), &s, &test_def(true, "Valve target"));
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!text.contains("0x") && text.contains(&s));
+        // a new process: nothing in memory for the image
+        {
+            let mut g = HELD.lock().unwrap();
+            g.as_mut().unwrap().map.remove(&s);
+        }
+        assert!(held(&s).is_empty());
+        // a definition that dropped the category: the earlier run's ranges are still there
+        register_in(Some(&dir), &s, &test_def(false, "Renamed"));
+        assert_eq!(held(&s), vec![0x00..0x02, 0x10..0x12]);
+        // nothing new: nothing appended
+        assert_eq!(
+            std::fs::read_to_string(dir.join(FILE))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        // restore without a definition
+        {
+            let mut g = HELD.lock().unwrap();
+            g.as_mut().unwrap().map.remove(&s);
+        }
+        assert_eq!(restore(&dir, &s), 2);
+        // another image's lines are not taken
+        assert!(load_saved(&dir, &sha("other")).is_empty());
+        // the file is capped
+        std::fs::write(dir.join(FILE), vec![b'x'; MAX_FILE as usize]).unwrap();
+        append_saved(&dir, &s, &[5..6]);
+        assert_eq!(std::fs::metadata(dir.join(FILE)).unwrap().len(), MAX_FILE);
+    }
+
+    #[test]
+    fn images_held_are_capped() {
+        for i in 0..MAX_IMAGES + 5 {
+            add(&sha(&format!("cap-{i}")), vec![0..1]);
+        }
+        let g = HELD.lock().unwrap();
+        assert!(g.as_ref().unwrap().map.len() <= MAX_IMAGES);
     }
 
     #[test]

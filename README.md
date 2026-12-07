@@ -2447,8 +2447,10 @@ What Icarus is built to do, the rules every write follows, and its known limitat
 
 Emissions equipment is not hidden from the editor, but it is not made easy either: a table classified as emissions
 equipment or monitoring (by its name, description or category, held by bytes per image) shows a warning before an edit to
-it is saved, and the change is logged. No delete recipes, presets or one-click features, ever; Tasks and recipes never
-touch those tables.
+it is saved, and the change is logged (from the window and from `icarus set` and `icarus version`, which also print the
+Review). What a definition classified for an image is kept in the config folder (`emissions-held.txt`, capped), so a
+re-exported or renamed definition opened later does not take the class away. No delete recipes, presets or one-click
+features, ever; Tasks, recipes and presets will not touch those tables (ICA-144 holds that refusal: it is not built yet).
 
 - Ship one-click emissions "delete" features. Thresholds and calibration values (what sets what off) are ordinary maps, and
   emissions readings (oxygen sensors, lambda, fuel trims, catalyst temperature, monitors) are part of the live data.
