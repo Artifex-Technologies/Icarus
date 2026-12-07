@@ -21,6 +21,9 @@ if a tool's name or description mentions the bench.
 Nothing of a whole-ECU backup is offered either (ICA-156): no tool lists, shows, exports or reads a backup, and there is no
 read-memory tool, so no flash dump, EEPROM or immobilizer area and no VIN kept with one reaches a model (a test fails if a
 tool's name or description mentions a backup, a vault, an EEPROM or a memory read, or if this file stops saying a whole-ECU backup is offered to none).
+Nothing of the identifier sweep is offered either (ICA-126): `icarus obd discover` and `icarus obd find` are started by me at
+the command line, and no tool starts, resumes or describes one; `icarus mcp` may read only what a sweep left (a module-data set
+of unnamed values), and a test fails if a tool's name or description speaks of discovering or sweeping.
 Nothing of an ECM swap or the recovery ladder is offered either (ICA-195, ICA-196): no tool runs `icarus ecu swap` or `icarus
 ecu recover`, reads their records, or gives a model B2799, any immobilizer status or Toyota's registration steps, so none of
 it reaches an assistant or Norn (a test fails if a tool's name or description mentions a swap, a recovery, B2799 or the

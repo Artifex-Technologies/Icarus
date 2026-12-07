@@ -1,0 +1,1239 @@
+//! Labels for identifiers nothing has named (ICA-129): what the identifiers a sweep found (ICA-126, `discover::sweep`) are,
+//! without another tool.
+//!
+//! **State (partial).** This file is a library, tested but not yet called by a command: `icarus obd checklist` prints
+//! `STEPS` and `icarus obd dbc FILE` loads a DBC file and counts what it names. Nothing yet feeds `obd suggest` or `icarus
+//! learn` output through `features`, `guess_scalings` and `propose` into `store_in`, nothing enters marks through
+//! `Checklist::enter` (so no command reads the speed for the lock), and `map_frames` has no caller. The wiring is the
+//! remaining part of ICA-129. On top of what is already built (typed marks while reading, `icarus obd suggest` and `icarus
+//! learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7) this adds
+//!
+//! - **per-field features** (`features`): how often a field changes, whether it only rises or only falls, whether it counts
+//!   by a fixed step and wraps (a message counter), whether it is zero while the engine is off, and the lag at which it
+//!   follows a standard value best;
+//! - **scaling guesses** (`guess_scalings`) checked against standard values: x-40 in degrees C or F, rpm as x/4, km/h or
+//!   mph against PID 0D, volts against PID 42, x/2.55 as percent, kPa or psi. A guess is made only where the field follows
+//!   the standard value within the scaling's step (or 2 % of the value's range), so a different scaling does not fit;
+//! - **a fixed, safe checklist for marks** (`Checklist`): shifting P-R-N-D with a foot on the brake, the parking brake set
+//!   and the wheels chocked; during a short drive a passenger enters marks, or they are added afterward from the timeline;
+//!   the lock while speed is above 0 or cannot be read is the rule of `Checklist::enter` and `Checklist::locked`: a library
+//!   rule, until a screen or command enters marks through it;
+//! - **passive mapping of broadcast frames** (`map_frames`) with a DBC file I downloaded myself (opendbc's Toyota file):
+//!   read at runtime from my own copy only after its license is checked (`load_dbc`), never bundled, never inside a
+//!   repository. A proposal made from it names the file's name and SHA-256 (never its folder) as its source.
+//!
+//! Every result is a **proposal** (`Proposal`): kept with the evidence it rests on, marked "unverified", in Icarus's state
+//! folder (`proposals_dir`), never in the repository and never in a vehicle profile. It stays unverified until I confirm it
+//! (ICA-73), and Norn ranks only the ambiguous ones (ICA-72): neither is built here, nor is a ranking by Norn. Nothing in this file sends a request.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The fewest samples a field needs for any feature or guess.
+pub const MIN_POINTS: usize = 20;
+/// The least correlation of a field with a standard value for a lagged-correlation proposal.
+pub const MIN_R: f64 = 0.98;
+/// A reference is used for a sample only when one lies within this many seconds.
+pub const MAX_GAP: f64 = 3.0;
+/// Below this engine speed (rpm) the engine counts as off.
+pub const ENGINE_OFF_RPM: f64 = 50.0;
+
+/// A field over time: (seconds, number).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Series {
+    pub t: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+impl Series {
+    pub fn new(samples: &[(f64, f64)]) -> Series {
+        Series {
+            t: samples.iter().map(|s| s.0).collect(),
+            v: samples.iter().map(|s| s.1).collect(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+
+    /// The value at `t` by linear interpolation, None when no sample lies within `MAX_GAP` on both sides (or at the end).
+    pub fn at(&self, t: f64) -> Option<f64> {
+        let i = self.t.partition_point(|x| *x <= t);
+        match (i.checked_sub(1), self.t.get(i)) {
+            (Some(a), Some(b)) => {
+                let (ta, tb) = (self.t[a], *b);
+                if tb - ta > 2.0 * MAX_GAP {
+                    return None;
+                }
+                let w = if tb > ta { (t - ta) / (tb - ta) } else { 0.0 };
+                Some(self.v[a] + (self.v[i] - self.v[a]) * w)
+            }
+            (Some(a), None) if t - self.t[a] <= MAX_GAP => Some(self.v[a]),
+            (None, Some(b)) if *b - t <= MAX_GAP => Some(self.v[i]),
+            _ => None,
+        }
+    }
+}
+
+/// Pearson's r of two equal-length lists; None when either does not vary.
+pub fn pearson(a: &[f64], b: &[f64]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n < 3 {
+        return None;
+    }
+    let (ma, mb) = (
+        a[..n].iter().sum::<f64>() / n as f64,
+        b[..n].iter().sum::<f64>() / n as f64,
+    );
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (x, y) = (a[i] - ma, b[i] - mb);
+        sab += x * y;
+        saa += x * x;
+        sbb += y * y;
+    }
+    (saa > 1e-12 && sbb > 1e-12).then(|| sab / (saa * sbb).sqrt())
+}
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    Some(v[v.len() / 2])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Features
+
+/// Which way a field only moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Rising,
+    Falling,
+}
+
+/// A field that counts by a fixed step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Counter {
+    pub step: f64,
+    /// It jumped back down at least once: a counter that wraps.
+    pub wraps: bool,
+}
+
+/// How a field follows a standard value best.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lagged {
+    /// Seconds the field comes after the standard value (negative: before it).
+    pub lag: f64,
+    pub r: f64,
+}
+
+/// What a field's samples say of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Features {
+    pub n: usize,
+    pub distinct: usize,
+    pub min: f64,
+    pub max: f64,
+    /// How many times a second it changes value.
+    pub rate: f64,
+    /// Only rises, or only falls (never the other way), and moved.
+    pub monotone: Option<Way>,
+    pub counter: Option<Counter>,
+    /// Zero while the engine is off and not always zero when it is on; Some(false) when it is not zero with the engine off;
+    /// None without engine-off samples to judge by.
+    pub zero_when_off: Option<bool>,
+    pub lagged: Option<Lagged>,
+}
+
+/// What a field is, from its features.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Constant,
+    /// A message counter (by a fixed step, wrapping or not).
+    Counter {
+        wraps: bool,
+    },
+    /// Only rises or only falls with no fixed step: a total, a level, a slow drift.
+    Total(Way),
+    /// Zero with the engine off: something the running engine makes.
+    EngineLinked,
+    /// Moves, and follows a standard value (see `lagged`).
+    Follows,
+    /// Moves, with nothing to say what.
+    Analog,
+}
+
+impl Features {
+    pub fn kind(&self) -> Kind {
+        if self.distinct <= 1 {
+            Kind::Constant
+        } else if let Some(c) = self.counter {
+            Kind::Counter { wraps: c.wraps }
+        } else if self.zero_when_off == Some(true) {
+            Kind::EngineLinked
+        } else if self.lagged.is_some_and(|l| l.r.abs() >= MIN_R) {
+            Kind::Follows
+        } else if let Some(w) = self.monotone {
+            Kind::Total(w)
+        } else {
+            Kind::Analog
+        }
+    }
+}
+
+/// The lags tried, in seconds: from 1 s before to 1 s after the standard value, in tenths.
+fn lags() -> impl Iterator<Item = f64> {
+    (-10..=10).map(|i| f64::from(i) / 10.0)
+}
+
+/// A field's features. `rpm` (the engine speed over the same time) tells when the engine was off; `reference` is a standard
+/// value to find the lag against.
+pub fn features(s: &Series, rpm: Option<&Series>, reference: Option<&Series>) -> Option<Features> {
+    let n = s.len();
+    if n < MIN_POINTS || s.t.len() != n {
+        return None;
+    }
+    let span = (s.t[n - 1] - s.t[0]).max(1e-9);
+    let min = s.v.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = s.v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut seen: Vec<f64> = s.v.clone();
+    seen.sort_by(|a, b| a.total_cmp(b));
+    seen.dedup();
+    let diffs: Vec<f64> = s.v.windows(2).map(|w| w[1] - w[0]).collect();
+    let changes = diffs.iter().filter(|d| **d != 0.0).count();
+    let monotone = match (
+        diffs.iter().any(|d| *d > 0.0),
+        diffs.iter().any(|d| *d < 0.0),
+    ) {
+        (true, false) => Some(Way::Rising),
+        (false, true) => Some(Way::Falling),
+        _ => None,
+    };
+    // a counter: every change is the same step up (or down), or a jump back that wraps it
+    let counter = {
+        let mut steps: Vec<f64> = diffs.iter().copied().filter(|d| *d != 0.0).collect();
+        steps.sort_by(|a, b| a.total_cmp(b));
+        let mode = {
+            let mut best = (0usize, 0.0f64);
+            let mut i = 0;
+            while i < steps.len() {
+                let j = steps[i..].iter().take_while(|x| **x == steps[i]).count();
+                if j > best.0 {
+                    best = (j, steps[i]);
+                }
+                i += j;
+            }
+            best.1
+        };
+        let up = mode > 0.0;
+        let wrap = |d: f64| if up { d < 0.0 } else { d > 0.0 };
+        let wraps = diffs.iter().filter(|d| wrap(**d)).count();
+        let fits = diffs
+            .iter()
+            .all(|d| *d == 0.0 || (*d - mode).abs() < 1e-9 || wrap(*d));
+        // a wrap jumps back to near where the count began: the jump is about the whole span
+        let wraps_back = diffs
+            .iter()
+            .filter(|d| wrap(**d))
+            .all(|d| d.abs() >= 0.5 * (max - min));
+        (mode != 0.0 && fits && wraps_back && changes >= 3 && mode.abs() <= (max - min) / 4.0)
+            .then_some(Counter {
+                step: mode,
+                wraps: wraps > 0,
+            })
+    };
+    let zero_when_off = rpm.and_then(|r| {
+        let (mut off, mut on_nonzero) = (Vec::new(), false);
+        for (t, v) in s.t.iter().zip(&s.v) {
+            match r.at(*t) {
+                Some(x) if x < ENGINE_OFF_RPM => off.push(*v),
+                Some(_) if *v != 0.0 => on_nonzero = true,
+                _ => {}
+            }
+        }
+        (off.len() >= 3).then(|| off.iter().all(|v| *v == 0.0) && on_nonzero)
+    });
+    let lagged = reference.and_then(|r| {
+        lags()
+            .filter_map(|lag| {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for (t, v) in s.t.iter().zip(&s.v) {
+                    // the field comes `lag` after the reference: compare it with the reference `lag` earlier
+                    if let Some(x) = r.at(*t - lag) {
+                        a.push(*v);
+                        b.push(x);
+                    }
+                }
+                (a.len() >= MIN_POINTS)
+                    .then(|| pearson(&a, &b).map(|r| Lagged { lag, r }))
+                    .flatten()
+            })
+            .max_by(|a, b| a.r.abs().total_cmp(&b.r.abs()))
+    });
+    Some(Features {
+        n,
+        distinct: seen.len(),
+        min,
+        max,
+        rate: changes as f64 / span,
+        monotone,
+        counter,
+        zero_when_off,
+        lagged,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Scalings
+
+/// A scaling to try: the field's raw number turned into units, and the standard value it should equal in those units.
+struct ScalingDef {
+    name: &'static str,
+    unit: &'static str,
+    /// The standard value (PID) it is checked against.
+    pid: u8,
+    /// What the standard value is called.
+    of: &'static str,
+    scale: fn(f64) -> f64,
+    /// The standard value's number (as the PID decodes it) turned into the same units.
+    reference: fn(f64) -> f64,
+    /// One step of the scaling's units: no error below this counts.
+    step: f64,
+}
+
+fn same(x: f64) -> f64 {
+    x
+}
+fn c_to_f(c: f64) -> f64 {
+    c * 1.8 + 32.0
+}
+fn kmh_to_mph(k: f64) -> f64 {
+    k * 0.621_371
+}
+fn kpa_to_psi(k: f64) -> f64 {
+    k * 0.145_038
+}
+
+const SCALINGS: &[ScalingDef] = &[
+    ScalingDef {
+        name: "x-40",
+        unit: "°C",
+        pid: 0x05,
+        of: "coolant temperature",
+        scale: |x| x - 40.0,
+        reference: same,
+        step: 1.0,
+    },
+    ScalingDef {
+        name: "x-40",
+        unit: "°C",
+        pid: 0x0F,
+        of: "intake air temperature",
+        scale: |x| x - 40.0,
+        reference: same,
+        step: 1.0,
+    },
+    ScalingDef {
+        name: "x-40",
+        unit: "°C",
+        pid: 0x5C,
+        of: "oil temperature",
+        scale: |x| x - 40.0,
+        reference: same,
+        step: 1.0,
+    },
+    ScalingDef {
+        name: "x-40, shown in °F",
+        unit: "°F",
+        pid: 0x05,
+        of: "coolant temperature",
+        scale: |x| x - 40.0,
+        reference: c_to_f,
+        step: 1.8,
+    },
+    ScalingDef {
+        name: "x-40, shown in °F",
+        unit: "°F",
+        pid: 0x0F,
+        of: "intake air temperature",
+        scale: |x| x - 40.0,
+        reference: c_to_f,
+        step: 1.8,
+    },
+    ScalingDef {
+        name: "x/4",
+        unit: "rpm",
+        pid: 0x0C,
+        of: "engine speed",
+        scale: |x| x / 4.0,
+        reference: same,
+        step: 0.25,
+    },
+    ScalingDef {
+        name: "x",
+        unit: "km/h",
+        pid: 0x0D,
+        of: "road speed",
+        scale: same,
+        reference: same,
+        step: 1.0,
+    },
+    ScalingDef {
+        name: "x, km/h to mph",
+        unit: "mph",
+        pid: 0x0D,
+        of: "road speed",
+        scale: same,
+        reference: kmh_to_mph,
+        step: 0.62,
+    },
+    ScalingDef {
+        name: "x/1000",
+        unit: "V",
+        pid: 0x42,
+        of: "control module voltage",
+        scale: |x| x / 1000.0,
+        reference: same,
+        step: 0.001,
+    },
+    ScalingDef {
+        name: "x/10",
+        unit: "V",
+        pid: 0x42,
+        of: "control module voltage",
+        scale: |x| x / 10.0,
+        reference: same,
+        step: 0.1,
+    },
+    ScalingDef {
+        name: "x/2.55",
+        unit: "%",
+        pid: 0x04,
+        of: "engine load",
+        scale: |x| x / 2.55,
+        reference: same,
+        step: 0.4,
+    },
+    ScalingDef {
+        name: "x/2.55",
+        unit: "%",
+        pid: 0x11,
+        of: "throttle position",
+        scale: |x| x / 2.55,
+        reference: same,
+        step: 0.4,
+    },
+    ScalingDef {
+        name: "x/2.55",
+        unit: "%",
+        pid: 0x2F,
+        of: "fuel level",
+        scale: |x| x / 2.55,
+        reference: same,
+        step: 0.4,
+    },
+    ScalingDef {
+        name: "x",
+        unit: "kPa",
+        pid: 0x0B,
+        of: "intake manifold pressure",
+        scale: same,
+        reference: same,
+        step: 1.0,
+    },
+    ScalingDef {
+        name: "x, kPa to psi",
+        unit: "psi",
+        pid: 0x0B,
+        of: "intake manifold pressure",
+        scale: same,
+        reference: kpa_to_psi,
+        step: 0.15,
+    },
+    ScalingDef {
+        name: "x/10, kPa to psi",
+        unit: "psi",
+        pid: 0x0B,
+        of: "intake manifold pressure",
+        scale: |x| x / 10.0,
+        reference: kpa_to_psi,
+        step: 0.1,
+    },
+    ScalingDef {
+        name: "x",
+        unit: "kPa",
+        pid: 0x33,
+        of: "barometric pressure",
+        scale: same,
+        reference: same,
+        step: 1.0,
+    },
+];
+
+/// A scaling that fits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScalingGuess {
+    /// "x/4", "x-40, shown in °F".
+    pub scaling: &'static str,
+    pub unit: &'static str,
+    pub pid: u8,
+    /// What the standard value is.
+    pub of: &'static str,
+    /// The median distance from the standard value in the scaling's units.
+    pub error: f64,
+    pub r: f64,
+    pub points: usize,
+}
+
+/// The scalings that turn `raw` into one of the `refs` (standard values by PID, as the PID decodes them: °C, km/h, kPa, V,
+/// rpm, percent): the median distance from the standard value is within one step of the scaling or 2 % of the value's range
+/// (whichever is more), and the two move together (r of 0.9 or more). The best fit first. A standard value that never moved
+/// proves nothing and gives no guess.
+pub fn guess_scalings(raw: &Series, refs: &[(u8, Series)]) -> Vec<ScalingGuess> {
+    let mut out = Vec::new();
+    for d in SCALINGS {
+        let Some((_, r)) = refs.iter().find(|(p, _)| *p == d.pid) else {
+            continue;
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (t, v) in raw.t.iter().zip(&raw.v) {
+            if let Some(x) = r.at(*t) {
+                a.push((d.scale)(*v));
+                b.push((d.reference)(x));
+            }
+        }
+        if a.len() < MIN_POINTS {
+            continue;
+        }
+        let (lo, hi) = b
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
+                (l.min(*x), h.max(*x))
+            });
+        if hi - lo <= 1e-9 {
+            continue;
+        }
+        let Some(err) = median(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).collect()) else {
+            continue;
+        };
+        let Some(corr) = pearson(&a, &b) else {
+            continue;
+        };
+        if err <= d.step.max(0.02 * (hi - lo)) && corr >= 0.9 {
+            out.push(ScalingGuess {
+                scaling: d.name,
+                unit: d.unit,
+                pid: d.pid,
+                of: d.of,
+                error: err,
+                r: corr,
+                points: a.len(),
+            });
+        }
+    }
+    out.sort_by(|x, y| (x.error / x.r.max(1e-9)).total_cmp(&(y.error / y.r.max(1e-9))));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The checklist
+
+/// Who is entering a mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// The person at the wheel.
+    Driver,
+    /// A passenger, while the vehicle moves.
+    Passenger,
+}
+
+/// One step of the fixed checklist: what is done, and what has to hold first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The mark's name, as `obd suggest` takes it.
+    pub mark: &'static str,
+    pub words: &'static str,
+    /// Only with the vehicle standing: parked, with these precautions.
+    pub parked_only: bool,
+}
+
+/// The checklist, in order. The shifts are made with a foot on the brake, the parking brake set and the wheels chocked,
+/// engine running or not as the vehicle's own rule for moving the lever (never with the vehicle free to roll). The drive
+/// steps are marked by a passenger or afterward from the timeline.
+pub const STEPS: &[Step] = &[
+    Step {
+        mark: "park",
+        words: "in P: foot on the brake, parking brake set, wheels chocked",
+        parked_only: true,
+    },
+    Step {
+        mark: "reverse",
+        words: "shift to R: foot on the brake, parking brake set, wheels chocked",
+        parked_only: true,
+    },
+    Step {
+        mark: "neutral",
+        words: "shift to N: foot on the brake, parking brake set, wheels chocked",
+        parked_only: true,
+    },
+    Step {
+        mark: "drive",
+        words: "shift to D: foot on the brake, parking brake set, wheels chocked",
+        parked_only: true,
+    },
+    Step {
+        mark: "brake",
+        words: "press and release the brake pedal",
+        parked_only: false,
+    },
+    Step {
+        mark: "left turn signal",
+        words: "left turn signal on, then off",
+        parked_only: false,
+    },
+    Step {
+        mark: "right turn signal",
+        words: "right turn signal on, then off",
+        parked_only: false,
+    },
+    Step {
+        mark: "headlights",
+        words: "headlights on, then off",
+        parked_only: false,
+    },
+    Step {
+        mark: "door open",
+        words: "open the driver's door, then close it",
+        parked_only: true,
+    },
+];
+
+/// A mark entered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    /// Seconds from the start of the run.
+    pub t: f64,
+    pub name: String,
+    pub who: Who,
+    /// Added afterward from the timeline, not at the time.
+    pub afterward: bool,
+}
+
+/// The checklist's state: the marks entered so far.
+#[derive(Clone, Debug, Default)]
+pub struct Checklist {
+    pub marks: Vec<Mark>,
+}
+
+impl Checklist {
+    /// Whether the checklist's screen is locked: road speed above 0, or not readable (a speed nobody can read is one
+    /// nobody can say is 0).
+    pub fn locked(speed_kmh: Option<f64>) -> bool {
+        !matches!(speed_kmh, Some(s) if s <= 0.0)
+    }
+
+    /// A mark of step `step` at `t`, as `who` enters it with the vehicle at `speed_kmh`. The driver's screen is locked
+    /// while the speed is above 0 or unreadable; a passenger may mark any step that does not need the vehicle standing;
+    /// a step that needs it (the shifts, the door) is refused to everyone while it moves.
+    pub fn enter(
+        &mut self,
+        step: usize,
+        t: f64,
+        who: Who,
+        speed_kmh: Option<f64>,
+    ) -> Result<(), String> {
+        let s = STEPS.get(step).ok_or("no such step")?;
+        if Self::locked(speed_kmh) {
+            if s.parked_only {
+                return Err(format!(
+                    "\"{}\" is for a standing vehicle: the checklist is locked while the speed is above 0 or cannot be read",
+                    s.mark
+                ));
+            }
+            if who == Who::Driver {
+                return Err(
+                    "the checklist is locked while the speed is above 0 or cannot be read: a passenger enters marks during a drive, or they are added afterward from the timeline"
+                        .into(),
+                );
+            }
+        }
+        self.marks.push(Mark {
+            t,
+            name: s.mark.into(),
+            who,
+            afterward: false,
+        });
+        Ok(())
+    }
+
+    /// A mark added afterward from the timeline (the time of something seen in the run): no vehicle is moving for it.
+    pub fn add_afterward(&mut self, step: usize, t: f64) -> Result<(), String> {
+        let s = STEPS.get(step).ok_or("no such step")?;
+        self.marks.push(Mark {
+            t,
+            name: s.mark.into(),
+            who: Who::Passenger,
+            afterward: true,
+        });
+        Ok(())
+    }
+
+    /// The marks as `naming::suggest_marks` takes them: (seconds, name).
+    pub fn for_naming(&self) -> Vec<(f64, String)> {
+        self.marks.iter().map(|m| (m.t, m.name.clone())).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Proposals
+
+/// What is stored for a field nothing has named.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    /// "7E0 221F06 byte 1", "CAN 1A0 bytes 2-3".
+    pub place: String,
+    /// What it is proposed to be: "engine speed", "message counter".
+    pub what: String,
+    /// Where the proposal comes from: "features and scalings from a drive", or the DBC file it was made from.
+    pub source: String,
+    #[serde(default)]
+    pub scaling: Option<String>,
+    #[serde(default)]
+    pub unit: String,
+    /// What it rests on, in words.
+    pub evidence: Vec<String>,
+    /// Always "unverified" until I confirm it (ICA-73).
+    pub status: String,
+    /// More than one proposal fits the place: for Norn to rank (ICA-72).
+    #[serde(default)]
+    pub ambiguous: bool,
+}
+
+pub const UNVERIFIED: &str = "unverified";
+
+impl Proposal {
+    fn new(place: &str, what: &str, source: &str, evidence: Vec<String>) -> Proposal {
+        Proposal {
+            place: place.into(),
+            what: what.into(),
+            source: source.into(),
+            scaling: None,
+            unit: String::new(),
+            evidence,
+            status: UNVERIFIED.into(),
+            ambiguous: false,
+        }
+    }
+}
+
+/// Proposals for one field from its features and scaling guesses. The first (best) scaling is the proposal; several guesses
+/// that fit are all kept in the evidence and the proposal is marked ambiguous.
+pub fn propose(place: &str, f: &Features, guesses: &[ScalingGuess]) -> Vec<Proposal> {
+    const SRC: &str = "features and scalings from a drive";
+    let mut out = Vec::new();
+    match f.kind() {
+        Kind::Counter { wraps } => out.push(Proposal::new(
+            place,
+            "message counter",
+            SRC,
+            vec![format!(
+                "changes by {:+} each time{}; {} values over {} samples",
+                f.counter.map_or(0.0, |c| c.step),
+                if wraps { " and wraps" } else { "" },
+                f.distinct,
+                f.n
+            )],
+        )),
+        Kind::Constant => {}
+        _ => {
+            if let Some(g) = guesses.first() {
+                let mut p = Proposal::new(
+                    place,
+                    g.of,
+                    SRC,
+                    vec![format!(
+                        "as {} {}: median distance {:.2} {} from standard value {:02X} over {} samples (r {:.3})",
+                        g.scaling, g.unit, g.error, g.unit, g.pid, g.points, g.r
+                    )],
+                );
+                p.scaling = Some(g.scaling.into());
+                p.unit = g.unit.into();
+                if let Some(l) = f.lagged {
+                    p.evidence
+                        .push(format!("best lag {:+.1} s (r {:.3})", l.lag, l.r));
+                }
+                p.ambiguous = guesses.len() > 1;
+                for other in &guesses[1..] {
+                    p.evidence.push(format!(
+                        "also fits {} as {} {}",
+                        other.of, other.scaling, other.unit
+                    ));
+                }
+                out.push(p);
+            } else if f.kind() == Kind::EngineLinked {
+                out.push(Proposal::new(
+                    place,
+                    "something the running engine makes",
+                    SRC,
+                    vec![format!("zero with the engine off, {} values", f.distinct)],
+                ));
+            } else if let Kind::Total(w) = f.kind() {
+                out.push(Proposal::new(
+                    place,
+                    "a total or a level that only moves one way",
+                    SRC,
+                    vec![format!(
+                        "only {} ({} to {})",
+                        if w == Way::Rising { "rises" } else { "falls" },
+                        f.min,
+                        f.max
+                    )],
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Where proposals are kept: `$XDG_STATE_HOME/icarus/proposals`, else `~/.local/state/icarus/proposals` (through
+/// `crate::env`). Never the repository.
+pub fn proposals_dir() -> Option<PathBuf> {
+    crate::env("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .map(|d| d.join("icarus/proposals"))
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    #[serde(default, rename = "proposal")]
+    proposals: Vec<Proposal>,
+}
+
+/// Keeps `proposals` in `dir` as `NAME.toml`, added to the ones kept there (the same place, what and source replace the
+/// old one). Refused inside a git working tree, for a name that is not plain, and for a proposal not marked unverified.
+pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("{name:?} is not a plain name for proposals"));
+    }
+    if let Some(p) = proposals.iter().find(|p| p.status != UNVERIFIED) {
+        return Err(format!(
+            "{} {}: a proposal is stored unverified, and stays so until I confirm it",
+            p.place, p.what
+        ));
+    }
+    crate::backup::outside_repo(dir, "proposals")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("{name}.toml"));
+    let mut file: File = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default();
+    for p in proposals {
+        file.proposals
+            .retain(|q| (&q.place, &q.what, &q.source) != (&p.place, &p.what, &p.source));
+        file.proposals.push(p.clone());
+    }
+    let text = toml::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// The proposals kept as `NAME.toml` in `dir`.
+pub fn load_in(dir: &Path, name: &str) -> Vec<Proposal> {
+    std::fs::read_to_string(dir.join(format!("{name}.toml")))
+        .ok()
+        .and_then(|t| toml::from_str::<File>(&t).ok())
+        .map(|f| f.proposals)
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Broadcast frames and a DBC file
+
+/// A broadcast frame heard, passively.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub t: f64,
+    pub id: u32,
+    pub data: Vec<u8>,
+}
+
+/// A signal of a DBC message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signal {
+    pub name: String,
+    pub start: usize,
+    pub len: usize,
+    /// Motorola byte order (`@0`).
+    pub big_endian: bool,
+    pub signed: bool,
+    pub factor: f64,
+    pub offset: f64,
+    pub unit: String,
+}
+
+impl Signal {
+    /// The physical value in `data`, None when the frame is too short.
+    pub fn value(&self, data: &[u8]) -> Option<f64> {
+        let mut raw: u64 = 0;
+        let mut pos = self.start;
+        for i in 0..self.len {
+            let byte = *data.get(pos / 8)?;
+            let bit = u64::from((byte >> (pos % 8)) & 1);
+            if self.big_endian {
+                raw = (raw << 1) | bit;
+                pos = if pos.is_multiple_of(8) {
+                    pos + 15
+                } else {
+                    pos - 1
+                };
+            } else {
+                raw |= bit << i;
+                pos += 1;
+            }
+        }
+        let n = if self.signed && self.len < 64 && raw >> (self.len - 1) & 1 == 1 {
+            (raw as i64 - (1i64 << self.len)) as f64
+        } else {
+            raw as f64
+        };
+        Some(n * self.factor + self.offset)
+    }
+}
+
+/// A DBC message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: u32,
+    pub name: String,
+    pub signals: Vec<Signal>,
+}
+
+/// A DBC file read from my own copy: where it is, its license, and its messages.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dbc {
+    /// The file's name, without its folder (a path would carry my home folder): a proposal made from this names it.
+    pub file: String,
+    /// The SHA-256 of the file, in hex: which copy a proposal came from.
+    pub sha256: String,
+    pub license: String,
+    pub messages: Vec<Message>,
+}
+
+/// The messages of a DBC file's text: `BO_ id name: dlc sender` and the `SG_` lines under it. A multiplexed signal is left
+/// out, as is anything else this does not read.
+pub fn parse_dbc(text: &str) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("BO_ ") {
+            let mut w = rest.split_whitespace();
+            let (Some(id), Some(name)) = (w.next(), w.next()) else {
+                continue;
+            };
+            let Ok(id) = id.parse::<u64>() else { continue };
+            out.push(Message {
+                // bit 31 marks a 29-bit ID
+                id: (id & 0x1FFF_FFFF) as u32,
+                name: name.trim_end_matches(':').into(),
+                signals: Vec::new(),
+            });
+        } else if let Some(rest) = l.strip_prefix("SG_ ") {
+            let Some((head, tail)) = rest.split_once(':') else {
+                continue;
+            };
+            if head.split_whitespace().count() != 1 {
+                continue;
+            }
+            let t = tail.trim();
+            let Some((layout, after)) = t.split_once(' ') else {
+                continue;
+            };
+            let Some((start, rest)) = layout.split_once('|') else {
+                continue;
+            };
+            let Some((len, order)) = rest.split_once('@') else {
+                continue;
+            };
+            let (Ok(start), Ok(len)) = (start.parse::<usize>(), len.parse::<usize>()) else {
+                continue;
+            };
+            let Some(scale) = after.trim().strip_prefix('(') else {
+                continue;
+            };
+            let Some((nums, after)) = scale.split_once(')') else {
+                continue;
+            };
+            let Some((f, o)) = nums.split_once(',') else {
+                continue;
+            };
+            let (Ok(factor), Ok(offset)) = (f.trim().parse::<f64>(), o.trim().parse::<f64>())
+            else {
+                continue;
+            };
+            let unit = after
+                .split('"')
+                .nth(1)
+                .map(str::to_string)
+                .unwrap_or_default();
+            if len == 0 || len > 64 {
+                continue;
+            }
+            if let Some(m) = out.last_mut() {
+                m.signals.push(Signal {
+                    name: head.trim().into(),
+                    start,
+                    len,
+                    big_endian: order.starts_with('0'),
+                    signed: order.ends_with('-'),
+                    factor,
+                    offset,
+                    unit,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The license an SPDX identifier names, matched whole (never as part of a word): None for one I do not know. The two
+/// copyleft kinds say so: I only read my own copy and copy nothing out of it.
+fn spdx_license(id: &str) -> Option<&'static str> {
+    Some(match id.to_ascii_lowercase().as_str() {
+        "mit" => "MIT",
+        "apache-2.0" => "Apache-2.0",
+        "bsd-2-clause" | "bsd-3-clause" => "BSD",
+        "cc0-1.0" => "CC0-1.0",
+        "lgpl-2.1" | "lgpl-2.1-only" | "lgpl-2.1-or-later" | "lgpl-3.0" | "lgpl-3.0-only"
+        | "lgpl-3.0-or-later" => {
+            "LGPL (copyleft: read from my own copy only, nothing copied or bundled)"
+        }
+        "gpl-2.0" | "gpl-2.0-only" | "gpl-2.0-or-later" | "gpl-3.0" | "gpl-3.0-only"
+        | "gpl-3.0-or-later" => {
+            "GPL (copyleft: read from my own copy only, nothing copied or bundled)"
+        }
+        _ => return None,
+    })
+}
+
+/// The license `text` states: an SPDX line whose every identifier I know (whole identifiers, joined by OR or AND), else
+/// the wording of a license's own text.
+fn license_of(text: &str) -> Option<&'static str> {
+    let t = text.to_ascii_lowercase();
+    if let Some(i) = t.find("spdx-license-identifier:") {
+        let line = t[i + 24..].lines().next().unwrap_or("");
+        let ids: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '*' | '/'))
+            .filter(|w| !w.is_empty() && !matches!(*w, "or" | "and"))
+            .collect();
+        if let Some(first) = ids.first() {
+            return ids
+                .iter()
+                .all(|w| spdx_license(w).is_some())
+                .then(|| spdx_license(first))
+                .flatten();
+        }
+    }
+    if t.contains("permission is hereby granted, free of charge") {
+        Some("MIT")
+    } else if t.contains("apache license") && t.contains("version 2.0") {
+        Some("Apache-2.0")
+    } else if t.contains("gnu lesser general public license") {
+        spdx_license("lgpl-3.0")
+    } else if t.contains("gnu general public license") {
+        spdx_license("gpl-3.0")
+    } else if t.contains("redistribution and use in source and binary forms") {
+        Some("BSD")
+    } else if t.contains("cc0 1.0") || t.contains("public domain dedication") {
+        Some("CC0-1.0")
+    } else {
+        None
+    }
+}
+
+/// Whether a license text is the one of the project whose file this is (opendbc, by comma.ai): an unrelated license file
+/// that happens to lie in a folder above the file proves nothing about it.
+fn names_the_project(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("opendbc") || t.contains("comma.ai")
+}
+
+/// The license of a DBC file: from the file's own first lines (an SPDX line, or a license's wording), else from a license
+/// file in its own folder, or in the folders above it up to the project's root (the folder named for opendbc), that names
+/// the project. Err when none is found or the one found is not one I know: the file is not read then.
+pub fn dbc_license(file: &Path) -> Result<String, String> {
+    let head = std::fs::read_to_string(file)
+        .map_err(|e| format!("{}: {e}", file.display()))?
+        .lines()
+        .take(40)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(l) = license_of(&head) {
+        return Ok(l.into());
+    }
+    let path = file.canonicalize().map_err(|e| e.to_string())?;
+    // the folders above the file up to the project's root: the highest one named for opendbc within four levels; with
+    // none named so, only its own folder
+    let up: Vec<&Path> = path.ancestors().skip(1).take(4).collect();
+    let named = |d: &&Path| {
+        d.file_name().is_some_and(|n| {
+            n.to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("opendbc")
+        })
+    };
+    let dirs = match up.iter().rposition(named) {
+        Some(root) => &up[..=root],
+        None => &up[..up.len().min(1)],
+    };
+    for d in dirs.iter() {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.starts_with("license") || n.starts_with("licence") || n.starts_with("copying") {
+                if let Ok(t) = std::fs::read_to_string(e.path()) {
+                    let t: String = t.chars().take(4000).collect();
+                    if names_the_project(&t) {
+                        if let Some(l) = license_of(&t) {
+                            return Ok(l.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "no license I know found for {} (not in its own first lines, nor in a license file naming opendbc in its folder or the project's): it is not read",
+        file.display()
+    ))
+}
+
+/// A DBC file from my own copy, read now: outside any git working tree (it is never kept in a repository), its license
+/// checked first, then parsed. Nothing is bundled and nothing is copied. Only the file's name and its SHA-256 are kept
+/// (a proposal names them), never the folder it lies in.
+pub fn load_dbc(file: &Path) -> Result<Dbc, String> {
+    crate::backup::outside_repo(file, "a DBC file")?;
+    let license = dbc_license(file)?;
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let messages = parse_dbc(&text);
+    if messages.is_empty() {
+        return Err(format!("{}: no messages in it I can read", file.display()));
+    }
+    Ok(Dbc {
+        file: file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sha256: icarus_core::moddata::sha256_hex(&bytes),
+        license,
+        messages,
+    })
+}
+
+/// Passive mapping of broadcast frames: what the signals of the frames are, from the frames alone (their bytes' features and
+/// scalings against `refs`, the standard values heard over the same time) and, with a DBC file, from its names, kept only
+/// where the signal follows a standard value (r of `MIN_R` or more over `MIN_POINTS` samples or more). A proposal from the
+/// DBC names the file; none is ever written into a profile.
+pub fn map_frames(frames: &[Frame], refs: &[(u8, Series)], dbc: Option<&Dbc>) -> Vec<Proposal> {
+    let mut out = Vec::new();
+    let mut ids: Vec<u32> = frames.iter().map(|f| f.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let rpm = refs.iter().find(|(p, _)| *p == 0x0C).map(|(_, s)| s);
+    for id in ids {
+        let of: Vec<&Frame> = frames.iter().filter(|f| f.id == id).collect();
+        let place = |what: String| format!("CAN {id:03X} {what}");
+        if let Some(m) = dbc.and_then(|d| d.messages.iter().find(|m| m.id == id)) {
+            let d = dbc.expect("a message came from it");
+            for sig in &m.signals {
+                let s = Series::new(
+                    &of.iter()
+                        .filter_map(|f| sig.value(&f.data).map(|v| (f.t, v)))
+                        .collect::<Vec<_>>(),
+                );
+                for (pid, r) in refs {
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    for (t, v) in s.t.iter().zip(&s.v) {
+                        if let Some(x) = r.at(*t) {
+                            a.push(*v);
+                            b.push(x);
+                        }
+                    }
+                    if a.len() < MIN_POINTS {
+                        continue;
+                    }
+                    if let Some(c) = pearson(&a, &b).filter(|c| c.abs() >= MIN_R) {
+                        let mut p = Proposal::new(
+                            &place(format!("signal {}", sig.name)),
+                            &format!("{} (standard value {pid:02X})", sig.name),
+                            &format!(
+                                "DBC file {} (sha256 {}, license {}), message {}",
+                                d.file, d.sha256, d.license, m.name
+                            ),
+                            vec![format!(
+                                "the DBC names it {} in {}; it follows standard value {pid:02X} over {} samples (r {c:.3})",
+                                sig.name,
+                                m.name,
+                                a.len()
+                            )],
+                        );
+                        p.unit = sig.unit.clone();
+                        out.push(p);
+                    }
+                }
+            }
+            continue;
+        }
+        // no DBC for it: each byte and each pair of bytes as a field of its own
+        let width = of.iter().map(|f| f.data.len()).min().unwrap_or(0);
+        for b in 0..width {
+            for w in [1usize, 2] {
+                if b + w > width || (w == 2 && b % 2 == 1) {
+                    continue;
+                }
+                let s = Series::new(
+                    &of.iter()
+                        .map(|f| {
+                            let v = if w == 1 {
+                                f64::from(f.data[b])
+                            } else {
+                                f64::from(u16::from_be_bytes([f.data[b], f.data[b + 1]]))
+                            };
+                            (f.t, v)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let Some(f) = features(&s, rpm, None) else {
+                    continue;
+                };
+                let g = guess_scalings(&s, refs);
+                let at = if w == 1 {
+                    format!("byte {b}")
+                } else {
+                    format!("bytes {b}-{}", b + 1)
+                };
+                out.extend(propose(&place(at), &f, &g));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

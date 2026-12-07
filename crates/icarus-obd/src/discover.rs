@@ -27,6 +27,7 @@
 //! | one module | `19 0A` | those two bytes: no other sub-function of 19 |
 //! | one module | `21 xx` | one local identifier of one byte |
 //! | one module | `22 F1xx`, xx from 80 to FF | one identifier; not F18C, F190, F198 or F19A |
+//! | one module, in a sweep (`sweep`, ICA-126) | `22 hhll` | one identifier; not FA00-FAFF, F200-F3FF, F18C, F190, F198 or F19A |
 //!
 //! Each is a request `lock::changes_vehicle` already counts as a read (services 09, 19, 21 and 22), and `allowed` asks
 //! it and `uds::check_read_only` once more, so the list can grow by reads only. Nothing else is on it: no session
@@ -139,6 +140,19 @@ pub enum To {
     Every,
     /// One module, at its own request ID.
     One,
+    /// One module, in an identifier sweep (`sweep`, ICA-126): what `One` allows, and `22` of any identifier but the
+    /// ones `never_swept` names.
+    Swept,
+}
+
+/// The data identifiers a sweep never asks (ICA-126), whatever else it may: FA00-FAFF and F200-F3FF (ranges where I
+/// take the maker's own, security-related or programming-related identifiers to live, so none is ever read), the VIN
+/// and the serial number (`capture::IDENTIFYING`) and the shop's two (`SHOP`).
+pub fn never_swept(did: u16) -> bool {
+    (0xFA00..=0xFAFF).contains(&did)
+        || (0xF200..=0xF3FF).contains(&did)
+        || capture::IDENTIFYING.iter().any(|(d, _)| *d == did)
+        || SHOP.contains(&did)
 }
 
 /// Whether discovery reads identifier `did` of the identification block: F180 to F1FF without the VIN and the module's
@@ -162,8 +176,9 @@ fn hex(data: &[u8]) -> String {
 /// mistake would still be refused here.
 pub fn allowed(to: To, data: &[u8]) -> Result<(), String> {
     let listed = match (to, data) {
-        (To::Every, [0x09, 0x00]) | (To::One, [0x19, 0x0A] | [0x21, _]) => true,
+        (To::Every, [0x09, 0x00]) | (To::One | To::Swept, [0x19, 0x0A] | [0x21, _]) => true,
         (To::One, [0x22, hi, lo]) => in_block(u16::from_be_bytes([*hi, *lo])),
+        (To::Swept, [0x22, hi, lo]) => !never_swept(u16::from_be_bytes([*hi, *lo])),
         _ => false,
     };
     if listed && !crate::lock::changes_vehicle(data) && uds::check_read_only(data).is_ok() {
@@ -179,7 +194,7 @@ pub fn allowed(to: To, data: &[u8]) -> Result<(), String> {
         },
         match to {
             To::Every => "every module",
-            To::One => "one module",
+            To::One | To::Swept => "one module",
         }
     ))
 }
@@ -219,6 +234,8 @@ struct Allowed<'l> {
     left: usize,
     /// Why this link itself refused a request, in plain words, until the caller takes it.
     refusal: Option<String>,
+    /// An identifier sweep's link (`To::Swept`): `22` of identifiers beyond the identification block is on its list.
+    sweeping: bool,
 }
 
 impl<'l> Allowed<'l> {
@@ -229,6 +246,7 @@ impl<'l> Allowed<'l> {
             ext: None,
             left: budget,
             refusal: None,
+            sweeping: false,
         }
     }
 
@@ -241,6 +259,7 @@ impl<'l> Allowed<'l> {
     fn pass(&mut self, to: Dest, data: &[u8]) -> Result<(), ObdError> {
         let kind = match to {
             Dest::Every => To::Every,
+            Dest::One { .. } if self.sweeping => To::Swept,
             Dest::One { .. } => To::One,
         };
         if let Err(why) = allowed(kind, data) {
@@ -653,6 +672,11 @@ struct Call<'a> {
     /// Why nothing more is asked of this module by the reads that follow this one, once that is so: it is still busy,
     /// it stopped answering, reading must stop, or the link failed.
     halt: &'a mut Option<String>,
+    /// How many reads in a row refused the same way for now end the call (`SAME_REFUSALS`; a sweep's own, longer one).
+    same_limit: usize,
+    /// A sweep's rule (ICA-126): a refusal that would be kept is asked once more only after a silence, as `fetch_request`
+    /// does; ICA-125's own reads ask it always.
+    after_silence_only: bool,
 }
 
 impl<'a> Call<'a> {
@@ -678,7 +702,18 @@ impl<'a> Call<'a> {
             same: (0, 0),
             ended: None,
             halt,
+            same_limit: SAME_REFUSALS,
+            after_silence_only: false,
         }
+    }
+
+    /// This call as an identifier sweep's (`sweep`, ICA-126): its link also passes `22` of the identifiers `never_swept`
+    /// leaves in, and it ends only after `same_limit` reads in a row refused the same way for now.
+    fn sweeping(mut self, same_limit: usize) -> Self {
+        self.link.sweeping = true;
+        self.same_limit = same_limit;
+        self.after_silence_only = true;
+        self
     }
 
     /// Ends this call, and the reads of this module that would follow it.
@@ -711,7 +746,10 @@ impl<'a> Call<'a> {
             }));
         }
         let mut got = self.send(ask);
-        if !confirming && matches!(got, Got::Refused(c) if moddata::lasting_refusal(c)) {
+        if !confirming
+            && matches!(got, Got::Refused(c) if moddata::lasting_refusal(c))
+            && (!self.after_silence_only || self.pacer.after_no_answer((self.tx, self.ext)))
+        {
             self.pacer.again(k);
             got = self.send(ask);
         }
@@ -791,10 +829,11 @@ impl<'a> Call<'a> {
                     uds::nrc(*c)
                 ))
             }
-            Got::Refused(c) if self.same.1 >= SAME_REFUSALS => {
+            Got::Refused(c) if self.same.1 >= self.same_limit => {
                 self.ended = Some(format!(
-                    "{} refused {SAME_REFUSALS} reads in a row the same way (7F {c:02X}: {})",
+                    "{} refused {} reads in a row the same way (7F {c:02X}: {})",
                     self.label,
+                    self.same_limit,
                     uds::nrc(*c)
                 ))
             }
@@ -1332,6 +1371,8 @@ pub fn module(
         local: local_ids(link, pacer, v, (m, says), &mut halt),
     })
 }
+
+pub mod sweep;
 
 #[cfg(test)]
 mod tests {
@@ -2080,7 +2121,7 @@ mod tests {
                         assert!(matches!(sid, 0x09 | 0x19 | 0x21 | 0x22), "{req:02X?}");
                         match to {
                             To::Every => to_every += 1,
-                            To::One => to_one += 1,
+                            To::One | To::Swept => to_one += 1,
                         }
                     }
                 }

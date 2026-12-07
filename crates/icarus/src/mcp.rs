@@ -783,6 +783,39 @@ mod tests {
         );
     }
 
+    /// ICA-126: the identifier sweep (`icarus obd discover`, `icarus obd find`) is started by me and is no tool: none is
+    /// offered or described, asking for one is refused, and CONTRACTS.md says so.
+    #[test]
+    fn no_discover_tool_is_offered() {
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
+        for t in r["result"]["tools"].as_array().unwrap() {
+            let said = t.to_string().to_lowercase();
+            for word in ["discover", "sweep", "find_identifiers"] {
+                assert!(!said.contains(word), "{word}: {said}");
+            }
+        }
+        for name in [
+            "discover",
+            "obd_discover",
+            "find",
+            "obd_find",
+            "sweep",
+            "discover_module",
+        ] {
+            let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {}}})).unwrap();
+            assert_eq!(r["result"]["isError"], true, "{name}");
+        }
+        let contracts = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/CONTRACTS.md"
+        ))
+        .unwrap();
+        assert!(
+            contracts.to_lowercase().contains("identifier sweep"),
+            "CONTRACTS.md says the identifier sweep is no tool"
+        );
+    }
+
     /// ICA-195, ICA-196: nothing of an ECM swap or the recovery ladder is offered, so no immobilizer status, code or
     /// registration step reaches a model (or Norn, which reads this server): no tool names or describes either, asking for
     /// one is refused as a tool that is not there, and CONTRACTS.md says so.
