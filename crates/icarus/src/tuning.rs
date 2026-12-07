@@ -7,7 +7,7 @@
 //! is sent to a vehicle.
 
 use crate::parse_args;
-use icarus_obd::drivelog::{self, compare, onmap, wot};
+use icarus_obd::drivelog::{self, compare, onmap, preview, wot};
 use icarus_obd::{calibration, derived};
 
 pub const WOT_USAGE: &str =
@@ -164,6 +164,108 @@ pub fn cmd_histogram(args: &crate::Args) -> Result<(), String> {
         },
     };
     print!("{}", onmap::histogram(&name, &s, &table, &ask)?);
+    Ok(())
+}
+
+pub const REPLAY_USAGE: &str = "usage: icarus replay --def DEF.xdf|.a2l --stock STOCK.bin --edited EDITED.bin --log FILE --map TABLE --x COLUMN [--y COLUMN] [--limiter TITLE]
+   A recorded drive's operating points run through the table as the stock image has it and as the edited one has it. A table-level preview, not an engine simulation. Reads files only; nothing is sent to a vehicle.
+   --map: a map or curve of the definition, by its title. --x, --y: the recording's column that goes along the table's columns and along its rows (its unit in brackets must be the axis's unit).
+   --limiter: a single value of the definition (the rev limit, in rpm) whose raising past the highest engine speed logged is flagged.";
+
+/// One value of a definition in an image: a constant by its title.
+fn constant(
+    def: &icarus_core::def::Definition,
+    rom: &icarus_core::rom::Rom,
+    title: &str,
+) -> Result<f64, String> {
+    let e = def.element(title).map_err(|e| e.to_string())?;
+    let icarus_core::def::Kind::Constant(d) = &e.kind else {
+        return Err(format!("\"{}\" is not a single value", e.title));
+    };
+    let v = def
+        .values(rom, d)
+        .map_err(|x| format!("\"{}\": {x}", e.title))?;
+    Ok(v[0][0])
+}
+
+/// `icarus replay --def --stock --edited --log --map` (ICA-150): a drive through the stock and the edited table, with
+/// what looks risky flagged.
+pub fn cmd_replay(args: &crate::Args) -> Result<(), String> {
+    let need = |n: &str| {
+        args.opt(n)
+            .ok_or_else(|| format!("--{n} is needed\n{REPLAY_USAGE}"))
+    };
+    let (defp, stock, edited, log, title) = (
+        need("def")?,
+        need("stock")?,
+        need("edited")?,
+        need("log")?,
+        need("map")?,
+    );
+    let def = crate::load_def(defp)?;
+    let rom_of = |p: &str| -> Result<icarus_core::rom::Rom, String> {
+        Ok(icarus_core::rom::Rom::new(crate::load_image(
+            p,
+            Some(&def),
+        )?))
+    };
+    let (rs, re) = (rom_of(stock)?, rom_of(edited)?);
+    let e = def.element(title).map_err(|e| e.to_string())?;
+    let icarus_core::def::Kind::Table(t) = &e.kind else {
+        return Err(format!(
+            "\"{}\" is a single value or a switch: a preview needs a map or a curve",
+            e.title
+        ));
+    };
+    let named = |err: icarus_core::def::DefError| format!("\"{}\": {err}", e.title);
+    let (ms, me) = (
+        def.map(&rs, t).map_err(named)?,
+        def.map(&re, t).map_err(named)?,
+    );
+    let shown = def.table(&rs, t).map_err(named)?;
+    let limiter = args
+        .opt("limiter")
+        .map(|l| {
+            Ok::<_, String>(preview::Limiter {
+                stock: constant(&def, &rs, l)?,
+                edited: constant(&def, &re, l)?,
+            })
+        })
+        .transpose()?;
+    let path = crate::fuel::resolve(log, &drivelog::folders())?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let s = derived::extended(
+        drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?,
+        None,
+    );
+    let ask = preview::Ask {
+        x: args.opt("x"),
+        y: args.opt("y"),
+        limiter,
+    };
+    let (xu, yu) = (def.axis_units(&t.x), def.axis_units(&t.y));
+    let p = preview::preview(&s, &ms, &me, xu, yu, &ask)?;
+    let col = |c: Option<&str>| {
+        c.and_then(|n| onmap::column(&s, n).ok())
+            .map(|i| s.names[i].clone())
+            .unwrap_or_default()
+    };
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    print!(
+        "{}",
+        preview::words(
+            &name,
+            &e.title,
+            &p,
+            &shown.x,
+            &shown.y,
+            [&col(ask.x), &col(ask.y)],
+            [xu, yu]
+        )
+    );
     Ok(())
 }
 
@@ -362,5 +464,80 @@ mod tests {
         assert!(!icarus_obd::garage::vehicles()
             .iter()
             .any(|(v, _, _)| v == icarus_obd::simecu::DONOR_VIN));
+    }
+
+    /// ICA-150: `icarus replay` on written files (a definition, two images, a recording): the flags come out in words,
+    /// and a column in another unit than the axis is refused.
+    #[test]
+    fn replay_runs_a_drive_through_the_stock_and_the_edited_table() {
+        let dir = icarus_obd::TestDir::new("replay-cli");
+        let def = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Made up</deftitle><BASEOFFSET offset="0" subtract="0" />
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" /></XDFHEADER>
+  <XDFTABLE uniqueid="0x20"><title>Spark</title>
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" /><indexcount>3</indexcount><units>rpm</units>
+      <decimalpl>0</decimalpl><MATH equation="X*100"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="y"><EMBEDDEDDATA mmedaddress="0x08" mmedelementsizebits="8" /><indexcount>2</indexcount><units>%</units>
+      <decimalpl>0</decimalpl><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x10" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="3" />
+      <MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+  </XDFTABLE>
+  <XDFCONSTANT uniqueid="0x30"><title>Rev limit</title>
+    <EMBEDDING_PLACEHOLDER/>
+  </XDFCONSTANT>
+</XDFFORMAT>"#
+            .replace(
+                "<EMBEDDING_PLACEHOLDER/>",
+                r#"<EMBEDDEDDATA mmedaddress="0x20" mmedelementsizebits="8" /><units>rpm</units>
+    <MATH equation="X*100"><VAR id="X" /></MATH>"#,
+            );
+        let mut stock = vec![0u8; 0x30];
+        stock[..3].copy_from_slice(&[10, 20, 30]);
+        stock[8..10].copy_from_slice(&[20, 60]);
+        stock[0x10..0x16].copy_from_slice(&[10, 11, 12, 13, 14, 15]);
+        stock[0x20] = 40;
+        let mut edited = stock.clone();
+        edited[0x12] = 25; // row 20 %, column 3000 rpm: no drive point there
+        edited[0x20] = 70;
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let log = file(
+            "drive.csv",
+            b"time_s,\"Engine speed [rpm]\",\"Engine load [%]\"\n0,1000,20\n1,2000,60\n2,2100,58\n",
+        );
+        let words = |x: &str, y: &str| {
+            let a: Vec<String> = [
+                "--def",
+                &file("t.xdf", def.as_bytes()),
+                "--stock",
+                &file("stock.bin", &stock),
+                "--edited",
+                &file("edited.bin", &edited),
+                "--log",
+                &log,
+                "--map",
+                "Spark",
+                "--limiter",
+                "Rev limit",
+                "--x",
+                x,
+                "--y",
+                y,
+            ]
+            .map(String::from)
+            .into();
+            let args = crate::parse_args(
+                &a,
+                &["def", "stock", "edited", "log", "map", "x", "y", "limiter"],
+            )
+            .unwrap();
+            super::cmd_replay(&args)
+        };
+        assert!(words("engine speed", "engine load").is_ok());
+        let e = words("engine speed", "engine speed").unwrap_err();
+        assert!(e.contains("nothing is converted"), "{e}");
     }
 }

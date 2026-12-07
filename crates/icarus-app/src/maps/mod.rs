@@ -173,6 +173,7 @@ impl Maps {
                 yaw: 0.6,
                 pitch: 0.9,
                 raw: false,
+                drive: None,
             },
             versions: Vec::new(),
             version_shown: None,
@@ -417,6 +418,8 @@ pub(crate) struct Look {
     pitch: f32,
     /// ICA-149: each cell also shows its stored number, in decimal and hex.
     pub(crate) raw: bool,
+    /// ICA-150: the drive overlay on the table shown, when it is on.
+    pub(crate) drive: Option<table::Drive>,
 }
 
 type AxisShared = (
@@ -938,6 +941,7 @@ impl Maps {
                     value_exact,
                     look,
                     us,
+                    last_log.as_ref(),
                 );
             });
         });

@@ -117,6 +117,8 @@ fn column_unit(name: &str) -> Option<String> {
 pub(crate) struct LastLog {
     pub(crate) name: String,
     pub(crate) units: Vec<String>,
+    /// Where the recording is, for the Maps page's drive overlay (ICA-150); None where only its columns are known.
+    pub(crate) path: Option<std::path::PathBuf>,
 }
 
 impl LastLog {
@@ -128,6 +130,7 @@ impl LastLog {
         LastLog {
             name: name.to_string(),
             units,
+            path: None,
         }
     }
 
@@ -182,7 +185,9 @@ pub(crate) fn last_log(folder: Option<&Path>) -> Option<LastLog> {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some(LastLog::of(&name, &drivelog::columns(&header)))
+    let mut log = LastLog::of(&name, &drivelog::columns(&header));
+    log.path = Some(path);
+    Some(log)
 }
 
 /// What the list shows: the search and the filters.

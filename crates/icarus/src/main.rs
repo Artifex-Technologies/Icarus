@@ -343,6 +343,8 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              recording holds its gear value, the gear by ratio (engine speed, corrected
                                              road speed and the ratios entered with garage gears; never guessed) as a
                                              cross-check, or alone when it does not
+  icarus replay --def DEF --stock STOCK.bin --edited EDITED.bin --log FILE --map TABLE --x COLUMN [--y COLUMN] [--limiter TITLE]
+                                      a drive's points through the stock and the edited table, risks flagged (a preview, not an engine simulation)
   icarus logs histogram FILE IMAGE.bin DEF TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits 10] [--clamp]
                                              a recording on a map's or a curve's own axes, as the image has them: how
                                              many readings fell in each cell (each counted in the cell whose breakpoints
@@ -829,6 +831,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("learn") => cmd_learn(&args[1..], icarus_obd::fence::current()),
         Some("tires") => cmd_tires(&args[1..]),
         Some("logs") => cmd_logs(&args[1..]),
+        Some("replay") => cmd_replay(&args[1..]),
         Some("fuel") => fuel::cmd_fuel(&args[1..]),
         Some("dyno") => dyno::cmd_dyno(&args[1..]),
         Some("realdash") => realdash::cmd_realdash(&args[1..]),
@@ -4835,6 +4838,18 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs speedo FILE   (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
        icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)
        icarus logs events FILE   (each change of a lock, a door, the gear, 4WD...: its time and the other values then)";
+
+/// `icarus replay --def DEF --stock IMG --edited IMG --log FILE --map TABLE` (ICA-150).
+fn cmd_replay(a: &[String]) -> Result<(), String> {
+    let args = parse_args(
+        a,
+        &["def", "stock", "edited", "log", "map", "x", "y", "limiter"],
+    )?;
+    if !args.pos.is_empty() {
+        return Err(tuning::REPLAY_USAGE.into());
+    }
+    tuning::cmd_replay(&args)
+}
 
 /// `icarus logs compare`: recorded drives side by side at matching conditions (ICA-210).
 fn cmd_logs(a: &[String]) -> Result<(), String> {
