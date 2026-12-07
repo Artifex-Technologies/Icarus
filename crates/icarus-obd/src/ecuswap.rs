@@ -975,7 +975,7 @@ pub fn save_snapshot_in(lib: &Path, s: &Snapshot) -> Result<PathBuf, String> {
 const RECORD_MAX: u64 = 1024 * 1024;
 
 /// Sort key of a record name `<stage>-<stamp>[-<n>].toml`: the stamp, then the number (the first of a second is 1).
-fn record_key(name: &str, stage: &str) -> Option<(String, u32)> {
+pub fn record_key(name: &str, stage: &str) -> Option<(String, u32)> {
     let rest = name
         .strip_prefix(stage)?
         .strip_prefix('-')?

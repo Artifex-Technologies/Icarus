@@ -624,6 +624,11 @@ pub fn tires(vin: &str) -> Option<TireSetting> {
     tires_path().and_then(|p| tires_in(&p).remove(&vin.trim().to_uppercase()))
 }
 
+/// The tire setting of the vehicle with this VIN in `file`, if one was saved there.
+pub fn tires_in_file(file: &Path, vin: &str) -> Option<TireSetting> {
+    tires_in(file).remove(&vin.trim().to_uppercase())
+}
+
 /// Saves (Some) or forgets (None) a vehicle's tire setting in `file`; the sizes must parse.
 pub fn set_tires_in(file: &Path, vin: &str, t: Option<TireSetting>) -> Result<(), String> {
     crate::guest::writes("a vehicle's tires")?;

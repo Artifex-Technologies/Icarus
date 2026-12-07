@@ -1196,7 +1196,7 @@ two to try.
 
 ## Basic, Advanced and Tuning
 
-The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Maps; inside it, the Maps page's **Expert** level shows the maps a definition leaves without a category too (kept with the levels). The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
+The window starts at **Basic**: the vehicle, its modules' codes, live data, logs, the garage and the tools, for diagnosing and troubleshooting. On the Vehicle page, **Scan my vehicle** is one button from connecting to every module's trouble codes, each in plain words with how soon it needs attention (serious, check soon, can wait) and what to check first, most urgent first: a starting point, not a diagnosis. Under the codes it says which cylinders misfire and how sure (the misfire summary), or that the vehicle does not give enough to tell. The gear at the bottom of the side bar opens Icarus's own settings: **Advanced** adds the pages that control modules (Tests, Module settings, Learning, Bus), and **Tuning**, shown only while Advanced is on and turned on only after a yes, adds Tasks and Maps; inside it, the Maps page's **Expert** level shows the maps a definition leaves without a category too (kept with the levels). The same page holds the **units** (Imperial, Metric, both side by side, or as the system has it: Live data then shows "190 °F 88 °C"), the **theme** (the desktop's, dark or light), and what Icarus works with: the adapters and protocols, and the tuners and interfaces it recognizes by their USB IDs (the table in docs/INTERFACES.md). The choices are kept per computer in `~/.config/icarus/window.toml`. The levels only show and hide pages: every change to a vehicle keeps its own checks, and a vehicle set to Read-Only in the Garage stays read-only at every level. The command line has everything. `icarus-app --page settings` opens the gear's page, `--page module` the Module settings page.
 
 ## What each vehicle answered
 
@@ -2452,6 +2452,31 @@ icarus ecu recover --adapter /dev/serial/by-id/usb-... --where bench --swap truc
 A checklist around an engine computer swap and the recovery ladder's advisor ([docs/RECOVERY.md](docs/RECOVERY.md)).
 Both read only; neither performs any of Toyota's steps (VIN write, ECU communication ID registration, clearing B2799) or any
 rung. Records stay in `~/Documents/Icarus/Swaps`, outside any repository.
+
+### Tasks (Tuning level)
+
+The window's Tasks page lists common jobs in plain words: Check my speedometer, Fuel trims by airflow, Before and after an
+outside tool's flash and Read my ECU's identity work now (none writes). Rev limiter, speed limiter, speedometer, fuel-trim and
+compare wizards appear only when a recipe whose SHA-256 I verified (and its definition's) matches the ECU, and stay inside
+caps (rev limit at the factory redline, speed limiter under the tires' rating, speedometer within about 2% of the tires'
+correction, trims at most 5% a pass). Back up my ECU and Write my tune stay grayed with what is missing. No task or recipe
+touches emissions equipment, a diagnostic switch or a monitor enable: the code refuses, whatever a recipe says.
+
+### Around an outside tool's flash (read-only)
+
+```sh
+icarus preflight --external truck --adapter A                    # before: battery and CALID/CVN measured, the rest to confirm
+icarus preflight --external --after truck --adapter A --speed-error -0.2 --limiter 88 [--tires-changed]
+```
+
+For a flash made with another program (VF Tuner's WiFlash from Windows, or a dealer's reflash) after Icarus disconnects.
+Before: the vehicle battery's level and steadiness over a sampled window with the flash-rated supply on, against Toyota's
+window (13.5 V held, never below 11.8 V or above 16.0 V, T-SB-0134-16), and the calibration ID and CVN, each pass or FAIL
+(a reading that cannot be taken fails). What belongs to the flashing laptop and its link (battery and AC, sleep, WiFlash on
+USB and not Wi-Fi, internet, administrator, MX+ unpaired, CAN devices and the remote-start module off, lights and HVAC,
+bare metal) is listed as confirm, never measured. After: what changed in the calibration ID and CVN, and the change in speed
+error and limiter (figures I type in, the error within 50 percent either way and the limiter 0 to 250 mph; their own tools are not built). The before keeps the VIN masked; an after under a label whose before was read from another vehicle is refused, and `--tires-changed` resets nothing unless both are known to be one vehicle. The battery window is stamped by the real clock, so a slow reading lengthens it. How far the average may sit from 13.5 V (0.5 V either way) is Icarus's own figure, not Toyota's. `--tires-changed` makes the saved tire factor 1.0,
+since the ECU's speed and odometer then read true. It never permits anything and sends nothing that changes a vehicle.
 
 ## Build
 

@@ -75,6 +75,9 @@ pub enum Cmd {
     /// A health check (ICA-214: `icarus_obd::health`): codes, monitors, misfires and fuel trims beside this vehicle's
     /// earlier checks, kept in its folder. Reads only.
     Health,
+    /// A definition-free task of the Tasks home that reads the connected vehicle (ICA-144: `icarus_obd::taskrun`), answered
+    /// with `Event::Task`. Reads only.
+    Task(icarus_core::tasks::TaskKind),
     /// Measure battery and charging voltage for some seconds.
     Charging(u64, icarus_obd::charging::Battery),
     /// A cranking test (ICA-182: `icarus_obd::crank`): the engine seen off, then only voltage reads while the person
@@ -344,6 +347,8 @@ pub enum Event {
     SelfTests(Vec<icarus_obd::mode06::TestResult>),
     /// A health check as kept and compared (ICA-214), or why it could not be read.
     Health(Result<Box<icarus_obd::health::Health>, String>),
+    /// What a task read, in lines of words (ICA-144).
+    Task(icarus_core::tasks::TaskKind, Vec<String>),
     Charging(icarus_obd::charging::Check),
     /// The vehicle is parked (true: no module answered for `PARKED_AFTER`, so nothing is asked but the battery) or read
     /// again (false: the battery showed the engine running). ICA-180.
@@ -1240,6 +1245,39 @@ pub(crate) fn run_paced(
                         .map(|c| Box::new(icarus_obd::health::keep(c)))
                         .map_err(|x| x.to_string()),
                 ));
+            }
+            Some(Cmd::Task(kind)) => {
+                let Some(e) = elm.as_mut() else {
+                    send(Event::Task(
+                        kind,
+                        vec!["Not connected: connect to your vehicle first.".into()],
+                    ));
+                    continue;
+                };
+                live.clear();
+                use icarus_core::tasks::TaskKind;
+                let lines = match kind {
+                    TaskKind::ReadIdentity => icarus_obd::taskrun::identity(e),
+                    TaskKind::BeforeAfterFlash => {
+                        send(Event::Status(
+                            "Before a flash: watching the battery for a few seconds...".into(),
+                        ));
+                        let t0 = std::time::Instant::now();
+                        let mut said = icarus_obd::taskrun::flash_before(
+                            e,
+                            6,
+                            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+                            &mut || t0.elapsed().as_millis() as u64,
+                        );
+                        said.push(
+                            "The window reads only and keeps no record, so it cannot show an after: use `icarus preflight --external LABEL` (then `--after`) for that."
+                                .into(),
+                        );
+                        said
+                    }
+                    other => vec![format!("{} has nothing to read here.", other.title())],
+                };
+                send(Event::Task(kind, lines));
             }
             Some(Cmd::SettingsRead) => {
                 let Some(e) = elm.as_mut() else { continue };
