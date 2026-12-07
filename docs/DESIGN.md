@@ -1701,6 +1701,25 @@ element, that element is left out; in the header, the file. "12.000000" is still
 image Icarus opens (`Definition::oversized`, 32 MiB) is left out at load by name, in every format. `Definition::table`
 reads the values before it numbers the axes, so a huge count is refused by the image's size before any label is made.
 
+## Looking into an image with no definition (ICA-149)
+
+The Tacoma has no public definition, so `crates/icarus-core/src/hunt.rs` searches the data itself (not disassembly).
+`icarus find IMAGE VALUES... [--cell u8|u16|u32] [--be|--le] [--tolerance N]` lists the offsets where a run of numbers
+sits, in the byte order asked (both when none is); `--copies OFFSET:LENGTH` lists where the same bytes appear again.
+`icarus find-maps IMAGE` and the Candidates list on the Maps page propose maps: a strictly rising run of u8 or u16
+breakpoints (either byte order) for the columns, another for the rows (or none, for a curve), then rows x columns cells
+of the same width that are smooth (the mean step between neighbors small against the range, no step far beyond the
+usual one). Overlapping readings (a table also reads smoothly a cell or a byte off) are reduced to one, aligned
+ones first, then the earliest. It is a guess: a flat table is never proposed, and a table whose axes are not stored
+right before it is not found. `--vs TUNED` (or "Candidates the second image changed") keeps those a change falls in and
+lists the changed runs in none. A candidate is read only and becomes a definition only when saved as a new XDF
+(`hunt::to_definition`, `xdf::save`: never over a file, stored numbers, no units, titled "Candidate 0x...").
+The Maps page opens an image with no definition (leave the definition box empty). Its "Bytes, Find and candidate maps"
+panel shows the bytes with go-to-address, each defined element's own cells shaded (`Definition::owners`) and bytes
+changed against stock in amber, Find, and "Find copies of this map"; the Raw checkbox shows each cell's stored number in
+decimal and hex under its value. Images stay outside the repository; the tests use small made-up ones. Checking it on a
+real Denso image waits for a real image (M8).
+
 ## EcuFlash and RomRaider definitions (ICA-147)
 
 `crates/icarus-core/src/romxml.rs` reads the ROM definition XML that Subaru and EcuFlash users share (root `<rom>`), and

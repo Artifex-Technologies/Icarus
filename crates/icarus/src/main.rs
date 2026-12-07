@@ -18,6 +18,7 @@ mod data;
 mod doip;
 mod fuel;
 mod gps;
+mod hunt;
 mod image;
 mod maintenance;
 mod mcp;
@@ -94,6 +95,18 @@ definition, whose bases are read from the same folder; a regular file of at most
                                              the values in a tab-separated file with axes (as show --tsv writes it), put
                                              where its axes say; axes that are not the table's are refused, and so is a
                                              file whose first field (its unit) is empty for a map shown in mph, °F...
+  icarus find IMAGE.bin VALUES... [--cell u8|u16|u32] [--be|--le] [--tolerance N]
+                                             where a run of numbers (decimal or 0x hex) sits in an image, as cells of
+                                             that size (u16 and u32 in both byte orders unless one is asked for), each
+                                             within the tolerance; offsets in hex. Read only, for an image with no
+                                             definition
+  icarus find IMAGE.bin --copies OFFSET:LENGTH
+                                             where those bytes appear again (a map kept twice)
+  icarus find-maps IMAGE.bin [--vs TUNED.bin] [--xdf OUT.xdf [--force]]
+                                             places that look like maps (rising breakpoints, then a block of smooth
+                                             cells; 8 or 16 bit, either byte order), with their axes; with --vs, the
+                                             ones a tuned image changed, and the changed runs in none. Guesses: they
+                                             are never edited, and --xdf saves them as a NEW XDF to check
   icarus checksums IMAGE.bin CHECKSUMS.toml  whether an image's checksums are right
   icarus diff ORIGINAL.bin TUNED.bin|VERSION.version.toml [--def DEF]
                                              what a tune (or a version) changed: byte ranges, and with a definition each
@@ -770,6 +783,8 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("def") => cmd_def(&args[1..]),
         Some("show") => cmd_show(&args[1..]),
         Some("diff") => cmd_diff(&args[1..]),
+        Some("find") => hunt::cmd_find(&args[1..]),
+        Some("find-maps") => hunt::cmd_find_maps(&args[1..]),
         Some("set") => cmd_set(&args[1..]),
         Some("checksums") => cmd_checksums(&args[1..]),
         Some("version") => cmd_version(&args[1..]),
@@ -910,6 +925,8 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--broadcast",
             "--delta",
             "--percent",
+            "--be",
+            "--le",
         ]
         .contains(&a[i].as_str())
         {

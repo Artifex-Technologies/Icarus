@@ -16,8 +16,16 @@ impl Maps {
         m.look.stock = None;
         m.look.ghost = None;
         let result = (|| -> Result<(), String> {
-            let p = icarus_core::def::load(std::path::Path::new(m.def_path.trim()))
-                .map_err(|e| format!("definition: {e}"))?;
+            // no definition named (ICA-149): the image is opened to look into (bytes, finding numbers, candidate maps)
+            let p = if m.def_path.trim().is_empty() {
+                icarus_core::def::Parsed {
+                    definition: Default::default(),
+                    skipped: Vec::new(),
+                }
+            } else {
+                icarus_core::def::load(std::path::Path::new(m.def_path.trim()))
+                    .map_err(|e| format!("definition: {e}"))?
+            };
             // a regular file of at most 32 MiB (ICA-143's bounds: never a device)
             let bin = icarus_core::identity::read(std::path::Path::new(m.bin_path.trim()))
                 .map_err(|e| format!("image: {e}"))?;
@@ -105,6 +113,7 @@ impl Maps {
             m.warnings = warnings;
             // the definition's favorites (ICA-138), from its sidecar
             (m.favorites, m.favorites_note) = match find::config_dir() {
+                _ if m.def_path.trim().is_empty() => (vec![], None),
                 Some(config) => find::favorites(std::path::Path::new(m.def_path.trim()), &config),
                 None => (vec![], Some("favorites not read: no config folder".into())),
             };
@@ -139,6 +148,7 @@ impl Maps {
             m.only_last_log &= m.last_log.is_some();
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
+            m.hex = super::hex::HexView::new();
             m.cmp = cmp.map(Rom::new);
             m.only_changed = m.cmp.is_some() && n > 0;
             // comparing a tune: open on the first thing it changed

@@ -5,6 +5,7 @@
 
 mod edit;
 mod find;
+mod hex;
 mod load;
 mod surface;
 mod table;
@@ -90,6 +91,8 @@ pub(crate) struct Maps {
     /// The status line's parts worked out when the files were opened: the checksums, and the warnings.
     checksums: Checksums,
     warnings: Vec<String>,
+    /// The image's bytes, Find and candidate maps (ICA-149).
+    hex: hex::HexView,
 }
 
 /// The image's edits as the page shows them: the byte ranges changed and how many maps they touch, as of the edit
@@ -161,6 +164,7 @@ impl Maps {
                 ghost: None,
                 yaw: 0.6,
                 pitch: 0.9,
+                raw: false,
             },
             versions: Vec::new(),
             version_shown: None,
@@ -182,6 +186,7 @@ impl Maps {
             edited: Edited::default(),
             checksums: Checksums::Unknown,
             warnings: Vec::new(),
+            hex: hex::HexView::new(),
         }
     }
 
@@ -395,6 +400,8 @@ pub(crate) struct Look {
     ghost: Option<Ghost>,
     yaw: f32,
     pitch: f32,
+    /// ICA-149: each cell also shows its stored number, in decimal and hex.
+    pub(crate) raw: bool,
 }
 
 type AxisShared = (
@@ -506,6 +513,15 @@ impl Maps {
                     ui.label(RichText::new(r).small().weak());
                 }
             });
+        }
+        // ICA-149: into the image itself, with or without a definition
+        if let Some(rom) = self.rom.as_ref() {
+            let (hex, def, cmp, selected) = (&mut self.hex, &self.def, &self.cmp, self.selected);
+            egui::CollapsingHeader::new(RichText::new("Bytes, Find and candidate maps").small())
+                .id_salt("image bytes")
+                .show(ui, |ui| {
+                    hex.panel(ui, rom, def.as_ref(), cmp.as_ref(), selected)
+                });
         }
         ui.add_space(6.0);
         self.sync_axis();
