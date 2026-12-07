@@ -4393,8 +4393,13 @@ impl App {
         let Some(b) = &self.bus else { return };
         ui.label(
             RichText::new(format!(
-                "{} frames, {} IDs{}",
+                "{} frames{}, {} IDs{}",
                 b.frames,
+                if b.fd_frames > 0 {
+                    format!(" ({} CAN FD)", b.fd_frames)
+                } else {
+                    String::new()
+                },
                 b.rows.len(),
                 b.ended
                     .as_ref()
@@ -4424,11 +4429,16 @@ impl App {
                             }
                             ui.end_row();
                             for (id, count, hz, data, ages, ext) in &b.rows {
+                                let fd = if b.fd_ids.contains(&(*id, *ext)) {
+                                    " FD"
+                                } else {
+                                    ""
+                                };
                                 ui.label(
                                     RichText::new(if *ext {
-                                        format!("{id:08X}")
+                                        format!("{id:08X}{fd}")
                                     } else {
-                                        format!("{id:03X}")
+                                        format!("{id:03X}{fd}")
                                     })
                                     .monospace(),
                                 );
