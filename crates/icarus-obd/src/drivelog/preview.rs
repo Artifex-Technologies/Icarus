@@ -111,6 +111,8 @@ pub struct Ask<'a> {
     pub x: Option<&'a str>,
     pub y: Option<&'a str>,
     pub limiter: Option<Limiter>,
+    /// The unit the definition gives the limiter's value (empty: none given, so it is not checked).
+    pub limiter_unit: &'a str,
 }
 
 /// The unit in brackets at the end of a column's name, lowercase with spaces at the ends removed; None without one.
@@ -120,13 +122,55 @@ pub fn column_unit(name: &str) -> Option<String> {
     (!u.is_empty()).then_some(u)
 }
 
-/// Whether a column's unit and an axis's agree: either side giving none is not a disagreement.
+/// A unit written in lowercase with a few common spellings of the same unit folded together (`rev/min` and `RPM`, `°F`
+/// and `degF`, `percent` and `%`), so a legitimate definition is not refused for how it spells a unit. Anything else is
+/// compared as written.
+pub fn norm_unit(u: &str) -> String {
+    let u = u.trim().to_lowercase();
+    match u.as_str() {
+        "rpm" | "rev/min" | "r/min" | "1/min" | "revs/min" => "rpm",
+        "%" | "percent" | "pct" => "%",
+        "°" | "deg" | "degree" | "degrees" => "deg",
+        "°f" | "degf" | "deg f" | "degrees f" | "f" => "f",
+        "°c" | "degc" | "deg c" | "degrees c" | "c" => "c",
+        "km/h" | "kph" | "kmh" | "kmph" => "km/h",
+        "mph" | "mi/h" => "mph",
+        _ => return u,
+    }
+    .to_string()
+}
+
+/// Whether a column's unit and an axis's agree: either side giving none is not a disagreement here (the preview says so
+/// in `unchecked`; see `unit_known`).
 pub fn units_agree(column: &str, axis: &str) -> bool {
-    let a = axis.trim().to_lowercase();
+    let a = norm_unit(axis);
     match column_unit(column) {
-        Some(c) if !a.is_empty() => c == a,
+        Some(c) if !a.is_empty() => norm_unit(&c) == a,
         _ => true,
     }
+}
+
+/// Whether both a column and an axis name a unit, so that `units_agree` actually compared something.
+pub fn unit_known(column: &str, axis: &str) -> bool {
+    column_unit(column).is_some() && !axis.trim().is_empty()
+}
+
+/// The column for a quantity: the one whose name is exactly the word (before any unit in brackets), else the first whose
+/// name contains it; a column whose unit is none of `units` (normalized) is passed over, so `Engine speed target [rpm]`
+/// never stands in for `Engine speed [rpm]` and `Knock sensor [V]` is not a correction in degrees.
+fn pick(s: &Series, word: &str, units: &[&str]) -> Option<usize> {
+    let ok = |i: usize| match column_unit(&s.names[i]) {
+        Some(u) => units.is_empty() || units.contains(&norm_unit(&u).as_str()),
+        None => true,
+    };
+    let lower: Vec<String> = s.names.iter().map(|n| n.to_lowercase()).collect();
+    let has: Vec<usize> = (0..lower.len())
+        .filter(|i| lower[*i].contains(word) && ok(*i))
+        .collect();
+    has.iter()
+        .copied()
+        .find(|i| lower[*i].split(" [").next().unwrap_or("").trim() == word)
+        .or_else(|| has.first().copied())
 }
 
 fn span(m: &Map) -> f64 {
@@ -183,18 +227,38 @@ pub fn preview(
         }
     }
     let left = LeftOut::of(s);
-    let rpm_col = s.find(&["engine speed"]);
-    let load_col = s.find(&["engine load"]);
-    let knock_col = s.find(&["knock"]);
-    let loop_col = s.find(&["fuel system"]);
+    let rpm_col = pick(s, "engine speed", &["rpm"]);
+    let load_col = pick(s, "engine load", &["%"]);
+    let knock_col = pick(s, "knock", &["deg"]);
+    let loop_col = pick(s, "fuel system", &[]);
     let mut unchecked = Vec::new();
+    for (col, units, which) in [(x, x_units, "x"), (y, y_units, "y")] {
+        if let Some(c) = col {
+            if !unit_known(&s.names[c], units) {
+                unchecked.push(format!(
+                    "not checked: the unit of the {which} column \"{}\" against the axis's ({})",
+                    s.names[c],
+                    if column_unit(&s.names[c]).is_none() {
+                        "the column's name gives no unit in brackets"
+                    } else {
+                        "the definition gives the axis no unit"
+                    }
+                ));
+            }
+        }
+    }
     for (c, what) in [
         (load_col, "high-load points (no engine load column)"),
         (knock_col, "knock-correction points (no knock column)"),
         (loop_col, "open-loop points (no fuel system status column)"),
     ] {
-        if c.is_none() {
-            unchecked.push(format!("not checked: {what}"));
+        match c {
+            None => unchecked.push(format!("not checked: {what}")),
+            Some(c) if s.cols[c].iter().all(Option::is_none) => unchecked.push(format!(
+                "not checked: {what}: the column \"{}\" has no readings",
+                s.names[c]
+            )),
+            _ => {}
         }
     }
     let num = |c: Option<usize>, i: usize| s.cols.get(c?)?.get(i).copied().flatten();
@@ -219,9 +283,13 @@ pub fn preview(
     );
     // how many points are past each axis' end, by which end
     let mut ends = [(0usize, 0usize); 2];
+    let given: Vec<usize> = [x, y].into_iter().flatten().collect();
     for (k, (col, m)) in [(x, stock.x()), (y, stock.y())].into_iter().enumerate() {
         let Some(c) = col else { continue };
-        for i in (0..s.t.len()).filter(|i| !left.stopped[*i]) {
+        // only the rows `bin` counted: a row with no reading of the other axis is `missing`, not on the map
+        for i in (0..s.t.len())
+            .filter(|i| !left.stopped[*i] && given.iter().all(|g| num(Some(*g), *i).is_some()))
+        {
             if let Some(p) = num(Some(c), i).and_then(|v| m.place(v, Ends::Clamp)) {
                 match p.side {
                     Side::Before => ends[k].0 += 1,
@@ -243,6 +311,7 @@ pub fn preview(
     }
     let (s_span, e_span) = (span(stock), span(edited));
     let (rows, cols) = (stock.y().len(), stock.x().len());
+    let mut jumps = 0usize;
     let changed = |r: usize, c: usize| stock.value(r, c) != edited.value(r, c);
     for r in 0..rows {
         for c in 0..cols {
@@ -283,22 +352,51 @@ pub fn preview(
             // each step to a neighbor of an edited cell, once
             for (r2, c2) in [(r, c + 1), (r + 1, c)] {
                 if r2 < rows && c2 < cols {
-                    jump(&mut flags, stock, edited, (r, c), (r2, c2), e_span);
+                    jump(
+                        &mut flags,
+                        &mut jumps,
+                        stock,
+                        edited,
+                        (r, c),
+                        (r2, c2),
+                        e_span,
+                    );
                 }
             }
             for (r2, c2) in [(r.wrapping_sub(1), c), (r, c.wrapping_sub(1))] {
                 if r2 < rows && c2 < cols && !changed(r2, c2) {
-                    jump(&mut flags, stock, edited, (r2, c2), (r, c), e_span);
+                    jump(
+                        &mut flags,
+                        &mut jumps,
+                        stock,
+                        edited,
+                        (r2, c2),
+                        (r, c),
+                        e_span,
+                    );
                 }
             }
         }
+    }
+    if jumps > MAX_JUMPS {
+        unchecked.push(format!(
+            "only the first {MAX_JUMPS} of {jumps} jumps between neighbors are listed"
+        ));
     }
     let top_rpm = (0..s.t.len())
         .filter(|i| !left.stopped[*i])
         .filter_map(|i| num(rpm_col, i))
         .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
     if let Some(l) = ask.limiter {
+        let rpm_unit = rpm_col.and_then(|c| column_unit(&s.names[c]));
+        let bad_unit = (!ask.limiter_unit.trim().is_empty()
+            && norm_unit(ask.limiter_unit) != "rpm")
+            || rpm_unit.is_some_and(|u| norm_unit(&u) != "rpm");
         match top_rpm {
+            _ if bad_unit && l.edited > l.stock => unchecked.push(format!(
+                "not checked: the limiter against the drive (its unit is {:?}, not rpm like the engine speed column)",
+                ask.limiter_unit
+            )),
             Some(top) if l.edited > l.stock && l.edited > top => {
                 flags.push(Flag::LimiterPastLog {
                     stock: l.stock,
@@ -327,7 +425,19 @@ pub fn preview(
     })
 }
 
-fn jump(flags: &mut Vec<Flag>, stock: &Map, edited: &Map, a: At, b: At, e_span: f64) {
+/// Jump flags listed at most this many (a big table edited everywhere would otherwise list tens of thousands).
+pub const MAX_JUMPS: usize = 200;
+
+/// Each pair of neighbors is offered here once (by the edited cell's forward steps and its unedited backward ones).
+fn jump(
+    flags: &mut Vec<Flag>,
+    jumps: &mut usize,
+    stock: &Map,
+    edited: &Map,
+    a: At,
+    b: At,
+    e_span: f64,
+) {
     let es = (edited.value(b.0, b.1) - edited.value(a.0, a.1)).abs();
     let ss = (stock.value(b.0, b.1) - stock.value(a.0, a.1)).abs();
     let f = Flag::Jump {
@@ -336,8 +446,11 @@ fn jump(flags: &mut Vec<Flag>, stock: &Map, edited: &Map, a: At, b: At, e_span: 
         stock_step: ss,
         edited_step: es,
     };
-    if e_span > 0.0 && (es - ss) / e_span > JUMP && !flags.contains(&f) {
-        flags.push(f);
+    if e_span > 0.0 && (es - ss) / e_span > JUMP {
+        *jumps += 1;
+        if *jumps <= MAX_JUMPS {
+            flags.push(f);
+        }
     }
 }
 

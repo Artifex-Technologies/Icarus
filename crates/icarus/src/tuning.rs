@@ -191,6 +191,12 @@ fn constant(
 /// `icarus replay --def --stock --edited --log --map` (ICA-150): a drive through the stock and the edited table, with
 /// what looks risky flagged.
 pub fn cmd_replay(args: &crate::Args) -> Result<(), String> {
+    print!("{}", replay_text(args)?);
+    Ok(())
+}
+
+/// What `cmd_replay` prints.
+fn replay_text(args: &crate::Args) -> Result<String, String> {
     let need = |n: &str| {
         args.opt(n)
             .ok_or_else(|| format!("--{n} is needed\n{REPLAY_USAGE}"))
@@ -232,6 +238,14 @@ pub fn cmd_replay(args: &crate::Args) -> Result<(), String> {
             })
         })
         .transpose()?;
+    let limiter_unit = args
+        .opt("limiter")
+        .and_then(|l| def.element(l).ok())
+        .and_then(|e| match &e.kind {
+            icarus_core::def::Kind::Constant(d) => Some(d.units.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
     let path = crate::fuel::resolve(log, &drivelog::folders())?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let s = derived::extended(
@@ -242,6 +256,7 @@ pub fn cmd_replay(args: &crate::Args) -> Result<(), String> {
         x: args.opt("x"),
         y: args.opt("y"),
         limiter,
+        limiter_unit: &limiter_unit,
     };
     let (xu, yu) = (def.axis_units(&t.x), def.axis_units(&t.y));
     let p = preview::preview(&s, &ms, &me, xu, yu, &ask)?;
@@ -254,19 +269,15 @@ pub fn cmd_replay(args: &crate::Args) -> Result<(), String> {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    print!(
-        "{}",
-        preview::words(
-            &name,
-            &e.title,
-            &p,
-            &shown.x,
-            &shown.y,
-            [&col(ask.x), &col(ask.y)],
-            [xu, yu]
-        )
-    );
-    Ok(())
+    Ok(preview::words(
+        &name,
+        &e.title,
+        &p,
+        &shown.x,
+        &shown.y,
+        [&col(ask.x), &col(ask.y)],
+        [xu, yu],
+    ))
 }
 
 /// `icarus logs compare --by-calibration`: the drives pooled by the calibration each ran, the one that ran first the one
@@ -534,9 +545,12 @@ mod tests {
                 &["def", "stock", "edited", "log", "map", "x", "y", "limiter"],
             )
             .unwrap();
-            super::cmd_replay(&args)
+            super::replay_text(&args)
         };
-        assert!(words("engine speed", "engine load").is_ok());
+        let out = words("engine speed", "engine load").unwrap();
+        assert!(out.contains("not an engine simulation"), "{out}");
+        assert!(out.contains("Never visited"), "{out}");
+        assert!(out.contains("Limiter raised from 4000 to 7000"), "{out}");
         let e = words("engine speed", "engine speed").unwrap_err();
         assert!(e.contains("nothing is converted"), "{e}");
     }

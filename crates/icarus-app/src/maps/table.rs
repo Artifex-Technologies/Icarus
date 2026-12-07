@@ -340,7 +340,7 @@ pub(crate) fn element_view(
                                             rom.read(at, t.z.cell).ok()
                                                 != rom.read_original(at, t.z.cell).ok()
                                         });
-                                    let flagged = overlay.as_ref().map(|o| &o.notes[r][c]);
+                                    let flagged = overlay.as_ref().map(|o| &o.shown.notes[r][c]);
                                     let chosen = *cell == Some((r, c));
                                     let in_block = chosen_block.is_some_and(|b| b.contains((r, c)));
                                     let frame = egui::Frame::new()
@@ -389,7 +389,10 @@ pub(crate) fn element_view(
                                                 }
                                             }
                                             if let Some(o) = &overlay {
-                                                text.push_str(&format!("\n{} pts", o.hits[r][c]));
+                                                text.push_str(&format!(
+                                                    "\n{} pts",
+                                                    o.shown.preview.hits[r][c]
+                                                ));
                                             }
                                             ui.label(
                                                 RichText::new(text).color(Color32::WHITE).small(),
@@ -501,18 +504,58 @@ pub(crate) struct Drive {
     x: Option<usize>,
     y: Option<usize>,
     /// The result for the table, columns and values it was worked out for.
-    cached: Option<(
-        DriveKey,
-        Result<icarus_obd::drivelog::preview::Preview, String>,
-    )>,
+    cached: Option<(DriveKey, Result<Rc<DriveShown>, String>)>,
+}
+
+impl Drive {
+    /// The flags' words under each cell, when a preview has been worked out (tests).
+    #[cfg(test)]
+    pub(crate) fn notes(&self) -> Option<&Vec<Vec<Vec<String>>>> {
+        match &self.cached.as_ref()?.1 {
+            Ok(s) => Some(&s.notes),
+            Err(_) => None,
+        }
+    }
+}
+
+/// A preview with what is shown of it, worked out once (not every frame).
+struct DriveShown {
+    preview: icarus_obd::drivelog::preview::Preview,
+    /// The flags that are about each cell, in words.
+    notes: Vec<Vec<Vec<String>>>,
+    /// The flags that are about no cell (the axes, the limiter), in words.
+    general: Vec<String>,
+}
+
+/// The largest recording the overlay reads on the window's thread.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Each flag's words, under the cells it is about; those about no cell apart.
+fn notes_grid(
+    p: &icarus_obd::drivelog::preview::Preview,
+    xl: &[String],
+    yl: &[String],
+    rows: usize,
+    cols: usize,
+) -> (Vec<Vec<Vec<String>>>, Vec<String>) {
+    let mut notes = vec![vec![Vec::new(); xl.len().max(cols)]; yl.len().max(rows)];
+    let mut general = Vec::new();
+    for f in &p.flags {
+        let text = icarus_obd::drivelog::preview::flag_words(f, xl, yl);
+        if f.cells().is_empty() {
+            general.push(text.clone());
+        }
+        for (r, c) in f.cells() {
+            notes[r][c].push(text.clone());
+        }
+    }
+    (notes, general)
 }
 
 type DriveKey = (usize, Option<usize>, Option<usize>, Vec<Vec<f64>>);
 
 struct Overlay {
-    hits: Vec<Vec<usize>>,
-    /// The flags that are about each cell, in words.
-    notes: Vec<Vec<Vec<String>>>,
+    shown: Rc<DriveShown>,
 }
 
 /// The drive overlay's controls above the cells and, with the columns chosen, what it shows in them.
@@ -548,19 +591,36 @@ fn drive_overlay(
         return None;
     }
     if look.drive.is_none() {
+        let too_big = path
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() > MAX_LOG_BYTES);
         let series = path
+            .filter(|_| !too_big)
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| icarus_obd::drivelog::series(&text).ok());
         let Some(series) = series else {
-            ui.colored_label(pal.red, "The last recording could not be read.");
+            ui.colored_label(
+                pal.red,
+                if too_big {
+                    "The last recording is too big for the overlay (over 32 MiB): use icarus replay."
+                } else {
+                    "The last recording could not be read."
+                },
+            );
             return None;
         };
         // a column is chosen for an axis here only when exactly one carries the axis's unit; the user can change it
+        // (and not for two axes of the same unit: one column on both is a diagonal)
+        let same =
+            preview::norm_unit(def.axis_units(&t.x)) == preview::norm_unit(def.axis_units(&t.y));
         let by_unit = |axis: &icarus_core::def::Axis| {
-            let u = def.axis_units(axis).trim().to_lowercase();
+            let u = preview::norm_unit(def.axis_units(axis));
             let hits: Vec<usize> = (0..series.names.len())
                 .filter(|i| {
-                    !u.is_empty() && preview::column_unit(&series.names[*i]) == Some(u.clone())
+                    !same
+                        && !u.is_empty()
+                        && preview::column_unit(&series.names[*i])
+                            .is_some_and(|c| preview::norm_unit(&c) == u)
                 })
                 .collect();
             (hits.len() == 1).then(|| hits[0])
@@ -621,7 +681,9 @@ fn drive_overlay(
         let ask = preview::Ask {
             x: drive.x.map(|i| drive.series.names[i].as_str()),
             y: drive.y.map(|i| drive.series.names[i].as_str()),
+            // the limiter is a constant, not on this table: only `icarus replay --limiter` checks it
             limiter: None,
+            limiter_unit: "",
         };
         // the column is named exactly (its own full name), so it is the one found
         let r = preview::preview(
@@ -632,6 +694,14 @@ fn drive_overlay(
             def.axis_units(&t.y),
             &ask,
         );
+        let r = r.map(|preview| {
+            let (notes, general) = notes_grid(&preview, xl, yl, t.z.rows, t.z.cols);
+            Rc::new(DriveShown {
+                preview,
+                notes,
+                general,
+            })
+        });
         drive.cached = Some((key, r));
     }
     match &drive.cached.as_ref()?.1 {
@@ -639,7 +709,8 @@ fn drive_overlay(
             ui.colored_label(pal.red, e);
             None
         }
-        Ok(p) => {
+        Ok(shown) => {
+            let p = &shown.preview;
             ui.label(RichText::new(format!(
                 "{} points on the map, {} past an end of an axis, {} left out (engine not running or no reading). \
                  Each cell shows its points; red outline: flagged.",
@@ -647,22 +718,14 @@ fn drive_overlay(
                 p.outside,
                 p.stopped + p.missing
             )));
-            let mut notes = vec![vec![Vec::new(); xl.len().max(t.z.cols)]; yl.len().max(t.z.rows)];
-            for f in &p.flags {
-                let text = preview::flag_words(f, xl, yl);
-                if f.cells().is_empty() {
-                    ui.label(RichText::new(&text).color(pal.amber).small());
-                }
-                for (r, c) in f.cells() {
-                    notes[r][c].push(text.clone());
-                }
+            for text in &shown.general {
+                ui.label(RichText::new(text).color(pal.amber).small());
             }
             for u in &p.unchecked {
                 ui.label(RichText::new(u).weak().small());
             }
             Some(Overlay {
-                hits: p.hits.clone(),
-                notes,
+                shown: Rc::clone(shown),
             })
         }
     }
@@ -671,6 +734,39 @@ fn drive_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_are_put_under_their_cells_and_the_general_ones_apart() {
+        use icarus_obd::drivelog::preview::{Flag, Preview};
+        let p = Preview {
+            hits: vec![vec![0, 0]; 2],
+            counted: 0,
+            outside: 0,
+            missing: 0,
+            stopped: 0,
+            top_rpm: None,
+            flags: vec![
+                Flag::Unvisited {
+                    at: (1, 0),
+                    stock: 1.0,
+                    edited: 2.0,
+                },
+                Flag::OutsideAxes {
+                    axis: "x",
+                    before: 1,
+                    after: 0,
+                },
+            ],
+            unchecked: vec![],
+        };
+        let (x, y): (Vec<String>, Vec<String>) =
+            (vec!["1".into(), "2".into()], vec!["5".into(), "6".into()]);
+        let (notes, general) = notes_grid(&p, &x, &y, 2, 2);
+        assert!(notes[1][0][0].contains("Never visited"), "{notes:?}");
+        assert!(notes[0][0].is_empty() && notes[0][1].is_empty() && notes[1][1].is_empty());
+        assert_eq!(general.len(), 1);
+        assert!(general[0].contains("Outside the axes"));
+    }
 
     #[test]
     fn changes_are_signed_and_colored_by_size() {

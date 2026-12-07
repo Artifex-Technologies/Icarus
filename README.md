@@ -535,8 +535,13 @@ the axes (the table holds its edge value there), large changes (over 10 % of the
 the edit made, a limiter raised past any engine speed logged, and edited cells whose points were open-loop,
 knock-correcting or at high load (80 % or more). `--x` and `--y` map the recording's columns to the axes explicitly; the
 unit in brackets at the end of a column's name must be the axis's unit, or it is refused (nothing is converted quietly).
-Files are read only. On the Maps page, a table's "Drive overlay" does the same for the last recording: each cell shows its
-points, flagged cells are outlined red and say why when pointed at.
+A column with no unit in its name, or an axis with no unit in the definition, is mapped but listed as "not checked"; a few
+spellings of a unit (`rev/min` for `rpm`, `°F` for `degF`, `percent` for `%`) count as the same. The engine speed, load,
+knock and fuel system columns are found by their exact name first, and one in another unit (`Knock sensor [V]`) is passed
+over. Files are read only. On the Maps page, a table's "Drive overlay" does the same for the last recording (up to 32 MiB):
+each cell shows its points, flagged cells are outlined red and say why when pointed at. It is not the same in every way:
+the overlay does not check a limiter (that is `--limiter` on the command only), and its "stock" is the image's original
+bytes as opened, not a stock file you choose (the command takes `--stock`).
 
 ### A drive on a table's own axes
 
