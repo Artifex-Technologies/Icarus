@@ -718,7 +718,7 @@ impl<F: Frames> CanLink<F> {
                             2,
                         )
                     };
-                    if n < room || d.len() < room {
+                    if n < room || n > crate::isotpfd::MAX_LEN || d.len() < room {
                         Some(format!("{} first frame of a {n}-byte message", sender(id)))
                     } else if open.iter().any(|o| o.from == id) {
                         Some(format!(
@@ -1179,6 +1179,9 @@ impl Frames for SimBus {
                 } else {
                     (((pci as usize & 0x0F) << 8) | d[1] as usize, 2)
                 };
+                if len > crate::isotpfd::MAX_LEN {
+                    return Ok(());
+                }
                 self.incoming = Some(Incoming {
                     to: f.id,
                     ext,

@@ -120,7 +120,7 @@ fn part(b: &[u8]) -> Result<Part<'_>, &'static str> {
             } else {
                 (n12, 2)
             };
-            if len <= 7 {
+            if len <= 7 || len > MAX_LEN {
                 return Err("a first frame whose length does not fit");
             }
             Ok(Part::First {
@@ -147,7 +147,15 @@ pub enum Fed {
     Broken(&'static str),
 }
 
+/// The longest message taken in (the classic limit is 4095; a bus watch must not grow without bound on a hostile length).
+pub const MAX_LEN: usize = 64 * 1024;
+/// A message left open this long is dropped.
+const STALE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Most messages open at once; the oldest goes first.
+const MAX_OPEN: usize = 64;
+
 struct Open {
+    at: std::time::Instant,
     buf: Vec<u8>,
     len: usize,
     next: u8,
@@ -166,10 +174,20 @@ impl<K: Ord> Default for Reassembler<K> {
     }
 }
 
-impl<K: Ord> Reassembler<K> {
+impl<K: Ord + Clone> Reassembler<K> {
     /// Whether a message from `key` is part way through.
     pub fn is_open(&self, key: &K) -> bool {
         self.open.contains_key(key)
+    }
+
+    /// Drops messages left open longer than `age` before `now`.
+    fn forget_stale(&mut self, now: std::time::Instant, age: std::time::Duration) {
+        self.open.retain(|_, o| now.duration_since(o.at) < age);
+    }
+
+    /// How many messages are part way through.
+    pub fn open_count(&self) -> usize {
+        self.open.len()
     }
 
     /// One frame's bytes (the data field, padding included) from `key`.
@@ -186,9 +204,21 @@ impl<K: Ord> Reassembler<K> {
             }
             Ok(Part::First { len, data }) => {
                 let take = data.len().min(len);
+                self.forget_stale(std::time::Instant::now(), STALE);
+                if !self.open.contains_key(&key) && self.open.len() >= MAX_OPEN {
+                    let oldest = self
+                        .open
+                        .iter()
+                        .min_by_key(|(_, o)| o.at)
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = oldest {
+                        self.open.remove(&k);
+                    }
+                }
                 self.open.insert(
                     key,
                     Open {
+                        at: std::time::Instant::now(),
                         buf: data[..take].to_vec(),
                         len,
                         next: 1,
@@ -222,6 +252,27 @@ impl<K: Ord> Reassembler<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_first_frame_length_is_refused_and_open_messages_are_bounded() {
+        let mut r: Reassembler<u32> = Reassembler::default();
+        let mut huge = vec![0x10, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        huge.resize(12, 0);
+        assert!(matches!(r.feed(1, &huge), Fed::Broken(_)));
+        assert!(!r.is_open(&1));
+        let mut ok = vec![0x10, 0x00, 0x00, 0x00, 0x10, 0x00];
+        ok.resize(12, 0);
+        assert_eq!(r.feed(1, &ok), Fed::Partial);
+        for k in 0..500u32 {
+            r.feed(k, &ok);
+        }
+        assert!(r.open_count() <= MAX_OPEN);
+        r.forget_stale(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            STALE,
+        );
+        assert_eq!(r.open_count(), 0);
+    }
 
     #[test]
     fn the_length_codes() {

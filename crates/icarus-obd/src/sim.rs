@@ -2036,14 +2036,24 @@ impl SimCar {
     }
 
     /// What the engine computer of a vehicle older than CAN (`pre_can`) answers to an OBD-II request, as the data bytes of
-    /// its one message (service 06 in the form before CAN's): for a simulated K-line (`kline::SimEcu`), which frames them
-    /// itself. None where the computer has nothing to say, as an ELM327 would show NO DATA.
-    pub fn legacy_payload(&mut self, req: &[u8]) -> Option<Vec<u8>> {
+    /// its messages (service 06 gives one per result) (service 06 in the form before CAN's): for a simulated K-line (`kline::SimEcu`), which frames them
+    /// itself. Empty where the computer has nothing to say, as an ELM327 would show NO DATA.
+    pub fn legacy_payloads(&mut self, req: &[u8]) -> Vec<Vec<u8>> {
         self.tick += 1;
         match req {
-            [0x06, tid] => legacy_06(*tid).into_iter().next(),
-            _ => self.broadcast(req).into_iter().next().map(|(_, p)| p),
+            [0x06, tid] => legacy_06(*tid),
+            _ => self
+                .broadcast(req)
+                .into_iter()
+                .take(1)
+                .map(|(_, p)| p)
+                .collect(),
         }
+    }
+
+    /// The ELM327 protocol number of a pre-CAN car (`pre_can`): 1-2 J1850, 3 ISO 9141-2, 4-5 ISO 14230.
+    pub fn legacy_protocol(&self) -> Option<u8> {
+        self.legacy.map(|l| l.0)
     }
 
     /// The gateway whose modules take an address byte first in each frame (Toyota's 750), on this layout.

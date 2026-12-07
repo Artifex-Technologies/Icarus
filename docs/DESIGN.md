@@ -2020,7 +2020,7 @@ the adapter's memory).
   echo taken off, the waits P2, P2* after a 7F xx 78, P3 and a TesterPresent inside it, a new init when the session ran out).
   `FtdiKline` carries it on a generic FTDI cable (10400 baud through termios2, a 1 ms latency timer, a fast init as one 0x00
   at 360 baud, a five-baud init on the break line, 200 ms a bit), tested only over `FakeSerial` with `SimEcu` behind it, on
-  a virtual clock: nothing opens a real port, and no real vehicle has confirmed it. The link refuses what
+  a virtual clock: nothing opens a real port, and no real vehicle has confirmed it. Known gaps: the sync byte after a five-baud init is read at a fixed 10400 baud (its timing is not measured, and no B4800 is set), so an ISO 9141 module at 9600 baud or Subaru's 4800 fails the init on real hardware; `LinuxSerial` has never run against a cable. A garbled message is skipped and the good answers kept; an ISO 9141 message is cut at 260 bytes and a request reads at most 16 answers. `KnownBus::resolve(profile, record)` is the rule: CAN or J1850 from either source wins over K-line, and a record's protocol number is only a hint (it can come from another vehicle's session). The link refuses what
   `lock::changes_vehicle` names before it reaches the line, as every link does, and never starts an init for a vehicle that
   is not known to be on the K-line (`KnownBus`: its profile or record says so): a CAN vehicle's pin 7 is not for init patterns
   (Toyota's is the SIL, tied to occupant-detection and transponder-key modules), nor is a J1850 vehicle's. Modules by their

@@ -19,7 +19,9 @@
 //! start bit and eight zeros, then the stop bit high), a five-baud init is the break line (TIOCSBRK/TIOCCBRK) held low or
 //! released for 200 ms a bit, the address' bits least significant first between a start bit and a stop bit, and the
 //! cable's wiring echoes every byte sent, which is read back and taken off (a different byte is another device on the
-//! line). Not here: addressing a module on the K-line by its own address (`ModuleAddr` and `Reach` waiting for ICA-108's
+//! line). Not yet measured on real hardware: the sync byte (0x55) is read at a fixed 10400 baud, so an ISO 9141 module that
+//! sends at 9600 (or Subaru's 4800) fails the five-baud init: the sync byte's timing is not measured and no B4800 is set.
+//! `LinuxSerial` has not been run against a real cable, so the LOG confirmation waits. Not here: addressing a module on the K-line by its own address (`ModuleAddr` and `Reach` waiting for ICA-108's
 //! fence, so `request_to` is refused), and writing to a module over the K-line (nothing of the kind is allowed through).
 
 use crate::elm::{Answer, ObdError, Protocol};
@@ -72,6 +74,23 @@ impl KnownBus {
             "can" | "hs-can" | "ms-can" | "can-fd" | "doip" => KnownBus::Can,
             "j1850" | "j1850-pwm" | "j1850-vpw" => KnownBus::J1850,
             _ => KnownBus::Unknown,
+        }
+    }
+
+    /// Both sources together: a CAN or J1850 answer from either one wins over K-line (the record's protocol number can be
+    /// stale or come from another vehicle's ELM session, so it is only a hint), then K-line from either, else unknown.
+    pub fn resolve(profile: Option<&str>, record: Option<&crate::record::Record>) -> KnownBus {
+        let p = profile.map_or(KnownBus::Unknown, KnownBus::from_profile);
+        let r = record.map_or(KnownBus::Unknown, KnownBus::from_record);
+        for k in [p, r] {
+            if matches!(k, KnownBus::Can | KnownBus::J1850) {
+                return k;
+            }
+        }
+        if p == KnownBus::Kline || r == KnownBus::Kline {
+            KnownBus::Kline
+        } else {
+            KnownBus::Unknown
         }
     }
 
@@ -301,8 +320,11 @@ impl<T: Transport> KwpLink<T> {
         match self.mode {
             // no length in an ISO 9141-2 message: it ends where the module stops sending for longer than P1
             Mode::Iso9141 => {
-                while let Some(b) = self.t.recv(p1)? {
-                    buf.push(b);
+                while buf.len() < MAX_ISO9141 {
+                    match self.t.recv(p1)? {
+                        Some(b) => buf.push(b),
+                        None => break,
+                    }
                 }
             }
             Mode::Kwp => {
@@ -441,14 +463,23 @@ impl<T: Transport> KwpLink<T> {
         self.sent
             .push_back((Instant::now(), FUNCTIONAL as u32, data.to_vec()));
         let (mut answers, mut pending, mut waits) = (Vec::new(), false, 0);
-        loop {
+        let (mut reads, mut garbled) = (0, None);
+        while reads < MAX_ANSWERS + 20 && answers.len() < MAX_ANSWERS {
+            reads += 1;
             let wait = if pending {
                 self.timing.p2_star
             } else {
                 self.timing.p2
             };
-            let Some((src, d)) = self.read_message(wait)? else {
-                break;
+            let (src, d) = match self.read_message(wait) {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                // one garbled message does not take the good ones already read with it
+                Err(e @ ObdError::Garbled(_)) => {
+                    garbled = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             self.ecu = src;
             if d.len() >= 3 && d[0] == 0x7F && d[1] == data[0] && d[2] == 0x78 && waits < 20 {
@@ -462,11 +493,17 @@ impl<T: Transport> KwpLink<T> {
             });
         }
         if answers.is_empty() {
-            return Err(ObdError::NoData);
+            return Err(garbled.unwrap_or(ObdError::NoData));
         }
         Ok(answers)
     }
 }
+
+/// The longest ISO 9141-2 message read (a header, up to 255 data bytes would be more than any answer; a line that never goes
+/// quiet is cut here).
+const MAX_ISO9141: usize = 260;
+/// The most messages one request reads back (a module streaming answers does not hold the call).
+const MAX_ANSWERS: usize = 16;
 
 /// How many bytes an ISO 14230 header takes before the data, by its format byte: the format byte, the target and source
 /// addresses when the format says they are there (its top two bits not both 0).
@@ -736,7 +773,11 @@ impl Serial for LinuxSerial {
         while !left.is_empty() {
             let n = unsafe { libc::write(self.fd.as_raw_fd(), left.as_ptr().cast(), left.len()) };
             if n < 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
             }
             left = &left[n as usize..];
         }
@@ -872,6 +913,13 @@ impl SimEcu {
         }
     }
 
+    /// A module of this car on the line its protocol number says (3 is ISO 9141-2, 4 and 5 are ISO 14230; a car with no
+    /// legacy protocol is taken as ISO 14230).
+    pub fn for_car(car: crate::sim::SimCar) -> SimEcu {
+        let iso = car.legacy_protocol() == Some(3);
+        SimEcu::new(car, iso)
+    }
+
     fn keywords(&self) -> [u8; 2] {
         if self.iso9141 {
             [0x08, 0x08]
@@ -977,20 +1025,29 @@ impl SimEcu {
         }
         self.last = now;
         let svc = data[0];
-        let payload = match svc {
-            0x3E if !self.iso9141 => Some(vec![0x7E]),
-            0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x09 | 0x0A => self.car.legacy_payload(&data),
-            _ => Some(vec![0x7F, svc, 0x11]),
+        let payloads = match svc {
+            0x3E if !self.iso9141 => vec![vec![0x7E]],
+            0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x09 | 0x0A => {
+                self.car.legacy_payloads(&data)
+            }
+            _ => vec![vec![0x7F, svc, 0x11]],
         };
-        let Some(p) = payload else { return vec![] };
-        let real = (Duration::from_millis(30), reply(self, &p));
-        match self.pending.take() {
-            Some(after) => vec![
-                (Duration::from_millis(30), reply(self, &[0x7F, svc, 0x78])),
-                (after, real.1),
-            ],
-            None => vec![real],
+        if payloads.is_empty() {
+            return vec![];
         }
+        let mut out: Vec<(Duration, Vec<u8>)> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Duration::from_millis(30 + 20 * i as u64), reply(self, p)))
+            .collect();
+        if let Some(after) = self.pending.take() {
+            out[0].0 = after;
+            out.insert(
+                0,
+                (Duration::from_millis(30), reply(self, &[0x7F, svc, 0x78])),
+            );
+        }
+        out
     }
 
     fn frame(&self, d: &[u8]) -> Vec<u8> {
@@ -1168,7 +1225,12 @@ mod tests {
     }
 
     fn line(n: u8, iso9141: bool) -> FtdiKline<FakeSerial> {
-        FtdiKline::new(FakeSerial::new(SimEcu::new(SimCar::pre_can(n), iso9141))).unwrap()
+        let ecu = SimEcu::for_car(SimCar::pre_can(n));
+        assert_eq!(
+            ecu.iso9141, iso9141,
+            "the sim's line follows the car's protocol"
+        );
+        FtdiKline::new(FakeSerial::new(ecu)).unwrap()
     }
 
     fn fast() -> KwpLink<FtdiKline<FakeSerial>> {
@@ -1315,9 +1377,155 @@ mod tests {
         );
         assert!(sim(&mut l).events.len() >= before);
         assert!(l.request(&[0x01, 0x0C]).is_ok(), "reads go");
+        // KWP2000's writing services are refused too (they are not on the allow-list of reads)
+        let heard = sim(&mut l).ecu.heard.len();
+        for w in [
+            &[0x14u8, 0xFF, 0x00][..],
+            &[0x2E, 0x01, 0x02],
+            &[0x3B, 0x01, 0x02],
+            &[0x31, 0x01],
+            &[0x27, 0x01],
+            &[0x34, 0x00],
+        ] {
+            assert!(crate::lock::changes_vehicle(w), "{w:02X?}");
+            let e = l.request(w).unwrap_err();
+            assert!(matches!(e, ObdError::ReadOnly(_)), "{w:02X?}: {e}");
+        }
+        // (each check reads the VIN to know whose switch to look at; no write service went out)
+        assert!(
+            sim(&mut l).ecu.heard[heard..]
+                .iter()
+                .all(|h| !crate::lock::changes_vehicle(&h.1)),
+            "{:?}",
+            sim(&mut l).ecu.heard
+        );
         crate::lock::switch_for_test(&[]);
         // a session read-only is refused too, VIN or not
-        crate::lock::switch_for_test(&[]);
+        let mut l = fast();
+        crate::lock::hold_session_read_only();
+        let heard = sim(&mut l).ecu.heard.len();
+        let e = l.request(&[0x04]).unwrap_err();
+        assert!(matches!(e, ObdError::ReadOnly(_)), "{e}");
+        assert!(sim(&mut l).ecu.heard[heard..]
+            .iter()
+            .all(|h| !crate::lock::changes_vehicle(&h.1)));
+    }
+
+    /// The bus a vehicle is on, from its profile and record together: CAN or J1850 from either wins over K-line.
+    #[test]
+    fn a_known_can_vehicle_is_never_taken_for_k_line() {
+        let mut r = crate::record::Record {
+            last_protocol: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(KnownBus::resolve(None, Some(&r)), KnownBus::Kline);
+        assert_eq!(KnownBus::resolve(Some("kwp2000"), None), KnownBus::Kline);
+        assert_eq!(KnownBus::resolve(Some("hs-can"), Some(&r)), KnownBus::Can);
+        assert_eq!(KnownBus::resolve(Some("j1850"), Some(&r)), KnownBus::J1850);
+        r.last_protocol = Some(7);
+        assert_eq!(KnownBus::resolve(Some("kline"), Some(&r)), KnownBus::Can);
+        assert_eq!(KnownBus::resolve(None, None), KnownBus::Unknown);
+        assert_eq!(KnownBus::resolve(Some("?"), Some(&r)), KnownBus::Can);
+    }
+
+    /// Service 06 on the simulated K-line gives every result of a test, and the sim's line follows the car's protocol.
+    #[test]
+    fn the_sim_gives_every_result_of_a_test() {
+        let mut ecu = SimEcu::for_car(SimCar::pre_can(5));
+        assert!(!ecu.iso9141);
+        assert!(SimEcu::for_car(SimCar::pre_can(3)).iso9141);
+        let all = ecu.car.legacy_payloads(&[0x06, 0x01]);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1][2], 0x02);
+    }
+
+    /// A transport that plays bytes from a script (and an endless stream when `stream` is set).
+    struct Script {
+        bytes: VecDeque<u8>,
+        stream: bool,
+        sent: Vec<u8>,
+    }
+    impl Transport for Script {
+        fn fast_init(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn five_baud_init(&mut self, _: u8) -> io::Result<()> {
+            Ok(())
+        }
+        fn send(&mut self, b: &[u8]) -> io::Result<()> {
+            self.sent.extend_from_slice(b);
+            Ok(())
+        }
+        fn recv(&mut self, _: Duration) -> io::Result<Option<u8>> {
+            Ok(if self.stream {
+                Some(0x41)
+            } else {
+                self.bytes.pop_front()
+            })
+        }
+        fn pause(&mut self, _: Duration) {}
+        fn now(&self) -> Duration {
+            Duration::from_secs(100)
+        }
+        fn name(&self) -> String {
+            "script".into()
+        }
+    }
+
+    fn scripted(mode: Mode, bytes: &[u8], stream: bool) -> KwpLink<Script> {
+        KwpLink {
+            t: Script {
+                bytes: bytes.iter().copied().collect(),
+                stream,
+                sent: vec![],
+            },
+            timing: Timing::default(),
+            init: Init::Fast,
+            mode,
+            protocol: Protocol::KwpFast,
+            up: true,
+            last: Duration::ZERO,
+            ecu: 0,
+            inits: 1,
+            sent: VecDeque::new(),
+        }
+    }
+
+    fn kwp_msg(src: u8, d: &[u8], good: bool) -> Vec<u8> {
+        let mut m = vec![0x80 | d.len() as u8, 0xF1, src];
+        m.extend_from_slice(d);
+        let c = checksum(&m);
+        m.push(if good { c } else { c ^ 0xFF });
+        m
+    }
+
+    /// A line that streams bytes never ends an ISO 9141 read: it is cut, and a garbled message keeps the good ones.
+    #[test]
+    fn a_stream_and_a_garbled_message_do_not_hang_or_lose_answers() {
+        let mut l = scripted(Mode::Iso9141, &[], true);
+        let e = l.read_message(Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(e, ObdError::Garbled(_)), "{e}");
+
+        let mut bytes = kwp_msg(0x10, &[0x41, 0x00, 0xBE], false);
+        bytes.extend(kwp_msg(0x18, &[0x41, 0x00, 0x80], true));
+        let mut l = scripted(Mode::Kwp, &bytes, false);
+        let a = l.exchange(&[0x01, 0x00]).unwrap();
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].from, "18");
+        // only garbage: the error says so
+        let bytes = kwp_msg(0x10, &[0x41, 0x00], false);
+        let mut l = scripted(Mode::Kwp, &bytes, false);
+        assert!(matches!(
+            l.exchange(&[0x01, 0x00]),
+            Err(ObdError::Garbled(_))
+        ));
+        // a module that never stops answering is read for only so many messages
+        let mut bytes = Vec::new();
+        for _ in 0..40 {
+            bytes.extend(kwp_msg(0x10, &[0x41, 0x00], true));
+        }
+        let mut l = scripted(Mode::Kwp, &bytes, false);
+        assert_eq!(l.exchange(&[0x01, 0x00]).unwrap().len(), MAX_ANSWERS);
     }
 
     /// ICA-169: a K-line init goes only to a vehicle known to be on the K-line: one recorded or profiled as CAN (or J1850),
