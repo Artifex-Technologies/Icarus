@@ -70,6 +70,28 @@ pub fn drive_set(offered: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (fast, rest)
 }
 
+/// Barometric pressure (PID 33) feeds the estimated elevation column. It is not read in turn with the other values: it is
+/// asked on a slow, fixed schedule of its own (ICA-252), at least this often (seconds), one more request in that sweep and
+/// no change to how often the others come. It is kept out of the pruning of values that never answered.
+pub const BARO_PID: u8 = 0x33;
+pub const BARO_EVERY_S: f64 = 60.0;
+/// Until the first answer to PID 33 comes, it is asked again this often (seconds), so a sweep that failed does not hold
+/// the first elevation back a whole minute.
+pub const BARO_RETRY_S: f64 = 10.0;
+
+/// The reading to take from a value's answers: the engine computer's (7E8) when it answered, else the first.
+fn preferred(r: &[j1979::Reading]) -> Option<&j1979::Reading> {
+    r.iter().find(|x| x.from == "7E8").or(r.first())
+}
+
+/// Engine speed from a sweep's answers, taken from the engine computer's answer as `preferred` does.
+fn rpm_of(v: &[(u8, Vec<j1979::Reading>)]) -> Option<f64> {
+    v.iter()
+        .find(|x| x.0 == 0x0C)
+        .and_then(|x| preferred(&x.1))
+        .map(|r| r.value)
+}
+
 /// Engine speed at or above this is the engine running (a cranking engine turns at 150-300 rpm).
 pub const RUNNING_RPM: f64 = 400.0;
 
@@ -1153,6 +1175,11 @@ pub struct Recorder {
     pub fast: Vec<u8>,
     pub rest: Vec<u8>,
     rest_at: usize,
+    /// Whether the vehicle offers barometric pressure (read on its own schedule, `BARO_EVERY_S`), and when it was last asked.
+    baro_offered: bool,
+    baro_asked: Option<f64>,
+    /// Whether PID 33 has answered yet: until it has, it is asked every `BARO_RETRY_S`, after that every `BARO_EVERY_S`.
+    baro_heard: bool,
     unanswered: prune::Unanswered,
     modules: Option<Modules>,
     gps: Option<gps::Follower>,
@@ -1162,7 +1189,7 @@ pub struct Recorder {
     value_cols: Vec<(usize, String)>,
     names: Vec<String>,
     /// The column of the elevation estimated from barometric pressure (ICA-243), when the vehicle offers PID 33, and the
-    /// latest reading (kPa, when): PID 33 is read in turn, so a row uses the last one within `BARO_HOLD_S`.
+    /// latest reading (kPa, when): PID 33 is read every `BARO_EVERY_S`, so a row uses the last one within `BARO_HOLD_S`.
     baro_col: Option<usize>,
     baro: Option<(f64, f64)>,
     head: Vec<String>,
@@ -1283,13 +1310,16 @@ impl Recorder {
         if let Some(g) = &gps {
             g.fix_within(GPS_FIX_WAIT);
         }
-        let (fast, rest) = drive_set(&plan.offered);
+        let (fast, mut rest) = drive_set(&plan.offered);
         let pids: Vec<u8> = fast
             .iter()
             .chain(&rest)
             .copied()
             .filter(|p| j1979::pid(*p).is_some())
             .collect();
+        // barometric pressure has its own schedule: out of the turn (and so out of the pruning)
+        let baro_offered = rest.contains(&BARO_PID);
+        rest.retain(|p| *p != BARO_PID);
         let mut names: Vec<String> = pids
             .iter()
             .filter_map(|p| j1979::pid(*p))
@@ -1348,6 +1378,9 @@ impl Recorder {
             names,
             baro_col,
             baro: None,
+            baro_offered,
+            baro_asked: None,
+            baro_heard: false,
             head,
             dir: plan.dir,
             stamp: stamp(),
@@ -1483,6 +1516,8 @@ impl Recorder {
         }
         // a pressure read in the last part says nothing about this one
         self.baro = None;
+        self.baro_asked = None;
+        self.baro_heard = false;
         let no = self.part_no + 1;
         // the file's name says when its rows begin (a recording that waits for its first row: when that came)
         let stamp = if no == 1 { stamp() } else { self.stamp.clone() };
@@ -1599,6 +1634,15 @@ impl Recorder {
         Ok(std::mem::take(&mut self.closed))
     }
 
+    /// Seconds between two asks of PID 33 now.
+    fn baro_gap(&self) -> f64 {
+        if self.baro_heard {
+            BARO_EVERY_S
+        } else {
+            BARO_RETRY_S
+        }
+    }
+
     /// One sweep at `t` seconds (any clock that goes on through the recording): the fast values and `extra` (values the
     /// live view wants besides), two of the rest in turn, a module request when one is due; a row written when anything
     /// answered. An adapter error is returned as it is (the caller tries again, or opens the adapter again): nothing is
@@ -1617,6 +1661,16 @@ impl Recorder {
                 ask.push(*p);
             }
         }
+        // barometric pressure: on its own slow schedule, one request more in the sweep it falls due
+        if self.baro_offered
+            && !ask.contains(&BARO_PID)
+            && self
+                .baro_asked
+                .is_none_or(|a| !(0.0..self.baro_gap()).contains(&(t - a)))
+        {
+            ask.push(BARO_PID);
+        }
+        let baro_sent = ask.contains(&BARO_PID);
         let mut turn = Vec::new();
         for _ in 0..self.rest.len().min(2) {
             let p = self.rest[self.rest_at % self.rest.len()];
@@ -1630,7 +1684,7 @@ impl Recorder {
         match j1979::read_many(link, &ask) {
             Ok(all) => {
                 for (pid, r) in all {
-                    if let Some(x) = r.iter().find(|x| x.from == "7E8").or(r.first()) {
+                    if let Some(x) = preferred(&r) {
                         s.values.push((pid, x.value));
                     }
                 }
@@ -1649,6 +1703,11 @@ impl Recorder {
                 }
             }
             Err(e) => return Err(e.into()),
+        }
+        // asked once the sweep went through (an adapter error returned above leaves it due again at the next sweep)
+        if baro_sent {
+            self.baro_asked = Some(t);
+            self.baro_heard |= s.values.iter().any(|v| v.0 == BARO_PID);
         }
         if !s.values.is_empty() {
             self.answering = true;
@@ -2279,11 +2338,7 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                                 continue;
                             }
                         }
-                        let rpm = v
-                            .iter()
-                            .find(|x| x.0 == 0x0C)
-                            .and_then(|x| x.1.iter().find(|r| r.from == "7E8").or(x.1.first()))
-                            .map(|r| r.value);
+                        let rpm = rpm_of(&v);
                         if rpm.is_none_or(|r| r < RUNNING_RPM) {
                             continue;
                         }
@@ -2629,6 +2684,203 @@ mod tests {
             fuel: None,
             calibration: None,
         }
+    }
+
+    /// A link around the simulated vehicle for the PID 33 (ICA-252) tests: it keeps each request's PIDs, can leave PID 33
+    /// out of what it asks, can fail a whole request, and can put a wrong answer from another module first.
+    struct Spy<'a> {
+        inner: &'a mut Elm,
+        asked: Vec<Vec<u8>>,
+        mute_baro: bool,
+        fail_next: bool,
+        decoy_first: bool,
+    }
+
+    impl<'a> Spy<'a> {
+        fn new(inner: &'a mut Elm) -> Self {
+            Spy {
+                inner,
+                asked: Vec::new(),
+                mute_baro: false,
+                fail_next: false,
+                decoy_first: false,
+            }
+        }
+        /// How many requests since the last call named PID 33.
+        fn baro_requests(&mut self) -> usize {
+            let n = self
+                .asked
+                .iter()
+                .filter(|a| a[1..].contains(&BARO_PID))
+                .count();
+            self.asked.clear();
+            n
+        }
+    }
+
+    impl Link for Spy<'_> {
+        fn request(&mut self, data: &[u8]) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            self.request_counted(data, 1)
+        }
+        fn request_counted(
+            &mut self,
+            data: &[u8],
+            frames: usize,
+        ) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            self.asked.push(data.to_vec());
+            if std::mem::take(&mut self.fail_next) {
+                return Err(ObdError::Adapter("scripted failure".into()));
+            }
+            let mut data = data.to_vec();
+            if self.mute_baro && data[0] == 0x01 {
+                data.retain(|b| *b != BARO_PID);
+                if data.len() == 1 {
+                    return Err(ObdError::NoData);
+                }
+            }
+            let mut a = self.inner.request_counted(&data, frames)?;
+            if self.decoy_first {
+                let mut d = a.to_vec();
+                for x in &mut d {
+                    x.from = "7E9".into();
+                    if let Some(b) = x.data.last_mut() {
+                        *b ^= 0x55;
+                    }
+                }
+                d.append(&mut a);
+                a = d;
+            }
+            Ok(a)
+        }
+        fn request_to(
+            &mut self,
+            tx: u32,
+            rx: u32,
+            data: &[u8],
+        ) -> Result<Vec<crate::elm::Answer>, ObdError> {
+            self.inner.request_to(tx, rx, data)
+        }
+        fn protocol(&self) -> crate::elm::Protocol {
+            self.inner.protocol()
+        }
+        fn adapter(&self) -> String {
+            self.inner.adapter()
+        }
+        fn voltage(&mut self) -> Option<f64> {
+            self.inner.voltage()
+        }
+    }
+
+    fn baro_recorder(dir: &Path, elm: &mut Elm) -> Recorder {
+        Recorder::start(plan(elm, dir, false)).unwrap()
+    }
+
+    /// ICA-252: barometric pressure is asked in the first sweep, then no sooner than `BARO_EVERY_S` and in the first sweep
+    /// after that, and never sits in the turn of the rest (so the pruning never sees it).
+    #[test]
+    fn barometric_pressure_comes_on_its_own_schedule() {
+        let dir = scratch("baro-schedule");
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut r = baro_recorder(&dir, &mut elm);
+        assert!(r.baro_offered, "the simulated vehicle offers PID 33");
+        assert!(!r.rest.contains(&BARO_PID) && !r.fast.contains(&BARO_PID));
+        let mut link = Spy::new(&mut elm);
+        let mut asked = Vec::new();
+        for t in [0.0, 30.0, 59.9, 60.0, 61.0] {
+            r.sweep(&mut link, &[], t).unwrap();
+            asked.push(link.baro_requests());
+        }
+        assert_eq!(asked, [1, 0, 0, 1, 0]);
+    }
+
+    /// A sweep that failed before any answer does not hold PID 33 back a whole minute: the next sweep asks it again, and
+    /// while it stays unanswered it is asked every `BARO_RETRY_S`; once it answers, every `BARO_EVERY_S`.
+    #[test]
+    fn barometric_pressure_is_asked_again_when_the_sweep_failed() {
+        let dir = scratch("baro-retry");
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut r = baro_recorder(&dir, &mut elm);
+        let mut link = Spy::new(&mut elm);
+        link.fail_next = true;
+        assert!(r.sweep(&mut link, &[], 0.0).is_err());
+        assert_eq!(r.baro_asked, None, "a failed sweep did not ask it");
+        // no answer yet: asked again at the next sweep, not after a minute
+        link.mute_baro = true;
+        r.sweep(&mut link, &[], 1.0).unwrap();
+        assert_eq!(r.baro_asked, Some(1.0));
+        r.sweep(&mut link, &[], 5.0).unwrap();
+        assert_eq!(r.baro_asked, Some(1.0));
+        r.sweep(&mut link, &[], 1.0 + BARO_RETRY_S + 0.5).unwrap();
+        assert_eq!(r.baro_asked, Some(1.0 + BARO_RETRY_S + 0.5), "retried");
+        // it answers: the slow schedule from then on
+        link.mute_baro = false;
+        link.baro_requests();
+        r.sweep(&mut link, &[], 30.0).unwrap();
+        assert_eq!(link.baro_requests(), 1);
+        r.sweep(&mut link, &[], 40.0).unwrap();
+        assert_eq!(link.baro_requests(), 0, "answered: not again for a minute");
+        r.sweep(&mut link, &[], 90.5).unwrap();
+        assert_eq!(link.baro_requests(), 1);
+    }
+
+    /// A vehicle whose PID 33 stays silent is never reported as a value that never answered, and is still asked.
+    #[test]
+    fn silent_barometric_pressure_is_never_pruned() {
+        let dir = scratch("baro-silent");
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut r = baro_recorder(&dir, &mut elm);
+        let mut link = Spy::new(&mut elm);
+        link.mute_baro = true;
+        let mut notes = Vec::new();
+        let mut asks = 0;
+        for i in 0..=130 {
+            let s = r.sweep(&mut link, &[], f64::from(i)).unwrap();
+            notes.extend(s.notes);
+            asks += link.baro_requests();
+        }
+        assert!(asks >= 12, "asked every 10 s while silent: {asks}");
+        assert!(
+            !notes.iter().any(|n| n.contains("never answered")
+                && (n.contains("33") || n.to_lowercase().contains("barometric"))),
+            "{notes:?}"
+        );
+        assert!(r.baro_offered);
+    }
+
+    /// The engine computer's answer (7E8) wins over an earlier module's, in a sweep and where the engine speed is taken.
+    #[test]
+    fn the_engine_computers_answer_wins() {
+        let rd = |from: &str, value: f64| j1979::Reading {
+            from: from.into(),
+            module: "x",
+            value,
+        };
+        let both = [rd("7E9", 1.0), rd("7E8", 2.0)];
+        assert_eq!(preferred(&both).map(|r| r.value), Some(2.0));
+        let other = [rd("7E9", 1.0), rd("7EA", 3.0)];
+        assert_eq!(
+            preferred(&other).map(|r| r.value),
+            Some(1.0),
+            "else the first"
+        );
+        assert!(preferred(&[]).is_none());
+        assert_eq!(rpm_of(&[(0x0C, both.to_vec())]), Some(2.0));
+
+        let mut a = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut b = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let (da, db) = (scratch("win-a"), scratch("win-b"));
+        let mut ra = baro_recorder(&da, &mut a);
+        let mut rb = baro_recorder(&db, &mut b);
+        let mut plain = Spy::new(&mut a);
+        let mut decoy = Spy::new(&mut b);
+        decoy.decoy_first = true;
+        let sa = ra.sweep(&mut plain, &[], 0.0).unwrap();
+        let sb = rb.sweep(&mut decoy, &[], 0.0).unwrap();
+        assert!(!sa.values.is_empty());
+        assert_eq!(
+            sa.values, sb.values,
+            "the decoy module's answers are not taken"
+        );
     }
 
     /// ICA-211's done: a recording made after two logged fill-ups names the second tank and its estimated blend at its top,

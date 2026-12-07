@@ -646,7 +646,7 @@ mod tests {
         );
         crate::lock::switch_for_test(&[]);
         crate::fence::fence_for_test(Some(crate::fence::Fence::default()));
-        let dir = std::env::temp_dir().join(format!("icarus-leads-{}", std::process::id()));
+        let dir = crate::TestDir::new("leads");
         let log = crate::settings::log_path(&dir);
         for (module, rx) in [(0x752, None), (0x7A0, Some(0x772))] {
             let mut e =
@@ -845,7 +845,8 @@ mod tests {
             .into_iter()
             .find(|s| s.name.starts_with("Oil"))
             .unwrap();
-        let log = std::env::temp_dir().join(format!("icarus-unmeasured-{}", std::process::id()));
+        let logs = crate::TestDir::new("unmeasured");
+        let log = logs.join("log");
         for answer in ["?", "7E8 03 7F 22 78"] {
             let connect = || {
                 let mut e = Elm::connect(Box::new(Unmeasured {

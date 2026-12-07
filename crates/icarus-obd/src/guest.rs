@@ -245,7 +245,8 @@ mod tests {
         refused(&mut c, r);
         let s = crate::sim::settings().remove(0);
         let v = s.values.values().next().unwrap().clone();
-        let log = std::env::temp_dir().join(format!("icarus-guest-log-{}", std::process::id()));
+        let log_dir = crate::TestDir::new("guest-log");
+        let log = log_dir.join("log");
         let r = crate::settings::change(&mut c, &s, &v, &log).map(|_| ());
         refused(&mut c, r);
         assert!(!log.exists());
@@ -343,7 +344,7 @@ mod tests {
     fn no_writer_writes_anything_in_a_guest_session() {
         use crate::{fuel, garage, health, history, maintenance, record, report, settings};
         let home = crate::test_home();
-        let lib = std::env::temp_dir().join(format!("icarus-guest-lib-{}", std::process::id()));
+        let lib = crate::TestDir::new("guest-lib");
         let _ = std::fs::remove_dir_all(&lib);
         std::fs::create_dir_all(&lib).unwrap();
         // a vehicle of my own, there before the guest session: its files stay as they are

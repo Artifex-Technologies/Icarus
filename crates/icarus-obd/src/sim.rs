@@ -4180,7 +4180,7 @@ mod monitor_tests {
             })
             .unwrap();
         assert_eq!(ended, "stopped");
-        assert!(a.ids.contains_key(&0x2C4) && a.ids.contains_key(&0x610));
+        assert!(a.ids.contains_key(&(0x2C4, false)) && a.ids.contains_key(&(0x610, false)));
         assert_eq!(a.learned.len(), 2, "{:?}", a.learned);
         assert_eq!(
             a.settings.len(),

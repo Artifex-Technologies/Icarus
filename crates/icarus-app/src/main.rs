@@ -130,6 +130,15 @@ fn bus_health(b: &worker::BusView) -> String {
     parts.join("; ")
 }
 
+/// What the profile calls a bus ID: the names are of 11-bit IDs and of 29-bit ones above 0x7FF, so a 29-bit ID of 0x7FF or
+/// below (a different message from the 11-bit one of the same number, ICA-251) has none.
+fn bus_name(names: &std::collections::BTreeMap<u32, String>, id: u32, ext: bool) -> &str {
+    if ext && id <= 0x7FF {
+        return "";
+    }
+    names.get(&id).map(String::as_str).unwrap_or("")
+}
+
 /// The Bus page's signals cell for one ID (ICA-88): the message's name and what the DBC names in its last bytes; "" for
 /// an ID the DBC does not name.
 fn dbc_cell(d: &icarus_core::dbc::Dbc, id: u32, ext: bool, data: &[u8]) -> String {
@@ -4401,7 +4410,7 @@ impl App {
                             ui.end_row();
                             for (id, count, hz, data, ages, ext) in &b.rows {
                                 ui.label(
-                                    RichText::new(if *id > 0x7FF {
+                                    RichText::new(if *ext {
                                         format!("{id:08X}")
                                     } else {
                                         format!("{id:03X}")
@@ -4409,8 +4418,7 @@ impl App {
                                     .monospace(),
                                 );
                                 // what the profile calls it, cut to fit (a cut label shows the whole name on hover)
-                                let what =
-                                    self.bus_names.1.get(id).map(String::as_str).unwrap_or("");
+                                let what = bus_name(&self.bus_names.1, *id, *ext);
                                 ui.allocate_ui_with_layout(
                                     vec2(200.0, 14.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
@@ -7471,6 +7479,35 @@ mod level_pages {
 mod bus_dbc {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// ICA-251: an extended-ID frame and a standard-ID frame of the same number are two rows, each with its own DBC
+    /// lookup, and the profile's names are not given to the extended one.
+    #[test]
+    fn standard_and_extended_ids_of_one_number_are_separate_rows() {
+        let dbc = icarus_core::dbc::parse(
+            "BO_ 708 Std: 8 ECM\n SG_ A : 7|8@0+ (1,0) [0|255] \"\" Vector__XXX\n\nBO_ 2147484356 Ext: 8 ECM\n SG_ B : 7|8@0+ (1,0) [0|255] \"\" Vector__XXX\n",
+        );
+        let mut a = icarus_obd::bus::Analyzer::default();
+        for (ext, byte) in [(false, 1u8), (true, 2), (false, 1), (true, 2)] {
+            a.add(&icarus_obd::bus::Frame {
+                id: 0x2C4,
+                ext,
+                data: vec![byte; 8],
+                at: 0.0,
+            });
+        }
+        let v = worker::view(&a, 1.0, false, None);
+        assert_eq!(v.rows.len(), 2, "{:?}", v.rows);
+        let rows: Vec<_> = v.rows.iter().map(|r| (r.0, r.1, r.3[0], r.5)).collect();
+        assert_eq!(rows, [(0x2C4, 2, 1, false), (0x2C4, 2, 2, true)]);
+        let cell = |r: &worker::BusRow| dbc_cell(&dbc, r.0, r.5, &r.3);
+        assert!(cell(&v.rows[0]).contains("A"), "{}", cell(&v.rows[0]));
+        assert!(cell(&v.rows[1]).contains("B"), "{}", cell(&v.rows[1]));
+        let mut names = std::collections::BTreeMap::new();
+        names.insert(0x2C4, "engine".to_string());
+        assert_eq!(bus_name(&names, 0x2C4, false), "engine");
+        assert_eq!(bus_name(&names, 0x2C4, true), "");
+    }
 
     /// ICA-88: the Bus page's signals column on the simulated bus: the worker watches it as the page does, and the DBC
     /// names engine speed in 2C4's last bytes; an ID the DBC does not name has an empty cell.

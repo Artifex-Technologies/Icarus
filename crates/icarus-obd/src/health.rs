@@ -963,7 +963,7 @@ mod tests {
     fn a_trim_that_moved_5_points_is_drift_and_a_steady_one_is_not() {
         let now = check(&mut sim(), Some(&toyota()), None, &mut |_| {}).unwrap();
         let total = now.entry.trims[0].total();
-        let dir = std::env::temp_dir().join(format!("icarus-health-{}", std::process::id()));
+        let dir = crate::TestDir::new("health");
         let _ = std::fs::remove_dir_all(&dir);
         // moved 5 points since 2026-11-21 (the long trim was 5 lower)
         let drifted = dir.join("drifted").join(FILE);
@@ -1045,7 +1045,7 @@ mod tests {
             .iter()
             .any(|s| s.kind == Kind::Drift && s.text.contains("6 points richer-correcting")));
         // the file: one JSON object a line; a broken line is skipped
-        let dir = std::env::temp_dir().join(format!("icarus-health-file-{}", std::process::id()));
+        let dir = crate::TestDir::new("health-file");
         let _ = std::fs::remove_dir_all(&dir);
         let f = dir.join(FILE);
         append_in(&f, &before).unwrap();

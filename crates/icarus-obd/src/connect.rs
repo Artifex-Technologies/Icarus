@@ -307,8 +307,7 @@ mod tests {
     /// it is not refused; another interface is free; and the lock goes with the link.
     #[test]
     fn a_second_sender_on_one_interface_is_refused_but_a_watch_is_not() {
-        let dir = std::env::temp_dir().join(format!("icarus-connect-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::TestDir::new("connect-lock");
         let can = |_: &str| -> io::Result<(Box<dyn Frames>, Option<u32>)> {
             Ok((
                 Box::new(crate::canlink::SimBus::new(crate::sim::SimCar::new())),
@@ -343,7 +342,6 @@ mod tests {
         assert!(adapter_or_can("can:vcan1", Search::ObdIi, &second).is_ok());
         drop(held);
         assert!(adapter_or_can("can:vcan0", Search::ObdIi, &second).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ICA-241: an ELM327 adapter connection is opened as before: no interface lock is asked for it, and it comes back as

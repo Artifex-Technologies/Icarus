@@ -508,7 +508,7 @@ Values tuning reads that the vehicle does not give by themselves, worked out fro
 
 | Value | From |
 | --- | --- |
-| Manifold vacuum, inHg | barometric pressure less manifold pressure (33 and 0B), x 0.2953; barometric pressure, read every few rows in a recording, is carried up to two minutes |
+| Manifold vacuum, inHg | barometric pressure less manifold pressure (33 and 0B), x 0.2953; barometric pressure, read every minute in a recording, is carried up to two minutes |
 | AFR (lambda x 14.7) | lambda on gasoline's scale, as a wide-band gauge shows it: commanded (44) and each bank's front sensor (24 or 34, 28 or 38). A scale for lambda, not the fuel's own ratio (E10 is chemically correct near 14.1): every place it is shown names it "AFR (lambda x 14.7)" and says so once |
 | Total fuel trim per bank | short term + long term (06+07, 08+09), in every reading |
 | Gear in use | the transmission's own gear value where a recording holds it; else by ratio: engine speed against road speed corrected for the tires, the axle ratio and the transmission's ratios ("Tires and gears", Gear ratios) |

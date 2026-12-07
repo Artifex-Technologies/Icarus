@@ -4201,7 +4201,7 @@ fn bus_watch(
         an.frames,
         an.ids.len()
     );
-    for (id, s) in &an.ids {
+    for ((id, ext), s) in &an.ids {
         let bytes: Vec<String> = s
             .data
             .iter()
@@ -4217,7 +4217,7 @@ fn bus_watch(
                 )
             })
             .collect();
-        let shown = if *id > 0x7FF {
+        let shown = if *ext {
             format!("{id:08X}")
         } else {
             format!("{id:03X}")
@@ -4232,12 +4232,12 @@ fn bus_watch(
     if let Some(d) = &dbc {
         println!("\nWhat the DBC names in the last frame of each ID:");
         let mut named = 0;
-        for (id, s) in &an.ids {
-            let Some(line) = d.line(*id, *id > 0x7FF, &s.data) else {
+        for ((id, ext), s) in &an.ids {
+            let Some(line) = d.line(*id, *ext, &s.data) else {
                 continue;
             };
             named += 1;
-            let idt = if *id > 0x7FF {
+            let idt = if *ext {
                 format!("{id:08X}")
             } else {
                 format!("{id:03X}")
@@ -6086,9 +6086,9 @@ mod tests {
         .unwrap();
         assert_eq!(an.frames, 5, "every data frame, the remote one passed over");
         for id in [0x2C4, 0x3B7, 0x610, 0x18DA_F110] {
-            assert!(an.ids.contains_key(&id), "{id:X}");
+            assert!(an.ids.contains_key(&(id, id > 0x7FF)), "{id:X}");
         }
-        assert_eq!(an.ids[&0x2C4].count, 2);
+        assert_eq!(an.ids[&(0x2C4, false)].count, 2);
         let log = sent.lock().unwrap().clone();
         assert_eq!(log, ["C\r", "S6\r", "L\r", "C\r"]);
         assert!(!log.iter().any(|c| c.starts_with('O')), "{log:?}");
