@@ -2412,11 +2412,7 @@ fn code_lines(codes: &uds::CodesRead) -> Vec<String> {
         }
         Ok(read) => read,
     };
-    let lang = if read.dialect == uds::Dialect::Uds {
-        "UDS"
-    } else {
-        "KWP2000"
-    };
+    let lang = read.dialect.name();
     if let Some(clean) = read.none_failed() {
         return vec![format!("     trouble codes     {clean} ({lang})")];
     }
@@ -3879,12 +3875,12 @@ fn obd_selftests(elm: &mut dyn Link) -> Result<(), String> {
     let mut last = None;
     for t in &r {
         if last != Some(t.mid) {
-            println!("\n{}", mode06::monitor_name(t.mid));
+            println!("\n{}", t.monitor_label());
             last = Some(t.mid);
         }
         println!(
             "  {:<46} {:<4} {}",
-            mode06::test_name(t.mid, t.tid),
+            t.test_label(),
             if t.passed() { "pass" } else { "FAIL" },
             report::selftest_values(t)
         );

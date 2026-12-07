@@ -167,15 +167,16 @@ possible when only one count is, when the counts are tiny (1 or 2: worth watchin
 with nothing counted now. Each line gives the counts and how many that is in a word (barely any, a few, many, a great
 many: my own steps, since what one count stands for differs by maker), so a count of 1 and a count of 500 do not read
 alike. A bank adding or taking away 10 % or more is said as pointing at a lean or a rich misfire. With no misfire tests
-in Mode 06 (an older vehicle) it says "not enough to tell", and when Mode 06 could not be read at all (a vehicle not on
-CAN) it says that; any misfire code is listed as what there is. It reuses the health check's reading of Mode 06;
+in Mode 06 (an older vehicle) it says "not enough to tell", and when Mode 06 could not be read at all (the vehicle did
+not answer service 06) it says that; any misfire code is listed as what there is. It reuses the health check's reading of Mode 06;
 ranking the causes comes later.
 
 Every reading of a vehicle's codes (`obd codes`, connecting in the window) is kept in its folder
 (`Logs/codes-history.tsv`), and the Vehicle page's Code history (or `icarus garage history VIN`) says when each code was
 first and last seen, and since when it is gone (cleared, or its monitor passed).
 
-On-board test results (`icarus obd selftests`, Mode 06, CAN vehicles): each emissions monitor's last measurement against
+On-board test results (`icarus obd selftests`, Mode 06; CAN vehicles, and J1850, ISO 9141-2 and KWP2000 K-line ones in their
+older one-result-a-message form, unverified on a real vehicle): each emissions monitor's last measurement against
 its limits (a catalyst near its limit fails soon) and misfire counts per cylinder; pass or fail compares raw numbers, real
 units only where the scaling is certain.
 
@@ -300,7 +301,7 @@ tests or change settings on that vehicle, before anything is sent. Each write re
 the VIN from the vehicle on the port at that moment, so the switch follows the vehicle; while any vehicle is switched, one
 whose VIN cannot be read, or is blank (filler such as 17 zeros), is refused too. Under the write features, the adapter link itself refuses any request that would
 change a switched vehicle, whichever part of Icarus sends it: only reads (OBD-II 01-0A, KWP2000 and UDS 18, 19, 1A, 21,
-22), tester present and the requests that hand control back (the default session, an output returned to its module) go,
+22; GMLAN's A9 81 with its status byte), tester present and the requests that hand control back (the default session, an output returned to its module) go,
 so a test already running can always be ended. The Vehicle page's Writes line shows the connected vehicle's switch. The list is
 `~/.config/icarus/read-only.toml`, on this computer only. The extended session that session reads open (`10 03`, below
 under module data) counts as a change here, so a switched vehicle never gets one, whatever asks for it.

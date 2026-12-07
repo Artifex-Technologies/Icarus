@@ -334,6 +334,8 @@ impl ModuleAddr {
             )
         } else if self.on_ms_can() && self.is_29bit() {
             Some("a 29-bit ID on the medium-speed CAN, where Icarus asks on 11-bit IDs only")
+        } else if !self.on_ms_can() && self.is_29bit() && !r.can29 && r.switch29 {
+            None // reached by switching the adapter to 29-bit CAN and back (`Bus::Can29`, ICA-64)
         } else if !self.on_ms_can() && self.is_29bit() && !r.can29 {
             Some("a 29-bit ID, and this vehicle's CAN carries 11-bit IDs to this adapter")
         } else if !self.on_ms_can() && !self.is_29bit() && !r.can11 {

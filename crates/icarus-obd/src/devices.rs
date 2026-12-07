@@ -445,6 +445,7 @@ const CAN: crate::link::Reach = crate::link::Reach {
     can11: true,
     can29: true,
     ms_can: false,
+    switch29: false,
 };
 
 /// No CAN at all.
@@ -452,6 +453,7 @@ const NO_CAN: crate::link::Reach = crate::link::Reach {
     can11: false,
     can29: false,
     ms_can: false,
+    switch29: false,
 };
 
 /// An OBDLink MX+ (STN chip, Bluetooth): every legislated OBD-II protocol, Ford's MS-CAN and GM's single-wire CAN, as
@@ -460,6 +462,7 @@ pub const OBDLINK_MX_PLUS: Capability = Capability {
     name: "OBDLink MX+",
     reach: crate::link::Reach {
         ms_can: true,
+        switch29: false,
         ..CAN
     },
     k_line: true,
@@ -616,6 +619,7 @@ pub const DOIP: Capability = Capability {
         can11: false,
         can29: false,
         ms_can: false,
+        switch29: false,
     },
     k_line: false,
     j1850: false,
@@ -636,6 +640,7 @@ pub const STAND_IN: Capability = Capability {
     name: "the simulated vehicle (a stand-in)",
     reach: crate::link::Reach {
         ms_can: true,
+        switch29: false,
         ..CAN
     },
     k_line: true,

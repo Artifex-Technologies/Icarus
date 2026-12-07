@@ -438,6 +438,16 @@ pub struct SimCar {
     tried: Option<String>,
     /// No answer yet since the protocol was set, tried or reset: the first answer is when it is found valid.
     unproven: bool,
+    /// The adapter is on 29-bit CAN (protocol 7) though the vehicle's own OBD-II is on another (`ATTP7`, ICA-64): only
+    /// the 29-bit modules a test added (`with_module`) answer then, and none of the 11-bit ones.
+    on29: bool,
+    /// A vehicle older than CAN (`pre_can`, ICA-11 and ICA-171): the protocol it is on (1 to 5, as ATDPN numbers it) and
+    /// whether the adapter's automatic search finds it (`hidden_from_search`: an ELM327's search can miss a K-line or
+    /// J1850 vehicle). Its modules answer as one engine computer, in the form that protocol has: header bytes, the data,
+    /// a checksum byte, and service 06 in the form before CAN's (`legacy_06`).
+    legacy: Option<(u8, bool)>,
+    /// Modules that speak only GM's GMLAN (`with_gmlan_module`, ICA-65): (request ID, the codes as `A9 81` gives them).
+    gmlan: Vec<(u32, Vec<u8>)>,
 }
 
 /// What the simulated adapter answers ATI (and ATZ).
@@ -500,6 +510,22 @@ enum Switching {
     Saying,
     /// The ID string sent at the new speed at this moment; waiting for the carriage return.
     Waiting(std::time::Instant),
+}
+
+/// What an older vehicle's engine answers service 06 (`SimCar::pre_can`; made up): the test IDs it has (a support map at
+/// 00), and for each the results as the form before CAN has them, one message a result: `46 <TID> <TLT and CID> <value>
+/// <limit>`, the test limit type in the top bit of the second byte (0 a maximum, 1 a minimum) and the component in the
+/// others. Test 01 at components 01 and 02, test 05 at 01 (the oxygen sensors' switching).
+fn legacy_06(tid: u8) -> Vec<Vec<u8>> {
+    match tid {
+        0x00 => vec![vec![0x46, 0x00, 0x88, 0x00, 0x00, 0x00]],
+        0x01 => vec![
+            vec![0x46, 0x01, 0x01, 0x01, 0x6A, 0x01, 0xC2],
+            vec![0x46, 0x01, 0x02, 0x01, 0xD0, 0x01, 0xC2],
+        ],
+        0x05 => vec![vec![0x46, 0x05, 0x81, 0x00, 0x2A, 0x00, 0x20]],
+        _ => vec![],
+    }
 }
 
 /// The simulated engine's codes at 700 (UDS, `19 02 FF`): codes it can set, none failed (made up; ICA-207).
@@ -828,6 +854,9 @@ impl SimCar {
             stored: "0".into(),
             tried: None,
             unproven: true,
+            on29: false,
+            gmlan: Vec::new(),
+            legacy: None,
         }
     }
 
@@ -980,7 +1009,10 @@ impl SimCar {
 
     /// The protocol the simulated vehicle answers on, as ATDPN gives its number: 7 (29-bit CAN) for the Honda, else 6.
     fn protocol_digit(&self) -> &'static str {
-        if self.make == Make::Honda {
+        if let Some((n, _)) = self.legacy {
+            return ["0", "1", "2", "3", "4", "5"][n as usize % 6];
+        }
+        if self.make == Make::Honda || self.on29 {
             "7"
         } else {
             "6"
@@ -995,6 +1027,7 @@ impl SimCar {
         self.auto = self.searching;
         self.tried = (!self.searching).then(|| s.clone());
         self.unproven = true;
+        self.on29 = !self.searching && on_protocol(s, "7");
     }
 
     /// A speed change asked for (`STBR`, `ATBRD`): to `baud`, if the adapter is on a modelled serial line and can make it.
@@ -1047,6 +1080,25 @@ impl SimCar {
             make: Make::Honda,
             header: 0x18DB_33F1,
             vin: HONDA_VIN.to_string(),
+            ..SimCar::new()
+        }
+    }
+
+    /// A vehicle older than CAN on protocol `n` (1 and 2 J1850, 3 ISO 9141-2, 4 and 5 KWP2000 on the K-line; ICA-11): one
+    /// engine computer answering OBD-II's services in the form that protocol has, found by the adapter's automatic search
+    /// as an ELM327 finds one. Service 06 gives its test results in the form before CAN's (`legacy_06`).
+    pub fn pre_can(n: u8) -> SimCar {
+        SimCar {
+            legacy: Some((n.clamp(1, 5), false)),
+            ..SimCar::new()
+        }
+    }
+
+    /// `pre_can`, which the adapter's automatic search (`ATSP0`) does not find (ICA-171): only that protocol, tried by
+    /// its number (`ATTP n`), brings an answer. The adapter says `UNABLE TO CONNECT` to everything else.
+    pub fn pre_can_hidden_from_search(n: u8) -> SimCar {
+        SimCar {
+            legacy: Some((n.clamp(1, 5), true)),
             ..SimCar::new()
         }
     }
@@ -1246,6 +1298,15 @@ impl SimCar {
     #[cfg(test)]
     pub(crate) fn with_module(mut self, tx: u32, rx: u32) -> SimCar {
         self.odd.push((tx, rx));
+        self
+    }
+
+    /// The same vehicle with one more module that speaks only GMLAN (ICA-65), at request ID `tx` (answering at `tx` + 8): it
+    /// gives its `codes` (three bytes each: the code's two and a status) to `A9 81` and its VIN to `1A 90`, and refuses
+    /// UDS's and KWP2000's code requests and identity reads as "service not supported". Made up; no real module's address.
+    #[cfg(test)]
+    pub(crate) fn with_gmlan_module(mut self, tx: u32, codes: &[u8]) -> SimCar {
+        self.gmlan.push((tx, codes.to_vec()));
         self
     }
 
@@ -1830,8 +1891,63 @@ impl SimCar {
         })
     }
 
+    /// An older vehicle's answer to a request (`pre_can`): "UNABLE TO CONNECT" where the adapter is not on its protocol
+    /// (searching, when the search misses it), else one line a message: the header 48 6B 10, the data, a checksum byte.
+    fn legacy_answer(&mut self, n: u8, hidden: bool, req: &[u8]) -> Vec<String> {
+        let found = if self.searching {
+            !hidden
+        } else {
+            // found by the search earlier (no number tried), or tried by the number it is on
+            self.tried
+                .as_deref()
+                .is_none_or(|p| on_protocol(p, self.protocol_digit()))
+        };
+        if !found {
+            return vec![
+                if self.searching {
+                    "SEARCHING...".into()
+                } else {
+                    "BUS INIT: ...ERROR".into()
+                },
+                "UNABLE TO CONNECT".into(),
+            ];
+        }
+        let msgs: Vec<Vec<u8>> = match req {
+            [0x06, tid] => legacy_06(*tid),
+            _ => self
+                .broadcast(req)
+                .into_iter()
+                .take(1)
+                .map(|(_, p)| p)
+                .collect(),
+        };
+        if msgs.is_empty() {
+            return vec!["NO DATA".into()];
+        }
+        // the K-line's wake-up, shown before the first answer
+        let mut out: Vec<String> = Vec::new();
+        if n >= 3 && self.unproven {
+            out.push("BUS INIT: OK".into());
+        }
+        out.extend(msgs.into_iter().map(|p| {
+            let mut b = vec![0x48, 0x6B, 0x10];
+            b.extend(p);
+            let sum = b.iter().fold(0u8, |s, x| s.wrapping_add(*x));
+            if self.headers {
+                b.push(sum);
+                self.hex(&b)
+            } else {
+                self.hex(&b[3..])
+            }
+        }));
+        out
+    }
+
     fn answer(&mut self, req: &[u8]) -> Vec<String> {
         self.tick += 1;
+        if let Some((n, hidden)) = self.legacy {
+            return self.legacy_answer(n, hidden, req);
+        }
         if req.first() == Some(&0x22)
             && self.failing_in_session.contains(&self.header)
             && self.extended.contains(&self.header)
@@ -1965,11 +2081,40 @@ impl SimCar {
             }
         }
         let refuse = |code: u8| Some(vec![0x7F, req[0], code]);
+        if let Some((_, codes)) = self.gmlan.iter().find(|g| g.0 == tx && !self.ms) {
+            // GMLAN only: tester present, `A9 81` (the codes: `E9 <count>` and three bytes each), `1A 90` (the VIN); UDS and
+            // KWP2000's code requests are refused as "service not supported", everything else too
+            return match req {
+                [0x3E, 0x00] => Some(vec![0x7E, 0x00]),
+                [0xA9, 0x81, _] => {
+                    let shown: &[u8] = if self.cleared.contains(&tx) {
+                        &[]
+                    } else {
+                        codes
+                    };
+                    Some([&[0xE9, (shown.len() / 3) as u8][..], shown].concat())
+                }
+                [0x1A, 0x90] => Some([&[0x5A, 0x90][..], self.vin.as_bytes()].concat()),
+                _ => refuse(0x11),
+            };
+        }
         if self.busy_data == Some(tx) && req.first() == Some(&0x22) {
             return refuse(0x21);
         }
         let engine = self.engine();
         let ms = self.ms;
+        // on 29-bit CAN under an 11-bit vehicle: only the 29-bit modules a test added are there; on the vehicle's own
+        // protocol, those are not
+        if self.on29 && self.make != Make::Honda && tx <= 0x7FF {
+            return None;
+        }
+        if !self.on29
+            && self.make != Make::Honda
+            && tx > 0x7FF
+            && self.odd.iter().any(|o| o.0 == tx)
+        {
+            return None;
+        }
         if ms && self.make != Make::Ford {
             return None; // nothing of the other layouts is on a medium-speed CAN
         }
@@ -2832,7 +2977,7 @@ impl SimCar {
             _ if c.starts_with("ATSH") || c.starts_with("ATCRA") => {
                 let sh = c.starts_with("ATSH");
                 let digits = &c[if sh { 4 } else { 5 }..];
-                let wide = self.make == Make::Honda;
+                let wide = self.make == Make::Honda || self.on29;
                 match (u32::from_str_radix(digits, 16), digits.len(), wide, sh) {
                     (Ok(id), 3, false, true) => {
                         self.header = id;
@@ -2882,6 +3027,7 @@ impl SimCar {
                 self.auto = self.searching;
                 self.tried = (!self.searching).then(|| p.to_string());
                 self.unproven = true;
+                self.on29 = !self.searching && on_protocol(p, "7");
                 if c.starts_with("ATSP") {
                     match p {
                         // since the ELM327's v1.3 these set the search without writing it
@@ -2893,6 +3039,8 @@ impl SimCar {
                 }
                 ok
             }
+            // closes the protocol: the next request starts it again (between one protocol tried and the next)
+            "ATPC" => ok,
             _ if c.starts_with("ATL") || c.starts_with("ATST") || c.starts_with("ATAT") => ok,
             _ if c.starts_with("AT") || c.starts_with("ST") => vec!["?".into()],
             _ if c.len() >= 2
@@ -2925,7 +3073,10 @@ impl SimCar {
                 // a search that finds no module answering on any protocol (OBD over UDS answers no 01 00)
                 if self.uds_obd && self.searching && lines == ["NO DATA"] {
                     lines = vec!["SEARCHING...".into(), "UNABLE TO CONNECT".into()];
-                } else if lines != ["NO DATA"] && lines != ["?"] {
+                } else if lines != ["NO DATA"]
+                    && lines != ["?"]
+                    && !lines.iter().any(|l| l == "UNABLE TO CONNECT")
+                {
                     // an answer: the search found its protocol and keeps it
                     self.searching = false;
                     // the protocol found valid: with the memory function on it becomes the default (ICA-238). A try
@@ -4070,6 +4221,8 @@ pub(crate) mod recording {
         pub unknown: Option<&'static str>,
         /// `unknown` is refused only once, then passed on like any other command.
         pub once: bool,
+        /// `unknown` is answered "BUS BUSY", a passing error, instead of "?".
+        pub busy: bool,
         /// A command whose sending fails (the link to the adapter lost), with nothing reaching the adapter.
         pub broken: Option<&'static str>,
         /// The port is not a cable (a serial line to a Bluetooth adapter, `/dev/rfcomm0`), though it has a speed.
@@ -4087,6 +4240,7 @@ pub(crate) mod recording {
                 sent: sent.clone(),
                 unknown: None,
                 once: false,
+                busy: false,
                 broken: None,
                 unwired: false,
                 pending: Vec::new(),
@@ -4109,7 +4263,11 @@ pub(crate) mod recording {
                 if self.once {
                     self.unknown = None;
                 }
-                self.pending.extend(b"?\r\r>");
+                self.pending.extend(if self.busy {
+                    &b"BUS BUSY\r\r>"[..]
+                } else {
+                    &b"?\r\r>"[..]
+                });
                 return Ok(());
             }
             let adapter = self.car.serial.as_ref().map(|s| s.adapter);

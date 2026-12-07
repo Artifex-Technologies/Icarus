@@ -3041,7 +3041,7 @@ impl App {
                 for t in r {
                     if last != Some(t.mid) {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(icarus_obd::mode06::monitor_name(t.mid)).strong());
+                        ui.label(RichText::new(t.monitor_label()).strong());
                         last = Some(t.mid);
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -3050,7 +3050,7 @@ impl App {
                                 .strong()
                                 .color(if t.passed() { pal.green } else { pal.red }),
                         );
-                        ui.label(icarus_obd::mode06::test_name(t.mid, t.tid));
+                        ui.label(t.test_label());
                         ui.label(RichText::new(icarus_obd::report::selftest_values(t)).weak());
                     });
                 }
@@ -3454,7 +3454,7 @@ impl App {
                     }
                     Ok(read) => {
                         let (d, codes) = (&read.dialect, &read.codes);
-                        let lang = if *d == Dialect::Uds { "UDS" } else { "KWP2000" };
+                        let lang = d.name();
                         // a module listing every code it can set, none failed (UDS 19 02 FF), is clean (ICA-207)
                         if let Some(clean) = clean_codes_label(read, lang) {
                             ui.label(RichText::new(clean).color(pal.green));

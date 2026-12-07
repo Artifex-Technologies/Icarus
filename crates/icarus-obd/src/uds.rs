@@ -22,10 +22,12 @@ const READ_ONLY: &[(u8, &str)] = &[
     (0x13, "KWP2000 read trouble codes"),
     (0x18, "KWP2000 read trouble codes by status"),
     (0x19, "UDS read trouble code information"),
-    (0x1A, "KWP2000 read ECU identification"),
+    (0x1A, "KWP2000 and GMLAN read ECU identification"),
     (0x21, "KWP2000 read data by local identifier"),
     (0x22, "UDS read data by identifier"),
     (0x3E, "tester present"),
+    // GMLAN's own read of trouble codes (ICA-65), its status-mask form only (`GMLAN_CODES`): see `check_read_only`
+    (0xA9, "GMLAN read diagnostic information"),
 ];
 
 /// Refuses any service that is not on the read-only list (the reason names what it would do).
@@ -34,6 +36,13 @@ pub fn check_read_only(data: &[u8]) -> Result<(), ObdError> {
         return Err(ObdError::Adapter("an empty request".into()));
     };
     if READ_ONLY.iter().any(|(s, _)| *s == sid) {
+        // GMLAN's $A9 has other sub-functions than the one that reads codes by their status; only that one goes out
+        if sid == 0xA9 && !matches!(data, [0xA9, 0x81, _]) {
+            return Err(ObdError::Adapter(
+                "Icarus is read-only for now: only GMLAN's $A9 $81 (read codes by status) is sent"
+                    .into(),
+            ));
+        }
         return Ok(());
     }
     let what = match sid {
@@ -349,6 +358,31 @@ pub fn parse_kwp13_dtcs(d: &[u8]) -> Option<Vec<ModuleDtc>> {
     )
 }
 
+/// GMLAN `A9 81` answer: `E9 <count> (<2 bytes DTC> <status>)*`, the codes stored with their status bytes.
+///
+/// UNVERIFIED ON HARDWARE: written from my memory of GMLAN's $A9 readDiagnosticInformation, whose exact layout I have not
+/// seen on a GM module, and tested only against the simulated GMLAN module (`SimCar::with_gmlan_module`, which answers in
+/// this layout). Until one answers so on a real vehicle, a GM module's "no codes" through it may be this table's fault.
+pub fn parse_gmlan_dtcs(d: &[u8]) -> Option<Vec<ModuleDtc>> {
+    if d.len() < 2 || d[0] != 0xE9 {
+        return None;
+    }
+    Some(
+        d[2..]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|c| c[..2] != [0, 0])
+            .map(|c| ModuleDtc {
+                code: dtc(c[0], c[1]),
+                failure_type: None,
+                status: c[2],
+                states: vec!["stored"],
+            })
+            .collect(),
+    )
+}
+
 /// KWP2000 `18` answer: `58 <count> (<2 bytes DTC> <status>)*`.
 pub fn parse_kwp_dtcs(d: &[u8]) -> Option<Vec<ModuleDtc>> {
     if d.len() < 2 || d[0] != 0x58 {
@@ -391,6 +425,19 @@ fn kwp_states(s: u8) -> Vec<&'static str> {
 pub enum Dialect {
     Uds,
     Kwp,
+    /// GM's own (GMLAN, ICA-65): `A9 81` for the codes, `1A` for identity.
+    Gmlan,
+}
+
+impl Dialect {
+    /// The language's name, as it is shown beside a module's codes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Dialect::Uds => "UDS",
+            Dialect::Kwp => "KWP2000",
+            Dialect::Gmlan => "GMLAN",
+        }
+    }
 }
 
 /// A module's codes as read (`ModuleCodes`), or, when no request gave them, what each request got
@@ -470,7 +517,22 @@ const CODE_REQUESTS: &[(Dialect, &[u8])] = &[
     (Dialect::Kwp, &[0x18, 0x00, 0xFF, 0x00]),
     (Dialect::Kwp, &[0x13, 0xFF, 0x00]),
     (Dialect::Kwp, &[0x13]),
+    // GM's modules may answer a scan without giving codes to any of those (ICA-65): GMLAN's own read, asked last and only
+    // of a module that answered one of the others (a refusal says it is there), so a silent module is asked nothing more
+    (Dialect::Gmlan, GMLAN_CODES),
 ];
+
+/// GMLAN's read of the codes by status (`A9 81`, status mask 12: made up from my memory of GMLAN, UNVERIFIED ON HARDWARE
+/// as `parse_gmlan_dtcs` says). Read-only: `check_read_only` allows `A9 81` and nothing else of service A9.
+const GMLAN_CODES: &[u8] = &[0xA9, 0x81, 0x12];
+
+/// What a profile's `kind` says of a module that speaks GMLAN: the only kind that is ever sent `A9 81` or `1A 90` (GM's
+/// own, not asked of another make's module).
+pub const GMLAN_KIND: &str = "gmlan";
+
+/// GMLAN's identification read (`1A <id>`, ICA-65): the identifier and what it names. UNVERIFIED ON HARDWARE as above:
+/// 90 is the VIN, as in KWP2000's own `1A 90`.
+const GMLAN_IDENTITY: &[(u8, &str)] = &[(0x90, "VIN")];
 
 fn hex_req(r: &[u8]) -> String {
     r.iter()
@@ -483,16 +545,33 @@ fn hex_req(r: &[u8]) -> String {
 /// bit are kept as codes, the rest counted (`ModuleCodes::split`). Once the module refuses UDS's service outright
 /// ("service not supported", 11), the other UDS masks are skipped.
 pub fn module_dtcs(elm: &mut dyn Link, tx: u32, rx: u32) -> Result<CodesRead, ObdError> {
+    module_dtcs_as(elm, tx, rx, false)
+}
+
+/// `module_dtcs`, and GMLAN's `A9 81` asked last too (ICA-65) when `gmlan` is true: only of a module the vehicle's profile
+/// marks `kind = "gmlan"` (`GMLAN_KIND`), never of another make's module, whose answer to service A9 is unknown.
+pub fn module_dtcs_as(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+    gmlan: bool,
+) -> Result<CodesRead, ObdError> {
     let mut tried: Vec<String> = Vec::new();
     let mut skip_uds = false;
+    let mut answered = false;
     for (dialect, req) in CODE_REQUESTS {
         if skip_uds && *dialect == Dialect::Uds {
             continue;
         }
+        if *dialect == Dialect::Gmlan && !(gmlan && answered) {
+            continue;
+        }
         let got = ask(elm, tx, rx, req)?;
+        answered |= got.is_some();
         let parsed = got.as_ref().and_then(|a| match req[0] {
             0x19 => parse_uds_dtcs(&a.data),
             0x18 => parse_kwp_dtcs(&a.data),
+            0xA9 => parse_gmlan_dtcs(&a.data),
             _ => parse_kwp13_dtcs(&a.data),
         });
         if let Some(v) = parsed {
@@ -757,6 +836,17 @@ pub fn at_module<T>(
 ) -> Result<T, ObdError> {
     if let Some(why) = m.unreachable(link.reach()) {
         return Err(ObdError::Adapter(format!("{:03X} {}: {why}", m.tx, m.name)));
+    }
+    // a 29-bit module on a vehicle whose OBD-II runs on 11-bit CAN (ICA-64): the link tries 29-bit CAN for it and goes
+    // back whatever `f` returned, as for the medium-speed CAN
+    if !m.on_ms_can() && m.is_29bit() && !link.reach().can29 {
+        let r = link
+            .set_bus(crate::link::Bus::Can29)
+            .and_then(|()| at(link, m.ext, f));
+        let back = link.set_bus(crate::link::Bus::Main);
+        let v = r?;
+        back?;
+        return Ok(v);
     }
     if !m.on_ms_can() {
         return at(link, m.ext, f);
@@ -1045,12 +1135,20 @@ pub fn read_module(
     link: &mut dyn Link,
     m: &crate::vehicles::ModuleAddr,
 ) -> Result<Scanned, ObdError> {
-    let (((identity, notes), answers), dtcs) = at_module(link, m, |l| {
-        Ok((
-            module_identity_answers(l, m.tx, m.rx())?,
-            module_dtcs(l, m.tx, m.rx())?,
-        ))
+    let ((((mut identity, notes), answers), dtcs), gm) = at_module(link, m, |l| {
+        let ids = module_identity_answers(l, m.tx, m.rx())?;
+        let gmlan = m.kind == GMLAN_KIND;
+        let dtcs = module_dtcs_as(l, m.tx, m.rx(), gmlan)?;
+        // a module that gave its codes in GMLAN's language and no identity in UDS's: its identity in GMLAN's too
+        let gm = match &dtcs {
+            Ok(c) if c.dialect == Dialect::Gmlan && ids.0 .0.is_empty() => {
+                gmlan_identity(l, m.tx, m.rx())?
+            }
+            _ => Vec::new(),
+        };
+        Ok(((ids, dtcs), gm))
     })?;
+    identity.extend(gm);
     Ok(Scanned {
         addr: m.clone(),
         identity,
@@ -1058,6 +1156,23 @@ pub fn read_module(
         answers,
         dtcs,
     })
+}
+
+/// A GMLAN module's identity (`1A <id>`, `GMLAN_IDENTITY`; ICA-65): each value it gives, `5A <id> <value>`. A read.
+fn gmlan_identity(
+    elm: &mut dyn Link,
+    tx: u32,
+    rx: u32,
+) -> Result<Vec<(&'static str, String)>, ObdError> {
+    let mut out = Vec::new();
+    for &(id, name) in GMLAN_IDENTITY {
+        if let Some(a) = ask(elm, tx, rx, &[0x1A, id])? {
+            if a.data.len() > 2 && a.data[..2] == [0x5A, id] {
+                out.push((name, shown(&a.data[2..])));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Every candidate request ID from 700 to 7F7 (a slower search that finds modules anywhere), leaving out the IDs of
@@ -2292,6 +2407,190 @@ mod tests {
             log.iter().position(|l| l == "ATSH7E0\r") > Some(0),
             "{log:?}"
         );
+    }
+
+    /// ICA-64: a 29-bit module on a vehicle whose OBD-II runs on 11-bit CAN is reached through an ELM327 by trying
+    /// protocol 7 (ATTP7, never ATSP) and going back to 6 afterwards, also when the module's requests fail. An adapter
+    /// that refuses says why.
+    #[test]
+    fn a_29_bit_module_on_an_11_bit_vehicle_is_scanned_through_an_elm327() {
+        use crate::sim::recording::Recorder;
+        let m = crate::vehicles::ModuleAddr {
+            tx: 0x18DA_40F1,
+            rx: None,
+            name: "gateway (29-bit)".into(),
+            ext: None,
+            bus: None,
+            kind: String::new(),
+            checked: false,
+            source: String::new(),
+            same_as: None,
+        };
+        let car = SimCar::new().with_module(0x18DA_40F1, 0x18DA_F140);
+        let (port, sent) = Recorder::new(car);
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        assert_eq!(elm.protocol, crate::elm::Protocol::Can11At500);
+        assert!(elm.reach().switch29 && m.unreachable(elm.reach()).is_none());
+        taken(&sent);
+        let step = ScanGuard::new(&[]).scan(&mut elm, &m).unwrap();
+        let Step::Found(found) = step else {
+            panic!("the 29-bit module was not found: {step:?}");
+        };
+        assert!(
+            found
+                .identity
+                .iter()
+                .any(|(_, v)| v.contains("ICARUS-ODD-ID")),
+            "{:?}",
+            found.identity
+        );
+        let log = taken(&sent);
+        let protocols: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|c| c.starts_with("ATSP") || c.starts_with("ATTP"))
+            .collect();
+        // the finding and the reading are each a switch and its way back, as on the medium-speed CAN
+        assert_eq!(
+            protocols,
+            ["ATTP7\r", "ATTP6\r", "ATTP7\r", "ATTP6\r"],
+            "{log:?}"
+        );
+        assert_eq!(log.last().map(String::as_str), Some("ATTP6\r"), "{log:?}");
+        assert_eq!(elm.protocol, crate::elm::Protocol::Can11At500);
+        // the vehicle's own modules answer as before
+        assert!(present(&mut elm, 0x7E0, 0x7E8).unwrap());
+        // the way back also when the module's requests fail
+        taken(&sent);
+        let e = at_module(&mut elm, &m, |_| -> Result<(), ObdError> {
+            Err(ObdError::NoData)
+        });
+        assert!(e.is_err());
+        assert_eq!(taken(&sent), ["ATTP7\r", "ATTP6\r"]);
+        // an adapter that refuses ATTP7: the reason, the way back said anyway, no more tries
+        let (mut port, sent) = Recorder::new(SimCar::new().with_module(0x18DA_40F1, 0x18DA_F140));
+        port.unknown = Some("ATTP7");
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        taken(&sent);
+        let e = at_module(&mut elm, &m, |_| Ok(())).unwrap_err().to_string();
+        assert!(e.contains("29-bit") && e.contains("refused"), "{e}");
+        assert_eq!(taken(&sent), ["ATTP7\r", "ATTP6\r"]);
+        assert!(!elm.reach().switch29 && m.unreachable(elm.reach()).is_some());
+        // a passing error (BUS BUSY) is not a refusal: this switch fails, the next one is tried
+        let (mut port, sent) = Recorder::new(SimCar::new().with_module(0x18DA_40F1, 0x18DA_F140));
+        (port.unknown, port.once, port.busy) = (Some("ATTP7"), true, true);
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        taken(&sent);
+        assert!(at_module(&mut elm, &m, |_| Ok(())).is_err());
+        assert!(
+            elm.reach().switch29,
+            "one BUS BUSY does not end 29-bit reach"
+        );
+        assert!(at_module(&mut elm, &m, |_| Ok(())).is_ok());
+    }
+
+    /// ICA-65: a GM module that answers a scan without giving codes to UDS or KWP2000 gives them to GMLAN's `A9 81`, and
+    /// its identity to `1A`; both are reads (`lock::changes_vehicle`), `A9` only in the one form, and a module that does
+    /// not answer at all is asked no `A9`.
+    #[test]
+    fn a_gmlan_module_gives_its_codes_through_a9() {
+        use crate::sim::recording::Recorder;
+        assert!(!crate::lock::changes_vehicle(&[0xA9, 0x81, 0x12]));
+        assert!(!crate::lock::changes_vehicle(&[0x1A, 0x90]));
+        assert!(crate::lock::changes_vehicle(&[0xA9, 0x04]));
+        assert!(crate::lock::changes_vehicle(&[0xA9, 0x81, 0x12, 0x00]));
+        assert!(check_read_only(&[0xA9, 0x81, 0x12, 0x00]).is_err());
+        assert!(check_read_only(&[0xA9, 0x81, 0x12]).is_ok());
+        assert!(check_read_only(&[0xA9, 0x04]).is_err());
+        assert!(check_read_only(&[0xAE, 0x01]).is_err());
+        let car = SimCar::gm().with_gmlan_module(0x7C1, &[0x01, 0x71, 0x28]);
+        let (port, sent) = Recorder::new(car);
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        taken(&sent);
+        let read = read_module(
+            &mut elm,
+            &crate::vehicles::ModuleAddr {
+                tx: 0x7C1,
+                rx: None,
+                name: "simulated GMLAN module".into(),
+                ext: None,
+                bus: None,
+                kind: GMLAN_KIND.into(),
+                checked: false,
+                source: String::new(),
+                same_as: None,
+            },
+        )
+        .unwrap();
+        let codes = read.dtcs.unwrap();
+        assert_eq!(codes.dialect, Dialect::Gmlan);
+        assert_eq!(
+            codes
+                .codes
+                .iter()
+                .map(|c| c.code.as_str())
+                .collect::<Vec<_>>(),
+            ["P0171"]
+        );
+        assert!(
+            read.identity.iter().any(|(_, v)| v == crate::sim::GM_VIN),
+            "{:?}",
+            read.identity
+        );
+        let log = taken(&sent);
+        assert!(log.iter().any(|c| c == "A98112\r"), "{log:?}");
+        assert!(log.iter().any(|c| c == "1A90\r"), "{log:?}");
+        // nothing that is not a read
+        assert!(log
+            .iter()
+            .filter_map(|c| {
+                let h = c.trim();
+                (h.len() >= 2 && h.chars().all(|x| x.is_ascii_hexdigit())).then(|| {
+                    (0..h.len() / 2 * 2)
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                        .collect::<Vec<u8>>()
+                })
+            })
+            .all(|r| !crate::lock::changes_vehicle(&r)));
+        // a module nothing answers at is asked no A9
+        taken(&sent);
+        let silent = module_dtcs_as(&mut elm, 0x7C5, 0x7CD, true).unwrap();
+        assert!(silent.is_err());
+        let log = taken(&sent);
+        assert!(!log.iter().any(|c| c.starts_with("A9")), "{log:?}");
+        // the same GMLAN module not marked as one (another make's profile, or none): no A9 and no 1A 90, only the reads of
+        // UDS and KWP2000, and no codes found
+        let car = SimCar::gm().with_gmlan_module(0x7C1, &[0x01, 0x71, 0x28]);
+        let (port, sent) = Recorder::new(car);
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        taken(&sent);
+        assert!(module_dtcs(&mut elm, 0x7C1, 0x7C9).unwrap().is_err());
+        let unmarked = crate::vehicles::ModuleAddr {
+            tx: 0x7C1,
+            rx: None,
+            name: "module".into(),
+            ext: None,
+            bus: None,
+            kind: "body".into(),
+            checked: false,
+            source: String::new(),
+            same_as: None,
+        };
+        let read = read_module(&mut elm, &unmarked).unwrap();
+        assert!(read.dtcs.is_err());
+        let log = taken(&sent);
+        assert!(
+            !log.iter()
+                .any(|c| c.starts_with("A9") || c.starts_with("1A")),
+            "{log:?}"
+        );
+        // a Toyota-like module that answered no code request is asked no A9 either
+        let (port, sent) = Recorder::new(SimCar::new());
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        taken(&sent);
+        assert!(module_dtcs(&mut elm, 0x7E0, 0x7E8).unwrap().is_ok());
+        assert!(!taken(&sent).iter().any(|c| c.starts_with("A9")));
     }
 
     #[test]

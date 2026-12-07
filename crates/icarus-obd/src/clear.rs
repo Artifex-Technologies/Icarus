@@ -154,6 +154,13 @@ pub fn clear_module(
     let req: &[u8] = match dialect {
         Dialect::Uds => &[0x14, 0xFF, 0xFF, 0xFF],
         Dialect::Kwp => &[0x14, 0xFF, 0x00],
+        // GM's own language is read here and not written: its clear is not known to be right (ICA-65)
+        Dialect::Gmlan => {
+            return Err(
+                "this module speaks GMLAN: Icarus reads its codes and does not clear them yet"
+                    .into(),
+            )
+        }
     };
     check(req)?;
     for _ in 0..4 {

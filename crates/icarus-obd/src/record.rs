@@ -72,6 +72,16 @@ pub struct Entry {
 pub struct Record {
     /// By "MODULE REQUEST".
     pub requests: BTreeMap<String, Entry>,
+    /// The protocol number (`ATDPN`'s) the adapter was on when the vehicle last answered (ICA-171): the next connection
+    /// tries it first (`hint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_protocol: Option<u8>,
+}
+
+/// The protocol number a protocol's description names (`Protocol::describe`, which sessions give `merge`), if it is one
+/// of the ELM327's numbered protocols.
+pub fn protocol_number(described: &str) -> Option<u8> {
+    (1..=9).find(|n| crate::elm::Protocol::from_number(*n).describe() == described)
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -127,10 +137,26 @@ pub fn sum_changes(was: Option<(u64, u8)>, now: u64) -> u8 {
 }
 
 impl Record {
+    /// What this record says of the vehicle's protocol, for the next connection (`Elm::connect_hinted`).
+    pub fn hint(&self) -> crate::elm::ProtocolHint {
+        match self.last_protocol {
+            Some(n) => crate::elm::ProtocolHint::remembered(n),
+            None => crate::elm::ProtocolHint::default(),
+        }
+    }
+
     /// Takes in what one connection learned (`adapter`, `protocol` as said, `now` in seconds since 1970). An identity
     /// read answered otherwise than the record last saw (`sum`) means the module changed: its refusals that this
     /// connection did not ask again are marked so (`changed`), and asked again next time.
     pub fn add(&mut self, outcomes: &[Outcome], adapter: &str, protocol: &str, now: u64) {
+        // the protocol that answered, when a session names it as the adapter's protocol does
+        // only when a vehicle answered something (data, or a refusal, which is an answer) on it
+        let answered = outcomes
+            .iter()
+            .any(|o| matches!(o.got, Got::Data(_) | Got::Refused(_)));
+        if let Some(n) = protocol_number(protocol).filter(|_| answered) {
+            self.last_protocol = Some(n);
+        }
         let mut asked = std::collections::BTreeSet::new();
         let mut changed = std::collections::BTreeSet::new();
         for o in outcomes {
