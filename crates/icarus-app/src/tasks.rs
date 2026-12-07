@@ -157,10 +157,12 @@ impl TasksPage {
                 word(band.2)
             ));
             ui.horizontal(|ui| {
-                ui.label("New rev limit (rpm)");
-                ui.add(egui::TextEdit::singleline(&mut self.rev_text).desired_width(90.0));
-                ui.label("Name of the version");
-                ui.add(egui::TextEdit::singleline(&mut self.version_name).desired_width(160.0));
+                let rev_name = ui.label("New rev limit (rpm)");
+                ui.add(egui::TextEdit::singleline(&mut self.rev_text).desired_width(90.0))
+                    .labelled_by(rev_name.id);
+                let ver_name = ui.label("Name of the version");
+                ui.add(egui::TextEdit::singleline(&mut self.version_name).desired_width(160.0))
+                    .labelled_by(ver_name.id);
             });
             if ui
                 .button("Save as a version")
