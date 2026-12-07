@@ -2,7 +2,7 @@
 //! changes and the cells chosen outlined; chosen by a click, Shift-click or drag), 2D graph or 3D surface.
 
 use super::edit::show_value;
-use super::{surface, Look, View};
+use super::{surface, trace, Look, View};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Sense, Stroke};
 use icarus_core::block::Block;
 use icarus_core::def::{fmt_num, Definition, Kind, Side};
@@ -275,6 +275,7 @@ pub(crate) fn element_view(
                 look,
                 last_log,
             );
+            live_trace(ui, def, rom, e, t, look);
             let all: Vec<f64> = v.z.concat();
             let chosen_block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
             // a drag that chooses cells ends when the button is let go; Shift as held, or as the click itself carries it
@@ -351,6 +352,15 @@ pub(crate) fn element_view(
                                         .inner_margin(Margin::symmetric(5, 2))
                                         .stroke(if chosen {
                                             Stroke::new(2.0, Color32::WHITE)
+                                        } else if look.trace.now() == Some((r, c)) {
+                                            Stroke::new(3.0, TRACE)
+                                        } else if let Some(age) = look.trace.age((r, c)) {
+                                            Stroke::new(
+                                                2.0,
+                                                TRACE.gamma_multiply(
+                                                    1.0 - age as f32 / (trace::TRAIL as f32 + 1.0),
+                                                ),
+                                            )
                                         } else if in_block {
                                             Stroke::new(2.0, Color32::from_white_alpha(170))
                                         } else if flagged.is_some_and(|f| !f.is_empty()) {
@@ -387,6 +397,9 @@ pub(crate) fn element_view(
                                                         raw, &t.z.cell,
                                                     ));
                                                 }
+                                            }
+                                            if look.trace.now() == Some((r, c)) {
+                                                text.push_str("\n\u{25CF} live");
                                             }
                                             if let Some(o) = &overlay {
                                                 text.push_str(&format!(
@@ -494,6 +507,102 @@ fn heat(f: f32) -> Color32 {
     let f = f.clamp(0.0, 1.0);
     let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f) as u8;
     Color32::from_rgb(lerp(40, 190), lerp(86, 60), lerp(150, 50))
+}
+
+/// The live trace's cursor and trail.
+const TRACE: Color32 = Color32::from_rgb(60, 220, 120);
+
+/// ICA-145: the switch for the live trace and, with it on, the cell in use now worked out from the window's live
+/// readings (an axis follows the live value of its unit). Read-only: nothing is sent to a vehicle.
+fn live_trace(
+    ui: &mut egui::Ui,
+    def: &Definition,
+    rom: &Rom,
+    e: &icarus_core::def::Element,
+    t: &icarus_core::def::Table,
+    look: &mut Look,
+) {
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut look.trace_on, "Live trace").on_hover_text(
+            "While connected and reading live values, a green cursor on the cell the engine is working in (and a short \
+             trail of the cells before it), from engine speed, load and the other live values whose unit is the axis's. \
+             Read only; nothing is sent to a vehicle.",
+        );
+    });
+    if !look.trace_on {
+        look.trace.clear();
+        return;
+    }
+    // a trail is of one table of one loaded definition
+    let key = (e.id, e.title.clone(), look.def_gen);
+    let (xu, yu) = (def.axis_units(&t.x), def.axis_units(&t.y));
+    // the table's title and, for a linked axis, the title of the element it takes its breakpoints from
+    let title = |a: &icarus_core::def::Axis| match a {
+        icarus_core::def::Axis::Link { id, .. } => {
+            format!("{} {}", e.title, def.by_id(*id).map_or("", |l| &l.title))
+        }
+        _ => e.title.clone(),
+    };
+    let (xs, ys) = (
+        trace::source_for(xu, &title(&t.x)),
+        trace::source_for(yu, &title(&t.y)),
+    );
+    let (wide_x, wide_y) = (t.z.cols > 1, t.z.rows > 1);
+    let (xs_ok, ys_ok) = (xs.as_ref().ok().copied(), ys.as_ref().ok().copied());
+    // two axes in one unit would follow one value on both: a diagonal, not a place
+    let twin = wide_x && wide_y && xs_ok.is_some_and(|a| ys_ok.is_some_and(|b| a.pid == b.pid));
+    let missing = (wide_x && xs_ok.is_none()) || (wide_y && ys_ok.is_none()) || twin;
+    let (xs, ys) = (xs_ok, ys_ok);
+    let Ok(map) = def.map(rom, t) else {
+        look.trace.clear();
+        ui.label(
+            RichText::new("The live trace cannot place this table (its cells could not be read).")
+                .weak(),
+        );
+        return;
+    };
+    if missing {
+        look.trace.clear();
+        let why = [
+            (wide_x, trace::source_for(xu, &title(&t.x))),
+            (wide_y, trace::source_for(yu, &title(&t.y))),
+        ]
+        .into_iter()
+        .find_map(|(w, r)| r.err().filter(|_| w));
+        ui.label(
+            RichText::new(format!(
+                "No live value follows these axes{} (engine speed for rpm, engine load for %, road speed, intake \
+                 pressure, coolant temperature).",
+                why.map_or(String::new(), |w| format!(": {w}"))
+            ))
+            .weak(),
+        );
+        return;
+    }
+    let now = trace::cell(
+        &map,
+        xs.and_then(|s| s.value(&look.live)),
+        ys.and_then(|s| s.value(&look.live)),
+        def.ends,
+    );
+    look.trace.follow(key, now);
+    let names: Vec<String> = [(wide_x, xs, "across"), (wide_y, ys, "down")]
+        .into_iter()
+        .filter_map(|(w, s, side)| Some(format!("{} {side}", s.filter(|_| w)?.name)))
+        .collect();
+    if now.is_some() {
+        ui.label(RichText::new(format!("Following {}.", names.join(", "))).color(TRACE));
+        // the readings come in on their own; draw again for the next
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    } else {
+        ui.label(
+            RichText::new(
+                "Waiting for live values: connect, then start Live data (the readings are the Live data page's).",
+            )
+            .weak(),
+        );
+    }
 }
 
 /// ICA-150: a recorded drive on the table shown. Its columns are mapped to the axes by the user (each checked against

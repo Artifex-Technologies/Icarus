@@ -12,9 +12,20 @@ mod hex;
 mod load;
 mod surface;
 mod table;
+mod trace;
 mod versions;
 #[cfg(test)]
 mod window_tests;
+
+/// The live values the trace reads (ICA-145).
+pub(crate) fn trace_readings(
+    on: bool,
+    history: &std::collections::HashMap<u8, std::collections::VecDeque<(f64, f64)>>,
+    seen: &std::collections::HashMap<u8, std::time::Instant>,
+    now: std::time::Instant,
+) -> trace::Readings {
+    trace::readings(on, history, seen, now)
+}
 
 use edit::{box_value, edit_bar, map_keys, show_value, MapEdit};
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense};
@@ -174,6 +185,10 @@ impl Maps {
                 pitch: 0.9,
                 raw: false,
                 drive: None,
+                trace_on: false,
+                live: Default::default(),
+                trace: Default::default(),
+                def_gen: 0,
             },
             versions: Vec::new(),
             version_shown: None,
@@ -420,6 +435,13 @@ pub(crate) struct Look {
     pub(crate) raw: bool,
     /// ICA-150: the drive overlay on the table shown, when it is on.
     pub(crate) drive: Option<table::Drive>,
+    /// ICA-145: the live trace on the table shown, when it is on; the window's latest live readings, by PID, and the
+    /// cursor and trail kept from them.
+    pub(crate) trace_on: bool,
+    pub(crate) live: trace::Readings,
+    pub(crate) trace: trace::Trace,
+    /// Counts the definitions loaded: a trail belongs to one table of one definition.
+    pub(crate) def_gen: u64,
 }
 
 type AxisShared = (

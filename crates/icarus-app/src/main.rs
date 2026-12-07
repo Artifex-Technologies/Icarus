@@ -646,6 +646,8 @@ struct App {
     gauges_on: bool,
     chosen: BTreeSet<u8>,
     history: HashMap<u8, VecDeque<(f64, f64)>>,
+    /// When each PID last gave a reading (the Maps page drops stale ones).
+    reading_seen: HashMap<u8, std::time::Instant>,
     /// A drive being recorded by the worker (icarus_obd::drive): its file, values a row and rows so far.
     recording: Option<Recording>,
     logs: logs::Logs,
@@ -921,6 +923,7 @@ impl App {
             gauges_on: false,
             chosen: [0x0C, 0x05, 0x06, 0x07, 0x44].into_iter().collect(),
             history: HashMap::new(),
+            reading_seen: HashMap::new(),
             recording: None,
             logs: logs::Logs::default(),
             maps: Maps::empty(),
@@ -1360,6 +1363,7 @@ impl App {
                     self.refresh_tires();
                     self.modules.clear();
                     self.history.clear();
+                    self.reading_seen.clear();
                     self.selftests = None;
                     self.misfire = None;
                     self.health = None;
@@ -1624,6 +1628,7 @@ impl App {
                 Event::Reading { pid, value, at } => {
                     let h = self.history.entry(pid).or_default();
                     h.push_back((at, value));
+                    self.reading_seen.insert(pid, std::time::Instant::now());
                     while h.len() > 300 {
                         h.pop_front();
                     }
@@ -6747,6 +6752,13 @@ impl eframe::App for App {
                         self.maps.vin = self.info.as_ref().and_then(|i| i.vin.clone());
                         // the level for maps is the window's, changed on the page (ICA-138)
                         self.maps.expert = self.levels.expert;
+                        // ICA-145: the live trace's readings: the latest of each, only while they are being read
+                        self.maps.look.live = maps::trace_readings(
+                            self.live_on && self.link == Link::On,
+                            &self.history,
+                            &self.reading_seen,
+                            std::time::Instant::now(),
+                        );
                         self.maps.page(ui, &pal);
                         if self.maps.expert != self.levels.expert {
                             self.levels.expert = self.maps.expert;

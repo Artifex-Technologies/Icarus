@@ -152,6 +152,7 @@ impl Maps {
                     .and_then(|(v, _)| v.folder.as_deref()),
             );
             m.only_last_log &= m.last_log.is_some();
+            m.look.def_gen += 1;
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
             m.load_guard();
@@ -164,6 +165,7 @@ impl Maps {
             Ok(())
         })();
         if let Err(e) = result {
+            m.look.def_gen += 1;
             m.def = None;
             m.rom = None;
             m.cmp = None;
