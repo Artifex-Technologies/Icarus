@@ -1762,6 +1762,9 @@ icarus show IMAGE.bin DEF NAME                    # one map, curve or value from
 icarus show IMAGE.bin DEF NAME --tsv              # a table as tab-separated text with its axes (--rows/--cols: a block)
 icarus diff ORIGINAL.bin TUNED.bin --def DEF      # what a tune changed, map by map and cell by cell
 icarus diff ORIGINAL.bin TUNED.bin --def DEF --delta --percent   # also each cell's difference (new minus old) and percent of old, in the definition's units
+icarus find IMAGE.bin 800 1600 0x960 --cell u16 --be --tolerance 2   # where a run of numbers sits in an image with no definition
+icarus find IMAGE.bin --copies 0x212:40           # where those bytes appear again (a map kept twice)
+icarus find-maps IMAGE.bin [--vs TUNED.bin] [--xdf OUT.xdf]   # places that look like maps (guesses, never edited); --vs: the ones a tune changed
 ```
 
 `diff` is the quickest way to learn from an existing tune: give it the stock image and a modified one, and it names every

@@ -1034,3 +1034,55 @@ fn limits_scale_and_unnamed_paste_on_the_page() {
     h.get_by_label_contains("name the unit: kph");
     assert_eq!(stored(&h, 0x26), 100);
 }
+
+/// ICA-149: Raw shows each cell's stored number, decimal and hex, beside its value.
+#[test]
+fn raw_shows_the_stored_number_beside_each_value() {
+    let home = TestHome::new("maps-raw");
+    let mut h = opened(&home);
+    h.get_by_label("Spark").click();
+    h.run();
+    assert!(h.query_by_label_contains("20 / 0x14").is_none());
+    h.get_by_label("Raw").click();
+    h.run();
+    // 10.0 degrees is stored as 20 (half a degree a step)
+    assert!(h.query_by_label_contains("20 / 0x14").is_some());
+    assert!(h.query_by_label_contains("30 / 0x1E").is_some());
+}
+
+/// ICA-149: an image opened with no definition at all: its bytes, Find and the candidate maps, all read only.
+#[test]
+fn an_image_with_no_definition_opens_for_looking_into() {
+    let home = TestHome::new("maps-hex");
+    let mut img: Vec<u8> = (0..0x200u32).map(|i| (i * 37 % 251) as u8).collect();
+    img[0x100..0x105].copy_from_slice(&[10, 20, 30, 40, 50]);
+    img[0x105..0x109].copy_from_slice(&[1, 2, 3, 4]);
+    for r in 0..4 {
+        for c in 0..5 {
+            img[0x109 + r * 5 + c] = 100 + (r * 7 + c * 5) as u8;
+        }
+    }
+    let image = home.dir.join("x.bin");
+    std::fs::write(&image, &img).unwrap();
+    let mut maps = Maps::empty();
+    maps.bin_path = image.display().to_string();
+    let mut h = page(maps);
+    h.get_by_label("Open").click();
+    h.run();
+    assert!(h.state().rom.is_some(), "{}", h.state().note);
+    h.get_by_label_contains("Bytes, Find and candidate maps")
+        .click();
+    h.run();
+    h.get_by_label("Find candidate maps").click();
+    // the search runs on its own thread: wait for it
+    for _ in 0..400 {
+        h.run();
+        if h.state().hex.candidates.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (list, _) = h.state().hex.candidates.clone().expect("a list");
+    assert!(list.iter().any(|c| c.data == 0x109), "{list:?}");
+    assert_eq!(std::fs::read(&image).unwrap(), img, "nothing written");
+}

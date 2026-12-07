@@ -106,6 +106,9 @@ pub(crate) fn element_view(
                 if can_3d {
                     ui.selectable_value(&mut look.view, View::Surface, "3D");
                 }
+                ui.checkbox(&mut look.raw, "Raw").on_hover_text(
+                    "Each cell's stored number beside its value, in decimal and hex (the cells view)",
+                );
             });
             let view = match look.view {
                 View::Surface if !can_3d => View::Graph,
@@ -344,13 +347,32 @@ pub(crate) fn element_view(
                                         });
                                     let resp = frame
                                         .show(ui, |ui| {
+                                            let mut text = match change {
+                                                Some(x) => signed(x, diff_dec),
+                                                None => fmt_num(shown, dec),
+                                            };
+                                            if look.raw {
+                                                // the stored number, as the cell holds it (ICA-149)
+                                                if let Some(raw) = def
+                                                    .cell_offset(&t.z, r, c)
+                                                    .ok()
+                                                    .and_then(|at| {
+                                                        icarus_core::hunt::read(
+                                                            rom.bytes(),
+                                                            at,
+                                                            t.z.cell.bits,
+                                                            t.z.cell.little_endian,
+                                                        )
+                                                    })
+                                                {
+                                                    text.push('\n');
+                                                    text.push_str(&icarus_core::hunt::raw_text(
+                                                        raw, &t.z.cell,
+                                                    ));
+                                                }
+                                            }
                                             ui.label(
-                                                RichText::new(match change {
-                                                    Some(x) => signed(x, diff_dec),
-                                                    None => fmt_num(shown, dec),
-                                                })
-                                                .color(Color32::WHITE)
-                                                .small(),
+                                                RichText::new(text).color(Color32::WHITE).small(),
                                             )
                                         })
                                         .response

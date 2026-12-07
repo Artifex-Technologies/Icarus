@@ -10,6 +10,7 @@ pub mod diag;
 pub mod edit;
 pub mod expr;
 pub mod history;
+pub mod hunt;
 pub mod identity;
 pub mod mapunits;
 pub mod moddata;
