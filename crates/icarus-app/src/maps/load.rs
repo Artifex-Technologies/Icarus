@@ -26,6 +26,12 @@ impl Maps {
                 icarus_core::def::load(std::path::Path::new(m.def_path.trim()))
                     .map_err(|e| format!("definition: {e}"))?
             };
+            // a backup's secret part (the EEPROM and immobilizer area, ICA-156) is never opened here, nor in a hex view
+            for path in [m.bin_path.trim(), m.cmp_path.trim()] {
+                if !path.is_empty() {
+                    icarus_obd::backup::refuse_secret(std::path::Path::new(path))?;
+                }
+            }
             // a regular file of at most 32 MiB (ICA-143's bounds: never a device)
             let bin = icarus_core::identity::read(std::path::Path::new(m.bin_path.trim()))
                 .map_err(|e| format!("image: {e}"))?;

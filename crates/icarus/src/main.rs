@@ -13,6 +13,7 @@ use icarus_obd::{
     actuator, benchmake, bus, charging, clear, dtc, garage, lock, lookup, mode06, nhtsa, report,
     settings, sim, slcan, socketcan, uds, vehicles, vin,
 };
+mod backup;
 mod bench;
 mod data;
 mod doip;
@@ -791,6 +792,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("image") => image::cmd_image(&args[1..]),
         Some("obd") => cmd_obd(&args[1..]),
         Some("bench") => bench::cmd_bench(&args[1..]),
+        Some("backup") => backup::cmd_backup(&args[1..]),
         Some("doip") => doip::cmd_doip(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),
         Some("vehicles") => cmd_vehicles(),

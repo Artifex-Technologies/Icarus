@@ -536,6 +536,71 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
 4. Wired interface only: Bluetooth (the MX+) is for reading and logging, never flashing (a dropped link mid-write can brick
    the module).
 
+### Which of these conditions are code now (ICA-155)
+
+`crates/icarus-obd/src/preflight.rs` turns the rules above and these conditions into gates: pure checks over evidence
+structs (`preflight::Evidence`) that name what they saw and say in words why each passed or blocked. A reading that cannot be
+taken (`Reading::Unreadable`) fails its gate. No gate sends a frame, writes a file or asks a person, so a scripted yes, no or
+no answer cannot change a report; nothing calls a write on the strength of it (the write paths and their allow-lists are as
+they were, and the gates only add refusals once a write is built on them). What is code:
+
+- Rule 1 (verified double read: two whole-module reads, SHA-256 equal), rule 2 (identity: part number, software number,
+  calibration ID, plus VIN and serial for the truck), rule 3 (checksums trusted), rule 6 (calibration area only) and rule 7's
+  "a tested way back to stock for this part number": the image gates.
+- Parked, speed 0, engine off, ignition on: the vehicle gates.
+- Rule 4 and ICA-97: the battery above 12.5 V, steady (under 0.5 V of spread, my own figure) over at least five readings
+  across at least four seconds, never above 16.0 V (Toyota's window for this family is 13.5 V held, never below 11.8 V or
+  above 16.0 V, T-SB-0134-16; a 14-16.8 V charger swing is refused); the computer's battery above 50% and on AC
+  (`laptop_reading`: a computer with no battery reading, a desktop without a UPS reader, fails); the power guard held. During
+  a transfer `preflight::run_blocks` reads the battery before every block and stops at the next block boundary, never inside
+  one, when it dips to 12.5 V or under, rises above 16.0 V or cannot be read.
+- Rule 5 and ICA-98: wired, by `Target::wired_on` (a Bluetooth, pty or symlinked-rfcomm target fails); no other tester (MX+
+  unpaired, no talking Y-splitter device, no WiFlash, no foreign diagnostic request heard); rule 10: Read-Only off, the session
+  floor included.
+- Rule 8, every first on the bench: for the truck, at least three (`BENCH_PASSES`, my figure) passing bench write runs for this
+  exact part number and family, found only as action-log lines starting `bench-write-pass` with `part=`, `family=`, `image=`
+  (a SHA-256), all five screens (Review, Checks, Simulate, Write, Verify) and `result=pass` (`preflight::bench_runs`). A flag
+  set by hand counts for nothing, nor do ICA-194's `bench-baseline` lines. ICA-22's bench write runs are what will write those
+  lines; none exists yet. A bench session is recognized (`BenchSession`) when none of 7B0, 780, 7C0, 7C4 or 750 answered (all
+  five asked), I confirmed, and its VIN (09 02 or F190) is no garage vehicle's; a 7E9 answer is data, not proof of a truck.
+
+Still words, not code: rule 7's read back after writing and the writing itself, rule 9's log of a write, and the tested way
+back's own test (the gate takes its result as evidence).
+
+## Whole-ECU backups and the immobilizer (ICA-156)
+
+`icarus backup` and `crates/icarus-obd/src/backup.rs` keep what an outside tool read out of an ECU (the main flash, the Sub
+CPU's or transmission MCU's flash, the EEPROM) in `~/Documents/Icarus/Backups/<label>/`, outside any repository (a vault that
+would be inside one is refused, and `.gitignore` keeps `backup.toml` and `*.secret` out). This part sends nothing to any ECU
+or adapter.
+
+1. **Byte for byte.** Each dump is kept verbatim as a file of mode 0400 in a folder of mode 0700, with its SHA-256 in
+   `backup.toml`, never replaced; `icarus backup import --tool NAME --label X PART=FILE...` (PART: main, sub or eeprom) adds
+   reads to a label. `icarus backup export LABEL PART --out FILE` writes a verified part back out, a new file that is
+   byte-identical (SHA-256 equal).
+2. **Verified** only when two independent reads of each part match, the main flash is there, and every file on the disk
+   still has its recorded SHA-256. A second read one bit different leaves it "unverified" (both kept). The same file given
+   twice is not two reads.
+3. **The identity record**: the label's part number, both calibration IDs and CVNs (main and Sub), the VIN, the MCU photo's
+   path (not the photo), and the tool and its version. The VIN is shown masked.
+4. **Secret.** The EEPROM and immobilizer area is kept byte for byte, never decoded or edited. It is stored as `eeprom-N.secret`,
+   never exported, its SHA-256 never shown, and `backup::refuse_secret` is what a page asks before it opens a file: the Maps
+   page and `icarus image id` ask it (a path in the vault, or a copy anywhere with the same SHA-256, is refused), and the hex
+   view (ICA-149) must. It never reaches `icarus mcp`, Norn, a report, a log or any repository (CONTRACTS.md; tests).
+5. **Not here yet** (ICA-156 part 2): Icarus's own memory read (`readmem.rs`) is not built; it needs services (10 03 or 10 02,
+   27, 23 or 35) that `lock::changes_vehicle` counts as changes and `uds.rs` refuses, so it will have its own module and an
+   allow-list of the simulator's fictional family only, until ICA-21. No CLI or window entry reaches a real target for it.
+
+The immobilizer rules (my decisions, 2026-11-27), which every later write and tool follows:
+
+- The immobilizer region is a secret: kept, never shown or decoded.
+- It is written only by a whole restore of the vehicle's own verified backup, writing it back unchanged (ICA-157's gate; not
+  built). Nothing else ever writes it.
+- No bypass. No virginizing. No editing immobilizer or key data.
+- No creating a pairing or registering keys from scratch: that stays Toyota's Techstream/TIS.
+- No reverse-engineered immobilizer security.
+- Boot-mode writes only to calibration sectors or bench recovery.
+
 ## Which adapter the window connects to (ICA-233)
 
 `crates/icarus-app/src/autoconn.rs` decides, `scout.rs` looks, `connlog.rs` keeps the record, and

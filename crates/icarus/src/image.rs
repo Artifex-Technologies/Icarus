@@ -25,6 +25,8 @@ fn cmd_id(a: &[String]) -> Result<(), String> {
         return Err(USAGE.into());
     };
     let path = std::path::Path::new(path);
+    // a backup's secret part (ICA-156) is never opened
+    icarus_obd::backup::refuse_secret(path)?;
     // the VIN checked before the file is read; without one, the vehicle whose folder holds the image
     let vehicle = match args.opt("vehicle") {
         Some(v) => Some(imageid::by_vin(v)?),
