@@ -6788,7 +6788,7 @@ impl eframe::App for App {
             });
         if self.welcome {
             let mut done = false;
-            egui::Modal::new(egui::Id::new("welcome")).show(&ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("welcome")).show(&ctx, |ui| {
                 ui.set_max_width(480.0);
                 ui.label(RichText::new("Welcome to Icarus").size(19.0).strong());
                 ui.add_space(6.0);
@@ -6823,7 +6823,7 @@ impl eframe::App for App {
         }
         if self.tuning_ask {
             let mut answer = None;
-            egui::Modal::new(egui::Id::new("confirm-tuning")).show(&ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("confirm-tuning")).show(&ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.label(RichText::new("Turn on tuning?").size(17.0).strong());
                 ui.add_space(6.0);
@@ -6849,7 +6849,7 @@ impl eframe::App for App {
         if let Some(confirm::Asked { what: def, on }) = self.confirms.service.clone() {
             let mut go = false;
             let mut cancel = false;
-            let resp = egui::Modal::new(egui::Id::new("confirm-service")).show(&ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::unique("confirm-service")).show(&ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.label(
                     RichText::new(format!("Run {}?", def.name))
@@ -6919,7 +6919,7 @@ impl eframe::App for App {
         {
             let mut go = false;
             let mut cancel = false;
-            let resp = egui::Modal::new(egui::Id::new("confirm-clear")).show(&ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::unique("confirm-clear")).show(&ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.label(
                     RichText::new(format!("Clear the codes of {label}?"))
@@ -6981,7 +6981,7 @@ impl eframe::App for App {
                     .and_then(|v| v.undo_to.clone())
                     .unwrap_or_default(),
             };
-            let resp = egui::Modal::new(egui::Id::new("confirm-setting")).show(&ctx, |ui| {
+            let resp = egui::Modal::new(egui::Id::unique("confirm-setting")).show(&ctx, |ui| {
                 ui.set_max_width(480.0);
                 ui.label(
                     RichText::new(format!("{}: {now} -> {to}?", def.name))

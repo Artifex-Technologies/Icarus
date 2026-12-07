@@ -99,12 +99,13 @@ impl DynoCard {
                     ("Rolling resistance", &mut self.crr, "0.012"),
                     ("Rev limit (rpm, optional)", &mut self.limit, ""),
                 ] {
-                    ui.label(label);
+                    let name = ui.label(label);
                     ui.add(
                         egui::TextEdit::singleline(v)
                             .hint_text(hint)
                             .desired_width(110.0),
-                    );
+                    )
+                    .labelled_by(name.id);
                     ui.end_row();
                 }
             });
@@ -137,7 +138,7 @@ impl DynoCard {
             .collect();
         for (what, sel) in [("Before", &mut self.before), ("After", &mut self.after)] {
             ui.horizontal(|ui| {
-                ui.label(what);
+                let name = ui.label(what);
                 let shown = sel
                     .and_then(|i| names.get(i).cloned())
                     .unwrap_or("none".into());
@@ -147,7 +148,9 @@ impl DynoCard {
                         for (i, n) in names.iter().enumerate() {
                             ui.selectable_value(sel, Some(i), n);
                         }
-                    });
+                    })
+                    .response
+                    .labelled_by(name.id);
             });
         }
         let picked: Vec<&Run> = [self.before, self.after]

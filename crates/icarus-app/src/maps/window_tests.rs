@@ -1216,13 +1216,13 @@ fn the_live_trace_marks_the_cell_in_use_and_follows_the_readings() {
     );
     h.get_by_label("Drive spark by load").click();
     h.run();
-    assert_eq!(h.query_all_by_label_contains("\u{25CF} live").count(), 0);
+    assert_eq!(h.query_all_by_label_contains("\u{2022} live").count(), 0);
     h.state_mut().look.trace_on = true;
     // idling: 1,050 rpm, 22 % load: the first row, first column
     h.state_mut().look.live = [(0x0C, 1050.0), (0x04, 22.0)].into();
     h.run_steps(3);
     h.get_by_label_contains("Following engine speed across, engine load down");
-    assert_eq!(h.query_all_by_label_contains("\u{25CF} live").count(), 1);
+    assert_eq!(h.query_all_by_label_contains("\u{2022} live").count(), 1);
     assert_eq!(h.state().look.trace.now(), Some((0, 0)));
     // revved and loaded: the second row, second column; the first cell is the trail
     h.state_mut().look.live = [(0x0C, 1900.0), (0x04, 55.0)].into();
@@ -1264,5 +1264,5 @@ fn a_throttle_table_gets_no_live_cursor() {
     h.run_steps(3);
     assert_eq!(h.state().look.trace.now(), None);
     h.get_by_label_contains("No live value follows these axes");
-    assert_eq!(h.query_all_by_label_contains("\u{25CF} live").count(), 0);
+    assert_eq!(h.query_all_by_label_contains("\u{2022} live").count(), 0);
 }

@@ -176,12 +176,14 @@ impl HexView {
         }
         let len = rom.len();
         ui.horizontal(|ui| {
-            ui.label("Go to");
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.goto)
-                    .hint_text("0x1F40")
-                    .desired_width(90.0),
-            );
+            let name = ui.label("Go to");
+            let r = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.goto)
+                        .hint_text("0x1F40")
+                        .desired_width(90.0),
+                )
+                .labelled_by(name.id);
             if (ui.button("Go").clicked()
                 || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
                 && number(&self.goto).is_some_and(|n| n >= 0)
@@ -271,7 +273,9 @@ impl HexView {
                     for b in [8u8, 16, 32] {
                         ui.selectable_value(&mut self.cell_bits, b, format!("u{b}"));
                     }
-                });
+                })
+                .response
+                .accessible_name("Cell size in bits");
             egui::ComboBox::from_id_salt("hex order")
                 .selected_text(
                     ["both orders", "big-endian", "little-endian"][self.order as usize % 3],
@@ -284,9 +288,12 @@ impl HexView {
                     {
                         ui.selectable_value(&mut self.order, i as u8, *n);
                     }
-                });
-            ui.label("within");
-            ui.add(egui::TextEdit::singleline(&mut self.tolerance).desired_width(40.0));
+                })
+                .response
+                .accessible_name("Byte order");
+            let name = ui.label("within");
+            ui.add(egui::TextEdit::singleline(&mut self.tolerance).desired_width(40.0))
+                .labelled_by(name.id);
             if ui.button("Find").clicked() {
                 self.search(rom);
             }

@@ -83,7 +83,7 @@ Used by: Icarus itself, and anyone writing down a module found on a vehicle.
 
 | Contract | Provider | Used here by |
 | --- | --- | --- |
-| The `yggdrasil-ui` crate (git dependency pinned to a commit) | Yggdrasil | `crates/icarus-app` (the window's look) |
+| The `yggdrasil-ui` crate (git dependency pinned to a commit; the pin has eframe/egui 0.38, so `icarus-app` is on eframe 0.38 with Yggdrasil's feature list: no `system_fonts`, no `sctk-adwaita`) | Yggdrasil | `crates/icarus-app` (the window's look) |
 | `labyrinth-ask-sarina` (a read-only question, answer on stdout) and `sarina` present | Labyrinth OS / Sarina | the Learning page's suggestions (`crates/icarus-obd/src/learning.rs`), optional |
 | Limbo's guests (Windows-only tuner software under Wine) | Limbo | [INTERFACES.md](INTERFACES.md) |
 | NHTSA's public vPIC and recalls services (asked first) | NHTSA | the VIN look-up and recalls |

@@ -13,9 +13,11 @@ path = "src/main.rs"
 [dependencies]
 icarus-core = { path = "../icarus-core" }
 icarus-obd = { path = "../icarus-obd" }
-eframe = "0.36.2"
+# eframe 0.38 with the feature list yggdrasil-ui names (its defaults less system_fonts and winit's sctk-adwaita): Cargo
+# turns a dependency's defaults on when any crate asks for them (Yggdrasil docs/CONTRACTS.md)
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
 # Yggdrasil's shared look (palette, title bar), from its public repository at a fixed commit
-yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "e6c95a58f1345c6b7f228a7a483b4ddf33c2c99d" }
+yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "1b7a93798b66e92488de8736b6c0fa86fd1f943d" }
 
 [dev-dependencies]
 # ICA-225: this crate's tests keep out of the real home (HOME/XDG only a test's own temp folder; icarus-obd's lib.rs
@@ -24,4 +26,4 @@ icarus-obd = { path = "../icarus-obd", features = ["test-home"] }
 # ICA-136: the window's pages driven in-process (clicks, keys, the accessibility tree), egui's own test harness at
 # eframe's egui version (MIT OR Apache-2.0). No features: nothing is drawn (no wgpu, no snapshots), so it runs without a
 # display or a GPU.
-egui_kittest = "0.36.2"
+egui_kittest = "0.38.0"
