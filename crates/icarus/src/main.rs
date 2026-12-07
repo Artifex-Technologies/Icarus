@@ -25,6 +25,7 @@ mod hunt;
 mod image;
 mod maintenance;
 mod mcp;
+mod preflight;
 mod realdash;
 mod record;
 mod tuning;
@@ -604,6 +605,21 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
                                              calibration IDs are checked against Toyota's published ones
                                              (~/.config/icarus/ecm-calibrations.toml, ids = [...]). Kept in
                                              ~/Documents/Icarus/Swaps/LABEL, outside any repository
+  icarus preflight --external LABEL --adapter A [--seconds 8] [--speed-error PERCENT] [--limiter MPH]
+                                             checks around an outside tool's flash (VF Tuner's WiFlash, a dealer's
+                                             reflash); reads only, never a permission. Measured: the vehicle battery's
+                                             level and steadiness over the window (Toyota's: 13.5 V held, never below
+                                             11.8 V or above 16.0 V, T-SB-0134-16) and the calibration ID and CVN,
+                                             each pass or FAIL (a reading that cannot be taken fails). Everything that
+                                             belongs to the flashing laptop and its link is listed as confirm, for me
+                                             to confirm. Then it says to disconnect Icarus. Kept in
+                                             ~/Documents/Icarus/Swaps/LABEL for the after
+  icarus preflight --external --after LABEL --adapter A [--speed-error PERCENT] [--limiter MPH] [--tires-changed]
+                                             reads the calibration again and says in words which ID or CVN changed,
+                                             and the change in speed error and limiter (figures I type; ICA-115/116 are
+                                             not built). --tires-changed: the flash changed the ECU's tire size or axle
+                                             ratio, so the saved tire factor (tires.toml) is made 1.0 (this computer
+                                             only), or every corrected figure would be corrected twice
   icarus ecu swap after LABEL --adapter A    reads again and sets it beside the before: \"VIN differs: Toyota VIN write
                                              needed\", \"B2799: Toyota registration needed\", and Toyota's steps (the VIN
                                              written with Techstream, the ECU communication ID registered per TIS, B2799
@@ -868,6 +884,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("mcp") => mcp::serve(&args[1..]),
         Some("devices") => cmd_devices(),
         Some("doctor") => cmd_doctor(&args[1..]),
+        Some("preflight") => preflight::cmd_preflight(&args[1..]),
         Some("cables") => {
             print!(
                 "{}",
@@ -989,6 +1006,9 @@ fn parse_args(a: &[String], with_value: &[&str]) -> Result<Args, String> {
             "--nosave",
             "--prefer-gps",
             "--no-limit",
+            "--external",
+            "--after",
+            "--tires-changed",
         ]
         .contains(&a[i].as_str())
         {

@@ -38,6 +38,7 @@ pub mod dtc;
 pub mod dyno;
 pub mod ecuswap;
 pub mod elm;
+pub mod extflash;
 pub mod fence;
 pub mod fuel;
 pub mod fuel_correction;

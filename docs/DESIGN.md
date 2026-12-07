@@ -631,6 +631,12 @@ sends every kind of change at it and walks everything sent.
   "B2799: Toyota registration needed", then Toyota's steps (VIN written with Techstream, ECU communication ID registered per
   TIS, B2799 cleared). Icarus performs none; key and pairing registration stay Toyota's. The records and the diff (VINs
   masked) are in `~/Documents/Icarus/Swaps/LABEL` (0700/0600), refused inside a git working tree.
+- **`icarus preflight --external LABEL`** (ICA-117, `extflash.rs`): the read-only checks around an outside tool's flash
+  (the flash is my own act, after Icarus disconnects; never a permission). Measured: the battery's level and steadiness over
+  a sampled window against Toyota's window (13.5 V held, never below 11.8 V or above 16.0 V, T-SB-0134-16), and CALID/CVN;
+  each pass or fail, an unreadable reading failing. Everything that belongs to the flashing laptop and link is `confirm`.
+  `--after` compares CALID/CVN, speed error and the limiter in words, and `--tires-changed` makes the saved tire factor 1.0
+  (the ECU's own speed and odometer read true after such a flash, so a factor kept would correct twice).
 - **Nothing of it reaches a model**: no `icarus mcp` tool, so no immobilizer status or code goes to Norn or an assistant
   (CONTRACTS test).
 - **`icarus ecu recover`**: the recovery ladder's advisor, [RECOVERY.md](RECOVERY.md). It names the next rung from what the

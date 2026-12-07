@@ -2453,6 +2453,22 @@ A checklist around an engine computer swap and the recovery ladder's advisor ([d
 Both read only; neither performs any of Toyota's steps (VIN write, ECU communication ID registration, clearing B2799) or any
 rung. Records stay in `~/Documents/Icarus/Swaps`, outside any repository.
 
+### Around an outside tool's flash (read-only)
+
+```sh
+icarus preflight --external truck --adapter A                    # before: battery and CALID/CVN measured, the rest to confirm
+icarus preflight --external --after truck --adapter A --speed-error -0.2 --limiter 88 [--tires-changed]
+```
+
+For a flash made with another program (VF Tuner's WiFlash from Windows, or a dealer's reflash) after Icarus disconnects.
+Before: the vehicle battery's level and steadiness over a sampled window with the flash-rated supply on, against Toyota's
+window (13.5 V held, never below 11.8 V or above 16.0 V, T-SB-0134-16), and the calibration ID and CVN, each pass or FAIL
+(a reading that cannot be taken fails). What belongs to the flashing laptop and its link (battery and AC, sleep, WiFlash on
+USB and not Wi-Fi, internet, administrator, MX+ unpaired, CAN devices and the remote-start module off, lights and HVAC,
+bare metal) is listed as confirm, never measured. After: what changed in the calibration ID and CVN, and the change in speed
+error and limiter (figures I type in; their own tools are not built). `--tires-changed` makes the saved tire factor 1.0,
+since the ECU's speed and odometer then read true. It never permits anything and sends nothing that changes a vehicle.
+
 ## Build
 
 ```sh
