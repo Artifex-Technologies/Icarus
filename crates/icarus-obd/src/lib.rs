@@ -53,6 +53,7 @@ pub mod isotpfd;
 pub mod j1939;
 pub mod j1979;
 pub mod j1979_2;
+pub mod kline;
 pub mod learning;
 pub mod link;
 pub mod lock;

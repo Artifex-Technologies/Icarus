@@ -2035,6 +2035,17 @@ impl SimCar {
         vec![first]
     }
 
+    /// What the engine computer of a vehicle older than CAN (`pre_can`) answers to an OBD-II request, as the data bytes of
+    /// its one message (service 06 in the form before CAN's): for a simulated K-line (`kline::SimEcu`), which frames them
+    /// itself. None where the computer has nothing to say, as an ELM327 would show NO DATA.
+    pub fn legacy_payload(&mut self, req: &[u8]) -> Option<Vec<u8>> {
+        self.tick += 1;
+        match req {
+            [0x06, tid] => legacy_06(*tid).into_iter().next(),
+            _ => self.broadcast(req).into_iter().next().map(|(_, p)| p),
+        }
+    }
+
     /// The gateway whose modules take an address byte first in each frame (Toyota's 750), on this layout.
     pub fn gateway(&self) -> Option<u32> {
         (self.make == Make::Toyota).then_some(0x750)

@@ -2073,10 +2073,19 @@ mod tests {
             .unreachable(Reach::of(Can29At500))
             .unwrap()
             .contains("11-bit ID"));
-        assert!(
-            eleven.unreachable(Reach::of(Iso9141)).is_some(),
-            "K-line reaches no module"
-        );
+        // K-line modules have addresses of their own, not CAN IDs (ICA-169): until ICA-108's fence takes them into
+        // `ModuleAddr` and `Reach`, a K-line link (`kline::KwpLink`, which reports `Reach::default()`) reaches no module by ID
+        for r in [
+            Reach::of(Iso9141),
+            Reach::of(Kwp5Baud),
+            Reach::of(KwpFast),
+            Reach::default(),
+        ] {
+            assert!(
+                eleven.unreachable(r).is_some(),
+                "K-line reaches no CAN-ID module"
+            );
+        }
         // on 29-bit CAN the OBD-II range is the engine's and the transmission's 29-bit addresses, and the profile's airbag
         // unit (ICA-108: asked for its identity and codes, as Toyota's 780 is, and nothing else)
         let on29 = candidates_on(find(&builtin(), "honda").unwrap(), Can29At500);

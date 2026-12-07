@@ -710,10 +710,7 @@ impl<F: Frames> CanLink<F> {
                 1 => {
                     // a first frame over 4095 bytes on a CAN FD frame: `10 00` and a 32-bit length
                     let (n, at) = if pci & 0x0F == 0 && d.get(1) == Some(&0) && d.len() > 8 {
-                        (
-                            u32::from_be_bytes([d[2], d[3], d[4], d[5]]) as usize,
-                            6,
-                        )
+                        (u32::from_be_bytes([d[2], d[3], d[4], d[5]]) as usize, 6)
                     } else {
                         (
                             d.get(1)
@@ -1178,10 +1175,7 @@ impl Frames for SimBus {
             }
             1 if d.len() >= 2 => {
                 let (len, at) = if pci & 0x0F == 0 && d[1] == 0 && d.len() > 8 {
-                    (
-                        u32::from_be_bytes([d[2], d[3], d[4], d[5]]) as usize,
-                        6,
-                    )
+                    (u32::from_be_bytes([d[2], d[3], d[4], d[5]]) as usize, 6)
                 } else {
                     (((pci as usize & 0x0F) << 8) | d[1] as usize, 2)
                 };
