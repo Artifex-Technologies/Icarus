@@ -11,6 +11,7 @@ pub mod events;
 pub mod experiment;
 pub mod limits;
 pub mod onmap;
+pub mod preview;
 pub mod runs;
 pub mod speedo;
 pub mod trip;

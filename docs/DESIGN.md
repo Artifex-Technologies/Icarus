@@ -1208,6 +1208,15 @@ best and the last of each. The rules it keeps:
   `indexcount` breakpoints however its rows and columns are written (read as rows x columns, an axis written as N rows
   took N x N numbers). A table's last cell is read before room is made for the rest, so one said to be larger than the
   image is an error and not memory.
+- **An edit previewed on a drive** (`crates/icarus-obd/src/drivelog/preview.rs`, `icarus replay`, the Maps page's Drive
+  overlay; ICA-150). The drive's points are binned on the map's axes (`onmap::bin`, past-the-end points held in the edge
+  cell) and the stock and edited tables compared there. It is labeled a table-level preview, not an engine simulation, and
+  says only where the drive went and what the edit changes there. Columns are mapped to axes by the user and their units
+  checked against the axis's; a unit that differs is refused. Flags: edited cells never visited, points outside the axes,
+  a change over `LARGE_CHANGE` of the stock range, a step to a neighbor that grew by over `JUMP` of the edited range, a
+  limiter raised past the top logged engine speed, and edited cells with open-loop (fuel system status 1, 4, 8),
+  knock-correction or high-load points. A check whose column the recording lacks is said as not checked, never passed.
+  Read only: nothing is sent to a vehicle.
 - **A drive on a table's axes** (`crates/icarus-obd/src/drivelog/onmap.rs`, `icarus logs histogram`). `bin` counts each
   row of a recording in one cell and sums any values there (`Cell`, as the comparison uses it). A cell is picked by the
   nearest breakpoint (a map's cell holds the value at its breakpoint) or by the band that starts at a breakpoint. Four

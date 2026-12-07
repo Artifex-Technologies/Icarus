@@ -522,6 +522,27 @@ how often it came (about one every few seconds), and a short pull may hold no re
 under 0.6, or a sensor at 1.5 or more) and the rows a second either side of them are left out of the AFR ranges and
 counted: that is neither a rich nor a lean mixture.
 
+### What an edit would do on a recorded drive (ICA-150)
+
+```sh
+icarus replay --def FILE.xdf --stock STOCK.bin --edited EDITED.bin --log drive.csv --map "Ignition timing" \
+    --x "engine speed" --y "engine load" [--limiter "Rev limit"]
+```
+
+A table-level preview, not an engine simulation: the drive's operating points are run through one map as the stock image
+has it and as the edited image has it, and what looks risky is flagged: edited cells the drive never visited, points past
+the axes (the table holds its edge value there), large changes (over 10 % of the table's range), jumps between neighbors
+the edit made, a limiter raised past any engine speed logged, and edited cells whose points were open-loop,
+knock-correcting or at high load (80 % or more). `--x` and `--y` map the recording's columns to the axes explicitly; the
+unit in brackets at the end of a column's name must be the axis's unit, or it is refused (nothing is converted quietly).
+A column with no unit in its name, or an axis with no unit in the definition, is mapped but listed as "not checked"; a few
+spellings of a unit (`rev/min` for `rpm`, `°F` for `degF`, `percent` for `%`) count as the same. The engine speed, load,
+knock and fuel system columns are found by their exact name first, and one in another unit (`Knock sensor [V]`) is passed
+over. Files are read only. On the Maps page, a table's "Drive overlay" does the same for the last recording (up to 32 MiB):
+each cell shows its points, flagged cells are outlined red and say why when pointed at. It is not the same in every way:
+the overlay does not check a limiter (that is `--limiter` on the command only), and its "stock" is the image's original
+bytes as opened, not a stock file you choose (the command takes `--stock`).
+
 ### A drive on a table's own axes
 
 ```sh

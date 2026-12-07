@@ -267,6 +267,11 @@ impl Map {
         &self.x
     }
 
+    /// The stored value of the cell at `row`, `column` (from 0); panics past the table, as indexing does.
+    pub fn value(&self, row: usize, column: usize) -> f64 {
+        self.z[row][column]
+    }
+
     pub fn y(&self) -> &Breakpoints {
         &self.y
     }

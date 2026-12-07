@@ -26,6 +26,7 @@ pub(crate) fn element_view(
     value_exact: &mut Option<f64>,
     look: &mut Look,
     us: bool,
+    last_log: Option<&super::find::LastLog>,
 ) {
     ui.label(RichText::new(&e.title).size(18.0).strong());
     if !e.description.is_empty() {
@@ -146,15 +147,16 @@ pub(crate) fn element_view(
             let mode = look.compare;
             // the stock as a Rom is copied once (kept in `look`, keyed by the image's buffer), not at every frame
             let stock_key = (rom.original().as_ptr() as usize, rom.original().len());
-            let orig_rom = (cmp.is_none() && (mode != Compare::Values || view != View::Cells))
-                .then(|| match &look.stock {
-                    Some((k, r)) if *k == stock_key => r.clone(),
-                    _ => {
-                        let r = Rc::new(Rom::new(rom.original().to_vec()));
-                        look.stock = Some((stock_key, r.clone()));
-                        r
-                    }
-                });
+            let orig_rom = (cmp.is_none()
+                && (mode != Compare::Values || view != View::Cells || look.drive.is_some()))
+            .then(|| match &look.stock {
+                Some((k, r)) if *k == stock_key => r.clone(),
+                _ => {
+                    let r = Rc::new(Rom::new(rom.original().to_vec()));
+                    look.stock = Some((stock_key, r.clone()));
+                    r
+                }
+            });
             let (old_rom, new_rom): (&Rom, &Rom) = match (cmp, &orig_rom) {
                 (Some(c), _) => (rom, c),
                 (None, Some(o)) => (o, rom),
@@ -261,6 +263,18 @@ pub(crate) fn element_view(
                 }
                 return;
             }
+            let overlay = drive_overlay(
+                ui,
+                pal,
+                def,
+                rom,
+                orig_rom.as_deref(),
+                t,
+                &v.x,
+                &v.y,
+                look,
+                last_log,
+            );
             let all: Vec<f64> = v.z.concat();
             let chosen_block = cell.map(|a| Block::new(a, sel_end.unwrap_or(a)));
             // a drag that chooses cells ends when the button is let go; Shift as held, or as the click itself carries it
@@ -326,6 +340,7 @@ pub(crate) fn element_view(
                                             rom.read(at, t.z.cell).ok()
                                                 != rom.read_original(at, t.z.cell).ok()
                                         });
+                                    let flagged = overlay.as_ref().map(|o| &o.shown.notes[r][c]);
                                     let chosen = *cell == Some((r, c));
                                     let in_block = chosen_block.is_some_and(|b| b.contains((r, c)));
                                     let frame = egui::Frame::new()
@@ -338,6 +353,8 @@ pub(crate) fn element_view(
                                             Stroke::new(2.0, Color32::WHITE)
                                         } else if in_block {
                                             Stroke::new(2.0, Color32::from_white_alpha(170))
+                                        } else if flagged.is_some_and(|f| !f.is_empty()) {
+                                            Stroke::new(2.0, pal.red)
                                         } else if edited {
                                             Stroke::new(2.0, pal.accent)
                                         } else if other.is_some() {
@@ -371,6 +388,12 @@ pub(crate) fn element_view(
                                                     ));
                                                 }
                                             }
+                                            if let Some(o) = &overlay {
+                                                text.push_str(&format!(
+                                                    "\n{} pts",
+                                                    o.shown.preview.hits[r][c]
+                                                ));
+                                            }
                                             ui.label(
                                                 RichText::new(text).color(Color32::WHITE).small(),
                                             )
@@ -391,6 +414,10 @@ pub(crate) fn element_view(
                                     {
                                         *sel_end = Some((r, c));
                                     }
+                                    let resp = match flagged.filter(|f| !f.is_empty()) {
+                                        Some(f) => resp.on_hover_text(f.join("\n")),
+                                        None => resp,
+                                    };
                                     if let (Some(x), None) = (change, other) {
                                         let _ = resp.on_hover_text(format!(
                                             "{} now; {}",
@@ -469,9 +496,277 @@ fn heat(f: f32) -> Color32 {
     Color32::from_rgb(lerp(40, 190), lerp(86, 60), lerp(150, 50))
 }
 
+/// ICA-150: a recorded drive on the table shown. Its columns are mapped to the axes by the user (each checked against
+/// the axis's unit), its points counted in the cells, and what the edit would meet there flagged.
+pub(crate) struct Drive {
+    name: String,
+    series: Rc<icarus_obd::drivelog::Series>,
+    x: Option<usize>,
+    y: Option<usize>,
+    /// The result for the table, columns and values it was worked out for.
+    cached: Option<(DriveKey, Result<Rc<DriveShown>, String>)>,
+}
+
+impl Drive {
+    /// The flags' words under each cell, when a preview has been worked out (tests).
+    #[cfg(test)]
+    pub(crate) fn notes(&self) -> Option<&Vec<Vec<Vec<String>>>> {
+        match &self.cached.as_ref()?.1 {
+            Ok(s) => Some(&s.notes),
+            Err(_) => None,
+        }
+    }
+}
+
+/// A preview with what is shown of it, worked out once (not every frame).
+struct DriveShown {
+    preview: icarus_obd::drivelog::preview::Preview,
+    /// The flags that are about each cell, in words.
+    notes: Vec<Vec<Vec<String>>>,
+    /// The flags that are about no cell (the axes, the limiter), in words.
+    general: Vec<String>,
+}
+
+/// The largest recording the overlay reads on the window's thread.
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Each flag's words, under the cells it is about; those about no cell apart.
+fn notes_grid(
+    p: &icarus_obd::drivelog::preview::Preview,
+    xl: &[String],
+    yl: &[String],
+    rows: usize,
+    cols: usize,
+) -> (Vec<Vec<Vec<String>>>, Vec<String>) {
+    let mut notes = vec![vec![Vec::new(); xl.len().max(cols)]; yl.len().max(rows)];
+    let mut general = Vec::new();
+    for f in &p.flags {
+        let text = icarus_obd::drivelog::preview::flag_words(f, xl, yl);
+        if f.cells().is_empty() {
+            general.push(text.clone());
+        }
+        for (r, c) in f.cells() {
+            notes[r][c].push(text.clone());
+        }
+    }
+    (notes, general)
+}
+
+type DriveKey = (usize, Option<usize>, Option<usize>, Vec<Vec<f64>>);
+
+struct Overlay {
+    shown: Rc<DriveShown>,
+}
+
+/// The drive overlay's controls above the cells and, with the columns chosen, what it shows in them.
+#[allow(clippy::too_many_arguments)]
+fn drive_overlay(
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    def: &Definition,
+    rom: &Rom,
+    stock: Option<&Rom>,
+    t: &icarus_core::def::Table,
+    xl: &[String],
+    yl: &[String],
+    look: &mut Look,
+    last_log: Option<&super::find::LastLog>,
+) -> Option<Overlay> {
+    use icarus_obd::drivelog::preview;
+    let path = last_log.and_then(|l| l.path.as_ref());
+    let mut on = look.drive.is_some();
+    ui.horizontal(|ui| {
+        let r = ui.add_enabled(
+            path.is_some() || on,
+            egui::Checkbox::new(&mut on, "Drive overlay"),
+        );
+        let _ = r.on_hover_text(
+            "Run the last recording's points through this map as the stock has it and as it is now: how many points \
+             fell in each cell, and what the edits would meet there. A table-level preview, not an engine simulation. \
+             Nothing is sent to a vehicle.",
+        );
+    });
+    if !on {
+        look.drive = None;
+        return None;
+    }
+    if look.drive.is_none() {
+        let too_big = path
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() > MAX_LOG_BYTES);
+        let series = path
+            .filter(|_| !too_big)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| icarus_obd::drivelog::series(&text).ok());
+        let Some(series) = series else {
+            ui.colored_label(
+                pal.red,
+                if too_big {
+                    "The last recording is too big for the overlay (over 32 MiB): use icarus replay."
+                } else {
+                    "The last recording could not be read."
+                },
+            );
+            return None;
+        };
+        // a column is chosen for an axis here only when exactly one carries the axis's unit; the user can change it
+        // (and not for two axes of the same unit: one column on both is a diagonal)
+        let same =
+            preview::norm_unit(def.axis_units(&t.x)) == preview::norm_unit(def.axis_units(&t.y));
+        let by_unit = |axis: &icarus_core::def::Axis| {
+            let u = preview::norm_unit(def.axis_units(axis));
+            let hits: Vec<usize> = (0..series.names.len())
+                .filter(|i| {
+                    !same
+                        && !u.is_empty()
+                        && preview::column_unit(&series.names[*i])
+                            .is_some_and(|c| preview::norm_unit(&c) == u)
+                })
+                .collect();
+            (hits.len() == 1).then(|| hits[0])
+        };
+        look.drive = Some(Drive {
+            name: last_log.map(|l| l.name.clone()).unwrap_or_default(),
+            x: by_unit(&t.x),
+            y: by_unit(&t.y),
+            series: Rc::new(series),
+            cached: None,
+        });
+    }
+    let drive = look.drive.as_mut()?;
+    ui.label(
+        RichText::new(format!(
+            "{}: a table-level preview, not an engine simulation. Choose the recording's column for each axis; \
+             its unit must be the axis's.",
+            drive.name
+        ))
+        .weak(),
+    );
+    let names = drive.series.names.clone();
+    for (label, axis, slot, wide) in [
+        ("Columns", &t.x, &mut drive.x, t.z.cols > 1),
+        ("Rows", &t.y, &mut drive.y, t.z.rows > 1),
+    ] {
+        if !wide {
+            continue;
+        }
+        ui.horizontal(|ui| {
+            let unit = def.axis_units(axis);
+            ui.label(format!(
+                "{label} ({}):",
+                if unit.is_empty() { "no unit" } else { unit }
+            ));
+            egui::ComboBox::from_id_salt(("drive", label))
+                .selected_text(slot.map_or("choose a column", |i| names[i].as_str()))
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(slot, Some(i), n);
+                    }
+                });
+        });
+    }
+    if (t.z.cols > 1 && drive.x.is_none()) || (t.z.rows > 1 && drive.y.is_none()) {
+        return None;
+    }
+    let (Some(stock), Ok(edited), Ok(shown)) = (
+        stock.map(|s| def.map(s, t)),
+        def.map(rom, t),
+        def.table(rom, t),
+    ) else {
+        return None;
+    };
+    let Ok(stock) = stock else { return None };
+    let key: DriveKey = (t as *const _ as usize, drive.x, drive.y, shown.z.clone());
+    if drive.cached.as_ref().map(|c| &c.0) != Some(&key) {
+        let ask = preview::Ask {
+            x: drive.x.map(|i| drive.series.names[i].as_str()),
+            y: drive.y.map(|i| drive.series.names[i].as_str()),
+            // the limiter is a constant, not on this table: only `icarus replay --limiter` checks it
+            limiter: None,
+            limiter_unit: "",
+        };
+        // the column is named exactly (its own full name), so it is the one found
+        let r = preview::preview(
+            &drive.series,
+            &stock,
+            &edited,
+            def.axis_units(&t.x),
+            def.axis_units(&t.y),
+            &ask,
+        );
+        let r = r.map(|preview| {
+            let (notes, general) = notes_grid(&preview, xl, yl, t.z.rows, t.z.cols);
+            Rc::new(DriveShown {
+                preview,
+                notes,
+                general,
+            })
+        });
+        drive.cached = Some((key, r));
+    }
+    match &drive.cached.as_ref()?.1 {
+        Err(e) => {
+            ui.colored_label(pal.red, e);
+            None
+        }
+        Ok(shown) => {
+            let p = &shown.preview;
+            ui.label(RichText::new(format!(
+                "{} points on the map, {} past an end of an axis, {} left out (engine not running or no reading). \
+                 Each cell shows its points; red outline: flagged.",
+                p.counted,
+                p.outside,
+                p.stopped + p.missing
+            )));
+            for text in &shown.general {
+                ui.label(RichText::new(text).color(pal.amber).small());
+            }
+            for u in &p.unchecked {
+                ui.label(RichText::new(u).weak().small());
+            }
+            Some(Overlay {
+                shown: Rc::clone(shown),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_are_put_under_their_cells_and_the_general_ones_apart() {
+        use icarus_obd::drivelog::preview::{Flag, Preview};
+        let p = Preview {
+            hits: vec![vec![0, 0]; 2],
+            counted: 0,
+            outside: 0,
+            missing: 0,
+            stopped: 0,
+            top_rpm: None,
+            flags: vec![
+                Flag::Unvisited {
+                    at: (1, 0),
+                    stock: 1.0,
+                    edited: 2.0,
+                },
+                Flag::OutsideAxes {
+                    axis: "x",
+                    before: 1,
+                    after: 0,
+                },
+            ],
+            unchecked: vec![],
+        };
+        let (x, y): (Vec<String>, Vec<String>) =
+            (vec!["1".into(), "2".into()], vec!["5".into(), "6".into()]);
+        let (notes, general) = notes_grid(&p, &x, &y, 2, 2);
+        assert!(notes[1][0][0].contains("Never visited"), "{notes:?}");
+        assert!(notes[0][0].is_empty() && notes[0][1].is_empty() && notes[1][1].is_empty());
+        assert_eq!(general.len(), 1);
+        assert!(general[0].contains("Outside the axes"));
+    }
 
     #[test]
     fn changes_are_signed_and_colored_by_size() {
