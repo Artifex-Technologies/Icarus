@@ -43,6 +43,31 @@ pub trait Port {
     }
 }
 
+/// A port held as a trait object is a port (a cable opened by `connect::Devices`).
+impl<P: Port + ?Sized> Port for Box<P> {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        (**self).send(data)
+    }
+    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        (**self).recv(buf, timeout)
+    }
+    fn wired(&self) -> bool {
+        (**self).wired()
+    }
+    fn stand_in(&self) -> Option<crate::link::StandIn> {
+        (**self).stand_in()
+    }
+    fn bench_ecu(&self) -> bool {
+        (**self).bench_ecu()
+    }
+    fn speed(&self) -> Option<u32> {
+        (**self).speed()
+    }
+    fn set_speed(&mut self, baud: u32) -> io::Result<()> {
+        (**self).set_speed(baud)
+    }
+}
+
 /// Where to reach the adapter, as written on the command line:
 ///   `sim` or `sim:off`             Icarus's simulated car, engine running or ignition on with the engine off
 ///   `sim:listen`                   a second simulated adapter on the same simulated bus, for listening (ICA-80)

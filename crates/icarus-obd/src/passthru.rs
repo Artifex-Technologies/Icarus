@@ -16,7 +16,7 @@ use crate::sim::SimCar;
 use std::time::{Duration, Instant};
 
 /// The link to the vehicle through the J2534 device `dev` names (`--adapter openport`, `sim:j2534`): ISO 15765 at
-/// 500 kbit/s, as `PassThruLink::connect` opens it.
+/// 500 kbit/s, as `PassThruLink::connect` opens it; an OpenPort finds 11-bit or 29-bit CAN first (`PassThruLink::find`).
 pub fn open_link(dev: &J2534Device) -> Result<Box<dyn Link>, String> {
     let e = |x: ObdError| x.to_string();
     Ok(match dev {
@@ -24,7 +24,7 @@ pub fn open_link(dev: &J2534Device) -> Result<Box<dyn Link>, String> {
             Box::new(PassThruLink::connect(SimPassThru::new(SimCar::new())).map_err(e)?)
         }
         J2534Device::OpenPort(Some(path)) => {
-            Box::new(PassThruLink::connect(crate::openport::open_tty(path).map_err(e)?).map_err(e)?)
+            Box::new(PassThruLink::find(crate::openport::open_tty(path).map_err(e)?).map_err(e)?)
         }
         // a raw-CAN cable: Icarus's own ISO-TP over it, at OBD-II's 500 kbit/s
         J2534Device::Mongoose(path) => {
@@ -41,9 +41,7 @@ pub fn open_link(dev: &J2534Device) -> Result<Box<dyn Link>, String> {
         J2534Device::OpenPort(None) => {
             let path = crate::openport::find(std::path::Path::new("/sys/bus/usb/devices"))?;
             let at = |x: ObdError| format!("{path}: {x}");
-            Box::new(
-                PassThruLink::connect(crate::openport::open_tty(&path).map_err(at)?).map_err(at)?,
-            )
+            Box::new(PassThruLink::find(crate::openport::open_tty(&path).map_err(at)?).map_err(at)?)
         }
     })
 }
@@ -66,6 +64,79 @@ pub enum J2534Protocol {
 pub struct PassThruMsg {
     pub id: u32,
     pub data: Vec<u8>,
+    /// ISO 15765 with extended addressing (J2534-1's ISO15765_ADDR_TYPE): the address byte that goes first on the wire, in
+    /// front of `data`. None: normal addressing. A message read never carries it (`PassThruLink` takes it off).
+    pub ext: Option<u8>,
+    /// When the cable says the message was received or sent, in its own microseconds (J2534-1's Timestamp): a 32-bit
+    /// counter that wraps about every 71.6 minutes (`Unwrap` carries it on). None where the device gives none.
+    pub timestamp: Option<u32>,
+    /// A message of our own coming back (J2534-1's TX_MSG_TYPE in RxStatus), only when loopback is on
+    /// (`config::LOOPBACK`).
+    pub loopback: bool,
+}
+
+impl PassThruMsg {
+    /// A message to or from `id`, with no extended address, no timestamp and not a loopback.
+    pub fn new(id: u32, data: Vec<u8>) -> PassThruMsg {
+        PassThruMsg {
+            id,
+            data,
+            ext: None,
+            timestamp: None,
+            loopback: false,
+        }
+    }
+}
+
+/// The cable's 32-bit microsecond timestamps carried on as one running count: each one adds the distance from the one
+/// before, so the wrap at 2^32 (about every 71.6 minutes) does not send time backwards. A step of less than half a wrap
+/// (about 35.8 minutes) forward is time passing; a step the other way of less than half a wrap is a stamp older than the
+/// last (a loopback or send-done stamp), which takes the count back by that much instead of a whole wrap forward. A bus
+/// that is heard at all makes steps far smaller than either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unwrap {
+    last: Option<u32>,
+    total: i64,
+}
+
+impl Unwrap {
+    /// The running count in microseconds since the first timestamp given (0 for the first); it can fall when a stamp is
+    /// older than the one before.
+    pub fn feed(&mut self, ts: u32) -> i64 {
+        if let Some(last) = self.last {
+            // (the two's complement reading of the distance: below half a wrap forward, else backward)
+            self.total += i64::from(ts.wrapping_sub(last) as i32);
+        }
+        self.last = Some(ts);
+        self.total
+    }
+}
+
+/// J2534-1's configuration parameters (PassThruIoctl GET_CONFIG, SET_CONFIG), the ones Icarus uses.
+pub mod config {
+    /// The bit rate.
+    pub const DATA_RATE: u32 = 0x01;
+    /// 1: the device gives back each message sent as a message received (`PassThruMsg::loopback`).
+    pub const LOOPBACK: u32 = 0x03;
+    /// ISO 15765's block size (BS) the device puts in its flow control to a module's long answer: 0 sends all at once.
+    pub const ISO15765_BS: u32 = 0x1E;
+    /// ISO 15765's separation time (STmin, ISO-TP's byte) the device asks a module for between consecutive frames.
+    pub const ISO15765_STMIN: u32 = 0x1F;
+}
+
+/// What a message filter does with a message (J2534-1's PassThruStartMsgFilter, FilterType). The ISO 15765 flow-control filter
+/// has its own call (`PassThru::flow_control`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterKind {
+    /// Messages whose bits under the mask equal the pattern's come in (PASS_FILTER, 1).
+    Pass,
+    /// Messages whose bits under the mask equal the pattern's are dropped (BLOCK_FILTER, 2).
+    Block,
+}
+
+/// What a device that lacks a J2534 operation says.
+fn unsupported(what: &str) -> ObdError {
+    ObdError::Adapter(format!("this J2534 device does not do {what} (yet)"))
 }
 
 /// What a device says about itself (J2534 PassThruReadVersion).
@@ -85,6 +156,59 @@ pub trait PassThru {
     /// An ISO 15765 flow-control filter (PassThruStartMsgFilter, FLOW_CONTROL_FILTER): answers from `rx` are taken in, and
     /// flow control for them is sent to `tx`. Returns the filter's ID.
     fn flow_control(&mut self, channel: u32, tx: u32, rx: u32) -> Result<u32, ObdError>;
+    /// `connect` for ISO 15765 or raw CAN with 29-bit IDs (J2534-1's CAN_29BIT_ID flag) when `id29`. A device that cannot
+    /// refuses it.
+    fn connect_ext(
+        &mut self,
+        protocol: J2534Protocol,
+        baud: u32,
+        id29: bool,
+    ) -> Result<u32, ObdError> {
+        if id29 {
+            Err(unsupported("29-bit CAN IDs"))
+        } else {
+            self.connect(protocol, baud)
+        }
+    }
+    /// `flow_control` for ISO 15765 with extended addressing (ISO15765_ADDR_TYPE): the address byte `ext` follows the ID in
+    /// the filter's mask, pattern and flow control. A device that cannot refuses it.
+    fn flow_control_ext(
+        &mut self,
+        channel: u32,
+        tx: u32,
+        rx: u32,
+        ext: Option<u8>,
+    ) -> Result<u32, ObdError> {
+        match ext {
+            None => self.flow_control(channel, tx, rx),
+            Some(_) => Err(unsupported("extended addressing")),
+        }
+    }
+    /// A pass or block filter on raw CAN or the K-line (J2534-1's PASS_FILTER, BLOCK_FILTER): a message is taken in when its
+    /// ID (on the K-line, its first four bytes) under `mask` equals `pattern`. J2534-1's default is that a channel with no
+    /// pass filter passes nothing, so reading raw CAN or the K-line starts with one (mask 0, pattern 0 passes everything).
+    /// Returns the filter's ID.
+    fn start_filter(
+        &mut self,
+        _channel: u32,
+        _kind: FilterKind,
+        _mask: u32,
+        _pattern: u32,
+    ) -> Result<u32, ObdError> {
+        Err(unsupported("pass and block filters"))
+    }
+    /// Ends a filter (PassThruStopMsgFilter).
+    fn stop_filter(&mut self, _channel: u32, _filter: u32) -> Result<(), ObdError> {
+        Err(unsupported("stopping a filter"))
+    }
+    /// Reads a configuration parameter (`config`; PassThruIoctl GET_CONFIG).
+    fn get_config(&mut self, _channel: u32, _param: u32) -> Result<u32, ObdError> {
+        Err(unsupported("reading a configuration parameter"))
+    }
+    /// Sets a configuration parameter (`config`; PassThruIoctl SET_CONFIG).
+    fn set_config(&mut self, _channel: u32, _param: u32, _value: u32) -> Result<(), ObdError> {
+        Err(unsupported("setting a configuration parameter"))
+    }
     /// Sends one message (PassThruWriteMsgs).
     fn write(&mut self, channel: u32, msg: &PassThruMsg, timeout: Duration)
         -> Result<(), ObdError>;
@@ -125,14 +249,42 @@ impl Default for Timing {
     }
 }
 const OBD_FUNCTIONAL: u32 = 0x7DF;
+/// OBD-II's functional request on 29-bit CAN (ISO 15765-4): priority 18, DB (functional), target 33, from the tester F1.
+const OBD_FUNCTIONAL_29: u32 = 0x18DB_33F1;
 
-/// A J2534 device as Icarus's link to the vehicle (11-bit CAN at 500 kbit/s, ISO 15765).
+/// The (request ID, answer ID) of the module at slot `i` (0-7) that the link opens a flow-control filter for at the start:
+/// on 11-bit CAN the engine-side 7E0-7E7 answered from 7E8-7EF, on 29-bit CAN the modules at addresses 10-17 (18DAxxF1 answered
+/// from 18DAF1xx, as `canlink` hears them).
+fn module_pair(can29: bool, i: u32) -> (u32, u32) {
+    if can29 {
+        (0x18DA_00F1 | ((0x10 + i) << 8), 0x18DA_F100 | (0x10 + i))
+    } else {
+        (0x7E0 + i, 0x7E8 + i)
+    }
+}
+
+/// How an answer's sender is written: three digits, or eight for a 29-bit ID (as `canlink` and the ELM327 show them).
+fn sender(id: u32) -> String {
+    if id > 0x7FF {
+        format!("{id:08X}")
+    } else {
+        format!("{id:03X}")
+    }
+}
+
+/// A J2534 device as Icarus's link to the vehicle (ISO 15765 on 11-bit or 29-bit CAN, at 500 kbit/s unless one was named).
 pub struct PassThruLink<D: PassThru> {
     dev: D,
     channel: u32,
     name: String,
-    /// (tx, rx) pairs that have a flow-control filter.
-    pairs: Vec<(u32, u32)>,
+    /// (tx, rx, address byte) triples that have a flow-control filter.
+    pairs: Vec<(u32, u32, Option<u8>)>,
+    /// The channel is on 29-bit CAN (ISO 15765-4's second protocol).
+    can29: bool,
+    /// The bit rate the channel was opened at.
+    bitrate: u32,
+    /// The address byte of extended addressing for `request_to` (`Link::set_ext`: Toyota's gateway at 750).
+    ext: Option<u8>,
     pub timing: Timing,
     /// P2* learned per (tx, rx) module pair from `10 xx` answers (never below `timing.pending`, at least 5 s).
     learned: std::collections::BTreeMap<(u32, u32), Duration>,
@@ -168,14 +320,83 @@ impl<D: PassThru> PassThruLink<D> {
     }
 
     /// `connect` with other waits.
-    pub fn with_timing(mut dev: D, timing: Timing) -> Result<Self, ObdError> {
-        let v = dev.version()?;
-        let channel = dev.connect(J2534Protocol::Iso15765, 500_000)?;
+    pub fn with_timing(dev: D, timing: Timing) -> Result<Self, ObdError> {
+        Self::open_on(dev, timing, false, 500_000)
+    }
+
+    /// Finds the vehicle's CAN as `canlink` does (ICA-132): OBD-II's first request (01 00) on 11-bit CAN, then on 29-bit CAN
+    /// (CAN_29BIT_ID, the broadcast 18DB33F1, flow-control filters for the modules at 18DAxxF1), both at 500 kbit/s, the rate
+    /// of every OBD-II CAN vehicle. Nothing is tried at 250 kbit/s here (`find_at`). A device that cannot open 29-bit CAN
+    /// is left on the 11-bit channel, and so is a vehicle that answers on neither (a bench ECM, a module-only session,
+    /// the ignition off): the connect does not fail on silence, only the requests do, as with `connect`.
+    pub fn find(dev: D) -> Result<Self, ObdError> {
+        Self::find_at(dev, 500_000)
+    }
+
+    /// `find` at the bit rate the owner named: 500 or 250 kbit/s, nothing else (ISO 15765-4's two). Only a named rate is
+    /// ever used other than 500: a wrong rate puts errors on the bus with every frame, and a J2534 cable gives no report of
+    /// them (`canlink`'s bus-trouble checks, ICA-107, have nothing to read here), so this is never tried on a guess.
+    pub fn find_at(dev: D, bitrate: u32) -> Result<Self, ObdError> {
+        if bitrate != 500_000 && bitrate != 250_000 {
+            return Err(ObdError::Adapter(format!(
+                "ISO 15765-4 runs at 500 or 250 kbit/s, not {bitrate}"
+            )));
+        }
+        let mut link = Self::open_on(dev, Timing::default(), false, bitrate)?;
+        match link.request(&[0x01, 0x00]) {
+            Ok(a) if !a.is_empty() => return Ok(link),
+            Ok(_) | Err(ObdError::NoData) => {}
+            Err(e) => return Err(e),
+        }
+        // 29-bit CAN: the channel is opened again with the flag; a device without it stays as it was
+        let d = &mut link.dev;
+        let _ = d.disconnect(link.channel);
+        match Self::open_channel(&mut link.dev, true, bitrate) {
+            Ok((channel, pairs)) => {
+                (link.channel, link.pairs, link.can29) = (channel, pairs, true);
+            }
+            Err(_) => {
+                // a device that cannot open 29-bit CAN stays on 11-bit, as `connect` would have left it
+                let (channel, pairs) = Self::open_channel(&mut link.dev, false, bitrate)?;
+                (link.channel, link.pairs, link.can29) = (channel, pairs, false);
+                return Ok(link);
+            }
+        }
+        match link.request(&[0x01, 0x00]) {
+            Ok(a) if !a.is_empty() => Ok(link),
+            Ok(_) | Err(ObdError::NoData) => {
+                // Silence on both widths is not a refusal to connect: a bench ECM, a module-only session or the ignition
+                // off are all silent to 01 00, and the module paths used to connect and fail per request. The link goes
+                // back to the 11-bit channel `connect` opens (it costs the two answer waits above, once).
+                let _ = link.dev.disconnect(link.channel);
+                let (channel, pairs) = Self::open_channel(&mut link.dev, false, bitrate)?;
+                (link.channel, link.pairs, link.can29) = (channel, pairs, false);
+                Ok(link)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Opens an ISO 15765 channel and the flow-control filters of the eight modules `module_pair` names.
+    #[allow(clippy::type_complexity)]
+    fn open_channel(
+        dev: &mut D,
+        can29: bool,
+        bitrate: u32,
+    ) -> Result<(u32, Vec<(u32, u32, Option<u8>)>), ObdError> {
+        let channel = dev.connect_ext(J2534Protocol::Iso15765, bitrate, can29)?;
         let mut pairs = Vec::new();
         for i in 0..8 {
-            dev.flow_control(channel, 0x7E0 + i, 0x7E8 + i)?;
-            pairs.push((0x7E0 + i, 0x7E8 + i));
+            let (tx, rx) = module_pair(can29, i);
+            dev.flow_control(channel, tx, rx)?;
+            pairs.push((tx, rx, None));
         }
+        Ok((channel, pairs))
+    }
+
+    fn open_on(mut dev: D, timing: Timing, can29: bool, bitrate: u32) -> Result<Self, ObdError> {
+        let v = dev.version()?;
+        let (channel, pairs) = Self::open_channel(&mut dev, can29, bitrate)?;
         // the battery asked once here, so a device that cannot answer fails to connect; a write asks again (`voltage`)
         dev.battery_voltage()?;
         let name = [v.device, v.firmware]
@@ -188,10 +409,23 @@ impl<D: PassThru> PassThruLink<D> {
             channel,
             name,
             pairs,
+            can29,
+            bitrate,
+            ext: None,
             timing,
             learned: std::collections::BTreeMap::new(),
             explicit_wait: false,
         })
+    }
+
+    /// Sets the flow control the device sends a module whose answer is long (ISO15765_BS and ISO15765_STMIN, J2534-1): a
+    /// block size of 0 and a separation time of 0 ask for every frame at once, as fast as the bus goes, for reading a whole
+    /// image later. Not used yet by anything that reads.
+    pub fn set_flow_control_rates(&mut self, block_size: u8, st_min: u8) -> Result<(), ObdError> {
+        self.dev
+            .set_config(self.channel, config::ISO15765_BS, u32::from(block_size))?;
+        self.dev
+            .set_config(self.channel, config::ISO15765_STMIN, u32::from(st_min))
     }
 
     /// The device itself, to look at (what a simulated one was sent). Read only: a message written to it past `request`
@@ -235,26 +469,33 @@ impl<D: PassThru> PassThruLink<D> {
         self.dev.write(
             self.channel,
             &PassThruMsg {
-                id: to,
-                data: data.to_vec(),
+                ext: self.ext,
+                ..PassThruMsg::new(to, data.to_vec())
             },
             self.timing.answer,
         )?;
         let mut answers = Vec::new();
         let mut deadline = Instant::now() + self.timing.answer;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            let Some(m) = self.dev.read(self.channel, left)? else {
+            let Some(mut m) = self.dev.read(self.channel, left)? else {
                 break;
             };
             if !from(m.id) {
                 continue;
+            }
+            // extended addressing: the module's address byte first, which is taken off; another's is not an answer
+            if let Some(a) = self.ext {
+                if m.data.first() != Some(&a) {
+                    continue;
+                }
+                m.data.remove(0);
             }
             if m.data.len() >= 3 && m.data[0] == 0x7F && m.data[2] == 0x78 {
                 deadline = Instant::now() + self.timing.pending;
                 continue;
             }
             answers.push(Answer {
-                from: format!("{:03X}", m.id),
+                from: sender(m.id),
                 data: m.data,
             });
             if one {
@@ -282,24 +523,46 @@ impl<D: PassThru> PassThruLink<D> {
 impl<D: PassThru> Link for PassThruLink<D> {
     fn request(&mut self, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         self.read_only_check(data)?;
-        self.exchange(
-            OBD_FUNCTIONAL,
-            |id| (0x7E8..=0x7EF).contains(&id),
+        let can29 = self.can29;
+        // (a functional request has no address byte, whatever `set_ext` said)
+        let ext = self.ext.take();
+        let r = self.exchange(
+            if can29 {
+                OBD_FUNCTIONAL_29
+            } else {
+                OBD_FUNCTIONAL
+            },
+            move |id| {
+                if can29 {
+                    id & 0xFFFF_FF00 == 0x18DA_F100
+                } else {
+                    (0x7E8..=0x7EF).contains(&id)
+                }
+            },
             data,
             false,
-        )
+        );
+        self.ext = ext;
+        r
     }
 
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         self.read_only_check(data)?;
-        if tx > 0x7FF || rx > 0x7FF {
+        if self.can29 {
+            if tx <= 0x7FF || rx <= 0x7FF || tx > 0x1FFF_FFFF || rx > 0x1FFF_FFFF {
+                return Err(ObdError::Adapter(format!(
+                    "{tx:X}/{rx:X} are not 29-bit CAN IDs"
+                )));
+            }
+        } else if tx > 0x7FF || rx > 0x7FF {
             return Err(ObdError::Adapter(format!(
                 "{tx:X}/{rx:X} are not 11-bit CAN IDs"
             )));
         }
-        if !self.pairs.contains(&(tx, rx)) {
-            self.dev.flow_control(self.channel, tx, rx)?;
-            self.pairs.push((tx, rx));
+        let ext = self.ext;
+        if !self.pairs.contains(&(tx, rx, ext)) {
+            self.dev.flow_control_ext(self.channel, tx, rx, ext)?;
+            self.pairs.push((tx, rx, ext));
         }
         let saved = self.timing.pending;
         if let Some(l) = self.learned.get(&(tx, rx)) {
@@ -325,11 +588,24 @@ impl<D: PassThru> Link for PassThruLink<D> {
     }
 
     fn protocol(&self) -> Protocol {
-        Protocol::Can11At500
+        match (self.can29, self.bitrate) {
+            (false, 250_000) => Protocol::Can11At250,
+            (true, 250_000) => Protocol::Can29At250,
+            (true, _) => Protocol::Can29At500,
+            (false, _) => Protocol::Can11At500,
+        }
     }
 
     fn adapter(&self) -> String {
         self.name.clone()
+    }
+
+    /// Extended addressing (ISO15765_ADDR_TYPE): `request_to` puts the address byte in front of each message and takes it off
+    /// the answer, with a flow-control filter of its own for the address (Toyota's modules behind the gateway at 750). A
+    /// device that cannot refuses at the first request.
+    fn set_ext(&mut self, ext: Option<u8>) -> Result<(), ObdError> {
+        self.ext = ext;
+        Ok(())
     }
 
     /// The battery measured now (`atr 16` on the OpenPort); None when the device cannot answer this time. Never a reading
@@ -456,7 +732,7 @@ impl PassThru for SimPassThru {
         };
         for (id, data) in answers {
             if self.filters.contains(&id) {
-                self.inbox.push_back(PassThruMsg { id, data });
+                self.inbox.push_back(PassThruMsg::new(id, data));
             }
         }
         Ok(())
@@ -470,7 +746,7 @@ impl PassThru for SimPassThru {
         match self.timed.as_mut() {
             Some(t) if self.filters.contains(&t.rx) => Ok(t
                 .next(timeout)
-                .map(|(_, data)| PassThruMsg { id: t.rx, data })),
+                .map(|(_, data)| PassThruMsg::new(t.rx, data))),
             _ => Ok(None),
         }
     }

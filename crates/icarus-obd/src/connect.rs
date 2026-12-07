@@ -89,6 +89,9 @@ impl Frames for Locked {
     fn fd_len(&self) -> Option<usize> {
         self.frames.fd_len()
     }
+    fn take_dropped(&mut self) -> Vec<String> {
+        self.frames.take_dropped()
+    }
 }
 
 /// This computer's SocketCAN interface `ifn`, with its bit rate from the kernel (ICA-68).
@@ -204,6 +207,10 @@ pub trait Watch {
     }
     /// What is watched, in words: "the CAN interface can0", "the SLCAN adapter /dev/ttyACM0".
     fn words(&self) -> String;
+    /// Notes on frames the source lost before they were read (an OpenPort's inbox that overflowed), taken. None by default.
+    fn take_dropped(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// The bit rate the bus runs at, when it is known (ICA-248: the interface's, or the SLCAN adapter's).
     fn bitrate(&self) -> Option<u32> {
         None
@@ -293,6 +300,19 @@ pub fn watch(spec: &str, devices: &Devices) -> Result<Box<dyn Watch>, String> {
             "{spec} is not a CAN interface or an SLCAN adapter (can0, can:can0, slcan:/dev/ttyACM0)"
         )),
     }
+}
+
+/// A Tactrix OpenPort 2.0 on `path`, opened for watching the bus in its sniff mode (ICA-133): it takes no part in the bus,
+/// acknowledges nothing and cannot send. `bitrate` is the vehicle profile's: there is no default and no search. A cable
+/// that refuses sniff mode is not watched through, and normal mode is never the fallback.
+pub fn watch_openport(
+    path: &str,
+    bitrate: u32,
+    devices: &Devices,
+) -> Result<Box<dyn Watch>, String> {
+    let port = (devices.serial)(path, 115_200).map_err(|x| format!("{path}: {x}"))?;
+    let w = crate::openport::sniff(port, path, bitrate).map_err(|x| format!("{path}: {x}"))?;
+    Ok(Box::new(w))
 }
 
 #[cfg(test)]
