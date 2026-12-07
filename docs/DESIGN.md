@@ -1832,7 +1832,10 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   definition's verified mark by its file's hash, so they say whether it was verified. A save that changes
   emissions-classified bytes needs `--reason TEXT` or `--emissions-ok`; one that crosses a sidecar's soft limit needs
   `--reason TEXT` (the flag does not stand in). Refused saves write nothing; the reason goes in the action log and the
-  version's note.
+  version's note (for emissions too). A limits file that is there but does not read, or widens a limit, refuses the save
+  (the limits were not checked). The window's rev-limiter wizard (ICA-259) keeps its Review in the version and logs the
+  save; the Tasks page reads the vehicle's calibration IDs once per connection, and a check before a flash ends with a
+  note when the connection is replaced or lost.
 
 ## OBD on UDS (ICA-188)
 

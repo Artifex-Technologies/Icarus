@@ -171,6 +171,14 @@ impl Maps {
         })
     }
 
+    /// Opens these two files as the path boxes and Open do (for the window's tests).
+    #[cfg(test)]
+    pub(crate) fn open_paths(&mut self, def: &str, bin: &str) {
+        self.def_path = def.into();
+        self.bin_path = bin.into();
+        self.load();
+    }
+
     /// Nothing open yet.
     pub(crate) fn empty() -> Maps {
         Maps {

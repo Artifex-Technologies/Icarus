@@ -433,6 +433,8 @@ struct App {
     reading_egr: bool,
     /// The Tasks home (ICA-144).
     tasks: tasks::TasksPage,
+    /// The connected vehicle's calibration IDs, read from its folder once per connection (`ecu_ids`), not every frame.
+    ecu_ids_kept: Option<Vec<String>>,
     checking_health: bool,
     /// Check my setup's last report (ICA-216, Settings), and whether one is under way.
     setup: Option<icarus_obd::doctor::Report>,
@@ -778,6 +780,7 @@ impl App {
             reading_egr: false,
             health: None,
             tasks: Default::default(),
+            ecu_ids_kept: None,
             checking_health: false,
             setup: None,
             checking_setup: false,
@@ -1259,6 +1262,8 @@ impl App {
                 Event::Dropped(n) => self.dropped.push(n),
                 Event::Connected(info) => {
                     self.link = Link::On;
+                    // the connection kept the vehicle's calibration IDs before this event: read them again
+                    self.ecu_ids_kept = None;
                     self.dropped.clear();
                     // ICA-180: a new connection is not parked, and its worker hears the battery fitted at once (its
                     // charging level ends a parking), not only once the Battery and charging card is shown
@@ -5919,9 +5924,13 @@ impl App {
     /// The calibration IDs the connected vehicle's modules reported, as the connection kept them in its folder
     /// (`calibration::read_and_keep`): the ECU a recipe is checked against (ICA-259). Empty when nothing is connected or
     /// the vehicle gave no VIN or no ID.
-    fn ecu_ids(&self) -> Vec<String> {
+    fn ecu_ids(&mut self) -> Vec<String> {
         if self.link != Link::On {
+            self.ecu_ids_kept = None;
             return vec![];
+        }
+        if let Some(ids) = &self.ecu_ids_kept {
+            return ids.clone();
         }
         let Some(vin) = self.info.as_ref().and_then(|i| i.vin.as_deref()) else {
             return vec![];
@@ -5929,10 +5938,12 @@ impl App {
         let history = icarus_obd::calibration::folder(vin)
             .and_then(|d| icarus_obd::calibration::load(&d))
             .unwrap_or_default();
-        history
+        let ids: Vec<String> = history
             .latest()
             .map(|s| s.modules.iter().flat_map(|m| m.ids.clone()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.ecu_ids_kept = Some(ids.clone());
+        ids
     }
 
     /// The Tasks page's verified recipe (ICA-259): looked for beside the definition open on the Maps page, for the
@@ -5945,7 +5956,7 @@ impl App {
             .task_key()
             .unwrap_or_else(|| "no files".to_string());
         let key = format!("{files}|{}", ids.join(","));
-        // only the cheap key is looked at each frame; the files are cloned and read when it changes
+        // only the cheap key is looked at each frame (the IDs are read once per connection); the files are cloned and read when it changes
         if self.tasks.key.as_deref() != Some(key.as_str()) {
             let config = icarus_obd::vehicles::user_dir()
                 .and_then(|d| d.parent().map(std::path::Path::to_path_buf));
@@ -7946,6 +7957,79 @@ mod window_writes {
         app.confirms.clear.is_none()
             && app.confirms.service.is_none()
             && app.confirms.setting.is_none()
+    }
+
+    /// ICA-259 through the window: connected, the Tasks page finds the vehicle's calibration IDs (read once per
+    /// connection, not each frame), the open definition's verified recipe for them, and the wizard's inputs.
+    #[test]
+    fn the_tasks_page_finds_its_recipe_for_the_connected_vehicle() {
+        let home = TestHome::new("app-ica259");
+        let (mut app, worker) = window(icarus_obd::lock::session_allows_changes);
+        until(&mut app, "the connection", |a| a.link == Link::On);
+        let ids = app.ecu_ids();
+        assert!(
+            !ids.is_empty(),
+            "the simulated vehicle reports a calibration ID"
+        );
+        assert_eq!(
+            app.ecu_ids_kept.as_ref(),
+            Some(&ids),
+            "kept for the connection"
+        );
+        // the files, made up: a one-value definition and a small image, with a recipe for this vehicle's ECU
+        const DEF: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Fictional ECU</deftitle>
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" /></XDFHEADER>
+  <XDFCONSTANT uniqueid="0x1"><title>Rev limit</title>
+    <EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="16" /><units>rpm</units>
+    <MATH equation="X"><VAR id="X" /></MATH></XDFCONSTANT>
+</XDFFORMAT>"#;
+        let def = home.dir.join("test.xdf");
+        std::fs::write(&def, DEF).unwrap();
+        let image = home.dir.join("stock.bin");
+        let mut img = vec![0u8; 0x20];
+        img[0..2].copy_from_slice(&5000u16.to_be_bytes());
+        std::fs::write(&image, &img).unwrap();
+        let recipe = tasks::recipe_path(&def);
+        let list = ids
+            .iter()
+            .map(|i| format!("\"{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            &recipe,
+            format!(
+                "format_version = 1\nkind = \"task-recipe\"\ndefinition_sha256 = \"{}\"\necu_ids = [{list}]\n\
+                 [[task]]\nkind = \"rev-limiter\"\ntable = \"Rev limit\"\nmin = 1000\nmax = 7000\nredline = 6000\n",
+                icarus_core::moddata::sha256_hex(DEF.as_bytes())
+            ),
+        )
+        .unwrap();
+        app.maps
+            .open_paths(&def.display().to_string(), &image.display().to_string());
+        // not verified yet: no recipe, and the page says why
+        app.look_for_recipe();
+        assert!(app.tasks.recipe.is_none(), "{}", app.tasks.recipe_note);
+        let config = icarus_obd::vehicles::user_dir()
+            .and_then(|d| d.parent().map(std::path::Path::to_path_buf))
+            .unwrap();
+        for p in [&def, &recipe] {
+            let sha = icarus_core::moddata::sha256_hex(&std::fs::read(p).unwrap());
+            icarus_core::guard::verify(&config, &sha).unwrap();
+        }
+        // the key is the same, so the page is not looked at again until "Check again" clears it
+        app.look_for_recipe();
+        assert!(app.tasks.recipe.is_none());
+        app.tasks.key = None;
+        app.look_for_recipe();
+        assert!(app.tasks.recipe.is_some(), "{}", app.tasks.recipe_note);
+        let i = app.tasks.inputs.as_ref().expect("the wizard's inputs");
+        assert_eq!(i.original, img);
+        // a drop empties the IDs
+        app.link = Link::Off;
+        assert!(app.ecu_ids().is_empty() && app.ecu_ids_kept.is_none());
+        drop(app);
+        worker.join().unwrap();
     }
 
     /// ICA-105 in the window: its clear, routine and setting dialogs, open on one connection, are gone once the worker

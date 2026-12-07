@@ -31,6 +31,8 @@ pub struct TasksPage {
     pub recipe_note: String,
     /// The files the recipe was looked for beside, and the wizards work on.
     pub inputs: Option<Inputs>,
+    /// The rev limiter's title, value and units in the image, kept when the recipe is looked for.
+    rev_now: Option<(String, f64, String)>,
     /// What the recipe was last looked for with (paths, the ECU's IDs): looked for again only when it changes.
     pub key: Option<String>,
     /// The task whose read is under way.
@@ -108,10 +110,12 @@ impl TasksPage {
             }
         }
         self.inputs = inputs;
+        self.rev_now = self.rev_value();
     }
 
-    /// The rev limiter as the image holds it now, in the element's units (None: not readable here).
-    fn rev_now(&self) -> Option<(String, f64, String)> {
+    /// The rev limiter as the image holds it now, in the element's units (None: not readable here). Worked out once, when
+    /// the recipe is looked for (it reads the whole image once, not every frame).
+    fn rev_value(&self) -> Option<(String, f64, String)> {
         let (r, i) = (self.recipe.as_ref()?, self.inputs.as_ref()?);
         let p = r.params(TaskKind::ChangeRevLimiter)?;
         let e = i.def.element(&p.table).ok()?;
@@ -135,7 +139,7 @@ impl TasksPage {
             .and_then(|r| r.params(TaskKind::ChangeRevLimiter))
             .map(|p| (p.min, p.max, p.redline))
             .unwrap_or_default();
-        let now = self.rev_now();
+        let now = self.rev_now.clone();
         let mut save = false;
         card(ui, pal, TaskKind::ChangeRevLimiter.title(), |ui| {
             if let Some((title, v, units)) = &now {
@@ -199,7 +203,23 @@ impl TasksPage {
             "{}: {} to {} (Change my rev limiter)",
             edit.title, edit.was, edit.now
         );
-        let path = tasks::save_version(&rom, &i.def, &i.image, name, &note)?;
+        // the Review of what the wizard changed, kept in the version as the Maps page and the command keep it; the
+        // recipe is verified only for a definition whose hash I verified, so the Review says so
+        let review = icarus_core::review::build(&i.def, &rom, &i.held, true).note_lines();
+        let touched = icarus_core::emissions::touched_in(&i.held, &rom.changes());
+        let (path, _) = icarus_core::version::save_edits_with(
+            &rom,
+            Some(&i.def),
+            &i.image,
+            name,
+            &note,
+            &review,
+            &touched,
+        )?;
+        icarus_obd::audit::log(&format!(
+            "rev limiter wizard: {} {} to {}, kept as the version \"{name}\"",
+            edit.title, edit.was, edit.now
+        ));
         Ok(format!(
             "\"{}\": {} to {} rpm. Kept as the version \"{name}\" in {}. Nothing was written to your vehicle.",
             edit.title,
@@ -539,6 +559,11 @@ mod tests {
         let versions = kept();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].1.name, "Higher");
+        assert!(
+            versions[0].1.review.iter().any(|l| l.contains("Rev limit")),
+            "the version carries its Review: {:?}",
+            versions[0].1.review
+        );
         let bytes = versions[0].1.apply(&rig.inputs.original).unwrap();
         assert_eq!(&bytes[0..2], &5500u16.to_be_bytes());
         // the image itself is as it was

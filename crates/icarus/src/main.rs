@@ -1738,6 +1738,8 @@ struct GuardOutcome {
     emissions: Vec<std::ops::Range<usize>>,
     /// The soft limits crossed, each with the reason given.
     crossings: Vec<String>,
+    /// The reason typed when emissions-classified bytes were touched (kept in the note too).
+    emissions_reason: String,
 }
 
 impl GuardOutcome {
@@ -1752,6 +1754,12 @@ impl GuardOutcome {
                 .iter()
                 .map(|c| format!("Soft limit crossed: {c}")),
         );
+        if !self.emissions.is_empty() && !self.emissions_reason.is_empty() {
+            parts.push(format!(
+                "Emissions-classified tables changed; reason: {}",
+                self.emissions_reason
+            ));
+        }
         parts.join(" | ")
     }
 }
@@ -1766,38 +1774,38 @@ fn definition_verified(defp: &str, config: Option<&std::path::Path>) -> Option<(
 }
 
 /// The soft limits the edit crosses (ICA-257): the cells that changed and now lie outside a band the definition's
-/// sidecar gives, as the window finds them (`guard::crossing_now`). A sidecar that does not read, or that widens a limit,
-/// gives none (the window refuses it whole the same way).
+/// sidecar gives, as the window finds them (`guard::crossing_now`). A sidecar that is there but does not read, or that
+/// widens a limit, is an error (the window refuses it whole the same way), never "no crossings".
 fn soft_crossings(
     def: &Definition,
     defp: &str,
     config: Option<&std::path::Path>,
     rom: &Rom,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let Some(config) = config else {
-        return vec![];
+        return Ok(vec![]);
     };
-    let Ok(loaded) = icarus_core::sidecar::load(
+    let loaded = icarus_core::sidecar::load(
         std::path::Path::new(defp),
         config,
         icarus_core::sidecar::Kind::Sidecar,
-    ) else {
-        return vec![];
-    };
+    )
+    .map_err(|e| format!("not saved: the definition's limits file does not read, so its limits were not checked: {e}"))?;
     let Some((file, _)) = loaded.file else {
-        return vec![];
+        return Ok(vec![]);
     };
-    if icarus_core::guard::check_sidecar(def, &file, |_| false).is_err() {
-        return vec![];
-    }
+    icarus_core::guard::check_sidecar(def, &file, |_| false).map_err(|e| {
+        format!("not saved: the definition's limits file is refused, so its limits were not checked: {e}")
+    })?;
     let original = Rom::new(rom.original().to_vec());
-    def.elements
+    Ok(def
+        .elements
         .iter()
         .filter_map(|e| {
             let n = file.map_note(e.id, &e.title)?;
             icarus_core::guard::crossing_now(def, rom, &original, e, n)
         })
-        .collect()
+        .collect())
 }
 
 /// What a save needs when it touches emissions-classified bytes or crosses a soft limit (ICA-257): a typed reason
@@ -1879,7 +1887,7 @@ fn guard_report(
         }
     }
     let crossings = match (def, defp) {
-        (Some(d), Some(p)) => soft_crossings(d, p, config.as_deref(), rom),
+        (Some(d), Some(p)) => soft_crossings(d, p, config.as_deref(), rom)?,
         _ => vec![],
     };
     let reason = args.opt("reason").unwrap_or("").trim().to_string();
@@ -1913,6 +1921,7 @@ fn guard_report(
         review: lines,
         emissions: touched,
         crossings,
+        emissions_reason: reason,
     })
 }
 

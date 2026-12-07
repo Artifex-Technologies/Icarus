@@ -191,3 +191,50 @@ fn a_soft_limit_crossing_needs_a_reason() {
         "{note}"
     );
 }
+
+/// A limits file that is there but does not read is an error, not "no limits": the save is refused and says the limits
+/// were not checked (the window refuses it whole too).
+#[test]
+fn a_limits_file_that_does_not_read_refuses_the_save() {
+    let h = Home::new("broken");
+    h.band();
+    let sidecar = std::fs::read_dir(h.0.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            n.starts_with("test.xdf") && n != "test.xdf"
+        })
+        .expect("the sidecar beside the definition");
+    std::fs::write(&sidecar, "this is not a limits file {{{").unwrap();
+    let (ok, said, err) = h.set("Spark Limit", "25", "a.bin", &[]);
+    assert!(!ok, "{said}");
+    assert!(err.contains("limits were not checked"), "{err}");
+    assert!(!Path::new(&h.path("a.bin")).exists(), "nothing written");
+}
+
+/// A version made with a reason after touching an emissions table carries the reason in its note.
+#[test]
+fn an_emissions_version_keeps_its_reason_in_the_note() {
+    let h = Home::new("emnote");
+    let (img, def) = (h.path("stock.bin"), h.path("test.xdf"));
+    let (ok, said, err) = h.run(&[
+        "set",
+        &img,
+        &def,
+        "EGR Rate",
+        "40",
+        "--version",
+        "egr",
+        "--reason",
+        "bench test",
+    ]);
+    assert!(ok, "{said}{err}");
+    let v = icarus_core::version::list(Path::new(&img), &std::fs::read(&img).unwrap());
+    let note = &v.iter().find(|(_, v)| v.name == "egr").unwrap().1.note;
+    assert!(
+        note.contains("Emissions-classified") && note.contains("bench test"),
+        "{note}"
+    );
+}

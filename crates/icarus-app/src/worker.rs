@@ -736,6 +736,7 @@ pub(crate) fn run_paced(
             if let Err(why) = crate::devices::Roles::load().may_talk(&spec) {
                 if elm.is_some() || lost {
                     stop_recording(&mut recorder, &mut notifier, &send);
+                    drop_flash(&mut flash, &send);
                     elm = None;
                     connection = None;
                     lost = false;
@@ -933,6 +934,7 @@ pub(crate) fn run_paced(
             Some(Cmd::Connect(asked)) => {
                 // the device held stays the one the worker opens again until this one connects: a failed connection
                 // during a recording goes on with the adapter it had
+                drop_flash(&mut flash, &send);
                 elm = None;
                 connection = None;
                 live.clear();
@@ -1007,6 +1009,7 @@ pub(crate) fn run_paced(
             Some(Cmd::Disconnect) => {
                 stop_recording(&mut recorder, &mut notifier, &send);
                 bench = None;
+                drop_flash(&mut flash, &send);
                 elm = None;
                 lost = false;
                 quiet = false;
@@ -1898,6 +1901,7 @@ pub(crate) fn run_paced(
                         reopens.answered();
                         reopen_failures = 0;
                         answers_seen = e.answered();
+                        drop_flash(&mut flash, &send);
                         elm = Some(e);
                         quiet = false;
                         lost = false;
@@ -1947,6 +1951,7 @@ pub(crate) fn run_paced(
                             }
                             reopen_failures = 0;
                             answers_seen = e.answered();
+                            drop_flash(&mut flash, &send);
                             elm = Some(e);
                             quiet = true;
                             lost = false;
@@ -2425,6 +2430,17 @@ fn stop_recording(
 }
 
 /// Ends a running test: control handed back, the session left; says so either way.
+/// ICA-258: a check before a flash belongs to the connection it began on; when that is replaced or dropped the check ends
+/// with a note, so its report is never made from another adapter's readings.
+fn drop_flash(flash: &mut Option<icarus_obd::taskrun::FlashBefore>, send: &impl Fn(Event)) {
+    if flash.take().is_some() {
+        send(Event::Task(
+            icarus_core::tasks::TaskKind::BeforeAfterFlash,
+            vec!["The connection changed during the check: connect again and run it again.".into()],
+        ));
+    }
+}
+
 fn end_test(
     elm: &mut Option<Conn>,
     test: &mut Option<actuator::Running>,
@@ -5692,6 +5708,48 @@ pub(crate) mod tests {
             t0.elapsed() >= Duration::from_secs(6),
             "the six seconds were taken"
         );
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    /// ICA-258: connecting again during the check before a flash ends it with a note, not a report from the new link.
+    #[test]
+    fn a_new_connection_ends_the_flash_check() {
+        let _home = crate::TestHome::new("worker-flash-reconnect");
+        let (ctx, crx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let worker = crate::TestWorker::start(ctx.clone(), move || {
+            run_with(
+                crx,
+                etx,
+                icarus_obd::fence::Fence::default,
+                || {},
+                &|_: &str| -> Result<Elm, String> {
+                    Elm::connect(Box::new(icarus_obd::sim::SimCar::new()))
+                        .map_err(|e| e.to_string())
+                },
+                &icarus_obd::lock::session_allows_changes,
+            )
+        });
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        until(&erx, "the connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        ctx.send(Cmd::Task(icarus_core::tasks::TaskKind::BeforeAfterFlash))
+            .unwrap();
+        ctx.send(Cmd::Connect("sim".into())).unwrap();
+        let seen = until(&erx, "the note", &|e| matches!(e, Event::Task(..)));
+        let Some(Event::Task(_, lines)) = seen.last() else {
+            unreachable!()
+        };
+        assert!(lines.join("\n").contains("connection changed"), "{lines:?}");
+        until(&erx, "the new connection", &|e| {
+            matches!(e, Event::Connected(_))
+        });
+        // no report follows from the old check
+        std::thread::sleep(Duration::from_millis(300));
+        let rest: Vec<Event> = erx.try_iter().collect();
+        assert!(!rest.iter().any(|e| matches!(e, Event::Task(..))));
         drop(ctx);
         worker.join().unwrap();
     }
