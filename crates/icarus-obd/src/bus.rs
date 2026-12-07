@@ -70,6 +70,8 @@ pub fn parse_line(line: &str, bus: Bus, at: f64) -> Option<Frame> {
 pub struct IdStats {
     /// Whether this ID is a 29-bit one (the table is keyed by the number and this, so the two kinds never share a row).
     pub ext: bool,
+    /// Whether the last frame on this ID was a CAN FD frame (more than eight data bytes: ICA-190).
+    pub fd: bool,
     pub count: u64,
     pub first: f64,
     pub last: f64,
@@ -232,6 +234,11 @@ pub struct Analyzer {
     /// Sarina, to work out.
     pub notes: Vec<String>,
     pub frames: u64,
+    /// How many of those were CAN FD frames (more than eight data bytes, ICA-190).
+    pub fd_frames: u64,
+    /// ISO-TP messages on CAN FD frames being put together (a first frame over eight bytes, its consecutive frames after
+    /// it, whatever their length), per ID.
+    fd_partial: crate::isotpfd::Reassembler<u32>,
     /// Bus load and frames a second (ICA-248).
     pub load: crate::busload::LoadMeter,
     /// Diagnostic messages described so far (the log keeps only the last 500).
@@ -377,6 +384,10 @@ impl Analyzer {
         }
         s.data = f.data.clone();
         s.ext = f.ext;
+        s.fd = crate::isotpfd::is_fd_len(f.data.len());
+        if s.fd {
+            self.fd_frames += 1;
+        }
         s.count += 1;
         s.last = f.at;
         // a key module's frame: counted in the table, never put together, put in words or learned from
@@ -412,6 +423,14 @@ impl Analyzer {
 
     /// Only called for 11-bit frames (`add` checks `!f.ext`), so `partial`'s bare ID keys never mix the two kinds.
     fn isotp(&mut self, f: &Frame) -> Option<Vec<u8>> {
+        // CAN FD frames, and the frames after an FD first frame (the last may be as short as a classic one), are put
+        // together by `isotpfd`; every other frame as before
+        if crate::isotpfd::is_fd_len(f.data.len()) || self.fd_partial.is_open(&f.id) {
+            return match self.fd_partial.feed(f.id, &f.data) {
+                crate::isotpfd::Fed::Message(m) => Some(m),
+                _ => None,
+            };
+        }
         match self.partial.feed(f.id, &f.data) {
             icarus_core::diag::Fed::Message(m) => Some(m),
             _ => None, // part of a message, flow control, or a frame that does not fit
@@ -2075,5 +2094,40 @@ mod tests {
         ));
         assert_eq!(a.log.len(), 1);
         assert!(a.log[0].contains("answer to vehicle information"));
+    }
+
+    /// ICA-190: CAN FD frames show in the watch as such (the table's row, the count), and an ISO-TP message sent in them,
+    /// an FD single frame and a first frame with consecutive frames the last of which is short, is put together and put
+    /// in words like any other.
+    #[test]
+    fn can_fd_frames_are_shown_and_their_messages_put_together() {
+        use crate::isotpfd::{consecutive, first, padded_len, single};
+        let fd = |id: u32, mut b: Vec<u8>, at: f64| {
+            b.resize(padded_len(b.len()).unwrap(), 0xAA);
+            f(id, &b, at)
+        };
+        let mut a = Analyzer::default();
+        a.add(&f(0x7E0, &[0x02, 0x3E, 0x00, 0, 0, 0, 0, 0], 0.0));
+        assert_eq!((a.fd_frames, a.ids[&(0x7E0, false)].fd), (0, false));
+        // 62 bytes in one 64-byte frame
+        let mut one = vec![0x62, 0x1F, 0x02];
+        one.extend([0u8; 59]);
+        a.add(&fd(0x7E8, single(&one, 64, false).unwrap(), 0.1));
+        assert_eq!(a.log.len(), 2, "{:?}", a.log);
+        // 200 bytes: a first frame, then consecutive frames, the last a short one
+        let mut long = vec![0x62, 0x1F, 0x03];
+        long.extend(std::iter::repeat_n(1u8, 197));
+        let (ff, mut at) = first(&long, 64, false).unwrap();
+        a.add(&fd(0x7E8, ff, 0.2));
+        let mut seq = 1;
+        while at < long.len() {
+            let (cf, n) = consecutive(seq, &long[at..], 64, false);
+            a.add(&fd(0x7E8, cf, 0.3));
+            (at, seq) = (at + n, (seq + 1) & 0x0F);
+        }
+        assert_eq!(a.log.len(), 3, "{:?}", a.log);
+        assert_eq!(a.fd_frames, 5);
+        assert!(a.ids[&(0x7E8, false)].fd);
+        assert_eq!(a.frames, 6);
     }
 }

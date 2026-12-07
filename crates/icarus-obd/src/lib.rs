@@ -49,6 +49,7 @@ pub mod health;
 pub mod history;
 pub mod ifacelock;
 pub mod imageid;
+pub mod isotpfd;
 pub mod j1939;
 pub mod j1979;
 pub mod j1979_2;
