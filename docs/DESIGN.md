@@ -2188,6 +2188,12 @@ on it sends a write or flashes anything.
   recipe's own SHA-256 are ones I verified (`guard::verify`), the recipe is for that definition and a calibration ID of the
   ECU is one it names. With none, no definition task is offered. The write method is picked from the ECU's identity (the
   recipe), never from an OK/Cancel question.
+  The window (ICA-259) looks for `<definition file name>.taskrecipe.toml` beside the definition open on the Maps page, for the
+  calibration ID the connection kept, through `Recipe::check` (both SHA-256s marked verified in the config folder); with none
+  the wizards stay grayed and the page says why in words ("Check again" looks again). Only the rev-limiter wizard is in the
+  window so far: a rev limit within the recipe's band and the factory redline, kept as a new version beside the image
+  (`tasks::save_version`); nothing is written to the vehicle or over a file. The other verified tasks say their wizard is not
+  in the window yet.
 - **Grayed**: Back up my ECU and Write my tune, each missing condition in words (whole-ECU reads and the flash gates, ICA-155
   and ICA-156, are not built).
 - **Emissions rule**: no task kind, recipe or preset deletes or disables emissions equipment or monitoring. `tasks::refuse`

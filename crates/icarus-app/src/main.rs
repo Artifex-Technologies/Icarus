@@ -5916,8 +5916,47 @@ impl App {
         }
     }
 
+    /// The calibration IDs the connected vehicle's modules reported, as the connection kept them in its folder
+    /// (`calibration::read_and_keep`): the ECU a recipe is checked against (ICA-259). Empty when nothing is connected or
+    /// the vehicle gave no VIN or no ID.
+    fn ecu_ids(&self) -> Vec<String> {
+        if self.link != Link::On {
+            return vec![];
+        }
+        let Some(vin) = self.info.as_ref().and_then(|i| i.vin.as_deref()) else {
+            return vec![];
+        };
+        let history = icarus_obd::calibration::folder(vin)
+            .and_then(|d| icarus_obd::calibration::load(&d))
+            .unwrap_or_default();
+        history
+            .latest()
+            .map(|s| s.modules.iter().flat_map(|m| m.ids.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The Tasks page's verified recipe (ICA-259): looked for beside the definition open on the Maps page, for the
+    /// connected ECU, again only when the files or the ECU change (or "Check again" is pressed). With none, the page says
+    /// why. Reads files only.
+    fn look_for_recipe(&mut self) {
+        let ids = self.ecu_ids();
+        let files = self
+            .maps
+            .task_key()
+            .unwrap_or_else(|| "no files".to_string());
+        let key = format!("{files}|{}", ids.join(","));
+        // only the cheap key is looked at each frame; the files are cloned and read when it changes
+        if self.tasks.key.as_deref() != Some(key.as_str()) {
+            let config = icarus_obd::vehicles::user_dir()
+                .and_then(|d| d.parent().map(std::path::Path::to_path_buf));
+            self.tasks
+                .reload(key, self.maps.task_inputs(), &ids, config.as_deref());
+        }
+    }
+
     /// The Tasks home (ICA-144): the task pressed either points to the page that does it or reads the vehicle.
     fn page_tasks(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        self.look_for_recipe();
         let connected = self.link == Link::On;
         if let Some(kind) = self.tasks.page(ui, pal, connected) {
             use icarus_core::tasks::TaskKind;
