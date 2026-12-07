@@ -4529,8 +4529,13 @@ fn bus_watch(
     let ended = ended?;
     let now = start.elapsed().as_secs_f64();
     println!(
-        "\n{} frames, {} IDs ({ended}). Bytes that changed in the last second are marked *:",
+        "\n{} frames{}, {} IDs ({ended}). Bytes that changed in the last second are marked *; IDs whose last frame was CAN FD are marked FD:",
         an.frames,
+        if an.fd_frames > 0 {
+            format!(" ({} CAN FD)", an.fd_frames)
+        } else {
+            String::new()
+        },
         an.ids.len()
     );
     for ((id, ext), s) in &an.ids {
@@ -4555,7 +4560,8 @@ fn bus_watch(
             format!("{id:03X}")
         };
         println!(
-            "  {shown:>8}  {:7.1} Hz  {:>7}  {}",
+            "  {shown:>8}{}  {:7.1} Hz  {:>7}  {}",
+            if s.fd { " FD" } else { "   " },
             s.hz(),
             s.count,
             bytes.join(" ")

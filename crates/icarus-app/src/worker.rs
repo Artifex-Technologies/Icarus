@@ -236,6 +236,9 @@ pub type BusRow = (u32, u64, f64, Vec<u8>, Vec<f64>, bool);
 /// What the bus monitor shows, sent a few times a second.
 #[derive(Default)]
 pub struct BusView {
+    /// How many frames were CAN FD frames (more than eight data bytes, ICA-190), and the IDs whose last frame was one.
+    pub fd_frames: u64,
+    pub fd_ids: Vec<(u32, bool)>,
     /// (ID, count, Hz, last bytes, seconds since each byte changed).
     pub rows: Vec<BusRow>,
     pub log: Vec<String>,
@@ -272,6 +275,13 @@ pub(crate) fn view(
     ended: Option<String>,
 ) -> BusView {
     BusView {
+        fd_frames: a.fd_frames,
+        fd_ids: a
+            .ids
+            .iter()
+            .filter(|(_, s)| s.fd)
+            .map(|(k, _)| *k)
+            .collect(),
         at: now,
         load: a.load.percent(now),
         fps: a.load.frames_per_second(now),
