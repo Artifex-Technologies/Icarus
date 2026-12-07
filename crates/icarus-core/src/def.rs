@@ -1229,6 +1229,45 @@ impl Definition {
             .collect()
     }
 
+    /// How many bytes of `ranges` no element reads: the elements' spans worked out once and merged, then the ranges
+    /// subtracted (not a pass over every element for each byte).
+    pub fn unread_len(&self, ranges: &[std::ops::Range<usize>]) -> usize {
+        let mut all = Vec::new();
+        let mut seen = Vec::new();
+        for e in &self.elements {
+            seen.clear();
+            self.spans_into(e, &mut all, &mut seen);
+        }
+        all.retain(|s| s.start < s.end);
+        all.sort_by_key(|s| s.start);
+        let mut union: Vec<std::ops::Range<usize>> = Vec::new();
+        for s in all {
+            match union.last_mut() {
+                Some(l) if s.start <= l.end => l.end = l.end.max(s.end),
+                _ => union.push(s),
+            }
+        }
+        ranges
+            .iter()
+            .map(|r| {
+                let mut left = r.len();
+                let from = union.partition_point(|u| u.end <= r.start);
+                for u in union[from..].iter().take_while(|u| u.start < r.end) {
+                    left -= u.end.min(r.end) - u.start.max(r.start);
+                }
+                left
+            })
+            .sum()
+    }
+
+    /// Every byte range `e` reads (its cells, stored axes, linked elements and the values its formulas use): what a
+    /// classification of the element covers (ICA-135).
+    pub fn element_spans(&self, e: &Element) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        self.spans_into(e, &mut out, &mut Vec::new());
+        out
+    }
+
     /// The bytes an element's values come from: its cells, stored axes, linked axes' elements, and the values its formulas use
     /// (`seen` stops loops).
     fn spans_into(&self, e: &Element, out: &mut Vec<std::ops::Range<usize>>, seen: &mut Vec<u32>) {
