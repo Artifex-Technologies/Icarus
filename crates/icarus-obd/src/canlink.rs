@@ -1319,7 +1319,7 @@ impl Frames for SimBus {
         let Some((at, msg)) = t.next(timeout) else {
             return Ok(None);
         };
-        let mut frames: VecDeque<Frame> = Self::frames(t.rx, None, &msg).into();
+        let mut frames: VecDeque<Frame> = Self::frames(t.rx, None, &msg, None).into();
         for f in frames.iter_mut() {
             f.at = at;
         }
