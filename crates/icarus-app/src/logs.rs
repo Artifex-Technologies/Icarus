@@ -10,11 +10,14 @@
 //! beside its own. Under the summary, the trip figures (ICA-181, drivelog::trip): distance, fuel, mpg, idling, stops, the
 //! speeds and the hardest acceleration and braking, each marked as the estimate it is; and the acceleration and braking
 //! times (ICA-121, drivelog::runs): 0-60, 30-60, 40-70, 50-70, 60-0 with the stopping distance, the 1/8 and 1/4 mile.
+//! The Observed maps view (ICA-264, drivelog::observed, the same tables as `icarus logs observed`): what the engine
+//! computer did over a vehicle's recordings, worked out beside the window, as maps of medians with their counts, one side
+//! or a side a blend; observed behavior, never the calibration itself, thin cells blank.
 
 use eframe::egui::{self, vec2, Color32, CornerRadius, RichText, Sense, Stroke};
 use icarus_obd::calibration;
 use icarus_obd::drivelog::compare::{self, Comparison, Table};
-use icarus_obd::drivelog::{self, wot, Series, Summary};
+use icarus_obd::drivelog::{self, observed, wot, Series, Summary};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use yggdrasil_ui::theme;
@@ -228,6 +231,8 @@ pub struct Logs {
     grid_value: Option<usize>,
     /// The Compare view, when it is the one shown.
     compare: CompareView,
+    /// The Observed maps view (ICA-264), when it is the one shown.
+    observed: ObservedView,
     /// The calibration each recording names (ICA-113), read once from its first lines: what the lists are grouped by.
     calibrations: HashMap<PathBuf, Option<calibration::Tag>>,
     /// The list under those calibrations (`by_calibration`), worked out again whenever the list is read.
@@ -427,6 +432,253 @@ pub(crate) fn compare_table(ui: &mut egui::Ui, pal: &theme::Palette, c: &Compari
         });
 }
 
+/// What the Observed maps view worked out: the tables, and what was left out (recordings that do not read, those whose
+/// blend is not known, what the scan says); or why there is nothing.
+type ObservedRead = Result<(observed::Observed, Vec<String>), String>;
+
+/// Which recordings the Observed maps view reads (a vehicle's folder; None: every recording a vehicle made) and whether
+/// by blend.
+type ObservedKey = (Option<PathBuf>, bool);
+
+/// Observed maps (ICA-264): the tables `icarus logs observed` prints, over a vehicle's recordings (as `--by-fuel`
+/// scans them), worked out beside the window; the minimum count changes only what is shown, never what is read.
+#[derive(Default)]
+struct ObservedView {
+    on: bool,
+    by_fuel: bool,
+    /// None: observed::MIN_COUNT.
+    min_count: Option<usize>,
+    /// The vehicles with a folder (VIN, name, folder), read when the view is first shown and on Read again.
+    vehicles: Option<Vec<(String, Option<String>, PathBuf)>>,
+    vehicle: Option<PathBuf>,
+    read: Option<(ObservedKey, ObservedRead)>,
+    working: Option<(ObservedKey, std::sync::mpsc::Receiver<ObservedRead>)>,
+}
+
+/// What the Observed maps view says was left out: the recordings whose blend is not known, those that do not read, and
+/// what the scan says.
+fn observed_left_out(unknown: &[String], unread: &[String], note: Option<&str>) -> Vec<String> {
+    let mut left = vec![];
+    if !unknown.is_empty() {
+        left.push(format!(
+            "Left out, their blend not known: {}.",
+            unknown.join(", ")
+        ));
+    }
+    if !unread.is_empty() {
+        left.push(format!(
+            "Skipped, not readable or with no rows: {}.",
+            unread.join(", ")
+        ));
+    }
+    if let Some(n) = note {
+        left.push(format!("Note: {n}."));
+    }
+    left
+}
+
+/// The tables worked out on a thread of their own; the result comes back on the receiver.
+fn observe_beside(key: ObservedKey) -> std::sync::mpsc::Receiver<ObservedRead> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (vehicle, by_fuel) = key;
+        let (inputs, unread, note) = observed::gather(vehicle.as_deref());
+        let r = if inputs.is_empty() {
+            Err("no recordings to read".to_string())
+        } else if by_fuel {
+            observed::observe_by_fuel(inputs, observed::MIN_COUNT).map(|(o, unknown)| {
+                let left = observed_left_out(&unknown, &unread, note.as_deref());
+                (o, left)
+            })
+        } else {
+            observed::observe(inputs, observed::MIN_COUNT)
+                .map(|o| (o, observed_left_out(&[], &unread, note.as_deref())))
+        };
+        let _ = tx.send(r);
+    });
+    rx
+}
+
+impl ObservedView {
+    fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let vehicles = self
+            .vehicles
+            .get_or_insert_with(icarus_obd::garage::vehicles)
+            .clone();
+        // the vehicle chosen, else the first; none when there are no vehicle folders
+        if self
+            .vehicle
+            .as_ref()
+            .is_none_or(|v| !vehicles.iter().any(|x| &x.2 == v))
+        {
+            self.vehicle = vehicles.first().map(|v| v.2.clone());
+        }
+        let mut min = self.min_count.unwrap_or(observed::MIN_COUNT);
+        let mut again = false;
+        ui.horizontal(|ui| {
+            if !vehicles.is_empty() {
+                ui.label("Vehicle");
+                let named =
+                    |v: &(String, Option<String>, PathBuf)| v.1.clone().unwrap_or(v.0.clone());
+                let shown = vehicles
+                    .iter()
+                    .find(|v| Some(&v.2) == self.vehicle.as_ref())
+                    .map(named)
+                    .unwrap_or_default();
+                egui::ComboBox::from_id_salt("observed-vehicle")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for v in &vehicles {
+                            ui.selectable_value(&mut self.vehicle, Some(v.2.clone()), named(v));
+                        }
+                    });
+            }
+            ui.checkbox(&mut self.by_fuel, "By fuel blend");
+            ui.label("Thin under");
+            ui.add(egui::DragValue::new(&mut min).range(1..=10_000));
+            ui.label("readings");
+            if ui.button("Read again").clicked() {
+                again = true;
+            }
+        });
+        self.min_count = Some(min);
+        if again {
+            self.read = None;
+            self.working = None;
+            self.vehicles = None;
+        }
+        ui.label(
+            RichText::new(
+                "What the engine computer did in this vehicle's recordings, worked out from the values it reported: \
+                 observed behavior, not the calibration itself. A blank cell has too few readings to trust.",
+            )
+            .small()
+            .color(pal.dim),
+        );
+        let key: ObservedKey = (self.vehicle.clone(), self.by_fuel);
+        let done = self
+            .working
+            .as_ref()
+            .and_then(|(k, rx)| Some((k.clone(), rx.try_recv().ok()?)));
+        if let Some(r) = done {
+            self.read = Some(r);
+            self.working = None;
+        }
+        let have = self.read.as_ref().is_some_and(|r| r.0 == key);
+        if !have && self.working.as_ref().is_none_or(|w| w.0 != key) {
+            self.working = Some((key.clone(), observe_beside(key)));
+        }
+        if self.working.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+            if !have {
+                ui.label(RichText::new("Reading the recordings...").color(pal.dim));
+                return;
+            }
+        }
+        let Some((_, result)) = &mut self.read else {
+            return;
+        };
+        let (o, left) = match result {
+            Ok(x) => x,
+            Err(e) => {
+                ui.label(RichText::new(format!("Nothing to show: {e}")).color(pal.dim));
+                return;
+            }
+        };
+        o.min_count = min;
+        egui::ScrollArea::both().id_salt("observed").show(ui, |ui| {
+            for l in o.intro(&value_text("°C", compare::WARM_C, 0)) {
+                ui.label(RichText::new(l).small().color(pal.dim));
+            }
+            ui.add_space(4.0);
+            for l in o.side_lines() {
+                ui.label(RichText::new(l).small());
+            }
+            for (k, sec) in o.sections().iter().enumerate() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(&sec.title).strong());
+                for n in &sec.notes {
+                    ui.label(RichText::new(n).small().color(pal.dim));
+                }
+                if let Some(e) = &sec.empty {
+                    ui.label(RichText::new(e).color(pal.dim));
+                }
+                for (j, t) in sec.tables.iter().enumerate() {
+                    ui.label(RichText::new(&t.caption).small().color(pal.dim));
+                    observed_table(ui, pal, ("observed", k, j), t);
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(10.0);
+            for l in o.skipped_lines() {
+                ui.label(RichText::new(l).small().color(pal.dim));
+            }
+            ui.add_space(6.0);
+            for l in o.limit_lines() {
+                ui.label(RichText::new(l).small());
+            }
+            for l in left.iter() {
+                ui.label(RichText::new(l).small().color(pal.dim));
+            }
+        });
+    }
+}
+
+/// The numbers of a map's medians grid (its cells after the heading line and the row labels), for its colors.
+fn grid_numbers(t: &observed::Table) -> Vec<f64> {
+    if !t.heat {
+        return vec![];
+    }
+    t.lines
+        .iter()
+        .skip(1)
+        .flat_map(|l| l.iter().skip(1))
+        .filter_map(|c| c.parse::<f64>().ok().filter(|v| v.is_finite()))
+        .collect()
+}
+
+/// One of the observed tables as a grid: the heading strong; a map's medians colored from blue (low) to red (high), as
+/// the table over engine speed and load is; a thin cell dimmed.
+fn observed_table(
+    ui: &mut egui::Ui,
+    pal: &theme::Palette,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    t: &observed::Table,
+) {
+    let values = grid_numbers(t);
+    let lo = values.iter().copied().fold(f64::MAX, f64::min);
+    let hi = values.iter().copied().fold(f64::MIN, f64::max);
+    let span = (hi - lo).max(1e-9);
+    egui::Grid::new(id)
+        .striped(!t.heat)
+        .spacing([10.0, 3.0])
+        .show(ui, |ui| {
+            for (i, line) in t.lines.iter().enumerate() {
+                for (j, cell) in line.iter().enumerate() {
+                    let r = RichText::new(cell);
+                    let v = cell
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|_| t.heat && i > 0 && j > 0);
+                    if i == 0 {
+                        ui.label(r.strong());
+                    } else if let Some(v) = v {
+                        ui.label(
+                            r.color(Color32::BLACK)
+                                .background_color(heat((v - lo) / span)),
+                        );
+                    } else if cell.starts_with("thin") {
+                        ui.label(r.color(pal.dim));
+                    } else {
+                        ui.label(r);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+}
+
 fn changed(p: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -539,9 +791,24 @@ impl Logs {
             ui.ctx().request_repaint_after(tick);
         }
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.compare.on, false, "One recording");
-            ui.selectable_value(&mut self.compare.on, true, "Compare");
+            let one = !self.compare.on && !self.observed.on;
+            if ui.selectable_label(one, "One recording").clicked() {
+                (self.compare.on, self.observed.on) = (false, false);
+            }
+            if ui.selectable_label(self.compare.on, "Compare").clicked() {
+                (self.compare.on, self.observed.on) = (true, false);
+            }
+            if ui
+                .selectable_label(self.observed.on, "Observed maps")
+                .clicked()
+            {
+                (self.compare.on, self.observed.on) = (false, true);
+            }
         });
+        if self.observed.on {
+            self.observed.page(ui, pal);
+            return;
+        }
         if self.compare.on && !self.list.is_empty() {
             self.compare.page(ui, pal, &self.list, &self.groups);
             return;
@@ -1432,6 +1699,56 @@ mod tests {
         assert!(groups.is_empty());
         assert_eq!(sections(&plain, &groups), [(None, plain.clone())]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-264: the Observed maps view colors a map's medians only (never its heading, row labels or blank thin cells),
+    /// and says what it left out.
+    #[test]
+    fn the_observed_view_colors_medians_and_says_what_it_left_out() {
+        let mut text = String::from(
+            "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Timing advance [° before TDC]\",\
+             \"Coolant temperature [°C]\"\n",
+        );
+        for i in 0..24 {
+            // 12 rows at 2,100 rpm and 35 %, timing 20; 12 at 3,000 rpm and 55 %, timing 30; 3 more, thin
+            let (rpm, load, timing) = if i < 12 {
+                (2100, 35, 20)
+            } else {
+                (3000, 55, 30)
+            };
+            text.push_str(&format!("{:.1},{rpm},{load},{timing},90\n", i as f64 * 0.5));
+        }
+        for i in 0..3 {
+            text.push_str(&format!("{:.1},4200,75,35,90\n", 12.0 + i as f64 * 0.5));
+        }
+        let o = observed::observe(
+            vec![observed::Input::as_read("made-up.csv", text, "made up")],
+            observed::MIN_COUNT,
+        )
+        .unwrap();
+        let sec = o.map_section(&o.maps[0]);
+        assert_eq!(
+            grid_numbers(&sec.tables[0]),
+            [30.0, 20.0],
+            "high load first"
+        );
+        assert!(
+            grid_numbers(&sec.tables[1]).is_empty(),
+            "the readings are not colored"
+        );
+        assert_eq!(
+            observed_left_out(
+                &["a.csv".into()],
+                &["b.csv".into()],
+                Some("1 recording of other vehicles left out")
+            ),
+            [
+                "Left out, their blend not known: a.csv.",
+                "Skipped, not readable or with no rows: b.csv.",
+                "Note: 1 recording of other vehicles left out."
+            ]
+        );
+        assert!(observed_left_out(&[], &[], None).is_empty());
     }
 
     #[test]

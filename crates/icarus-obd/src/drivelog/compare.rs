@@ -120,11 +120,33 @@ struct Read {
     matching: Vec<bool>,
 }
 
+/// The coolant column the comparison reads (the first whose name says coolant).
+pub fn coolant_column(s: &Series) -> Option<usize> {
+    s.find(&["coolant"])
+}
+
+/// Whether each row is warm: coolant (column `coolant`) at `WARM_C` or more. Coolant read in turn shows every few rows,
+/// so the last reading holds until the next, for `COOLANT_HOLD_S` at most. No coolant column: no row is warm.
+pub fn warm_rows(s: &Series, coolant: Option<usize>) -> Vec<bool> {
+    let mut out = Vec::with_capacity(s.t.len());
+    let mut last: Option<(f64, f64)> = None;
+    for i in 0..s.t.len() {
+        if let Some(v) = at(s, coolant, i) {
+            last = Some((s.t[i], v));
+        }
+        out.push(
+            last.filter(|(t, _)| s.t[i] - t <= COOLANT_HOLD_S)
+                .is_some_and(|l| l.1 >= WARM_C),
+        );
+    }
+    out
+}
+
 fn read(name: &str, text: &str) -> Result<Read, String> {
     let s = series(text).map_err(|e| format!("{name}: {e}"))?;
     let rpm = s.find(&["engine speed"]);
     let load = s.find(&["engine load"]);
-    let coolant = s.find(&["coolant"]);
+    let coolant = coolant_column(&s);
     let lambda = s.find(&["commanded lambda"]);
     let maf = s.find(&["mass air flow"]);
     let timing = s.find(&["timing advance"]);
@@ -148,21 +170,10 @@ fn read(name: &str, text: &str) -> Result<Read, String> {
             lacking.push(what);
         }
     }
-    // coolant read in turn shows every few rows: the last reading holds until the next (for a minute at most)
-    let mut warm_at: Vec<Option<f64>> = Vec::with_capacity(s.t.len());
-    let mut last: Option<(f64, f64)> = None;
-    for i in 0..s.t.len() {
-        if let Some(v) = at(&s, coolant, i) {
-            last = Some((s.t[i], v));
-        }
-        warm_at.push(
-            last.filter(|(t, _)| s.t[i] - t <= COOLANT_HOLD_S)
-                .map(|l| l.1),
-        );
-    }
+    let warm = warm_rows(&s, coolant);
     let matching = (0..s.t.len())
         .map(|i| {
-            warm_at[i].is_some_and(|c| c >= WARM_C)
+            warm[i]
                 && at(&s, lambda, i).is_some_and(|l| (CLOSED_LOOP.0..=CLOSED_LOOP.1).contains(&l))
                 && at(&s, rpm, i).is_some_and(|r| r > RUNNING_RPM)
         })
@@ -684,7 +695,7 @@ fn signed(v: Option<f64>) -> String {
 }
 
 /// Lines of cells in columns, each as wide as its widest cell.
-fn columns(lines: &[Vec<String>]) -> String {
+pub(super) fn columns(lines: &[Vec<String>]) -> String {
     let n = lines.iter().map(Vec::len).max().unwrap_or(0);
     let w: Vec<usize> = (0..n)
         .map(|c| {

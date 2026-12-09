@@ -1173,6 +1173,32 @@ the file is read) and each under the summary (`drivelog::notes`: the Logs page, 
   speed while GPS has it moving is a fault, not an error of 100 %. Positions serve only to tell one fix from the next.
   To time a fix better than a row, a recording would have to keep the fix's own time; it does not yet.
 
+## Observed maps (ICA-264)
+
+`crates/icarus-obd/src/drivelog/observed.rs`, `icarus logs observed [FILES...] [--by-fuel] [--min-count N] [--csv DIR]`,
+and the Logs page's Observed maps view. A picture of the stock tune without reading the engine computer's software:
+read only, nothing is sent to a vehicle, only recordings are read. The rules it keeps:
+
+- *Observed behavior, not the calibration.* Each table is what the engine computer did in the recordings, as it reported
+  it, with every correction it was making then (knock, temperature, trims). It holds only the conditions driven, and it
+  says so above the tables. It is never written back as, or called, a calibration's table.
+- *Thin cells are not trustworthy.* Each cell is the median of its readings with its count; a cell under the minimum
+  (`MIN_COUNT`, 10; a group of shifts `MIN_SHIFTS`, 3, or the minimum when lower) is blank with its count shown, never a
+  value, and a difference between blends is given only where neither side is thin.
+- *The comparison's machinery and conditions.* Rows are binned with `drivelog::samples` (the same cells `drivelog::cells`
+  sorts rows into, keeping each reading for a median), warm as `compare::warm_rows` says (coolant at 176 °F (80 °C) or
+  more, a reading held a minute at most) and running (over 400 rpm); the engine maps leave out fuel cut too (`LeftOut`'s
+  coasting rule, and the full-throttle summary's lambda rule). Recordings are scanned as `compare --by-fuel` scans them
+  (`drivelog::scan`) and pooled by blend with `compare::by_fuel`; the limits are `limits::find`'s.
+- *Columns by name and PID, never by place.* A standard value is the column its PID names; a module value the column
+  whose name begins as Toyota's does (Toyota's own ignition advance first, when a recording holds it). A table whose
+  columns no recording holds is skipped and said so, with what was looked for; a recording that lacks engine speed,
+  load or coolant is named with what it lacks.
+- *Shift points as read.* The gear is read in turn, so a shift falls between two readings (none further apart than 5 s):
+  its speed and pedal are the medians over those rows, a change of two gears may be two shifts, and the road speed is
+  corrected by the vehicle's saved tires (`trip::basis_for`) or said to be as reported.
+- *Tables stay out of repositories.* `--csv DIR` is refused inside a git working tree, as a recording is.
+
 ## Events in a recording (ICA-179)
 
 `crates/icarus-obd/src/drivelog/events.rs`, `icarus logs events FILE`, under the summary (`drivelog::summarize_file`, as

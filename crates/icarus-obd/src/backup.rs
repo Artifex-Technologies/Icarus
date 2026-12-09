@@ -173,7 +173,7 @@ pub fn library() -> PathBuf {
 }
 
 /// The git working tree `p` is in or would be in: the nearest existing folder above it (or itself) with a `.git`.
-fn work_tree_of(p: &Path) -> Option<PathBuf> {
+pub(crate) fn work_tree_of(p: &Path) -> Option<PathBuf> {
     let mut at = p.to_path_buf();
     while at.symlink_metadata().is_err() {
         at = at.parent()?.to_path_buf();
