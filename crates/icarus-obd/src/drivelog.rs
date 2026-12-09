@@ -10,6 +10,7 @@ pub mod compare;
 pub mod events;
 pub mod experiment;
 pub mod limits;
+pub mod observed;
 pub mod onmap;
 pub mod preview;
 pub mod runs;
@@ -255,16 +256,43 @@ pub fn cells(
         if !keep(i) {
             continue;
         }
-        let Some(key) = axes
-            .iter()
-            .map(|(c, cut)| cut.band(s.cols.get(*c)?.get(i).copied().flatten()?))
-            .collect::<Option<Vec<usize>>>()
-        else {
+        let Some(key) = cell_of(s, axes, i) else {
             continue;
         };
         acc.entry(key)
             .or_insert_with(|| Cell::of(values.len()))
             .take(i, values);
+    }
+    acc
+}
+
+/// The cell row `i` of `s` falls in on `axes` (its band on each): None when the row lacks one of their columns or falls
+/// outside its edges.
+fn cell_of(s: &Series, axes: &[(usize, Cut)], i: usize) -> Option<Vec<usize>> {
+    axes.iter()
+        .map(|(c, cut)| cut.band(s.cols.get(*c)?.get(i).copied().flatten()?))
+        .collect()
+}
+
+/// Each reading of `value` itself, sorted into the cells `cells` would put its row in (the rows `keep` lets through, on
+/// `axes`), for what a sum cannot give (a median, ICA-264). A row without a finite reading of `value` is in no cell here.
+pub fn samples(
+    s: &Series,
+    axes: &[(usize, Cut)],
+    keep: impl Fn(usize) -> bool,
+    value: Value,
+) -> BTreeMap<Vec<usize>, Vec<f64>> {
+    let mut acc: BTreeMap<Vec<usize>, Vec<f64>> = BTreeMap::new();
+    for i in 0..s.t.len() {
+        if !keep(i) {
+            continue;
+        }
+        let Some(v) = value(i).filter(|v| v.is_finite()) else {
+            continue;
+        };
+        if let Some(key) = cell_of(s, axes, i) {
+            acc.entry(key).or_default().push(v);
+        }
     }
     acc
 }
@@ -437,6 +465,18 @@ fn data_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub fn series(text: &str) -> Result<Series, String> {
+    series_keeping(text, &|_| false).map(|(s, _)| s)
+}
+
+/// The cells of some columns as written, row by row (None where empty), each with its column's index in the `Series`.
+pub type Written = Vec<(usize, Vec<Option<String>>)>;
+
+/// `series`, also keeping the cells as written of the columns `keep` lets through by name: a state written as words
+/// ("on", "off"), which has no number (ICA-264). The rows are the ones `series` reads, so both are read in one pass.
+pub fn series_keeping(
+    text: &str,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<(Series, Written), String> {
     let mut lines = data_lines(text);
     let header = split(lines.next().ok_or("the file is empty")?);
     let names: Vec<String> = header
@@ -449,6 +489,10 @@ pub fn series(text: &str) -> Result<Series, String> {
         cols: vec![vec![]; names.len()],
         ..Default::default()
     };
+    let mut written: Written = (0..names.len())
+        .filter(|i| keep(&names[*i]))
+        .map(|i| (i, vec![]))
+        .collect();
     // a module's raw answers (`"700 22 1F01 answer [hex]"`, drive.rs) are bytes, never a number, even when they look like one
     let hex: Vec<bool> = names.iter().map(|n| n.ends_with("[hex]")).collect();
     for l in lines {
@@ -462,6 +506,14 @@ pub fn series(text: &str) -> Result<Series, String> {
                 f.get(i + 1)
                     .filter(|_| !hex[i])
                     .and_then(|x| x.trim().parse::<f64>().ok()),
+            );
+        }
+        for (i, w) in written.iter_mut() {
+            w.push(
+                f.get(*i + 1)
+                    .map(|x| x.trim())
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string),
             );
         }
     }
@@ -478,7 +530,7 @@ pub fn series(text: &str) -> Result<Series, String> {
             }
         }
     }
-    Ok(s)
+    Ok((s, written))
 }
 
 /// A CSV header for these column names, as `icarus obd live --csv` writes it.
@@ -857,6 +909,32 @@ pub fn list(dirs: &[PathBuf]) -> Vec<PathBuf> {
         .collect();
     v.sort_by_key(|b| std::cmp::Reverse(b.0));
     v.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The recordings a scan of the logs folders reads, and what the scan says: with `vehicle` (a vehicle's folder), that
+/// vehicle's (`maintenance::recordings_for`: its own Logs and the shared folder, another vehicle's left out by its
+/// `# vehicle:` line, one copy of each drive); without, every recording in the logs folders that a vehicle made
+/// (`made_on_stand_in` ones left out), one copy of each drive. `logs compare --by-fuel`, experiments and observed maps
+/// (ICA-264) all scan this way.
+pub fn scan(vehicle: Option<&Path>) -> (Vec<PathBuf>, Option<String>) {
+    let dirs = folders();
+    match vehicle {
+        Some(dir) => {
+            let shared = dirs.first().cloned().unwrap_or_default();
+            let r = crate::maintenance::recordings_for(&crate::garage::library(), dir, &shared);
+            (r.paths, r.note)
+        }
+        None => {
+            // a drive of the simulated vehicle or of a replayed capture is nobody's: left out here too
+            let real: Vec<PathBuf> = list(&dirs)
+                .into_iter()
+                .filter(|p| {
+                    !std::fs::read_to_string(p).is_ok_and(|t| made_on_stand_in(&hashes(&t)))
+                })
+                .collect();
+            (crate::maintenance::one_copy_each(&real), None)
+        }
+    }
 }
 
 /// A recording by its file name, only among `dirs` (no path from outside them).

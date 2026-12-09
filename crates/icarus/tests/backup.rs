@@ -159,6 +159,47 @@ fn a_backup_goes_in_and_out_byte_for_byte_and_the_eeprom_stays_secret() {
     assert!(said.contains("UNVERIFIED"), "{said}");
 }
 
+/// An export's destination given relative, inside the repository the command runs in, in a folder that does not exist
+/// yet, is refused as a repository's: judged from the folder the command runs in. Before, it was walked up to "" and
+/// taken to be in no repository. (A vault under a relative HOME is the same check, `backup::outside_repo`; a test build's
+/// HOME is always its own absolute one, so that case is tested in icarus-obd.)
+#[test]
+fn a_relative_destination_inside_a_repository_is_refused() {
+    let h = Home::new("relative");
+    let repo = h.0.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let main = bytes(7, 256);
+    let (a, b) = (h.file("a.bin", &main), h.file("b.bin", &main));
+    h.ok(&[
+        "backup",
+        "import",
+        "--tool",
+        "t",
+        "--label",
+        "x",
+        &format!("main={a}"),
+        &format!("main={b}"),
+    ]);
+    let o = Command::new(env!("CARGO_BIN_EXE_icarus"))
+        .args(["backup", "export", "x", "main", "--out", "new-dir/x.bin"])
+        .current_dir(&repo)
+        .env("HOME", h.0.path())
+        .env("XDG_CONFIG_HOME", h.0.join("config"))
+        .env("XDG_STATE_HOME", h.0.join("state"))
+        .env("XDG_DATA_HOME", h.0.join("data"))
+        .env_remove("ICARUS_ADAPTER")
+        .env_remove("ICARUS_READ_ONLY")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !o.status.success() && text(&o.stderr).contains("git repository"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(!repo.join("new-dir").exists());
+}
+
 /// Nothing is sent to an adapter: the command has no adapter option, and a vault inside a repository is not made.
 #[test]
 fn an_import_takes_no_adapter() {

@@ -620,6 +620,39 @@ b = "87 E10"
 min_seconds = 60.0
 ```
 
+### Observed maps: what the stock tune does, from my drives
+
+```sh
+icarus logs observed                          # every recording of my vehicle, as compare --by-fuel scans them
+icarus logs observed --vin VIN                # another vehicle's (with recordings named, --vin is refused)
+icarus logs observed drive-A.csv drive-B.csv  # or the ones I name (each drive once)
+icarus logs observed --by-fuel                # a side a blend, side by side, with the differences
+icarus logs observed --min-count 20 --csv ~/maps   # a stricter minimum, and each table as a CSV file
+```
+
+Without reading the engine computer's software, this works out what the tune does from what it reported while I drove.
+Nothing is sent to the vehicle; only recordings are read. The tables, each cell the median of its readings and how many:
+ignition timing (PID 0E; Toyota's "Ignition advance (7E0 21 03)" only when no recording has PID 0E) and knock retard
+("Knock feedback value" and "Knock correction, learned value") by engine speed and load; the intake and exhaust cam
+timing of bank 1 (the VVT target angles and the change angles); commanded lambda (where it goes rich is power
+enrichment) and each bank's wide-band lambda; the throttle commanded for each pedal position and engine speed (the
+drive-by-wire map); the shift points (road speed at each upshift, downshift and on/off lock-up change by the same pedal's
+bands, corrected by the vehicle's saved tires, else as reported and said so); and the speed limiter and rev limit as
+`logs limits` finds them. Only rows with the engine warm and running count, and the engine maps leave out fuel cut and
+the second either side of it. Columns are found by their names and PIDs, and each table reads one column over every
+recording: a value kept in two columns (PID 4C and PID 11, PID 49 and Toyota's own pedal, which rest at different
+readings) is never mixed, and a recording that holds only the other is named as not pooled. A table whose columns no
+recording holds is skipped and said so. The Logs page has the same tables under Observed maps, the medians colored as a
+map; it reads each recording once, beside the window, and groups them by blend again without reading them again.
+
+These are **observed behavior, not the calibration itself**: a table holds only the conditions I drove, a median is what
+the engine computer did there with every correction it was making at the time, and a cell with fewer readings than the
+minimum (10, `--min-count`; 3 for a group of shifts) is left blank with its count shown, because so few readings are not
+trustworthy. A thin cell is a place to drive more, not a value. `--csv DIR` writes into a new folder in DIR named for
+now (`observed-2026-12-08_201500`), never over files written before, and is refused inside a git repository (a relative
+DIR judged from the folder I run it in): tables worked out from a real vehicle's drives stay out of repositories, as the
+drives do.
+
 ### Events: a lock, a door, the gear
 
 ```sh

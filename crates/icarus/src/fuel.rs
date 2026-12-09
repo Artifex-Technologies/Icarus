@@ -6,7 +6,7 @@ use crate::parse_args;
 use icarus_obd::drivelog::{self, compare, experiment};
 use icarus_obd::fuel::{self, FillUp, FuelLog};
 use icarus_obd::fuel_correction;
-use icarus_obd::{garage, maintenance, vin};
+use icarus_obd::{garage, vin};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: icarus fuel add [--vin VIN] --grade 87 --ethanol 10 --gallons G [--odometer MI] [--date \"YYYY-MM-DD HH:MM\"] [--note TEXT] [--tank GALLONS] [--before \"91 E0\"]
@@ -230,28 +230,11 @@ fn read(p: &Path) -> Result<(String, String), String> {
 /// every recording in the logs folders that a vehicle made (`drivelog::made_on_stand_in` ones left out), one copy of
 /// each drive.
 fn scan_paths(vin: Option<&str>) -> Result<(Vec<PathBuf>, Option<String>), String> {
-    let dirs = drivelog::folders();
     match vehicle(vin) {
-        Ok((_, dir)) => Ok(vehicle_recordings(&dir, &dirs)),
-        Err(_) if vin.is_none() && garage::vehicles().is_empty() => {
-            // a drive of the simulated vehicle or of a replayed capture is nobody's: left out here too
-            let real: Vec<PathBuf> = drivelog::list(&dirs)
-                .into_iter()
-                .filter(|p| {
-                    !std::fs::read_to_string(p)
-                        .is_ok_and(|t| drivelog::made_on_stand_in(&drivelog::hashes(&t)))
-                })
-                .collect();
-            Ok((maintenance::one_copy_each(&real), None))
-        }
+        Ok((_, dir)) => Ok(drivelog::scan(Some(&dir))),
+        Err(_) if vin.is_none() && garage::vehicles().is_empty() => Ok(drivelog::scan(None)),
         Err(e) => Err(e),
     }
-}
-
-fn vehicle_recordings(dir: &Path, dirs: &[PathBuf]) -> (Vec<PathBuf>, Option<String>) {
-    let shared = dirs.first().cloned().unwrap_or_default();
-    let r = maintenance::recordings_for(&garage::library(), dir, &shared);
-    (r.paths, r.note)
 }
 
 /// Each recording that reads and holds rows, as (name, text), and the names of those that do not.
@@ -347,6 +330,80 @@ pub fn compare_by_fuel(
     Ok(())
 }
 
+/// `icarus logs observed [A B...]` (ICA-264): what the engine computer did in the recordings given (else the vehicle's,
+/// as `--by-fuel` scans them), one side or a side a blend, and with `csv` the tables written in a new folder there. The
+/// files given are each read once (one copy of each drive: the same file named twice, or a drive and its decoded-again
+/// copy, counts once); `--vin` chooses the vehicle whose recordings are scanned, so it is refused with files.
+pub fn observed(
+    files: &[String],
+    vin: Option<&str>,
+    by_fuel: bool,
+    min_count: usize,
+    csv: Option<&Path>,
+    warm: &str,
+) -> Result<(), String> {
+    use drivelog::observed;
+    if let Some(dir) = csv {
+        observed::csv_allowed(dir)?;
+    }
+    let (reduced, unread, note) = if files.is_empty() {
+        let (paths, note) = scan_paths(vin)?;
+        let (reduced, unread) = observed::reduce_paths(&paths, &|| false).unwrap_or_default();
+        (reduced, unread, note)
+    } else {
+        if vin.is_some() {
+            return Err(
+                "--vin chooses the vehicle whose recordings are read: give it, or recordings, not both".into(),
+            );
+        }
+        let dirs = drivelog::folders();
+        let paths = files
+            .iter()
+            .map(|f| resolve(f, &dirs))
+            .collect::<Result<Vec<_>, _>>()?;
+        // the same file named twice (by its name and by its path), once
+        let mut seen: Vec<PathBuf> = vec![];
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| {
+                let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+                let new = !seen.contains(&real);
+                seen.push(real);
+                new
+            })
+            .collect();
+        let given = icarus_obd::maintenance::one_copy_each(&paths)
+            .iter()
+            .map(|p| observed::reduce_path(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        (given, vec![], None)
+    };
+    let skipped = left_out(&unread, note.as_deref());
+    if reduced.is_empty() {
+        return Err(format!("no recordings to read{}", skipped.trim_end()));
+    }
+    let (o, unknown) = if by_fuel {
+        observed::observe_by_fuel(&reduced, min_count).map_err(|e| e + skipped.trim_end())?
+    } else {
+        (observed::observe(&reduced, min_count)?, vec![])
+    };
+    print!("{}", observed::words(&o, warm));
+    if !unknown.is_empty() {
+        println!("\nLeft out, their blend not known: {}", unknown.join(", "));
+    }
+    print!("{skipped}");
+    if let Some(dir) = csv {
+        let (folder, written) = observed::write_csv(&o, dir)?;
+        println!(
+            "\nWrote {} CSV file{} to a new folder, {} (never over files written before).",
+            written.len(),
+            if written.len() == 1 { "" } else { "s" },
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
 const EXPERIMENT_USAGE: &str = "usage: icarus logs experiment NAME A B [--min-seconds 60] [--vin VIN]   (A and B each a fuel tag such as \"91 E0\" or \"87 E10\", or recordings separated by commas)
        icarus logs experiment NAME [--min-seconds S] [--vin VIN]   (run a kept one again)
        icarus logs experiment [--vin VIN]   (the ones kept)";
@@ -417,7 +474,7 @@ pub fn cmd_experiment(args: &crate::Args) -> Result<(), String> {
             experiment::Side::Tag(t) => Ok(experiment::on_tag(
                 t,
                 &all.get_or_insert_with(|| {
-                    let (paths, note) = vehicle_recordings(&dir, &dirs);
+                    let (paths, note) = drivelog::scan(Some(&dir));
                     let (recs, unread) = read_all(&paths);
                     (recs, unread, note)
                 })

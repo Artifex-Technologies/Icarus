@@ -120,11 +120,47 @@ struct Read {
     matching: Vec<bool>,
 }
 
+/// The coolant column the comparison reads: standard value 05 ("Coolant temperature [°C]") when the recording has it,
+/// else the first other column whose name says coolant in °C. Never one kept from the start of the drive ("Engine
+/// coolant temperature, at ignition", "Initial engine coolant temperature"): that says nothing of the engine now.
+pub fn coolant_column(s: &Series) -> Option<usize> {
+    let names: Vec<String> = s.names.iter().map(|n| n.to_lowercase()).collect();
+    let standard = crate::j1979::pid(0x05)
+        .map(|p| format!("{} [{}]", p.name, p.unit).to_lowercase())
+        .unwrap_or_default();
+    names.iter().position(|n| *n == standard).or_else(|| {
+        names.iter().position(|n| {
+            n.contains("coolant")
+                && n.ends_with("[°c]")
+                && !["at ignition", "initial", "at start"]
+                    .iter()
+                    .any(|w| n.contains(w))
+        })
+    })
+}
+
+/// Whether each row is warm: coolant (column `coolant`) at `WARM_C` or more. Coolant read in turn shows every few rows,
+/// so the last reading holds until the next, for `COOLANT_HOLD_S` at most. No coolant column: no row is warm.
+pub fn warm_rows(s: &Series, coolant: Option<usize>) -> Vec<bool> {
+    let mut out = Vec::with_capacity(s.t.len());
+    let mut last: Option<(f64, f64)> = None;
+    for i in 0..s.t.len() {
+        if let Some(v) = at(s, coolant, i) {
+            last = Some((s.t[i], v));
+        }
+        out.push(
+            last.filter(|(t, _)| s.t[i] - t <= COOLANT_HOLD_S)
+                .is_some_and(|l| l.1 >= WARM_C),
+        );
+    }
+    out
+}
+
 fn read(name: &str, text: &str) -> Result<Read, String> {
     let s = series(text).map_err(|e| format!("{name}: {e}"))?;
     let rpm = s.find(&["engine speed"]);
     let load = s.find(&["engine load"]);
-    let coolant = s.find(&["coolant"]);
+    let coolant = coolant_column(&s);
     let lambda = s.find(&["commanded lambda"]);
     let maf = s.find(&["mass air flow"]);
     let timing = s.find(&["timing advance"]);
@@ -148,21 +184,10 @@ fn read(name: &str, text: &str) -> Result<Read, String> {
             lacking.push(what);
         }
     }
-    // coolant read in turn shows every few rows: the last reading holds until the next (for a minute at most)
-    let mut warm_at: Vec<Option<f64>> = Vec::with_capacity(s.t.len());
-    let mut last: Option<(f64, f64)> = None;
-    for i in 0..s.t.len() {
-        if let Some(v) = at(&s, coolant, i) {
-            last = Some((s.t[i], v));
-        }
-        warm_at.push(
-            last.filter(|(t, _)| s.t[i] - t <= COOLANT_HOLD_S)
-                .map(|l| l.1),
-        );
-    }
+    let warm = warm_rows(&s, coolant);
     let matching = (0..s.t.len())
         .map(|i| {
-            warm_at[i].is_some_and(|c| c >= WARM_C)
+            warm[i]
                 && at(&s, lambda, i).is_some_and(|l| (CLOSED_LOOP.0..=CLOSED_LOOP.1).contains(&l))
                 && at(&s, rpm, i).is_some_and(|r| r > RUNNING_RPM)
         })
@@ -684,7 +709,7 @@ fn signed(v: Option<f64>) -> String {
 }
 
 /// Lines of cells in columns, each as wide as its widest cell.
-fn columns(lines: &[Vec<String>]) -> String {
+pub(super) fn columns(lines: &[Vec<String>]) -> String {
     let n = lines.iter().map(Vec::len).max().unwrap_or(0);
     let w: Vec<usize> = (0..n)
         .map(|c| {
@@ -911,6 +936,43 @@ mod tests {
             .find(|g| g.label == "2600-3600 rpm, 40-60 %")
             .unwrap();
         assert_eq!(c5.difference(thin, 1, 0), Some(0.0));
+    }
+
+    /// ICA-264 review: the coolant read is the engine's now, in °C: standard value 05 even when a module's "at ignition"
+    /// reading comes first, a module's own coolant in °C without it, never an initial reading or one without its unit.
+    #[test]
+    fn the_coolant_read_is_the_engines_now() {
+        let s = |names: &[&str]| Series {
+            t: vec![0.0],
+            names: names.iter().map(|n| n.to_string()).collect(),
+            cols: vec![vec![Some(1.0)]; names.len()],
+        };
+        let at_ignition = "Engine coolant temperature, at ignition (700 22 1041) [°C]";
+        assert_eq!(
+            coolant_column(&s(&[at_ignition, "Coolant temperature [°C]"])),
+            Some(1)
+        );
+        assert_eq!(
+            coolant_column(&s(&[
+                "Initial engine coolant temperature (7E0 21 37) [°C]",
+                at_ignition,
+                "Coolant temp (7E0 21 01) [°C]"
+            ])),
+            Some(2)
+        );
+        assert_eq!(
+            coolant_column(&s(&["Coolant fan duty [%]", "Coolant level"])),
+            None
+        );
+        // a drive whose first coolant column is the reading at ignition (cold) is still warm by the engine's own
+        let text = format!(
+            "time_s,\"Engine speed [rpm]\",\"{at_ignition}\",\"Coolant temperature [°C]\",\"Commanded lambda [λ]\"\n{}",
+            (0..12)
+                .map(|i| format!("{:.1},2200,20,90,1.00\n", i as f64 * 0.5))
+                .collect::<String>()
+        );
+        let r = read("a.csv", &text).unwrap();
+        assert!(r.matching.iter().all(|m| *m), "warm by the coolant now");
     }
 
     #[test]
