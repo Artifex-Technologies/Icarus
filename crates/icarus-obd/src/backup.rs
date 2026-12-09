@@ -172,9 +172,11 @@ pub fn library() -> PathBuf {
         .join("Documents/Icarus/Backups")
 }
 
-/// The git working tree `p` is in or would be in: the nearest existing folder above it (or itself) with a `.git`.
+/// The git working tree `p` is in or would be in: the nearest existing folder above it (or itself) with a `.git`. A
+/// relative path is made absolute from the current folder first: walked up alone, one that does not exist yet ends at
+/// "" and misses the repository it would be made in.
 pub(crate) fn work_tree_of(p: &Path) -> Option<PathBuf> {
-    let mut at = p.to_path_buf();
+    let mut at = std::path::absolute(p).ok()?;
     while at.symlink_metadata().is_err() {
         at = at.parent()?.to_path_buf();
     }
@@ -973,6 +975,23 @@ mod tests {
             &d.0.join("repo/out.bin"),
         );
         assert!(e.unwrap_err().contains("git repository"));
+    }
+
+    /// A relative path that does not exist yet is judged from the current folder (the crate's, where the tests run): it
+    /// is in the working tree the current folder is in, whichever that is. Walked up alone it ended at "" and was taken
+    /// to be in none.
+    #[test]
+    fn a_relative_path_not_there_yet_is_judged_from_the_current_folder() {
+        let here = work_tree_of(Path::new("."));
+        assert_eq!(work_tree_of(Path::new("not-there-yet")), here);
+        assert_eq!(
+            work_tree_of(Path::new("not-there-yet/deeper/out.bin")),
+            here
+        );
+        assert_eq!(
+            outside_repo(Path::new("not-there-yet/vault"), "the backup folder").is_ok(),
+            here.is_none()
+        );
     }
 
     /// The EEPROM is secret: kept byte for byte, never exported, its hash never shown, and a path in the vault or a copy
