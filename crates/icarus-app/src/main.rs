@@ -1280,48 +1280,7 @@ impl App {
                         Ok(m) if m.chosen => m.make.clone().unwrap_or_default(),
                         _ => String::new(),
                     };
-                    // the adapter to start with next time: one I named, typed or picked, or the first ever connected;
-                    // never one taken in another's place, which is for this session only (the icarus-record service
-                    // reads the same file)
-                    // a USB adapter is known from now on by its stable name (`/dev/serial/by-id/...`), as the scout
-                    // sees it: the tries again, the unplug notice and the remembered file follow that device
-                    if let Some(c) = self.device_at(&self.adapter) {
-                        if autoconn::same_device(&self.origin, &self.adapter) {
-                            self.origin = c.clone();
-                        }
-                        // one I chose (named at start with no device seen then, typed, picked): the device that just
-                        // answered is the one its tries again open after a drop
-                        if let Some(v) = self
-                            .vouched
-                            .as_mut()
-                            .filter(|v| autoconn::same_device(&v.0, &self.adapter))
-                        {
-                            v.0 = c.clone();
-                            v.1 = Some(c.clone());
-                        }
-                        self.adapter = c;
-                    }
-                    let remembered_here = self
-                        .remembered
-                        .as_deref()
-                        .is_some_and(|r| autoconn::same_port(r, &self.adapter));
-                    // the remembered port answering under another name is an old-form file (`/dev/ttyUSB0@115200`),
-                    // rewritten to the device's stable name only while one OBD adapter is plugged in: with two, the
-                    // one at that port now (after a reboot) may not be the one I chose
-                    let one_sure = self.seen_usb.iter().filter(|c| c.sure).count() == 1;
-                    if self.named || self.remembered.is_none() || remembered_here {
-                        if let Some(r) = self
-                            .to_remember(self.adapter.trim())
-                            .filter(|r| Some(r) != self.remembered.as_ref())
-                            .filter(|_| self.named || !remembered_here || one_sure)
-                        {
-                            autoconn::remember(&r);
-                            self.remembered = autoconn::remembered();
-                        }
-                        if self.named || remembered_here {
-                            self.origin = self.adapter.trim().to_string();
-                        }
-                    }
+                    self.settle_name();
                     self.tried.clear();
                     self.auto = !icarus_obd::port::stands_in(&self.adapter);
                     // ICA-233: the attempt's outcome in the connection log (the adapter and protocol, no VIN)
@@ -2143,6 +2102,54 @@ impl App {
         self.conn_lines.drain(..over);
     }
 
+    /// The name the adapter just connected is known by from now on, and the adapter to start with next time
+    /// (`Event::Connected`). It needs the scout's first look at USB: a connection that came before that look is settled
+    /// again when it comes (`sights`), or a USB adapter would stay under its port path and its stable name never be kept.
+    fn settle_name(&mut self) {
+        // the adapter to start with next time: one I named, typed or picked, or the first ever connected;
+        // never one taken in another's place, which is for this session only (the icarus-record service
+        // reads the same file)
+        // a USB adapter is known from now on by its stable name (`/dev/serial/by-id/...`), as the scout
+        // sees it: the tries again, the unplug notice and the remembered file follow that device
+        if let Some(c) = self.device_at(&self.adapter) {
+            if autoconn::same_device(&self.origin, &self.adapter) {
+                self.origin = c.clone();
+            }
+            // one I chose (named at start with no device seen then, typed, picked): the device that just
+            // answered is the one its tries again open after a drop
+            if let Some(v) = self
+                .vouched
+                .as_mut()
+                .filter(|v| autoconn::same_device(&v.0, &self.adapter))
+            {
+                v.0 = c.clone();
+                v.1 = Some(c.clone());
+            }
+            self.adapter = c;
+        }
+        let remembered_here = self
+            .remembered
+            .as_deref()
+            .is_some_and(|r| autoconn::same_port(r, &self.adapter));
+        // the remembered port answering under another name is an old-form file (`/dev/ttyUSB0@115200`),
+        // rewritten to the device's stable name only while one OBD adapter is plugged in: with two, the
+        // one at that port now (after a reboot) may not be the one I chose
+        let one_sure = self.seen_usb.iter().filter(|c| c.sure).count() == 1;
+        if self.named || self.remembered.is_none() || remembered_here {
+            if let Some(r) = self
+                .to_remember(self.adapter.trim())
+                .filter(|r| Some(r) != self.remembered.as_ref())
+                .filter(|_| self.named || !remembered_here || one_sure)
+            {
+                autoconn::remember(&r);
+                self.remembered = autoconn::remembered();
+            }
+            if self.named || remembered_here {
+                self.origin = self.adapter.trim().to_string();
+            }
+        }
+    }
+
     /// The adapters of `seen` Icarus may talk through: never one set to listen only (ICA-80), nor the port the GPS
     /// source names, also through a symlink (ICA-234: a GPS receiver on a USB-serial chip an OBD cable also uses, named
     /// by `/dev/serial/by-id/...`).
@@ -2318,6 +2325,10 @@ impl App {
                     let before = std::mem::replace(&mut self.seen_usb, now.clone());
                     let first = !std::mem::replace(&mut self.usb_looked, true);
                     let talkable = self.talkable(&now);
+                    // a connection that came before this first look: its adapter is named by what the look found now
+                    if first && self.link == Link::On {
+                        self.settle_name();
+                    }
                     // the adapter in use unplugged (a recording opens it again by itself when it is back)
                     if !first
                         && self.link == Link::On
@@ -2356,13 +2367,14 @@ impl App {
                         continue;
                     }
                     // the adapter the round starts with did not answer before this look came (or before one was
-                    // plugged in): what names itself an adapter now is taken in its place
+                    // plugged in): what names itself an adapter now is taken in its place; with none, the words for
+                    // what to do are said again with what the first look found (a bare USB-serial chip plugged in)
                     if let Some((tried, why)) = self
                         .last_failed
                         .clone()
                         .filter(|_| self.auto && !self.named)
                     {
-                        if talkable.iter().any(|c| c.sure) && (first || !plugged_now.is_empty()) {
+                        if first || (talkable.iter().any(|c| c.sure) && !plugged_now.is_empty()) {
                             self.look_elsewhere(&tried, &why);
                             continue;
                         }
@@ -9573,6 +9585,102 @@ mod adapter_choice {
             autoconn::remembered().as_deref(),
             Some(old.as_str()),
             "the old-form file is left as it was"
+        );
+        end(app, worker, home);
+    }
+
+    /// The package build's failure (2026-12-08): on a busy computer the first connection can come before the scout's
+    /// first look at USB. The old-form remembered port connects with nothing seen on USB yet; when the look comes, the
+    /// adapter is known by its stable name and the file is rewritten to it, as when the look came first.
+    #[test]
+    fn a_connection_before_the_first_look_takes_its_stable_name_from_it() {
+        let home = TestHome::new("late-look-old-form");
+        let (port, link) = port_and_link(&home, "ttyUSB0", "usb-made-up-OBDLink_EX-if00-port0");
+        let (old, by_id) = (format!("{port}@115200"), format!("{link}@115200"));
+        let desk = scout::made_up::Desk::default();
+        desk.usb.lock().unwrap().push(usb(&by_id, "OBDLink EX"));
+        let held = desk.slow_usb.lock().unwrap();
+        let (mut app, worker) = window_answering(&old, &desk, std::slice::from_ref(&old));
+        until(&mut app, "the connection", |a| a.link == Link::On);
+        assert!(!app.usb_looked, "the connection came first");
+        assert_eq!(app.adapter, old, "nothing seen on USB yet");
+        drop(held);
+        until(&mut app, "the first look", |a| a.usb_looked);
+        assert_eq!(app.adapter, by_id, "known by its stable name from now on");
+        assert_eq!(app.origin, by_id, "and the round starts with it");
+        assert_eq!(autoconn::remembered().as_deref(), Some(by_id.as_str()));
+        end(app, worker, home);
+    }
+
+    /// The same order for an adapter named at start on a plain USB-serial chip: the device the first look finds at its
+    /// port is the one kept for the tries again after a drop.
+    #[test]
+    fn a_named_adapter_connected_before_the_first_look_is_tried_again_by_its_stable_name() {
+        let home = TestHome::new("late-look-named-chip");
+        let (port, link) = port_and_link(&home, "ttyUSB9", "usb-made-up-ELM_clone-if00-port0");
+        let (named, by_id) = (format!("{port}@38400"), format!("{link}@38400"));
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .push(usb(&by_id, "USB-Serial Controller"));
+        let chosen = autoconn::Chosen {
+            spec: named.clone(),
+            auto: true,
+            named: true,
+        };
+        let held = desk.slow_usb.lock().unwrap();
+        let (mut app, worker) =
+            window_chosen(OFF_BT, chosen, &desk, &[named.clone(), by_id.clone()]);
+        until(&mut app, "the named one", |a| a.link == Link::On);
+        assert!(!app.usb_looked, "the connection came first");
+        drop(held);
+        until(&mut app, "the first look", |a| a.usb_looked);
+        assert_eq!(app.adapter, by_id);
+        assert_eq!(app.vouched, Some((by_id.clone(), Some(by_id.clone()))));
+        let _ = app.tx.send(Cmd::Disconnect);
+        until(&mut app, "the drop", |a| a.link == Link::Off);
+        app.last_try = Instant::now() - autoconn::RETRY;
+        until(&mut app, "the connection again", |a| {
+            connected_to(a, &by_id)
+        });
+        assert_eq!(tried(&by_id), 1, "opened again by its stable name");
+        end(app, worker, home);
+    }
+
+    /// The same order when the remembered adapter does not answer: the words said before the first look are said again
+    /// with what it found, so a bare USB-serial chip plugged in is named (and still not opened).
+    #[test]
+    fn a_failure_before_the_first_look_is_said_again_with_what_it_found() {
+        let home = TestHome::new("late-look-chip");
+        let desk = scout::made_up::Desk::default();
+        desk.usb
+            .lock()
+            .unwrap()
+            .push(usb(CHIP, "CP2102 USB to UART Bridge Controller"));
+        let held = desk.slow_usb.lock().unwrap();
+        let (mut app, worker) = window(OFF_BT, &desk);
+        until(&mut app, "the words for nothing to take", |a| {
+            a.status.starts_with("Waiting for the adapter: ")
+        });
+        assert!(!app.usb_looked, "the failure came first");
+        assert!(
+            !app.status.contains("does not name itself an OBD adapter"),
+            "{}",
+            app.status
+        );
+        drop(held);
+        until(&mut app, "the first look", |a| a.usb_looked);
+        assert!(
+            app.status
+                .contains("does not name itself an OBD adapter is plugged in"),
+            "{}",
+            app.status
+        );
+        assert!(app.pending_switch.is_none() && app.trying.is_none());
+        assert!(
+            !CHIP_OPENED.load(Ordering::SeqCst),
+            "never opened by itself"
         );
         end(app, worker, home);
     }
