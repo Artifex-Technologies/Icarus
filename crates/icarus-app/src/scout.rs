@@ -192,6 +192,8 @@ pub mod made_up {
         pub paired: Arc<Mutex<Vec<Candidate>>>,
         /// The paired adapters that answer, by spec.
         pub answering: Arc<Mutex<Vec<String>>>,
+        /// The USB listing waits while the test holds this (a first look that comes after the first connection).
+        pub slow_usb: Arc<Mutex<()>>,
         /// The paired listing waits while the test holds this.
         pub slow_paired: Arc<Mutex<()>>,
         /// Asking whether an adapter answers waits while the test holds this.
@@ -202,6 +204,7 @@ pub mod made_up {
 
     impl Look for Desk {
         fn usb(&mut self) -> Vec<Candidate> {
+            let _wait = self.slow_usb.lock().unwrap();
             self.usb.lock().unwrap().clone()
         }
         fn paired(&mut self) -> Vec<Candidate> {
