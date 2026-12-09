@@ -465,6 +465,18 @@ fn data_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 pub fn series(text: &str) -> Result<Series, String> {
+    series_keeping(text, &|_| false).map(|(s, _)| s)
+}
+
+/// The cells of some columns as written, row by row (None where empty), each with its column's index in the `Series`.
+pub type Written = Vec<(usize, Vec<Option<String>>)>;
+
+/// `series`, also keeping the cells as written of the columns `keep` lets through by name: a state written as words
+/// ("on", "off"), which has no number (ICA-264). The rows are the ones `series` reads, so both are read in one pass.
+pub fn series_keeping(
+    text: &str,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<(Series, Written), String> {
     let mut lines = data_lines(text);
     let header = split(lines.next().ok_or("the file is empty")?);
     let names: Vec<String> = header
@@ -477,6 +489,10 @@ pub fn series(text: &str) -> Result<Series, String> {
         cols: vec![vec![]; names.len()],
         ..Default::default()
     };
+    let mut written: Written = (0..names.len())
+        .filter(|i| keep(&names[*i]))
+        .map(|i| (i, vec![]))
+        .collect();
     // a module's raw answers (`"700 22 1F01 answer [hex]"`, drive.rs) are bytes, never a number, even when they look like one
     let hex: Vec<bool> = names.iter().map(|n| n.ends_with("[hex]")).collect();
     for l in lines {
@@ -490,6 +506,14 @@ pub fn series(text: &str) -> Result<Series, String> {
                 f.get(i + 1)
                     .filter(|_| !hex[i])
                     .and_then(|x| x.trim().parse::<f64>().ok()),
+            );
+        }
+        for (i, w) in written.iter_mut() {
+            w.push(
+                f.get(*i + 1)
+                    .map(|x| x.trim())
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string),
             );
         }
     }
@@ -506,7 +530,7 @@ pub fn series(text: &str) -> Result<Series, String> {
             }
         }
     }
-    Ok(s)
+    Ok((s, written))
 }
 
 /// A CSV header for these column names, as `icarus obd live --csv` writes it.

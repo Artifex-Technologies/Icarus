@@ -78,12 +78,13 @@ fn observed_maps_from_the_command_one_side_by_blend_and_as_csv() {
         "coolant 176 °F (80 °C) or more",
         "2 recordings (a.csv, b.csv)",
         "Ignition timing (degrees before top dead center), by engine speed (rpm) and engine load (%):",
-        "From Timing advance [° before TDC] (2 recordings).",
+        "From Timing advance [° before TDC] (2 recordings), by Engine load [%] and Engine speed [rpm].",
         "Median (blank: fewer than 10 readings):",
-        "Intake cam timing, target angle (degrees): skipped, no recording holds a reading of it",
+        "Intake cam timing, bank 1, target angle (degrees): skipped, no recording holds a reading of it",
         "Shift points: road speed (mph) at each shift and lock-up change",
+        "The pedal (Accelerator pedal position D [%]) is its column's own percent",
         "1-2 upshift",
-        "Lock-up: not shown, no recording has a lock-up column",
+        "Lock-up: not shown, no recording has an on/off lock-up column",
         "Limits seen",
     ] {
         assert!(out.contains(part), "{part:?} is missing from:\n{out}");
@@ -124,13 +125,57 @@ fn observed_maps_from_the_command_one_side_by_blend_and_as_csv() {
         out.contains("Median (blank: fewer than 3 readings):"),
         "{out}"
     );
-    assert!(out.contains("Wrote "), "{out}");
-    let timing = std::fs::read_to_string(csv.join("timing.csv")).unwrap();
+    assert!(
+        out.contains("CSV files to a new folder, ")
+            && out.contains("(never over files written before)"),
+        "{out}"
+    );
+    let folders = || -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(&csv)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        v
+    };
+    let first = folders();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("observed-"));
+    let timing = std::fs::read_to_string(first[0].join("timing.csv")).unwrap();
     assert!(
         timing.contains("These recordings,2000,2400,70,80,25.00,12,no"),
         "{timing}"
     );
-    assert!(csv.join("shifts.csv").is_file() && csv.join("limits.csv").is_file());
+    assert!(first[0].join("shifts.csv").is_file() && first[0].join("limits.csv").is_file());
+    // again: a second folder, the first one's files as they were
+    let (ok, _, err) = run(
+        &home,
+        &["logs", "observed", "b.csv", "--csv", csv.to_str().unwrap()],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(folders().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(first[0].join("timing.csv")).unwrap(),
+        timing
+    );
+
+    // the same drive named twice (by its name and by its path) is read once
+    let (ok, out, err) = run(
+        &home,
+        &[
+            "logs",
+            "observed",
+            "a.csv",
+            logs.join("a.csv").to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("1 recording (a.csv)"), "{out}");
 
     // what it refuses
     let (ok, _, err) = run(&home, &["logs", "observed", "--min-count", "0"]);
@@ -140,4 +185,40 @@ fn observed_maps_from_the_command_one_side_by_blend_and_as_csv() {
     );
     let (ok, _, err) = run(&home, &["logs", "observed", "nothere.csv"]);
     assert!(!ok && err.contains("nothere.csv: no such file"), "{err}");
+    let (ok, _, err) = run(
+        &home,
+        &["logs", "observed", "a.csv", "--vin", "1M8GDM9AXKP042788"],
+    );
+    assert!(
+        !ok && err.contains("give it, or recordings, not both"),
+        "{err}"
+    );
+    // --csv with a relative folder not there yet, run inside a repository: refused, judged from the folder it runs in
+    let repo = home.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_icarus"))
+        .args([
+            "logs",
+            "observed",
+            logs.join("a.csv").to_str().unwrap(),
+            "--csv",
+            "new-tables",
+        ])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env_remove("ICARUS_ADAPTER")
+        .env_remove("ICARUS_READ_ONLY")
+        .env("ICARUS_UNITS", "us")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("inside a git repository"),
+        "{err}"
+    );
+    assert!(!repo.join("new-tables").exists());
 }

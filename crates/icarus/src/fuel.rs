@@ -331,7 +331,9 @@ pub fn compare_by_fuel(
 }
 
 /// `icarus logs observed [A B...]` (ICA-264): what the engine computer did in the recordings given (else the vehicle's,
-/// as `--by-fuel` scans them), one side or a side a blend, and with `csv` the tables written there.
+/// as `--by-fuel` scans them), one side or a side a blend, and with `csv` the tables written in a new folder there. The
+/// files given are each read once (one copy of each drive: the same file named twice, or a drive and its decoded-again
+/// copy, counts once); `--vin` chooses the vehicle whose recordings are scanned, so it is refused with files.
 pub fn observed(
     files: &[String],
     vin: Option<&str>,
@@ -341,26 +343,49 @@ pub fn observed(
     warm: &str,
 ) -> Result<(), String> {
     use drivelog::observed;
-    let (inputs, unread, note) = if files.is_empty() {
+    if let Some(dir) = csv {
+        observed::csv_allowed(dir)?;
+    }
+    let (reduced, unread, note) = if files.is_empty() {
         let (paths, note) = scan_paths(vin)?;
-        let (inputs, unread) = observed::read_paths(&paths);
-        (inputs, unread, note)
+        let (reduced, unread) = observed::reduce_paths(&paths, &|| false).unwrap_or_default();
+        (reduced, unread, note)
     } else {
+        if vin.is_some() {
+            return Err(
+                "--vin chooses the vehicle whose recordings are read: give it, or recordings, not both".into(),
+            );
+        }
         let dirs = drivelog::folders();
-        let given = files
+        let paths = files
             .iter()
-            .map(|f| resolve(f, &dirs).and_then(|p| observed::Input::read(&p)))
+            .map(|f| resolve(f, &dirs))
+            .collect::<Result<Vec<_>, _>>()?;
+        // the same file named twice (by its name and by its path), once
+        let mut seen: Vec<PathBuf> = vec![];
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| {
+                let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+                let new = !seen.contains(&real);
+                seen.push(real);
+                new
+            })
+            .collect();
+        let given = icarus_obd::maintenance::one_copy_each(&paths)
+            .iter()
+            .map(|p| observed::reduce_path(p))
             .collect::<Result<Vec<_>, _>>()?;
         (given, vec![], None)
     };
     let skipped = left_out(&unread, note.as_deref());
-    if inputs.is_empty() {
+    if reduced.is_empty() {
         return Err(format!("no recordings to read{}", skipped.trim_end()));
     }
     let (o, unknown) = if by_fuel {
-        observed::observe_by_fuel(inputs, min_count).map_err(|e| e + skipped.trim_end())?
+        observed::observe_by_fuel(&reduced, min_count).map_err(|e| e + skipped.trim_end())?
     } else {
-        (observed::observe(inputs, min_count)?, vec![])
+        (observed::observe(&reduced, min_count)?, vec![])
     };
     print!("{}", observed::words(&o, warm));
     if !unknown.is_empty() {
@@ -368,12 +393,12 @@ pub fn observed(
     }
     print!("{skipped}");
     if let Some(dir) = csv {
-        let written = observed::write_csv(&o, dir)?;
+        let (folder, written) = observed::write_csv(&o, dir)?;
         println!(
-            "\nWrote {} CSV file{} to {}.",
+            "\nWrote {} CSV file{} to a new folder, {} (never over files written before).",
             written.len(),
             if written.len() == 1 { "" } else { "s" },
-            dir.display()
+            folder.display()
         );
     }
     Ok(())

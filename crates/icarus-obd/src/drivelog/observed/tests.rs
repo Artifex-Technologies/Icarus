@@ -1,5 +1,6 @@
 //! ICA-264's tests, on made-up recordings only: a drive whose timing follows a known table, thin cells, columns that are
-//! missing, shift points from a made-up gear sequence, and drives pooled by blend.
+//! missing, one column a table, shift points from a made-up gear sequence, drives pooled by blend, files read once and a
+//! scan stopped, and the tables as CSV files.
 
 use super::*;
 
@@ -22,6 +23,7 @@ const HEAD: &str =
 /// One made-up row: (rpm, load %, timing, coolant °C, commanded lambda, km/h, pedal %, commanded throttle %).
 type Row = (f64, f64, f64, f64, f64, f64, f64, f64);
 
+/// The rows as a recording, a row every half second, under `head` (whose columns take the row's values in order).
 fn csv(head: &str, rows: &[Row]) -> String {
     let mut s = format!("{head}\n");
     for (i, r) in rows.iter().enumerate() {
@@ -94,6 +96,16 @@ fn input(name: &str, text: String) -> Input {
     Input::as_read(name, text, "made up")
 }
 
+/// The recordings reduced, as a scan gives them.
+fn reduced(inputs: Vec<Input>) -> Vec<Reduced> {
+    inputs.iter().map(|i| reduce(i).unwrap()).collect()
+}
+
+/// What these recordings show, as one side.
+fn obs(inputs: Vec<Input>) -> Observed {
+    observe(&reduced(inputs), MIN_COUNT).unwrap()
+}
+
 fn map<'a>(o: &'a Observed, id: &str) -> &'a Map {
     o.maps
         .iter()
@@ -105,12 +117,11 @@ fn map<'a>(o: &'a Observed, id: &str) -> &'a Map {
 /// the cold rows and the fuel cut are not in it; thin cells are blank and said to be.
 #[test]
 fn a_known_timing_table_comes_back_and_thin_cells_are_blank() {
-    let o = observe(vec![input("table.csv", table_drive(0.0))], MIN_COUNT).unwrap();
+    let o = obs(vec![input("table.csv", table_drive(0.0))]);
     let t = map(&o, "timing");
     assert_eq!(
-        t.columns,
-        [("Timing advance [° before TDC]".to_string(), 1)],
-        "PID 0E, the recording holding no Toyota ignition advance"
+        (t.column.as_str(), t.recordings),
+        ("Timing advance [° before TDC]", 1)
     );
     let cells = &t.sides[0];
     for y in 1..9 {
@@ -141,6 +152,10 @@ fn a_known_timing_table_comes_back_and_thin_cells_are_blank() {
         "{}",
         sec.title
     );
+    assert_eq!(
+        sec.notes[0],
+        "From Timing advance [° before TDC] (1 recording), by Engine load [%] and Engine speed [rpm]."
+    );
     let (med, cnt) = (&sec.tables[0], &sec.tables[1]);
     assert!(med.heat && med.caption.contains("blank: fewer than 10 readings"));
     assert_eq!(med.lines[0][0], "Load % \\ rpm");
@@ -170,13 +185,41 @@ fn a_known_timing_table_comes_back_and_thin_cells_are_blank() {
     );
 }
 
+/// ICA-264 review: fuel cut is left out of the engine maps with the rows a second either side of it (the sensor and
+/// the engine coming out of it), as the full-throttle summary leaves them out.
+#[test]
+fn the_rows_a_second_around_fuel_cut_are_left_out() {
+    // 12 rows in one cell, a row every half second, the 7th in fuel cut: it and the two either side of it (1 s) are out
+    let mut rows = cell_rows(3, 4, 12, 0.0);
+    rows[6].4 = 0.45;
+    for r in rows.iter_mut().take(9).skip(4) {
+        r.2 = -20.0;
+    }
+    let o = obs(vec![input("cut.csv", csv(HEAD, &rows))]);
+    let st = map(&o, "timing").sides[0][&(3, 4)];
+    assert_eq!(
+        st.count, 7,
+        "12 rows less the cut one and the four around it"
+    );
+    assert!((st.median - known(3, 4)).abs() <= 0.5, "{st:?}");
+    assert_eq!(
+        around(
+            &[0.0, 0.5, 1.0, 1.5, 2.0, 2.6],
+            &[false, false, true, false, false, false],
+            1.0
+        ),
+        [true, true, true, true, true, false]
+    );
+}
+
 /// The fuel cut rows are in the drive-by-wire map (the pedal is at work there too), and that map is the commanded
 /// throttle over the pedal's own percent.
 #[test]
 fn the_pedal_map_reads_the_commanded_throttle_by_the_pedal() {
-    let o = observe(vec![input("table.csv", table_drive(0.0))], MIN_COUNT).unwrap();
+    let o = obs(vec![input("table.csv", table_drive(0.0))]);
     let p = map(&o, "pedal-throttle");
-    assert_eq!(p.columns[0].0, "Commanded throttle [%]");
+    assert_eq!(p.column, "Commanded throttle [%]");
+    assert_eq!(p.axes.0, "Accelerator pedal position D [%]");
     // throttle = pedal in this made-up drive: each cell's median lies inside its pedal band
     for ((y, _), st) in &p.sides[0] {
         assert!(
@@ -187,30 +230,168 @@ fn the_pedal_map_reads_the_commanded_throttle_by_the_pedal() {
     }
     let sec = o.map_section(p);
     assert!(
-        sec.notes.iter().any(|n| n.contains("at rest (its lowest)")),
+        sec.notes[0].ends_with("by Accelerator pedal position D [%] and Engine speed [rpm]."),
+        "{:?}",
+        sec.notes
+    );
+    assert!(
+        sec.notes.iter().any(|n| n.contains(
+            "The pedal (Accelerator pedal position D [%]) is its column's own percent; it reads"
+        ) && n.contains("at rest (its lowest)")),
         "{:?}",
         sec.notes
     );
     assert_eq!(sec.tables[0].lines[0][0], "Pedal % \\ rpm");
 }
 
-/// Toyota's own ignition advance is read when the recording holds it, PID 0E otherwise.
+/// The rows of `HEAD` with the timing and throttle columns renamed (`timing`, `throttle`) and the pedal's too (`pedal`),
+/// the values as they are.
+fn renamed(rows: &[Row], timing: &str, pedal: &str, throttle: &str) -> String {
+    let head = HEAD
+        .replace("Timing advance [° before TDC]", timing)
+        .replace("Accelerator pedal position D [%]", pedal)
+        .replace("Commanded throttle [%]", throttle);
+    csv(&head, rows)
+}
+
+/// ICA-264 review: one column a table over the whole run, never a column a recording. Two recordings holding different
+/// columns of one value are not pooled: PID 0E is read before Toyota's ignition advance (an unscaled byte in some
+/// sets), the commanded throttle before the plate's position, and the pedal with the most readings over the run (PID 49
+/// and Toyota's 1059 rest at different readings). What is not pooled is said.
 #[test]
-fn the_toyota_ignition_advance_is_read_when_present() {
-    let mut rows = vec![];
-    for x in 2..5 {
-        rows.extend(cell_rows(3, x, 15, 0.0));
+fn two_recordings_with_different_columns_are_not_pooled() {
+    let rows: Vec<Row> = (2..5).flat_map(|x| cell_rows(3, x, 15, 0.0)).collect();
+    let mut module: Vec<Row> = rows.clone();
+    for r in module.iter_mut() {
+        // the module's own values: raw timing far off the standard value, a pedal resting near 0
+        r.2 += 40.0;
+        r.6 -= 15.0;
     }
-    let head = format!("{HEAD},\"Ignition advance (7E0 21 03) [°]\"");
-    let mut text = format!("{head}\n");
-    for (i, l) in csv(HEAD, &rows).lines().skip(1).enumerate() {
-        // the module's value 3 degrees above PID 0E, read every row here
-        text.push_str(&format!("{l},{:.1}\n", rows[i].2 + 3.0));
-    }
-    let o = observe(vec![input("toyota.csv", text)], MIN_COUNT).unwrap();
+    let short: Vec<Row> = rows[..20].to_vec();
+    let a = input("a.csv", csv(HEAD, &rows));
+    let b = input(
+        "b.csv",
+        renamed(
+            &short,
+            "Ignition advance (7E0 21 03) [°]",
+            "Accelerator pedal (700 22 1059) [%]",
+            "Throttle position [%]",
+        ),
+    );
+    let o = obs(vec![a, b]);
     let t = map(&o, "timing");
-    assert_eq!(t.columns[0].0, "Ignition advance (7E0 21 03) [°]");
-    assert_eq!(t.sides[0][&(3, 2)].median, known(3, 2) + 3.0);
+    assert_eq!(
+        (t.column.as_str(), t.recordings),
+        ("Timing advance [° before TDC]", 1)
+    );
+    assert_eq!(t.sides[0][&(3, 2)].count, 15, "b.csv's rows are not in it");
+    assert_eq!(t.sides[0][&(3, 2)].median, known(3, 2));
+    assert_eq!(
+        t.not_pooled,
+        ["b.csv: its Ignition advance (7E0 21 03) [°] is not pooled with Timing advance [° before TDC] (one column a table)"]
+    );
+    let p = map(&o, "pedal-throttle");
+    assert_eq!(
+        (p.column.as_str(), p.axes.0.as_str(), p.recordings),
+        (
+            "Commanded throttle [%]",
+            "Accelerator pedal position D [%]",
+            1
+        )
+    );
+    assert_eq!(o.pedal.as_deref(), Some("Accelerator pedal position D [%]"));
+    let cells: usize = p.sides[0].values().map(|s| s.count).sum();
+    assert_eq!(cells, 45, "a.csv's rows alone");
+    assert_eq!(
+        p.not_pooled,
+        ["b.csv: its pedal Accelerator pedal (700 22 1059) [%] is not pooled with Accelerator pedal position D [%] \
+          (one column a table)"]
+    );
+    assert!(o
+        .map_section(t)
+        .notes
+        .iter()
+        .any(|n| n.starts_with("b.csv: its Ignition advance")));
+    // Toyota's ignition advance alone in the run: it is the one read
+    let o = obs(vec![input(
+        "toyota.csv",
+        renamed(
+            &module,
+            "Ignition advance (7E0 21 03) [°]",
+            "Accelerator pedal (700 22 1059) [%]",
+            "Throttle position [%]",
+        ),
+    )]);
+    let t = map(&o, "timing");
+    assert_eq!(t.column, "Ignition advance (7E0 21 03) [°]");
+    assert_eq!(t.sides[0][&(3, 2)].median, known(3, 2) + 40.0);
+    assert_eq!(map(&o, "pedal-throttle").column, "Throttle position [%]");
+    // the pedal with the most readings over the run: b's module pedal outnumbers a's PID 49 here
+    let long_b: Vec<Row> = (2..5).flat_map(|x| cell_rows(3, x, 40, 0.0)).collect();
+    let o = obs(vec![
+        input("a.csv", csv(HEAD, &rows)),
+        input(
+            "b.csv",
+            renamed(
+                &long_b,
+                "Timing advance [° before TDC]",
+                "Accelerator pedal (700 22 1059) [%]",
+                "Commanded throttle [%]",
+            ),
+        ),
+    ]);
+    assert_eq!(
+        o.pedal.as_deref(),
+        Some("Accelerator pedal (700 22 1059) [%]")
+    );
+    let p = map(&o, "pedal-throttle");
+    assert_eq!(p.recordings, 1);
+    assert_eq!(
+        p.not_pooled,
+        ["a.csv: its pedal Accelerator pedal position D [%] is not pooled with Accelerator pedal (700 22 1059) [%] \
+          (one column a table)"]
+    );
+}
+
+/// ICA-264 review: a fallback name finds bank 1 only, and lock-up only as an on/off state, never a duty.
+#[test]
+fn fallbacks_find_bank_1_and_an_on_off_lock_up_only() {
+    assert!(Source::Bank1("Intake VVT target angle")
+        .matches("Intake VVT target angle B1 (7E0 22 0001) [°]"));
+    assert!(Source::Bank1("Intake VVT change angle")
+        .matches("Intake VVT change angle, bank 1 (700 22 1087) [°]"));
+    assert!(!Source::Bank1("Intake VVT target angle")
+        .matches("Intake VVT target angle B2 (700 22 1070) [°]"));
+    assert!(!Source::Bank1("Intake VVT change angle")
+        .matches("Intake VVT change angle, bank 2 (700 22 108A) [°]"));
+    assert!(
+        state_name("Lock up state (700 22 1620)")
+            && state_name("Torque converter lockup (7E0 21 85)")
+    );
+    assert!(!state_name("Lock-up solenoid duty (701 22 1F20) [%]"));
+    assert!(!state_name("Lockup duty (701 21 30)"));
+    // a recording with only bank 2's cam angle and a lock-up duty: neither is read
+    let mut text = String::from(
+        "time_s,\"Engine speed [rpm]\",\"Engine load [%]\",\"Coolant temperature [°C]\",\"Vehicle speed [km/h]\",\
+         \"Gear (700 22 1621)\",\"Intake VVT target angle B2 (700 22 1070) [°]\",\"Lock-up duty (701 22 1F20)\"\n",
+    );
+    for i in 0..40 {
+        text.push_str(&format!(
+            "{:.1},2000,40,90,{},{},20,{}\n",
+            i as f64 * 0.5,
+            30 + i,
+            if i < 20 { 2 } else { 3 },
+            if i % 2 == 0 { "0" } else { "1" }
+        ));
+    }
+    let o = obs(vec![input("b2.csv", text)]);
+    assert!(o.maps.iter().all(|m| m.spec.id != "intake-cam-target"));
+    assert!(o
+        .shift_notes
+        .iter()
+        .any(|n| n.starts_with("Lock-up: not shown, no recording has an on/off lock-up column")));
+    assert!(o.shifts[0].iter().all(|s| !s.change.is_lockup()));
+    assert_eq!(o.shifts[0].len(), 1, "the 2-3 upshift");
 }
 
 /// A recording without the cam, knock, lambda or throttle columns: those tables are skipped and said so; without a
@@ -224,14 +405,10 @@ fn missing_columns_are_skipped_with_a_note() {
     }
     let no_load =
         "time_s,\"Engine speed [rpm]\",\"Coolant temperature [°C]\"\n0,2000,90\n0.5,2000,90\n";
-    let o = observe(
-        vec![
-            input("bare.csv", text),
-            input("noload.csv", no_load.to_string()),
-        ],
-        MIN_COUNT,
-    )
-    .unwrap();
+    let o = obs(vec![
+        input("bare.csv", text),
+        input("noload.csv", no_load.to_string()),
+    ]);
     assert_eq!(
         o.maps.iter().map(|m| m.spec.id).collect::<Vec<_>>(),
         ["timing"]
@@ -244,8 +421,8 @@ fn missing_columns_are_skipped_with_a_note() {
         "the maps but timing, then no shift points and no lock-up: {skipped:#?}"
     );
     assert!(skipped.contains(
-        &"Intake cam timing, target angle (degrees): skipped, no recording holds a reading of it (looked for: Intake \
-          VVT target angle B1 (700 22 106F))."
+        &"Intake cam timing, bank 1, target angle (degrees): skipped, no recording holds a reading of it (looked for: \
+          Intake VVT target angle B1 (700 22 106F))."
             .to_string()
     ));
     assert!(skipped.iter().any(
@@ -255,6 +432,10 @@ fn missing_columns_are_skipped_with_a_note() {
     assert!(skipped
         .iter()
         .any(|l| l.starts_with("Commanded lambda") && l.contains("PID 44 (Commanded lambda)")));
+    assert!(skipped
+        .iter()
+        .any(|l| l.starts_with("Throttle the engine computer commanded")
+            && l.contains("with a pedal: PID 49 (Accelerator pedal position D)")));
     assert!(o.shift_section().is_none());
     assert!(o.shift_notes[0].starts_with(
         "Shift points: skipped, no recording has a gear column (looked for: Gear (700 22 1621))."
@@ -269,25 +450,21 @@ fn missing_columns_are_skipped_with_a_note() {
         "{w}"
     );
     assert!(
-        w.contains("Intake cam timing, target angle (degrees): skipped"),
+        w.contains("Intake cam timing, bank 1, target angle (degrees): skipped"),
         "{w}"
     );
     assert!(w.contains("Shift points: skipped"), "{w}");
     // a recording with none of the columns at all: still read, every table skipped
-    let none = observe(
-        vec![input(
-            "gps.csv",
-            "time_s,\"GPS speed [km/h]\"\n0,10\n1,11\n".into(),
-        )],
-        MIN_COUNT,
-    )
-    .unwrap();
+    let none = obs(vec![input(
+        "gps.csv",
+        "time_s,\"GPS speed [km/h]\"\n0,10\n1,11\n".into(),
+    )]);
     assert!(none.maps.is_empty() && none.skipped.len() == MAPS.len());
     assert!(none
         .side_lines()
         .iter()
         .any(|l| l.contains("gps.csv: no engine speed column")));
-    assert!(observe(vec![], MIN_COUNT).is_err());
+    assert!(observe(&[], MIN_COUNT).is_err());
 }
 
 /// One made-up row of a drive with a transmission: (km/h, pedal %, gear, lock-up on).
@@ -321,16 +498,21 @@ fn pull(up: [f64; 4], pedal: f64) -> Vec<Drive> {
     v
 }
 
-/// The drive as a recording: the gear and lock-up read every `every` rows (in turn), the lock-up as words.
-fn gear_csv(d: &[Drive], every: usize) -> String {
+/// The drive as a recording: the gear and lock-up read every `every` rows (in turn), the lock-up as words; with
+/// `module_pedal`, Toyota's own pedal too (resting at 0, read every row).
+fn gear_csv_with(d: &[Drive], every: usize, module_pedal: bool) -> String {
     let mut s = String::from(
         "time_s,\"Engine speed [rpm]\",\"Coolant temperature [°C]\",\"Vehicle speed [km/h]\",\
-         \"Accelerator pedal position D [%]\",\"Gear (700 22 1621)\",\"Lock up state (700 22 1620)\"\n",
+         \"Accelerator pedal position D [%]\",\"Gear (700 22 1621)\",\"Lock up state (700 22 1620)\"",
     );
+    if module_pedal {
+        s.push_str(",\"Accelerator pedal (700 22 1059) [%]\"");
+    }
+    s.push('\n');
     for (i, (kmh, pedal, gear, lock)) in d.iter().enumerate() {
         let read = i % every == 0;
         s.push_str(&format!(
-            "{:.2},{:.0},90,{kmh:.0},{pedal:.1},{},{}\n",
+            "{:.2},{:.0},90,{kmh:.0},{pedal:.1},{},{}",
             i as f64 * 0.5,
             1200.0 + kmh * 30.0,
             if read {
@@ -344,8 +526,16 @@ fn gear_csv(d: &[Drive], every: usize) -> String {
                 (true, false) => "off",
             }
         ));
+        if module_pedal {
+            s.push_str(&format!(",{:.1}", (pedal - 15.7) * 1.2));
+        }
+        s.push('\n');
     }
     s
+}
+
+fn gear_csv(d: &[Drive], every: usize) -> String {
+    gear_csv_with(d, every, false)
 }
 
 /// ICA-264's done: shift points found from a made-up gear sequence, each at the speed it was made (the median from
@@ -367,7 +557,7 @@ fn shift_points_from_a_made_up_gear_sequence() {
     let mut i = Input::as_read("gears.csv", text.clone(), "made up");
     i.speed_factor = 1.1;
     i.speed_from = "the vehicle's speed x1.100 for its tires (made up)".into();
-    let o = observe(vec![i], MIN_COUNT).unwrap();
+    let o = obs(vec![i]);
     let ups: Vec<&Shift> = o.shifts[0]
         .iter()
         .filter(|s| matches!(s.change, Change::Up(1, 2)))
@@ -430,7 +620,7 @@ fn shift_points_from_a_made_up_gear_sequence() {
     assert!(med.lines.iter().any(|l| l[0] == "lock-up on in 5th"));
     assert!(med.lines.iter().any(|l| l[0] == "4-3 downshift"));
     // the gear read in turn (every third row): the same shifts, each speed within the rows between two reads
-    let o3 = observe(vec![input("turn.csv", gear_csv(&d, 3))], MIN_COUNT).unwrap();
+    let o3 = obs(vec![input("turn.csv", gear_csv(&d, 3))]);
     let ups: Vec<&Shift> = o3.shifts[0]
         .iter()
         .filter(|s| matches!(s.change, Change::Up(2, 3)))
@@ -441,8 +631,52 @@ fn shift_points_from_a_made_up_gear_sequence() {
         .all(|s| (s.kmh - 40.0).abs() <= 2.0 || (s.kmh - 55.0).abs() <= 2.0));
     // a cold engine's shifts are not counted
     let cold = gear_csv(&d, 1).replace(",90,", ",40,");
-    let oc = observe(vec![input("cold.csv", cold)], MIN_COUNT).unwrap();
+    let oc = obs(vec![input("cold.csv", cold)]);
     assert!(oc.shifts[0].is_empty());
+}
+
+/// ICA-264 review: the shift points' pedal is the pedal map's (one pedal for the run), its rest said beside them; a
+/// recording that holds Toyota's pedal too is banded by PID 49 when PID 49 has the most readings.
+#[test]
+fn shift_points_band_by_the_pedal_maps_pedal() {
+    let mut d = vec![];
+    for _ in 0..3 {
+        d.extend(pull([20.0, 40.0, 60.0, 80.0], 25.0));
+    }
+    // PID 49 and Toyota's pedal both every row: PID 49 has as many readings and comes first
+    let o = obs(vec![input("both.csv", gear_csv_with(&d, 1, true))]);
+    assert_eq!(o.pedal.as_deref(), Some("Accelerator pedal position D [%]"));
+    let up = o.shifts[0]
+        .iter()
+        .find(|s| s.change == Change::Up(1, 2))
+        .unwrap();
+    assert_eq!(
+        up.pedal,
+        Some(25.0),
+        "PID 49's reading, not the module's 11.2"
+    );
+    let sec = o.shift_section().unwrap();
+    assert!(
+        sec.notes.iter().any(|n| n
+            .starts_with("The pedal (Accelerator pedal position D [%]) is its column's own percent; it reads 15.7 %")),
+        "{:?}",
+        sec.notes
+    );
+    // with the module's pedal read more often over the run, both tables band by it
+    let module_only = gear_csv_with(&d, 1, true).replace(
+        "\"Accelerator pedal position D [%]\"",
+        "\"Accelerator pedal position D (not read) [x]\"",
+    );
+    let o = obs(vec![input("module.csv", module_only)]);
+    assert_eq!(
+        o.pedal.as_deref(),
+        Some("Accelerator pedal (700 22 1059) [%]")
+    );
+    let up = o.shifts[0]
+        .iter()
+        .find(|s| s.change == Change::Up(1, 2))
+        .unwrap();
+    assert!((up.pedal.unwrap() - 11.2).abs() < 0.01, "{:?}", up.pedal);
 }
 
 /// A fuel line as the recorder writes it.
@@ -454,22 +688,19 @@ fn fuel_line(tank: &str, blend: &str, aki: f64, ethanol: f64) -> String {
 }
 
 /// ICA-264's done: drives pooled by the blend their fuel line names, the highest octane first, each table side by side
-/// with each blend's difference from the first; a drive with no known blend left out and named.
+/// with each blend's difference from the first; a drive with no known blend left out and named. The grouping reads only
+/// each recording's `#` lines, which is all a reduced recording keeps.
 #[test]
 fn drives_grouped_by_blend_side_by_side() {
     let on91 = fuel_line("91 E0", "91 E0", 91.0, 0.0);
     let on87 = fuel_line("87 E10", "87 E10", 87.0, 10.0);
-    let o = observe_by_fuel(
-        vec![
-            input("b1.csv", format!("{on87}{}", table_drive(-2.0))),
-            input("a.csv", format!("{on91}{}", table_drive(0.0))),
-            input("b2.csv", format!("{on87}{}", table_drive(-2.0))),
-            input("none.csv", table_drive(0.0)),
-        ],
-        MIN_COUNT,
-    )
-    .unwrap();
-    let (o, unknown) = o;
+    let files = reduced(vec![
+        input("b1.csv", format!("{on87}{}", table_drive(-2.0))),
+        input("a.csv", format!("{on91}{}", table_drive(0.0))),
+        input("b2.csv", format!("{on87}{}", table_drive(-2.0))),
+        input("none.csv", table_drive(0.0)),
+    ]);
+    let (o, unknown) = observe_by_fuel(&files, MIN_COUNT).unwrap();
     assert_eq!(unknown, ["none.csv"]);
     assert_eq!(
         o.sides
@@ -515,9 +746,45 @@ fn drives_grouped_by_blend_side_by_side() {
         w.contains("2. 87 E10: 2 recordings (b1.csv, b2.csv)"),
         "{w}"
     );
+    // the same reduced files as one side, without reading any again
+    let one = observe(&files, MIN_COUNT).unwrap();
+    assert_eq!(one.sides.len(), 1);
+    assert_eq!(map(&one, "timing").sides[0][&(5, 6)].count, 60);
     // none with a known blend: refused, in words
-    let err = observe_by_fuel(vec![input("none.csv", table_drive(0.0))], MIN_COUNT).unwrap_err();
+    let err = observe_by_fuel(&files[3..], MIN_COUNT).unwrap_err();
     assert!(err.contains("needs drives with a known blend"), "{err}");
+}
+
+/// ICA-264 review: files are reduced one by one, those that do not read named, and a scan stops between files when a
+/// newer one has begun.
+#[test]
+fn files_are_reduced_one_by_one_and_a_scan_can_stop() {
+    let dir = crate::TestDir::new("observed-reduce");
+    let paths: Vec<PathBuf> = ["a.csv", "b.csv", "empty.csv"]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+    std::fs::write(&paths[0], table_drive(0.0)).unwrap();
+    std::fs::write(&paths[1], table_drive(1.0)).unwrap();
+    std::fs::write(&paths[2], format!("{HEAD}\n")).unwrap();
+    let (files, unread) = reduce_paths(&paths, &|| false).unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["a.csv", "b.csv"]
+    );
+    assert_eq!(unread, ["empty.csv"]);
+    // stopped after the first file
+    let asked = std::cell::Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    assert!(reduce_paths(&paths, &stop).is_none());
+    assert_eq!(
+        asked.get(),
+        2,
+        "asked before each file, stopped at the second"
+    );
 }
 
 /// The limits seen are `limits`' own: a pull held at the speed limiter is named, with the corrected speed beside it.
@@ -544,7 +811,7 @@ fn the_speed_limiter_seen_is_the_limits_finding() {
     }
     let mut i = input("limiter.csv", text);
     i.speed_factor = 1.1;
-    let o = observe(vec![i], MIN_COUNT).unwrap();
+    let o = obs(vec![i]);
     assert_eq!(o.limits[0].seen.len(), 1);
     let lines = o.limit_lines();
     assert!(
@@ -557,20 +824,23 @@ fn the_speed_limiter_seen_is_the_limits_finding() {
     );
 }
 
-/// The tables as CSV files, and never inside a git working tree.
+/// The tables as CSV files, in a fresh folder each time (nothing written before is replaced), and never inside a git
+/// working tree, a relative path too.
 #[test]
-fn the_tables_as_csv_files_outside_any_repository() {
+fn the_tables_as_csv_files_in_a_fresh_folder_outside_any_repository() {
     let dir = crate::TestDir::new("observed-csv");
-    let o = observe(
-        vec![input(
-            "gears.csv",
-            gear_csv(&pull([20.0, 40.0, 60.0, 80.0], 25.0), 1),
-        )],
-        MIN_COUNT,
-    )
-    .unwrap();
+    let o = obs(vec![input(
+        "gears.csv",
+        gear_csv(&pull([20.0, 40.0, 60.0, 80.0], 25.0), 1),
+    )]);
     let out = dir.join("tables");
-    let written = write_csv(&o, &out).unwrap();
+    let (folder, written) = write_csv(&o, &out).unwrap();
+    assert_eq!(folder.parent(), Some(out.as_path()));
+    assert!(folder
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("observed-"));
     let names: Vec<String> = written
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -581,7 +851,7 @@ fn the_tables_as_csv_files_outside_any_repository() {
             && names.contains(&"limits.csv".to_string()),
         "{names:?}"
     );
-    let shifts = std::fs::read_to_string(out.join("shifts.csv")).unwrap();
+    let shifts = std::fs::read_to_string(folder.join("shifts.csv")).unwrap();
     assert!(
         shifts.starts_with("side,file,time_s,change,speed_mph,"),
         "{shifts}"
@@ -591,10 +861,16 @@ fn the_tables_as_csv_files_outside_any_repository() {
         shifts.contains(",1-2 upshift,12.1,19.5,19.5,25.0,"),
         "{shifts}"
     );
-    // a map's file: a row a cell
-    let o = observe(vec![input("table.csv", table_drive(0.0))], MIN_COUNT).unwrap();
-    write_csv(&o, &out).unwrap();
-    let timing = std::fs::read_to_string(out.join("timing.csv")).unwrap();
+    // a second run: another folder, the first one's files as they were
+    let o = obs(vec![input("table.csv", table_drive(0.0))]);
+    let (second, _) = write_csv(&o, &out).unwrap();
+    assert_ne!(second, folder);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("shifts.csv")).unwrap(),
+        shifts
+    );
+    assert!(!folder.join("timing.csv").exists());
+    let timing = std::fs::read_to_string(second.join("timing.csv")).unwrap();
     assert!(timing.starts_with("side,rpm_from,rpm_to,load_from,load_to,median,count,thin\n"));
     assert!(
         timing.contains(&format!(
@@ -609,6 +885,13 @@ fn the_tables_as_csv_files_outside_any_repository() {
     let err = write_csv(&o, &repo.join("out")).unwrap_err();
     assert!(err.contains("inside a git repository"), "{err}");
     assert!(!repo.join("out").exists());
+    // a relative folder not there yet, in the working tree the tests run in (when they run in one): judged from here
+    let here = crate::backup::work_tree_of(Path::new("."));
+    let rel = Path::new("observed-test-not-there");
+    if here.is_some() {
+        assert!(write_csv(&o, rel).is_err());
+        assert!(!rel.exists());
+    }
 }
 
 #[test]

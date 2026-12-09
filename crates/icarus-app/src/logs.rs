@@ -432,16 +432,21 @@ pub(crate) fn compare_table(ui: &mut egui::Ui, pal: &theme::Palette, c: &Compari
         });
 }
 
-/// What the Observed maps view worked out: the tables, and what was left out (recordings that do not read, those whose
+/// What the Observed maps view shows: the tables, and what was left out (recordings that do not read, those whose
 /// blend is not known, what the scan says); or why there is nothing.
 type ObservedRead = Result<(observed::Observed, Vec<String>), String>;
 
-/// Which recordings the Observed maps view reads (a vehicle's folder; None: every recording a vehicle made) and whether
-/// by blend.
-type ObservedKey = (Option<PathBuf>, bool);
+/// A vehicle's recordings each read once and reduced (beside the window), the names of those that do not read, and what
+/// the scan says; or why there are none.
+type FilesRead = Result<(Vec<observed::Reduced>, Vec<String>, Option<String>), String>;
+
+/// Which recordings the Observed maps view reads: a vehicle's folder; None: every recording a vehicle made.
+type ObservedKey = Option<PathBuf>;
 
 /// Observed maps (ICA-264): the tables `icarus logs observed` prints, over a vehicle's recordings (as `--by-fuel`
-/// scans them), worked out beside the window; the minimum count changes only what is shown, never what is read.
+/// scans them). The recordings are read and reduced beside the window, each file once, and kept: grouping them by blend
+/// or not is worked out again from those, never by reading the files again, and the minimum count changes only what is
+/// shown. A new scan (another vehicle, Read again) stops the one before between files.
 #[derive(Default)]
 struct ObservedView {
     on: bool,
@@ -451,8 +456,57 @@ struct ObservedView {
     /// The vehicles with a folder (VIN, name, folder), read when the view is first shown and on Read again.
     vehicles: Option<Vec<(String, Option<String>, PathBuf)>>,
     vehicle: Option<PathBuf>,
-    read: Option<(ObservedKey, ObservedRead)>,
-    working: Option<(ObservedKey, std::sync::mpsc::Receiver<ObservedRead>)>,
+    /// The recordings as read, and for which vehicle.
+    files: Option<(ObservedKey, FilesRead)>,
+    /// The tables worked out from them, and whether by blend.
+    shown: Option<(bool, ObservedRead)>,
+    /// The scan in flight: for which vehicle, and its result to come.
+    working: Option<(ObservedKey, std::sync::mpsc::Receiver<FilesRead>)>,
+    /// Counted up for each new scan: an older scan still reading sees it and stops between files.
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Starts reading `vehicle`'s recordings on a thread of its own (`observed::gather`), the result to come on the
+/// receiver. Any older scan stops before its next file; a stopped scan sends nothing.
+fn scan_beside(
+    vehicle: ObservedKey,
+    generation: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> std::sync::mpsc::Receiver<FilesRead> {
+    use std::sync::atomic::Ordering;
+    let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let now = generation.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let stop = || now.load(Ordering::SeqCst) != mine;
+        let r = match observed::gather(vehicle.as_deref(), &stop) {
+            None => return,
+            Some((files, _, _)) if files.is_empty() => Err("no recordings to read".to_string()),
+            Some(read) => Ok(read),
+        };
+        let _ = tx.send(r);
+    });
+    rx
+}
+
+/// A scan's result once it is done, taken only when it is for `key` (the vehicle shown now; one for another is let go);
+/// a scan whose thread ended without a result (it failed) says so instead of leaving the view waiting. The scan is let go
+/// once done either way.
+fn take_finished<K: PartialEq, T>(
+    working: &mut Option<(K, std::sync::mpsc::Receiver<Result<T, String>>)>,
+    key: &K,
+) -> Option<Result<T, String>> {
+    use std::sync::mpsc::TryRecvError;
+    let (k, rx) = working.as_ref()?;
+    let r = match rx.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        Ok(r) => r,
+        Err(TryRecvError::Disconnected) => {
+            Err("reading the recordings failed: the reader stopped before it was done".into())
+        }
+    };
+    let mine = k == key;
+    *working = None;
+    mine.then_some(r)
 }
 
 /// What the Observed maps view says was left out: the recordings whose blend is not known, those that do not read, and
@@ -477,26 +531,20 @@ fn observed_left_out(unknown: &[String], unread: &[String], note: Option<&str>) 
     left
 }
 
-/// The tables worked out on a thread of their own; the result comes back on the receiver.
-fn observe_beside(key: ObservedKey) -> std::sync::mpsc::Receiver<ObservedRead> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let (vehicle, by_fuel) = key;
-        let (inputs, unread, note) = observed::gather(vehicle.as_deref());
-        let r = if inputs.is_empty() {
-            Err("no recordings to read".to_string())
-        } else if by_fuel {
-            observed::observe_by_fuel(inputs, observed::MIN_COUNT).map(|(o, unknown)| {
-                let left = observed_left_out(&unknown, &unread, note.as_deref());
-                (o, left)
-            })
-        } else {
-            observed::observe(inputs, observed::MIN_COUNT)
-                .map(|o| (o, observed_left_out(&[], &unread, note.as_deref())))
-        };
-        let _ = tx.send(r);
-    });
-    rx
+/// The tables from recordings already read, by blend or not, with what was left out.
+fn tables_of(
+    files: &[observed::Reduced],
+    unread: &[String],
+    note: Option<&str>,
+    by_fuel: bool,
+) -> ObservedRead {
+    if by_fuel {
+        observed::observe_by_fuel(files, observed::MIN_COUNT)
+            .map(|(o, unknown)| (o, observed_left_out(&unknown, unread, note)))
+    } else {
+        observed::observe(files, observed::MIN_COUNT)
+            .map(|o| (o, observed_left_out(&[], unread, note)))
+    }
 }
 
 impl ObservedView {
@@ -543,7 +591,8 @@ impl ObservedView {
         });
         self.min_count = Some(min);
         if again {
-            self.read = None;
+            self.files = None;
+            self.shown = None;
             self.working = None;
             self.vehicles = None;
         }
@@ -555,28 +604,36 @@ impl ObservedView {
             .small()
             .color(pal.dim),
         );
-        let key: ObservedKey = (self.vehicle.clone(), self.by_fuel);
-        let done = self
-            .working
-            .as_ref()
-            .and_then(|(k, rx)| Some((k.clone(), rx.try_recv().ok()?)));
-        if let Some(r) = done {
-            self.read = Some(r);
-            self.working = None;
+        let key: ObservedKey = self.vehicle.clone();
+        if let Some(r) = take_finished(&mut self.working, &key) {
+            self.files = Some((key.clone(), r));
+            self.shown = None;
         }
-        let have = self.read.as_ref().is_some_and(|r| r.0 == key);
+        let have = self.files.as_ref().is_some_and(|f| f.0 == key);
         if !have && self.working.as_ref().is_none_or(|w| w.0 != key) {
-            self.working = Some((key.clone(), observe_beside(key)));
+            self.working = Some((key.clone(), scan_beside(key, &self.generation)));
         }
         if self.working.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
-            if !have {
-                ui.label(RichText::new("Reading the recordings...").color(pal.dim));
+        }
+        let Some((_, files)) = self.files.as_ref().filter(|_| have) else {
+            ui.label(RichText::new("Reading the recordings...").color(pal.dim));
+            return;
+        };
+        let (files, unread, note) = match files {
+            Ok(f) => f,
+            Err(e) => {
+                ui.label(RichText::new(format!("Nothing to show: {e}")).color(pal.dim));
                 return;
             }
+        };
+        // grouped by blend or not from the recordings as read: no file is read again
+        if self.shown.as_ref().is_none_or(|s| s.0 != self.by_fuel) {
+            let t = tables_of(files, unread, note.as_deref(), self.by_fuel);
+            self.shown = Some((self.by_fuel, t));
         }
-        let Some((_, result)) = &mut self.read else {
+        let Some((_, result)) = &mut self.shown else {
             return;
         };
         let (o, left) = match result {
@@ -1721,11 +1778,19 @@ mod tests {
         for i in 0..3 {
             text.push_str(&format!("{:.1},4200,75,35,90\n", 12.0 + i as f64 * 0.5));
         }
-        let o = observed::observe(
-            vec![observed::Input::as_read("made-up.csv", text, "made up")],
-            observed::MIN_COUNT,
-        )
-        .unwrap();
+        let files =
+            vec![
+                observed::reduce(&observed::Input::as_read("made-up.csv", text, "made up"))
+                    .unwrap(),
+            ];
+        let (o, left) = tables_of(&files, &["gone.csv".into()], None, false).unwrap();
+        assert_eq!(left, ["Skipped, not readable or with no rows: gone.csv."]);
+        // by blend, from the same files: none names one, and that is said
+        let by_fuel = tables_of(&files, &[], None, true).unwrap_err();
+        assert!(
+            by_fuel.contains("needs drives with a known blend"),
+            "{by_fuel}"
+        );
         let sec = o.map_section(&o.maps[0]);
         assert_eq!(
             grid_numbers(&sec.tables[0]),
@@ -1749,6 +1814,47 @@ mod tests {
             ]
         );
         assert!(observed_left_out(&[], &[], None).is_empty());
+    }
+
+    /// ICA-264 review: a scan's result is taken only for the vehicle shown now, and a scan whose thread ended without one
+    /// (it panicked) says it failed instead of leaving "Reading the recordings..." up for good.
+    #[test]
+    fn a_scan_is_taken_for_the_vehicle_shown_and_a_failed_one_says_so() {
+        type Working = Option<(u8, std::sync::mpsc::Receiver<Result<&'static str, String>>)>;
+        // still reading: nothing yet, and it is kept
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut w: Working = Some((1, rx));
+        assert_eq!(take_finished(&mut w, &1), None);
+        assert!(w.is_some());
+        // done, for the vehicle shown
+        tx.send(Ok("tables")).unwrap();
+        assert_eq!(take_finished(&mut w, &1), Some(Ok("tables")));
+        assert!(w.is_none());
+        // done, for another vehicle than the one shown now: let go
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok("another's")).unwrap();
+        let mut w: Working = Some((2, rx));
+        assert_eq!(take_finished(&mut w, &1), None);
+        assert!(w.is_none());
+        // the thread ended with nothing sent
+        let (tx, rx) = std::sync::mpsc::channel::<Result<&'static str, String>>();
+        drop(tx);
+        let mut w: Working = Some((1, rx));
+        let failed = take_finished(&mut w, &1).unwrap().unwrap_err();
+        assert!(failed.contains("reading the recordings failed"), "{failed}");
+        assert!(w.is_none());
+    }
+
+    /// ICA-264 review: a newer scan stops an older one between files (the generation counted up).
+    #[test]
+    fn a_newer_scan_stops_the_older_one() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let generation = std::sync::Arc::new(AtomicU64::new(0));
+        let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let stop = || generation.load(Ordering::SeqCst) != mine;
+        assert!(!stop());
+        let _newer = scan_beside(Some(PathBuf::from("/nonexistent-vehicle")), &generation);
+        assert!(stop(), "the older scan sees the newer one and stops");
     }
 
     #[test]

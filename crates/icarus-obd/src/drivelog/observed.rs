@@ -7,25 +7,35 @@
 //! The tables, each over engine speed and engine load (the pedal for the drive-by-wire map), each cell the median of its
 //! readings and how many:
 //!
-//! 1. ignition timing (Toyota's "Ignition advance (7E0 21 03)" when a recording holds it, else PID 0E), and knock retard
-//!    (Toyota's "Knock feedback value" and "Knock correction, learned value", 700 22 105C);
-//! 2. intake and exhaust cam timing: the VVT target angles (700 22 106F, 1071) and the change (actual) angles;
+//! 1. ignition timing (PID 0E; Toyota's "Ignition advance (7E0 21 03)" only when no recording holds PID 0E), and knock
+//!    retard (Toyota's "Knock feedback value" and "Knock correction, learned value", 700 22 105C);
+//! 2. intake and exhaust cam timing, bank 1: the VVT target angles (700 22 106F, 1071) and the change (actual) angles;
 //! 3. commanded lambda (PID 44: where it goes rich is power enrichment) and each bank's front wide-band lambda;
 //! 4. the commanded throttle (PID 4C, else throttle position) against the accelerator pedal (PID 49, 4A or Toyota's
 //!    700 22 1059) and engine speed: the drive-by-wire map;
 //! 5. shift points: each change of "Gear (700 22 1621)" with the road speed (corrected by the vehicle's saved speed
-//!    factor, else as reported, which is said) and the pedal then, grouped by the change and a pedal band; and lock-up
-//!    turning on and off, when a lock-up column is recorded;
+//!    factor, else as reported, which is said) and the pedal then (the drive-by-wire map's pedal), grouped by the change
+//!    and a pedal band; and lock-up turning on and off, when an on/off lock-up column is recorded;
 //! 6. the limits seen: the speed limiter and the rev limit, as `limits` (`icarus logs limits`) finds them.
 //!
+//! **One column a table.** A value may be in more than one column (PID 4C and PID 11, PID 49 and Toyota's 1059, which
+//! rest at different readings), and recordings differ in which they hold. Each table reads one column for the whole run,
+//! chosen across every recording (`Prefer`), never a column a recording; a recording that holds only another is not
+//! pooled into it, and that is said. The pedal is chosen once, for the pedal map and the shift points alike. Columns are
+//! found by their names and PIDs, never by their place; a table whose columns no recording holds is skipped, and said so.
+//!
 //! The rows used are the comparison's (`compare`): the engine warm (coolant at `compare::WARM_C` or more, a reading held
-//! for a minute at most) and running (over `RUNNING_RPM`). The engine maps (1-3) leave out fuel cut too (coasting as the
-//! summary counts it, or lambda as the full-throttle summary counts it: commanded under `wot::FUEL_CUT_COMMANDED`, a front
-//! sensor at `wot::FUEL_CUT_LAMBDA` or more): no fuel burns there, and Toyota's commanded lambda reads near 0.5 there.
-//! Columns are found by their names and PIDs, never by their place: recordings differ. A table whose columns no recording
-//! holds is skipped, and said so.
+//! for a minute at most) and running (over `RUNNING_RPM`). The engine maps (1-3) leave out fuel cut too, and the rows
+//! within `wot::FUEL_CUT_AROUND_S` either side of it (coasting as the summary counts it, or lambda as the full-throttle
+//! summary counts it: commanded under `wot::FUEL_CUT_COMMANDED`, a front sensor at `wot::FUEL_CUT_LAMBDA` or more): no
+//! fuel burns there, and Toyota's commanded lambda reads near 0.5 there.
+//!
+//! **Each file once.** A recording is read and reduced to what the tables need (`reduce`: the readings by cell of every
+//! column a table could read, its shifts, its limits, its `#` lines), and its text let go before the next is read; the
+//! sides (one, or a blend each) are pooled from those (`observe`, `observe_by_fuel`), so grouping them again needs no
+//! file read again. A scan can be stopped between files (`gather`).
 
-use super::{compare, limits, samples, series, wot, Cut, LeftOut, Series, RUNNING_RPM};
+use super::{compare, limits, samples, series_keeping, wot, Cut, LeftOut, Series, RUNNING_RPM};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +60,7 @@ pub const LOAD: &[f64] = &[
 pub const PEDAL: &[f64] = &[
     0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 101.0,
 ];
-/// The pedal bands (%) shift points are grouped by.
+/// The pedal bands (%, as the same pedal column reads) shift points are grouped by.
 pub const SHIFT_PEDAL: &[f64] = &[0.0, 20.0, 30.0, 45.0, 60.0, 101.0];
 
 /// Where a value's column is found.
@@ -61,27 +71,25 @@ pub enum Source {
     /// A module value by how its column's name begins (case ignored): "Knock feedback value (700 22 105C)", or the same
     /// value read from another module or ID: "Knock feedback value (".
     Named(&'static str),
+    /// As `Named`, bank 1 only: a name that says bank 2 ("B2", "bank 2") is never it.
+    Bank1(&'static str),
 }
 
 impl Source {
-    /// The column in `s`, when it has one (a module's raw answers, `[hex]`, are never one).
-    pub fn column(self, s: &Series) -> Option<usize> {
+    /// Whether a column of this name is this value (a module's raw answers, `[hex]`, are never one).
+    pub fn matches(self, name: &str) -> bool {
+        let n = name.to_lowercase();
+        if n.ends_with("[hex]") {
+            return false;
+        }
         match self {
-            Source::Pid(p) => {
-                let pid = crate::j1979::pid(p)?;
-                let name = pid.name.to_lowercase();
-                let whole = format!("{name} [{}]", pid.unit.to_lowercase());
-                s.names.iter().position(|n| {
-                    let n = n.to_lowercase();
-                    n == whole || n == name
-                })
-            }
-            Source::Named(start) => {
-                let start = start.to_lowercase();
-                s.names.iter().position(|n| {
-                    let n = n.to_lowercase();
-                    n.starts_with(&start) && !n.ends_with("[hex]")
-                })
+            Source::Pid(p) => crate::j1979::pid(p).is_some_and(|pid| {
+                let bare = pid.name.to_lowercase();
+                n == bare || n == format!("{bare} [{}]", pid.unit.to_lowercase())
+            }),
+            Source::Named(start) => n.starts_with(&start.to_lowercase()),
+            Source::Bank1(start) => {
+                n.starts_with(&start.to_lowercase()) && !n.contains(" b2") && !n.contains("bank 2")
             }
         }
     }
@@ -93,18 +101,19 @@ impl Source {
                 Some(d) => format!("PID {p:02X} ({})", d.name),
                 None => format!("PID {p:02X}"),
             },
-            Source::Named(n) => n.trim_end_matches(" (").to_string(),
+            Source::Named(n) | Source::Bank1(n) => n.trim_end_matches(" (").to_string(),
         }
     }
 }
 
-/// Which of a value's columns is read when a recording holds more than one.
+/// Which of a value's columns a table reads, chosen once across every recording of the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prefer {
-    /// The first in the list that has readings.
+    /// The first source in the list that any recording holds a reading of (PID 0E before Toyota's ignition advance, an
+    /// unscaled byte in some module-data sets; the commanded throttle, the map's own output, before the plate's
+    /// position).
     First,
-    /// The one with the most readings (a bank's front sensor: a vehicle answers the voltage-type or the current-type
-    /// value, as the full-throttle summary picks it).
+    /// The column with the most readings over all the recordings.
     Most,
 }
 
@@ -139,7 +148,7 @@ impl By {
     }
 }
 
-/// One map: what it shows, the columns it reads, how many decimals, and what its rows are.
+/// One map: what it shows, the columns it may read, how one is chosen, how many decimals, and what its rows are.
 #[derive(Debug)]
 pub struct Spec {
     /// Its name in files (`--csv`): "timing".
@@ -156,7 +165,7 @@ pub const MAPS: &[Spec] = &[
     Spec {
         id: "timing",
         title: "Ignition timing (degrees before top dead center)",
-        sources: &[Source::Named("Ignition advance (7E0 21 03)"), Source::Pid(0x0E)],
+        sources: &[Source::Pid(0x0E), Source::Named("Ignition advance (7E0 21 03)")],
         prefer: Prefer::First,
         decimals: 1,
         by: By::Load,
@@ -168,7 +177,7 @@ pub const MAPS: &[Spec] = &[
             Source::Named("Knock feedback value (700 22 105C)"),
             Source::Named("Knock feedback value ("),
         ],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 1,
         by: By::Load,
     },
@@ -179,51 +188,51 @@ pub const MAPS: &[Spec] = &[
             Source::Named("Knock correction, learned value (700 22 105C)"),
             Source::Named("Knock correction, learned value ("),
         ],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 1,
         by: By::Load,
     },
     Spec {
         id: "intake-cam-target",
-        title: "Intake cam timing, target angle (degrees)",
+        title: "Intake cam timing, bank 1, target angle (degrees)",
         sources: &[
             Source::Named("Intake VVT target angle B1 (700 22 106F)"),
-            Source::Named("Intake VVT target angle"),
+            Source::Bank1("Intake VVT target angle"),
         ],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 1,
         by: By::Load,
     },
     Spec {
         id: "intake-cam-actual",
-        title: "Intake cam timing, change (actual) angle (degrees)",
+        title: "Intake cam timing, bank 1, change (actual) angle (degrees)",
         sources: &[
-            Source::Named("Intake VVT change angle"),
-            Source::Named("Intake VVT actual angle"),
+            Source::Bank1("Intake VVT change angle"),
+            Source::Bank1("Intake VVT actual angle"),
         ],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 1,
         by: By::Load,
     },
     Spec {
         id: "exhaust-cam-target",
-        title: "Exhaust cam timing, target angle (degrees)",
+        title: "Exhaust cam timing, bank 1, target angle (degrees)",
         sources: &[
             Source::Named("Exhaust VVT target angle B1 (700 22 1071)"),
-            Source::Named("Exhaust VVT target angle"),
+            Source::Bank1("Exhaust VVT target angle"),
         ],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 1,
         by: By::Load,
     },
     Spec {
         id: "exhaust-cam-actual",
-        title: "Exhaust cam timing, change (actual) angle (degrees)",
+        title: "Exhaust cam timing, bank 1, change (actual) angle (degrees)",
         sources: &[
-            Source::Named("Exhaust VVT change angle"),
-            Source::Named("Exhaust VVT actual angle"),
+            Source::Bank1("Exhaust VVT change angle"),
+            Source::Bank1("Exhaust VVT actual angle"),
         ],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 1,
         by: By::Load,
     },
@@ -231,7 +240,7 @@ pub const MAPS: &[Spec] = &[
         id: "commanded-lambda",
         title: "Commanded lambda (under 1.00 is richer than chemically correct: power enrichment where it drops)",
         sources: &[Source::Pid(0x44)],
-        prefer: Prefer::First,
+        prefer: Prefer::Most,
         decimals: 2,
         by: By::Load,
     },
@@ -261,16 +270,17 @@ pub const MAPS: &[Spec] = &[
     },
 ];
 
-/// The accelerator pedal: PID 49 (D), 4A (E), else Toyota's own.
+/// The accelerator pedal: PID 49 (D), 4A (E), or Toyota's own; the one with the most readings over the run.
 pub const PEDAL_SOURCES: &[Source] = &[
     Source::Pid(0x49),
     Source::Pid(0x4A),
     Source::Named("Accelerator pedal (700 22 1059)"),
     Source::Named("Accelerator pedal ("),
 ];
-/// The gear the transmission is in.
+/// The gear the transmission is in: the first of these any recording holds.
 pub const GEAR_SOURCES: &[Source] = &[Source::Named("Gear (700 22 1621)"), Source::Named("Gear (")];
-/// The torque converter's lock-up, on or off (Toyota writes it as words).
+/// The torque converter's lock-up, on or off (Toyota writes it as words): the first of these any recording holds, and
+/// only a column that is a state (`state_name`, every reading on or off), never a duty or a pressure.
 pub const LOCKUP_SOURCES: &[Source] = &[
     Source::Named("Lock up state (700 22 1620)"),
     Source::Named("Lock up state ("),
@@ -280,17 +290,18 @@ pub const LOCKUP_SOURCES: &[Source] = &[
     Source::Named("Lockup"),
 ];
 
-/// The column of `sources` that `prefer` picks among those with readings.
-fn pick(s: &Series, sources: &[Source], prefer: Prefer) -> Option<usize> {
-    let readings = |c: usize| s.cols[c].iter().flatten().filter(|v| v.is_finite()).count();
-    let mut found = sources
+/// Whether a column's name can be an on/off state: no unit (a duty, a pressure, a slip has one) and no word of a measure.
+fn state_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let unit = n
+        .rsplit_once(" [")
+        .map(|(_, u)| u.trim_end_matches(']').trim().to_string());
+    unit.is_none_or(|u| u.is_empty())
+        && ![
+            "duty", "pressure", "solenoid", "current", "slip", "rate", "speed", "angle",
+        ]
         .iter()
-        .filter_map(|src| src.column(s))
-        .filter(|c| readings(*c) > 0);
-    match prefer {
-        Prefer::First => found.next(),
-        Prefer::Most => found.min_by_key(|c| std::cmp::Reverse(readings(*c))),
-    }
+        .any(|w| n.contains(w))
 }
 
 fn looked_for(sources: &[Source]) -> String {
@@ -304,6 +315,60 @@ fn looked_for(sources: &[Source]) -> String {
         }
     }
     seen.join(", ")
+}
+
+/// The columns of `names` that `sources` find, each once, with the first source that finds it: (column, source).
+fn candidates(names: &[String], sources: &[Source]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = vec![];
+    for (k, src) in sources.iter().enumerate() {
+        for (c, n) in names.iter().enumerate() {
+            if src.matches(n) && !out.iter().any(|x| x.0 == c) {
+                out.push((c, k));
+            }
+        }
+    }
+    out
+}
+
+/// A column one recording holds, as the choosing across recordings needs it: its name, the first source that finds it,
+/// how many readings it has, and its lowest reading (a pedal's rest).
+#[derive(Clone, Debug, PartialEq)]
+struct Col {
+    name: String,
+    source: usize,
+    readings: usize,
+    lowest: Option<f64>,
+}
+
+impl Col {
+    fn of(s: &Series, c: usize, source: usize) -> Col {
+        let v = s.cols[c].iter().flatten().filter(|v| v.is_finite());
+        Col {
+            name: s.names[c].clone(),
+            source,
+            readings: v.clone().count(),
+            lowest: v.copied().reduce(f64::min),
+        }
+    }
+}
+
+/// The column a table reads over the whole run: among `cols` (each recording's), the one `prefer` picks, by name.
+fn choose<'a>(cols: impl Iterator<Item = &'a Col>, prefer: Prefer) -> Option<String> {
+    // (lowest source, readings over all the recordings) by name
+    let mut tally: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for c in cols.filter(|c| c.readings > 0) {
+        let t = tally.entry(&c.name).or_insert((c.source, 0));
+        t.0 = t.0.min(c.source);
+        t.1 += c.readings;
+    }
+    let key = |t: &(usize, usize)| match prefer {
+        Prefer::First => (t.0, std::cmp::Reverse(t.1)),
+        Prefer::Most => (0, std::cmp::Reverse(t.1)),
+    };
+    tally
+        .iter()
+        .min_by(|a, b| key(a.1).cmp(&key(b.1)).then(a.1 .0.cmp(&b.1 .0)))
+        .map(|(n, _)| n.to_string())
 }
 
 /// One recording to read: its name, its text (its `# fuel:` line as worked out now) and what its road speed is
@@ -346,27 +411,44 @@ impl Input {
     }
 }
 
-/// The recordings a scan reads (`drivelog::scan`: a vehicle's, given its folder, else every recording a vehicle made),
-/// read: those that read and hold rows, the names of those that do not, and what the scan says.
-pub fn gather(vehicle: Option<&Path>) -> (Vec<Input>, Vec<String>, Option<String>) {
-    let (paths, note) = super::scan(vehicle);
-    let (inputs, unread) = read_paths(&paths);
-    (inputs, unread, note)
+/// A recording file read and reduced (`reduce`), its text let go.
+pub fn reduce_path(path: &Path) -> Result<Reduced, String> {
+    let input = Input::read(path)?;
+    reduce(&input)
 }
 
-/// Each file that reads and holds rows, and the names of those that do not.
-pub fn read_paths(paths: &[PathBuf]) -> (Vec<Input>, Vec<String>) {
+/// Each file reduced in turn (`reduce_path`), and the names of those that do not read or hold no rows; None when `stop`
+/// says to stop, asked before each file (a newer scan has begun).
+pub fn reduce_paths(
+    paths: &[PathBuf],
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<Reduced>, Vec<String>)> {
     let (mut out, mut unread) = (vec![], vec![]);
     for p in paths {
-        match Input::read(p) {
-            Ok(i) if series(&i.text).is_ok() => out.push(i),
-            Ok(i) => unread.push(i.name),
+        if stop() {
+            return None;
+        }
+        match reduce_path(p) {
+            Ok(r) => out.push(r),
             Err(_) => unread.push(p.file_name().map_or(p.display().to_string(), |f| {
                 f.to_string_lossy().into_owned()
             })),
         }
     }
-    (out, unread)
+    Some((out, unread))
+}
+
+/// The recordings a scan reads (`drivelog::scan`: a vehicle's, given its folder, else every recording a vehicle made),
+/// each reduced: those that read and hold rows, the names of those that do not, and what the scan says. None when `stop`
+/// says to stop.
+#[allow(clippy::type_complexity)]
+pub fn gather(
+    vehicle: Option<&Path>,
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<Reduced>, Vec<String>, Option<String>)> {
+    let (paths, note) = super::scan(vehicle);
+    let (reduced, unread) = reduce_paths(&paths, stop)?;
+    Some((reduced, unread, note))
 }
 
 /// A cell's median and how many readings it holds.
@@ -398,13 +480,13 @@ fn stat(mut v: Vec<f64>) -> Option<Stat> {
 /// A cell's readings, keyed (row band, engine speed band).
 type Samples = BTreeMap<(usize, usize), Vec<f64>>;
 
-/// One map, read: its spec, the columns it was read from (each with how many recordings), and each side's cells, keyed
-/// (row band, engine speed band).
+/// One column a map could read in one recording, with its readings by cell; for the pedal map, one for each pedal
+/// column the recording holds (`pedal`).
 #[derive(Clone, Debug)]
-pub struct Map {
-    pub spec: &'static Spec,
-    pub columns: Vec<(String, usize)>,
-    pub sides: Vec<BTreeMap<(usize, usize), Stat>>,
+struct Cand {
+    col: Col,
+    pedal: Option<String>,
+    cells: Samples,
 }
 
 /// A change the transmission made.
@@ -439,6 +521,10 @@ impl Change {
             Change::LockOff(g) => lock("off", g),
         }
     }
+
+    fn is_lockup(self) -> bool {
+        matches!(self, Change::LockOn(_) | Change::LockOff(_))
+    }
 }
 
 /// One shift (or lock-up turning on or off) in a recording.
@@ -452,11 +538,19 @@ pub struct Shift {
     /// recording's speed factor; and as the vehicle reported it.
     pub kmh: f64,
     pub kmh_read: f64,
-    /// The pedal then (the median over the same rows), %, as its column reads.
+    /// The pedal then (the median over the same rows), %, as the run's pedal column reads.
     pub pedal: Option<f64>,
     /// Engine speed at the last reading of the old state, and at the first of the new.
     pub rpm_before: Option<f64>,
     pub rpm_after: Option<f64>,
+}
+
+/// A shift as one recording gives it: the pedal then in each of its pedal columns (in the order of `Reduced::pedals`),
+/// since which one the run reads is chosen across recordings.
+#[derive(Clone, Debug)]
+struct RawShift {
+    shift: Shift,
+    pedals: Vec<Option<f64>>,
 }
 
 /// A limit `limits` found, in which recording, and that recording's speed factor.
@@ -479,6 +573,29 @@ pub struct LimitsSeen {
     pub recordings: usize,
 }
 
+/// One recording reduced to what the tables need: its text is not kept.
+#[derive(Clone, Debug)]
+pub struct Reduced {
+    pub name: String,
+    /// Its `#` lines: what a blend is told by.
+    hashes: Vec<String>,
+    rows: usize,
+    kept: usize,
+    notes: Vec<String>,
+    /// The engine speed and engine load columns.
+    rpm: Option<String>,
+    load: Option<String>,
+    /// For each of `MAPS`, each column it could read here.
+    maps: Vec<Vec<Cand>>,
+    pedals: Vec<Col>,
+    gear: Option<Col>,
+    lockup: Option<Col>,
+    shifts: Vec<RawShift>,
+    limits: Result<limits::Found, String>,
+    factor: f64,
+    speed_from: String,
+}
+
 /// One side of what was observed: all the recordings, or the drives on one blend.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Side {
@@ -492,8 +609,22 @@ pub struct Side {
     pub notes: Vec<String>,
     /// What the road speed is corrected by, each way once.
     pub speed_from: Vec<String>,
-    /// The pedal column's lowest reading (its rest), when one was read.
+    /// The run's pedal column's lowest reading here (its rest), when one was read.
     pub pedal_rest: Option<f64>,
+}
+
+/// One map, read: its spec, the one column it read and in how many recordings, its rows' and columns' own columns, the
+/// recordings that hold only another of its columns (not pooled), and each side's cells keyed (row band, engine speed
+/// band).
+#[derive(Clone, Debug)]
+pub struct Map {
+    pub spec: &'static Spec,
+    pub column: String,
+    pub recordings: usize,
+    /// (the rows' column: engine load or the pedal, the engine speed column).
+    pub axes: (String, String),
+    pub not_pooled: Vec<String>,
+    pub sides: Vec<BTreeMap<(usize, usize), Stat>>,
 }
 
 /// Everything observed.
@@ -505,46 +636,13 @@ pub struct Observed {
     pub maps: Vec<Map>,
     /// Maps no recording holds a reading for: (title, what was looked for).
     pub skipped: Vec<(&'static str, String)>,
+    /// The pedal column the run reads (the pedal map's rows, the shift points' bands).
+    pub pedal: Option<String>,
     /// Each side's shifts and lock-up changes, in time order per recording.
     pub shifts: Vec<Vec<Shift>>,
-    /// Why there are no shift points, or no lock-up: no recording has the column.
+    /// Why there are no shift points, or no lock-up, and recordings whose gear or lock-up column is another.
     pub shift_notes: Vec<String>,
     pub limits: Vec<LimitsSeen>,
-}
-
-/// What one recording gives.
-struct One {
-    name: String,
-    rows: usize,
-    kept: usize,
-    notes: Vec<String>,
-    /// For each of `MAPS`: the column read and its readings by cell.
-    maps: Vec<Option<(String, Samples)>>,
-    shifts: Vec<Shift>,
-    has_gear: bool,
-    has_lockup: bool,
-    limits: Result<limits::Found, String>,
-    factor: f64,
-    speed_from: String,
-    pedal_rest: Option<f64>,
-}
-
-/// Column `col`'s cells as written, for the rows `series` reads (those with a time): a state such as lock-up is written
-/// as words, which `series` has no number for.
-fn text_cells(text: &str, col: usize) -> Vec<Option<String>> {
-    let mut lines = super::data_lines(text);
-    lines.next();
-    lines
-        .filter_map(|l| {
-            let f = super::split(l);
-            f.first()?.trim().parse::<f64>().ok()?;
-            Some(
-                f.get(col + 1)
-                    .map(|x| x.trim().to_string())
-                    .filter(|x| !x.is_empty()),
-            )
-        })
-        .collect()
 }
 
 /// Lock-up as read: on or off, in words or as a number.
@@ -609,7 +707,7 @@ fn median_over(s: &Series, c: Option<usize>, a: usize, b: usize) -> Option<f64> 
     median(&mut v)
 }
 
-/// The nearest reading of column `c` at row `i` or before it (or after it, when none before), within `SHIFT_GAP_S`.
+/// The nearest reading of column `c` at row `i` or before it (`back`), or at it or after it, within `SHIFT_GAP_S`.
 fn near(s: &Series, c: Option<usize>, i: usize, back: bool) -> Option<f64> {
     let within = |j: usize| (s.t[i] - s.t[j]).abs() <= SHIFT_GAP_S;
     if back {
@@ -624,6 +722,29 @@ fn near(s: &Series, c: Option<usize>, i: usize, back: bool) -> Option<f64> {
     }
 }
 
+/// The rows `within` seconds or less either side of a row `marked` marks (the rows marked too).
+fn around(t: &[f64], marked: &[bool], within: f64) -> Vec<bool> {
+    let n = t.len();
+    let mut out = vec![false; n];
+    let mut last: Option<f64> = None;
+    for i in 0..n {
+        if marked[i] {
+            last = Some(t[i]);
+        }
+        out[i] = last.is_some_and(|l| (t[i] - l).abs() <= within);
+    }
+    let mut next: Option<f64> = None;
+    for i in (0..n).rev() {
+        if marked[i] {
+            next = Some(t[i]);
+        }
+        if next.is_some_and(|x| (x - t[i]).abs() <= within) {
+            out[i] = true;
+        }
+    }
+    out
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!(
         "{} {}",
@@ -632,12 +753,18 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     )
 }
 
-fn one(input: &Input) -> Result<One, String> {
-    let s = series(&input.text).map_err(|e| format!("{}: {e}", input.name))?;
-    let n = s.t.len();
+/// One recording reduced to what the tables need, its text read once: the readings by cell of every column a table could
+/// read (each with every pedal column, for the pedal map), its pedal, gear and lock-up columns, its shifts, its limits.
+pub fn reduce(input: &Input) -> Result<Reduced, String> {
     let name = &input.name;
-    let rpm = Source::Pid(0x0C).column(&s);
-    let load = Source::Pid(0x04).column(&s);
+    // lock-up is written as words: those cells are kept as written, in the same pass
+    let maybe_lockup = |n: &str| state_name(n) && LOCKUP_SOURCES.iter().any(|src| src.matches(n));
+    let (s, written) =
+        series_keeping(&input.text, &maybe_lockup).map_err(|e| format!("{name}: {e}"))?;
+    let n = s.t.len();
+    let first = |src: Source| s.names.iter().position(|c| src.matches(c));
+    let rpm = first(Source::Pid(0x0C));
+    let load = first(Source::Pid(0x04));
     let coolant = compare::coolant_column(&s);
     let mut notes = vec![];
     if rpm.is_none() {
@@ -660,12 +787,13 @@ fn one(input: &Input) -> Result<One, String> {
         .map(|i| warm[i] && at(&s, rpm, i).is_some_and(|r| r > RUNNING_RPM))
         .collect();
     let kept = keep.iter().filter(|k| **k).count();
-    // fuel cut: coasting as the summary counts it, or lambda as the full-throttle summary counts it
+    // fuel cut, and the rows a second either side of it: coasting as the summary counts it, or lambda as the
+    // full-throttle summary counts it
     let left = LeftOut::of(&s);
-    let commanded = Source::Pid(0x44).column(&s);
+    let commanded = first(Source::Pid(0x44));
     let fronts: Vec<usize> = [0x24, 0x28, 0x34, 0x38]
         .iter()
-        .filter_map(|p| Source::Pid(*p).column(&s))
+        .filter_map(|p| first(Source::Pid(*p)))
         .collect();
     let cut: Vec<bool> = (0..n)
         .map(|i| {
@@ -676,72 +804,106 @@ fn one(input: &Input) -> Result<One, String> {
                     .any(|c| at(&s, Some(*c), i).is_some_and(|l| l >= wot::FUEL_CUT_LAMBDA))
         })
         .collect();
-    let pedal = pick(&s, PEDAL_SOURCES, Prefer::First);
-    let pedal_rest = pedal.and_then(|c| {
-        s.cols[c]
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|v| v.is_finite())
-            .reduce(f64::min)
-    });
+    let near_cut = around(&s.t, &cut, wot::FUEL_CUT_AROUND_S);
+    let cols_of = |sources: &[Source]| -> Vec<(usize, Col)> {
+        candidates(&s.names, sources)
+            .into_iter()
+            .map(|(c, k)| (c, Col::of(&s, c, k)))
+            .filter(|(_, c)| c.readings > 0)
+            .collect()
+    };
+    let pedals = cols_of(PEDAL_SOURCES);
     let maps = MAPS
         .iter()
         .map(|spec| {
-            let col = pick(&s, spec.sources, spec.prefer)?;
-            let rows = match spec.by {
-                By::Load => load,
-                By::Pedal => pedal,
-            }?;
-            let x = rpm?;
-            let v = |i: usize| s.cols[col][i];
-            let cells = samples(
-                &s,
-                &[(rows, Cut(spec.by.edges())), (x, Cut(RPM))],
-                |i| keep[i] && (spec.by == By::Pedal || !cut[i]),
-                &v,
-            );
-            let cells: Samples = cells.into_iter().map(|(k, v)| ((k[0], k[1]), v)).collect();
-            Some((s.names[col].clone(), cells))
+            let mut out = vec![];
+            for (col, c) in cols_of(spec.sources) {
+                let v = |i: usize| s.cols[col][i];
+                let rows: Vec<(Option<usize>, Option<String>)> = match spec.by {
+                    By::Load => vec![(load, None)],
+                    By::Pedal => pedals
+                        .iter()
+                        .map(|(p, pc)| (Some(*p), Some(pc.name.clone())))
+                        .collect(),
+                };
+                for (y, pedal) in rows {
+                    let cells = match (y, rpm) {
+                        (Some(y), Some(x)) => samples(
+                            &s,
+                            &[(y, Cut(spec.by.edges())), (x, Cut(RPM))],
+                            |i| keep[i] && (spec.by == By::Pedal || !near_cut[i]),
+                            &v,
+                        )
+                        .into_iter()
+                        .map(|(k, v)| ((k[0], k[1]), v))
+                        .collect(),
+                        _ => Samples::new(),
+                    };
+                    out.push(Cand {
+                        col: c.clone(),
+                        pedal,
+                        cells,
+                    });
+                }
+            }
+            out
         })
         .collect();
-    // shifts: each change of the gear, and of lock-up
-    let speed = Source::Pid(0x0D).column(&s);
-    let gear = pick(&s, GEAR_SOURCES, Prefer::First);
-    let gears: Vec<(usize, Option<u8>)> = match gear {
-        Some(g) => (0..n)
-            .filter_map(|i| at(&s, Some(g), i).map(|v| (i, gear_of(v))))
+    // shifts: each change of the gear, and of lock-up, in this recording's first gear and lock-up columns
+    let speed = first(Source::Pid(0x0D));
+    let gear = cols_of(GEAR_SOURCES)
+        .into_iter()
+        .min_by_key(|(_, c)| (c.source, std::cmp::Reverse(c.readings)));
+    let gears: Vec<(usize, Option<u8>)> = match &gear {
+        Some((g, _)) => (0..n)
+            .filter_map(|i| at(&s, Some(*g), i).map(|v| (i, gear_of(v))))
             .collect(),
         None => vec![],
     };
-    let lock_col = LOCKUP_SOURCES
+    // lock-up: a column that is a state, every reading of it on or off, the first source first
+    let lockup = written
         .iter()
-        .filter_map(|src| src.column(&s))
-        .map(|c| {
-            (
-                c,
-                text_cells(&input.text, c)
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| Some((i, lockup_state(&v?))))
-                    .collect::<Vec<_>>(),
-            )
+        .filter_map(|(c, cells)| {
+            let source = LOCKUP_SOURCES
+                .iter()
+                .position(|src| src.matches(&s.names[*c]))?;
+            let read: Vec<(usize, Option<bool>)> = cells
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| Some((i, lockup_state(v.as_ref()?))))
+                .collect();
+            let states = read.iter().filter(|r| r.1.is_some()).count();
+            (states > 0 && states == read.len()).then(|| {
+                let col = Col {
+                    name: s.names[*c].clone(),
+                    source,
+                    readings: states,
+                    lowest: None,
+                };
+                (col, read)
+            })
         })
-        .find(|(_, r)| r.iter().any(|x| x.1.is_some()));
-    let shift_at = |ia: usize, ib: usize, change: Change| -> Option<Shift> {
+        .min_by_key(|(c, _)| c.source);
+    let shift_at = |ia: usize, ib: usize, change: Change| -> Option<RawShift> {
         let kmh_read = median_over(&s, speed, ia, ib)?;
-        Some(Shift {
-            file: name.clone(),
-            at: s.t[ib],
-            change,
-            kmh: kmh_read * input.speed_factor,
-            kmh_read,
-            pedal: median_over(&s, pedal, ia, ib),
-            rpm_before: near(&s, rpm, ia, true),
-            rpm_after: near(&s, rpm, ib, false),
+        Some(RawShift {
+            shift: Shift {
+                file: name.clone(),
+                at: s.t[ib],
+                change,
+                kmh: kmh_read * input.speed_factor,
+                kmh_read,
+                pedal: None,
+                rpm_before: near(&s, rpm, ia, true),
+                rpm_after: near(&s, rpm, ib, false),
+            },
+            pedals: pedals
+                .iter()
+                .map(|(p, _)| median_over(&s, Some(*p), ia, ib))
+                .collect(),
         })
     };
-    let mut shifts: Vec<Shift> = transitions(&s, &keep, &gears)
+    let mut shifts: Vec<RawShift> = transitions(&s, &keep, &gears)
         .into_iter()
         .filter_map(|(ia, ib, a, b)| {
             shift_at(
@@ -755,7 +917,7 @@ fn one(input: &Input) -> Result<One, String> {
             )
         })
         .collect();
-    if let Some((_, locks)) = &lock_col {
+    if let Some((_, locks)) = &lockup {
         // the gear then: its last reading at or before the change
         let gear_then = |i: usize| {
             gears
@@ -764,85 +926,92 @@ fn one(input: &Input) -> Result<One, String> {
                 .find(|(j, _)| *j <= i && s.t[i] - s.t[*j] <= SHIFT_GAP_S)
                 .and_then(|(_, g)| *g)
         };
-        let lock_rows: Vec<(usize, Option<bool>)> =
-            locks.iter().filter(|(i, _)| *i < n).copied().collect();
-        shifts.extend(transitions(&s, &keep, &lock_rows).into_iter().filter_map(
-            |(ia, ib, _, on)| {
-                let g = gear_then(ib);
-                shift_at(
-                    ia,
-                    ib,
-                    if on {
-                        Change::LockOn(g)
-                    } else {
-                        Change::LockOff(g)
-                    },
-                )
-            },
-        ));
-        shifts.sort_by(|a, b| a.at.total_cmp(&b.at));
+        shifts.extend(
+            transitions(&s, &keep, locks)
+                .into_iter()
+                .filter_map(|(ia, ib, _, on)| {
+                    let g = gear_then(ib);
+                    shift_at(
+                        ia,
+                        ib,
+                        if on {
+                            Change::LockOn(g)
+                        } else {
+                            Change::LockOff(g)
+                        },
+                    )
+                }),
+        );
+        shifts.sort_by(|a, b| a.shift.at.total_cmp(&b.shift.at));
     }
     if gear.is_some() && speed.is_none() {
         notes.push(format!(
             "{name}: no vehicle speed column, so its shifts have no speed and are left out"
         ));
     }
-    Ok(One {
+    Ok(Reduced {
         name: name.clone(),
+        hashes: super::hashes(&input.text)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         rows: n,
         kept,
         notes,
+        rpm: rpm.map(|c| s.names[c].clone()),
+        load: load.map(|c| s.names[c].clone()),
         maps,
+        pedals: pedals.into_iter().map(|(_, c)| c).collect(),
+        gear: gear.map(|(_, c)| c),
+        lockup: lockup.map(|(c, _)| c),
         shifts,
-        has_gear: gear.is_some(),
-        has_lockup: lock_col.is_some(),
         limits: limits::find(&s),
         factor: input.speed_factor,
         speed_from: input.speed_from.clone(),
-        pedal_rest,
     })
 }
 
 /// What was observed in these recordings, as one side.
-pub fn observe(inputs: Vec<Input>, min_count: usize) -> Result<Observed, String> {
-    if inputs.is_empty() {
+pub fn observe(files: &[Reduced], min_count: usize) -> Result<Observed, String> {
+    if files.is_empty() {
         return Err("no recordings to read".into());
     }
-    observe_sides(vec![("These recordings".into(), inputs)], min_count)
+    observe_sides(
+        vec![("These recordings".into(), files.iter().collect())],
+        min_count,
+    )
 }
 
-/// What was observed, each blend its own side (the highest octane first, as `compare::by_fuel` groups them), and the
-/// names of the recordings left out because their blend is not known.
+/// What was observed, each blend its own side (the highest octane first, as `compare::by_fuel` groups them, by the
+/// recordings' `#` lines alone), and the names of the recordings left out because their blend is not known.
 pub fn observe_by_fuel(
-    inputs: Vec<Input>,
+    files: &[Reduced],
     min_count: usize,
 ) -> Result<(Observed, Vec<String>), String> {
-    // grouped by their `#` lines alone, each keyed by its place
-    let heads: Vec<(String, String)> = inputs
+    let heads: Vec<(String, String)> = files
         .iter()
         .enumerate()
-        .map(|(i, r)| (i.to_string(), super::hashes(&r.text).join("\n")))
+        .map(|(i, r)| (i.to_string(), r.hashes.join("\n")))
         .collect();
     let (pools, unknown) = compare::by_fuel(heads);
     let index = |k: &str| k.parse::<usize>().unwrap_or(usize::MAX);
     let unknown: Vec<String> = unknown
         .iter()
-        .filter_map(|k| inputs.get(index(k)).map(|r| r.name.clone()))
+        .filter_map(|k| files.get(index(k)).map(|r| r.name.clone()))
         .collect();
     if pools.is_empty() {
         return Err(format!(
             "observing by fuel needs drives with a known blend; none of the {} has one (no fuel log then, or the first \
              tank logged)",
-            plural(inputs.len(), "recording", "recordings")
+            plural(files.len(), "recording", "recordings")
         ));
     }
-    let mut slots: Vec<Option<Input>> = inputs.into_iter().map(Some).collect();
     let sides = pools
         .into_iter()
         .map(|(blend, recs)| {
-            let mut side: Vec<Input> = recs
+            let mut side: Vec<&Reduced> = recs
                 .iter()
-                .filter_map(|(k, _)| slots.get_mut(index(k)).and_then(Option::take))
+                .filter_map(|(k, _)| files.get(index(k)))
                 .collect();
             side.sort_by(|a, b| a.name.cmp(&b.name));
             (blend, side)
@@ -851,125 +1020,233 @@ pub fn observe_by_fuel(
     Ok((observe_sides(sides, min_count)?, unknown))
 }
 
-/// What was observed, each side (its name and its recordings) pooled.
+/// The names in a list of columns other than the one chosen, said once each.
+fn others<'a>(cols: impl Iterator<Item = &'a str>, chosen: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for c in cols.filter(|c| *c != chosen) {
+        if !v.iter().any(|x| x == c) {
+            v.push(c.to_string());
+        }
+    }
+    v
+}
+
+/// What was observed, each side (its name and its recordings) pooled, each table from one column chosen over them all.
 pub fn observe_sides(
-    sides: Vec<(String, Vec<Input>)>,
+    sides: Vec<(String, Vec<&Reduced>)>,
     min_count: usize,
 ) -> Result<Observed, String> {
-    let mut read: Vec<(Side, Vec<One>)> = vec![];
-    for (name, inputs) in sides {
-        let mut side = Side {
-            name,
-            ..Default::default()
-        };
-        let mut ones = vec![];
-        for i in &inputs {
-            match one(i) {
-                Ok(o) => {
-                    side.files.push(o.name.clone());
-                    side.rows += o.rows;
-                    side.kept += o.kept;
-                    side.notes.extend(o.notes.iter().cloned());
-                    if !side.speed_from.contains(&o.speed_from) {
-                        side.speed_from.push(o.speed_from.clone());
-                    }
-                    side.pedal_rest = match (side.pedal_rest, o.pedal_rest) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                    ones.push(o);
-                }
-                Err(e) => side.notes.push(e),
-            }
-        }
-        read.push((side, ones));
-    }
-    if read.iter().all(|(_, o)| o.is_empty()) {
+    if sides.iter().all(|(_, f)| f.is_empty()) {
         return Err("none of the recordings has rows to read".into());
     }
+    let all = || sides.iter().flat_map(|(_, f)| f.iter().copied());
+    // the pedal, once for the run: the pedal map's rows and the shift points' bands
+    let pedal = choose(all().flat_map(|f| f.pedals.iter()), Prefer::Most);
+    let pedal_of = |f: &Reduced| {
+        pedal
+            .as_ref()
+            .and_then(|p| f.pedals.iter().position(|c| &c.name == p))
+    };
+    let side_list: Vec<Side> = sides
+        .iter()
+        .map(|(name, files)| {
+            let mut side = Side {
+                name: name.clone(),
+                ..Default::default()
+            };
+            for &f in files {
+                side.files.push(f.name.clone());
+                side.rows += f.rows;
+                side.kept += f.kept;
+                side.notes.extend(f.notes.iter().cloned());
+                if !side.speed_from.contains(&f.speed_from) {
+                    side.speed_from.push(f.speed_from.clone());
+                }
+                if let Some(rest) = pedal_of(f).and_then(|k| f.pedals[k].lowest) {
+                    side.pedal_rest = Some(side.pedal_rest.map_or(rest, |r: f64| r.min(rest)));
+                }
+            }
+            side
+        })
+        .collect();
+    let rpm_name = all()
+        .find_map(|f| f.rpm.clone())
+        .unwrap_or_else(|| "engine speed".into());
+    let load_name = all()
+        .find_map(|f| f.load.clone())
+        .unwrap_or_else(|| "engine load".into());
     let mut maps = vec![];
     let mut skipped = vec![];
     for (k, spec) in MAPS.iter().enumerate() {
-        let mut columns: BTreeMap<String, usize> = BTreeMap::new();
-        let mut per_side = vec![];
-        for (_, ones) in &read {
-            let mut pooled: Samples = BTreeMap::new();
-            for o in ones {
-                if let Some((col, cells)) = &o.maps[k] {
-                    *columns.entry(col.clone()).or_default() += 1;
-                    for (key, v) in cells {
-                        pooled.entry(*key).or_default().extend(v);
+        // a pedal map's columns as read by the run's pedal only
+        let usable = |c: &&Cand| spec.by == By::Load || c.pedal.is_some() && c.pedal == pedal;
+        let Some(column) = choose(
+            all().flat_map(|f| f.maps[k].iter().filter(usable).map(|c| &c.col)),
+            spec.prefer,
+        ) else {
+            let looked = match spec.by {
+                By::Load => looked_for(spec.sources),
+                By::Pedal => format!(
+                    "{}, with a pedal: {}",
+                    looked_for(spec.sources),
+                    looked_for(PEDAL_SOURCES)
+                ),
+            };
+            skipped.push((spec.title, looked));
+            continue;
+        };
+        let mut recordings = 0;
+        let mut not_pooled = vec![];
+        let per_side = sides
+            .iter()
+            .map(|(_, files)| {
+                let mut pooled: Samples = BTreeMap::new();
+                for f in files {
+                    let mine: Vec<&Cand> = f.maps[k].iter().filter(usable).collect();
+                    match mine.iter().find(|c| c.col.name == column) {
+                        Some(c) => {
+                            recordings += 1;
+                            for (key, v) in &c.cells {
+                                pooled.entry(*key).or_default().extend(v);
+                            }
+                        }
+                        None if !mine.is_empty() => not_pooled.push(format!(
+                            "{}: its {} is not pooled with {column} (one column a table)",
+                            f.name,
+                            others(mine.iter().map(|c| c.col.name.as_str()), &column).join(", ")
+                        )),
+                        // a pedal map's column read by another pedal only
+                        None if !f.maps[k].is_empty() => not_pooled.push(format!(
+                            "{}: its pedal {} is not pooled with {} (one column a table)",
+                            f.name,
+                            others(
+                                f.maps[k].iter().filter_map(|c| c.pedal.as_deref()),
+                                pedal.as_deref().unwrap_or_default()
+                            )
+                            .join(", "),
+                            pedal.as_deref().unwrap_or("no pedal")
+                        )),
+                        None => {}
                     }
                 }
-            }
-            per_side.push(
                 pooled
                     .into_iter()
                     .filter_map(|(key, v)| Some((key, stat(v)?)))
-                    .collect(),
-            );
-        }
-        if columns.is_empty() {
-            skipped.push((spec.title, looked_for(spec.sources)));
-            continue;
-        }
+                    .collect()
+            })
+            .collect();
+        let rows = match spec.by {
+            By::Load => load_name.clone(),
+            By::Pedal => pedal.clone().unwrap_or_default(),
+        };
         maps.push(Map {
             spec,
-            columns: columns.into_iter().collect(),
+            column,
+            recordings,
+            axes: (rows, rpm_name.clone()),
+            not_pooled,
             sides: per_side,
         });
     }
-    let all = || read.iter().flat_map(|(_, o)| o.iter());
+    // the gear and lock-up columns, once for the run
+    let gear = choose(all().filter_map(|f| f.gear.as_ref()), Prefer::First);
+    let lockup = choose(all().filter_map(|f| f.lockup.as_ref()), Prefer::First);
     let mut shift_notes = vec![];
-    if !all().any(|o| o.has_gear) {
-        shift_notes.push(format!(
+    match &gear {
+        None => shift_notes.push(format!(
             "Shift points: skipped, no recording has a gear column (looked for: {}).",
             looked_for(GEAR_SOURCES)
-        ));
+        )),
+        Some(g) => {
+            for f in all() {
+                if let Some(other) = f.gear.as_ref().filter(|c| &c.name != g) {
+                    shift_notes.push(format!(
+                        "{}: its gear column {} is not pooled with {g} (one column a table).",
+                        f.name, other.name
+                    ));
+                }
+            }
+        }
     }
-    if !all().any(|o| o.has_lockup) {
-        shift_notes.push(format!(
-            "Lock-up: not shown, no recording has a lock-up column with readings (looked for: {}).",
+    match &lockup {
+        None => shift_notes.push(format!(
+            "Lock-up: not shown, no recording has an on/off lock-up column (looked for: {}).",
             looked_for(LOCKUP_SOURCES)
-        ));
+        )),
+        Some(l) => {
+            for f in all() {
+                if let Some(other) = f.lockup.as_ref().filter(|c| &c.name != l) {
+                    shift_notes.push(format!(
+                        "{}: its lock-up column {} is not pooled with {l} (one column a table).",
+                        f.name, other.name
+                    ));
+                }
+            }
+        }
     }
-    let shifts = read
+    let same = |c: &Option<Col>, chosen: &Option<String>| {
+        c.as_ref().map(|c| &c.name) == chosen.as_ref() && chosen.is_some()
+    };
+    let shifts = sides
         .iter()
-        .map(|(_, ones)| ones.iter().flat_map(|o| o.shifts.iter().cloned()).collect())
+        .map(|(_, files)| {
+            files
+                .iter()
+                .flat_map(|f| {
+                    let f: &Reduced = f;
+                    let p = pedal_of(f);
+                    let (by_gear, by_lock) = (same(&f.gear, &gear), same(&f.lockup, &lockup));
+                    f.shifts
+                        .iter()
+                        .filter(move |r| {
+                            if r.shift.change.is_lockup() {
+                                by_lock && by_gear
+                            } else {
+                                by_gear
+                            }
+                        })
+                        .map(move |r| Shift {
+                            pedal: p.and_then(|k| r.pedals.get(k).copied().flatten()),
+                            ..r.shift.clone()
+                        })
+                })
+                .collect()
+        })
         .collect();
-    let limits = read
+    let limits = sides
         .iter()
-        .map(|(_, ones)| {
+        .map(|(_, files)| {
             let mut l = LimitsSeen {
-                recordings: ones.len(),
+                recordings: files.len(),
                 ..Default::default()
             };
-            for o in ones {
-                match &o.limits {
-                    Ok(f) => {
-                        for lim in &f.limits {
+            for f in files {
+                match &f.limits {
+                    Ok(found) => {
+                        for lim in &found.limits {
                             if lim.cause == limits::Cause::ThrottleLimit {
                                 l.held += 1;
                             } else {
                                 l.seen.push(Seen {
-                                    file: o.name.clone(),
+                                    file: f.name.clone(),
                                     limit: lim.clone(),
-                                    factor: o.factor,
+                                    factor: f.factor,
                                 });
                             }
                         }
                     }
-                    Err(why) => l.cannot.push(format!("{}: {why}", o.name)),
+                    Err(why) => l.cannot.push(format!("{}: {why}", f.name)),
                 }
             }
             l
         })
         .collect();
     Ok(Observed {
-        sides: read.into_iter().map(|(s, _)| s).collect(),
+        sides: side_list,
         min_count,
         maps,
         skipped,
+        pedal,
         shifts,
         shift_notes,
         limits,
@@ -1039,16 +1316,17 @@ impl Observed {
                 "Observed maps: what the engine computer did in these recordings, worked out from the values it reported. \
                  This is observed behavior, not the calibration itself: a table holds only the conditions that were \
                  driven, and a cell with fewer than {} readings is left blank, since so few are not trustworthy (its \
-                 count is shown).",
+                 count is shown). Each table reads one column over every recording.",
                 self.min_count
             ),
             format!(
                 "Only rows with the engine warm (coolant {warm} or more) and running (over {RUNNING_RPM:.0} rpm). The \
                  engine maps leave out fuel cut too (coasting with the pedal at rest, commanded lambda under {}, or a \
-                 front sensor at lambda {} or more): no fuel burns there. Each value is the median of its cell's \
-                 readings; each band holds its lower edge and not its upper.",
+                 front sensor at lambda {} or more) and the rows {} s either side of it: no fuel burns there. Each value \
+                 is the median of its cell's readings; each band holds its lower edge and not its upper.",
                 wot::FUEL_CUT_COMMANDED,
-                wot::FUEL_CUT_LAMBDA
+                wot::FUEL_CUT_LAMBDA,
+                wot::FUEL_CUT_AROUND_S
             ),
         ]
     }
@@ -1114,30 +1392,36 @@ impl Observed {
         format!("{v:.*}", spec.decimals)
     }
 
+    /// The pedal's rest, in words, when it was read.
+    fn pedal_rest(&self) -> Option<String> {
+        let rest: Vec<String> = self
+            .sides
+            .iter()
+            .filter_map(|s| s.pedal_rest.map(|r| format!("{r:.1} %")))
+            .collect();
+        (!rest.is_empty()).then(|| {
+            format!(
+                "The pedal ({}) is its column's own percent; it reads {} at rest (its lowest).",
+                self.pedal.as_deref().unwrap_or("not read"),
+                rest.join(" / ")
+            )
+        })
+    }
+
     /// A map's section: one side as a grid (high rows at the top, as a tuner's table is read; one grid of medians, one of
     /// counts), several sides as rows of cells side by side with each side's difference from the first.
     pub fn map_section(&self, m: &Map) -> Section {
         let spec = m.spec;
         let mut notes = vec![format!(
-            "From {}.",
-            m.columns
-                .iter()
-                .map(|(c, n)| format!("{c} ({})", plural(*n, "recording", "recordings")))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "From {} ({}), by {} and {}.",
+            m.column,
+            plural(m.recordings, "recording", "recordings"),
+            m.axes.0,
+            m.axes.1
         )];
+        notes.extend(m.not_pooled.iter().map(|n| format!("{n}.")));
         if spec.by == By::Pedal {
-            let rest: Vec<String> = self
-                .sides
-                .iter()
-                .filter_map(|s| s.pedal_rest.map(|r| format!("{r:.1} %")))
-                .collect();
-            if !rest.is_empty() {
-                notes.push(format!(
-                    "The pedal's rows are its column's own percent; it reads {} at rest (its lowest).",
-                    rest.join(" / ")
-                ));
-            }
+            notes.extend(self.pedal_rest());
         }
         let title = format!(
             "{}, by engine speed (rpm) and {} (%)",
@@ -1256,7 +1540,6 @@ impl Observed {
     /// Several sides' cells side by side: a row a cell any side has readings in, each side's median and count ("thin"
     /// with its count under the minimum, "-" with none), and each side's difference from the first where neither is
     /// thin.
-    #[allow(clippy::too_many_arguments)]
     fn long<K: Ord + Clone>(
         &self,
         sides: &[BTreeMap<K, Stat>],
@@ -1352,9 +1635,10 @@ impl Observed {
                 .join("; "),
             self.min_shifts()
         )];
+        notes.extend(self.pedal_rest());
         if no_pedal > 0 {
             notes.push(format!(
-                "{} with no pedal reading left out of the table.",
+                "{} with no reading of the pedal column left out of the table.",
                 plural(no_pedal, "shift", "shifts")
             ));
         }
@@ -1568,23 +1852,61 @@ fn opt(v: Option<f64>, dec: usize) -> String {
     v.map_or(String::new(), |x| format!("{x:.dec$}"))
 }
 
-/// Writes the tables as CSV files into `dir` (made if missing): a file a map (`ID.csv`: a row a cell with readings, each
-/// side's), the shifts one by one (`shifts.csv`) and grouped (`shift-points.csv`), and the limits seen (`limits.csv`).
-/// Refused inside a git repository's working tree: tables worked out from a real vehicle's drives stay out of
-/// repositories, as the drives do. The files written.
-pub fn write_csv(o: &Observed, dir: &Path) -> Result<Vec<PathBuf>, String> {
-    if let Some(t) = crate::backup::work_tree_of(dir) {
-        return Err(format!(
+/// A new folder in `dir` for one run's tables, named for now ("observed-2026-12-08_201500"; "-2" and on when that is
+/// taken): made, never one that is there, so nothing written before is ever replaced.
+fn fresh_folder(dir: &Path) -> Result<PathBuf, String> {
+    let stamp = crate::drive::stamp();
+    for k in 1..100 {
+        let name = if k == 1 {
+            format!("observed-{stamp}")
+        } else {
+            format!("observed-{stamp}-{k}")
+        };
+        let p = dir.join(name);
+        match std::fs::create_dir(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Err(format!(
+        "{}: no free folder name for the tables",
+        dir.display()
+    ))
+}
+
+/// Whether tables may be written in `dir`: not inside a git repository's working tree (a relative `dir` judged from the
+/// current folder). Asked before any recording is read, and again by `write_csv`.
+pub fn csv_allowed(dir: &Path) -> Result<(), String> {
+    match crate::backup::work_tree_of(dir) {
+        Some(t) => Err(format!(
             "{}: inside a git repository ({}): tables from a vehicle's drives stay out of repositories",
             dir.display(),
             t.display()
-        ));
+        )),
+        None => Ok(()),
     }
+}
+
+/// Writes the tables as CSV files into a fresh folder in `dir` (`dir` made if missing; the folder named for now, never
+/// one that is there, so nothing is overwritten): a file a map (`ID.csv`: a row a cell with readings, each side's), the
+/// shifts one by one (`shifts.csv`) and grouped (`shift-points.csv`), and the limits seen (`limits.csv`). Refused inside
+/// a git repository's working tree: tables worked out from a real vehicle's drives stay out of repositories, as the
+/// drives do. The folder, and the files written.
+pub fn write_csv(o: &Observed, dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    csv_allowed(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let folder = fresh_folder(dir)?;
     let mut written = vec![];
     let mut put = |name: &str, text: String| -> Result<(), String> {
-        let p = dir.join(name);
-        std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        use std::io::Write as _;
+        let p = folder.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         written.push(p);
         Ok(())
     };
@@ -1678,7 +2000,7 @@ pub fn write_csv(o: &Observed, dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     put("limits.csv", l)?;
-    Ok(written)
+    Ok((folder, written))
 }
 
 #[cfg(test)]

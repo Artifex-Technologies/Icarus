@@ -364,20 +364,22 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              side has at those conditions and what driving is still missing (\"40 s more
                                              at 60-80 % load, 1,800-2,600 rpm, on 87 E10\"), or done.
                                              icarus logs experiment NAME runs it again; without NAME, the kept ones
-  icarus logs observed [A B...] [--by-fuel] [--min-count 10] [--csv DIR] [--vin VIN]
-                                             observed maps: what the engine computer did in the recordings given (else
-                                             the vehicle's, as compare --by-fuel scans them), reconstructed from the
-                                             values it reported, never its calibration itself: ignition timing and
-                                             knock retard, intake and exhaust cam timing, commanded and measured lambda
-                                             by engine speed and load; the commanded throttle by pedal and engine speed
-                                             (the drive-by-wire map); shift points (road speed at each shift and
-                                             lock-up change, corrected by the vehicle's saved tires, by pedal band); the
-                                             speed limiter and the rev limit seen. Warm, running rows only; each cell is
-                                             a median with its count, blank under --min-count readings (not
-                                             trustworthy). --by-fuel shows each table per blend side by side with the
-                                             differences; --csv writes each table to a CSV file in DIR (refused inside a
-                                             git repository). A table whose columns no recording holds is skipped and
-                                             said so. Only the files are read
+  icarus logs observed [A B... | --vin VIN] [--by-fuel] [--min-count 10] [--csv DIR]
+                                             observed maps: what the engine computer did in the recordings given (each
+                                             drive once; else the vehicle's, as compare --by-fuel scans them),
+                                             reconstructed from the values it reported, never its calibration itself:
+                                             ignition timing and knock retard, intake and exhaust cam timing, commanded
+                                             and measured lambda by engine speed and load; the commanded throttle by
+                                             pedal and engine speed (the drive-by-wire map); shift points (road speed at
+                                             each shift and lock-up change, corrected by the vehicle's saved tires, by
+                                             pedal band); the speed limiter and the rev limit seen. Warm, running rows
+                                             only; each table reads one column over every recording; each cell is a
+                                             median with its count, blank under --min-count readings (not trustworthy).
+                                             --by-fuel shows each table per blend side by side with the differences;
+                                             --csv writes each table to a CSV file in a new folder in DIR, named for now
+                                             (never over files written before; refused inside a git repository). A
+                                             table whose columns no recording holds is skipped and said so. Only the
+                                             files are read
   icarus logs speedo FILE                    how far the speed the vehicle reports (PID 0D; the dash needle may differ)
                                              is off, over a whole drive recorded with GPS (the GPS setting, or
                                              icarus record --gps):
@@ -5433,7 +5435,7 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs derived FILE [--vin VIN]   (manifold vacuum, AFR as lambda x 14.7, total trims, the gear in use)
        icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits N] [--clamp]   (a recording on a table's own axes)
        icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]
-       icarus logs observed [A B...] [--by-fuel] [--min-count N] [--csv DIR] [--vin VIN]   (observed maps: what the tune did, as logged)
+       icarus logs observed [A B... | --vin VIN] [--by-fuel] [--min-count N] [--csv DIR]   (observed maps: what the tune did, as logged)
        icarus logs speedo FILE  (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
        icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)
        icarus logs events FILE   (each change of a lock, a door, the gear, 4WD...: its time and the other values then)";
