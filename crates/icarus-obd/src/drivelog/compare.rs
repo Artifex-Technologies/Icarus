@@ -120,9 +120,23 @@ struct Read {
     matching: Vec<bool>,
 }
 
-/// The coolant column the comparison reads (the first whose name says coolant).
+/// The coolant column the comparison reads: standard value 05 ("Coolant temperature [°C]") when the recording has it,
+/// else the first other column whose name says coolant in °C. Never one kept from the start of the drive ("Engine
+/// coolant temperature, at ignition", "Initial engine coolant temperature"): that says nothing of the engine now.
 pub fn coolant_column(s: &Series) -> Option<usize> {
-    s.find(&["coolant"])
+    let names: Vec<String> = s.names.iter().map(|n| n.to_lowercase()).collect();
+    let standard = crate::j1979::pid(0x05)
+        .map(|p| format!("{} [{}]", p.name, p.unit).to_lowercase())
+        .unwrap_or_default();
+    names.iter().position(|n| *n == standard).or_else(|| {
+        names.iter().position(|n| {
+            n.contains("coolant")
+                && n.ends_with("[°c]")
+                && !["at ignition", "initial", "at start"]
+                    .iter()
+                    .any(|w| n.contains(w))
+        })
+    })
 }
 
 /// Whether each row is warm: coolant (column `coolant`) at `WARM_C` or more. Coolant read in turn shows every few rows,
@@ -922,6 +936,43 @@ mod tests {
             .find(|g| g.label == "2600-3600 rpm, 40-60 %")
             .unwrap();
         assert_eq!(c5.difference(thin, 1, 0), Some(0.0));
+    }
+
+    /// ICA-264 review: the coolant read is the engine's now, in °C: standard value 05 even when a module's "at ignition"
+    /// reading comes first, a module's own coolant in °C without it, never an initial reading or one without its unit.
+    #[test]
+    fn the_coolant_read_is_the_engines_now() {
+        let s = |names: &[&str]| Series {
+            t: vec![0.0],
+            names: names.iter().map(|n| n.to_string()).collect(),
+            cols: vec![vec![Some(1.0)]; names.len()],
+        };
+        let at_ignition = "Engine coolant temperature, at ignition (700 22 1041) [°C]";
+        assert_eq!(
+            coolant_column(&s(&[at_ignition, "Coolant temperature [°C]"])),
+            Some(1)
+        );
+        assert_eq!(
+            coolant_column(&s(&[
+                "Initial engine coolant temperature (7E0 21 37) [°C]",
+                at_ignition,
+                "Coolant temp (7E0 21 01) [°C]"
+            ])),
+            Some(2)
+        );
+        assert_eq!(
+            coolant_column(&s(&["Coolant fan duty [%]", "Coolant level"])),
+            None
+        );
+        // a drive whose first coolant column is the reading at ignition (cold) is still warm by the engine's own
+        let text = format!(
+            "time_s,\"Engine speed [rpm]\",\"{at_ignition}\",\"Coolant temperature [°C]\",\"Commanded lambda [λ]\"\n{}",
+            (0..12)
+                .map(|i| format!("{:.1},2200,20,90,1.00\n", i as f64 * 0.5))
+                .collect::<String>()
+        );
+        let r = read("a.csv", &text).unwrap();
+        assert!(r.matching.iter().all(|m| *m), "warm by the coolant now");
     }
 
     #[test]
