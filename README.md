@@ -2005,7 +2005,10 @@ icarus record redecode ~/Documents/Icarus/logs/drive-2026-11-27_183005.csv   # m
 timing, air flow, throttle and mixture every sweep, the rest in turn) and each module's own values (transmission fluid
 temperature, knock correction...) from the vehicle's module-data set, as `icarus obd data` chooses it, one request at a
 time through module data's gates and pacer. Each module request's raw answer is kept in the file beside its decoded
-values, so `icarus record redecode` decodes an old drive again once the set is improved. Each part file begins with
+values, so `icarus record redecode` decodes an old drive again once the set is improved. A module that leaves three
+reads in a row unanswered is asked nothing more that drive, and all its requests go with it, said in one line: "not
+answered on this vehicle" for those that never answered (the standard values were answering, so the vehicle was
+awake), and "stopped answering (ignition off?)" for those that answered before. Each part file begins with
 `#` lines in one order: the adapter, the vehicle's garage folder name (never the VIN), the module-data set, the
 calibration the modules reported when it connected (`# calibration:`, "Comparing drives"), when the part began, the
 tank it runs on (a fuel line worked out when the file is read goes here too), the GPS (`# gps:`: the GPS followed and

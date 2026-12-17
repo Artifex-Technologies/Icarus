@@ -581,6 +581,11 @@ impl Modules {
             Err(Outcome::NotDue) => None,
             // the recording is ending (Ctrl+C, SIGTERM): not a request that stopped being read
             Err(Outcome::Skipped(_)) if self.pacer.stopped().is_some() => None,
+            // the module went silent (three reads in a row unanswered): all its requests go with it, said once
+            Err(Outcome::Skipped(why)) if self.pacer.gone(at).is_some() => {
+                self.drop_module(at, &why, notes);
+                None
+            }
             Err(Outcome::Skipped(why)) => {
                 self.asked[i] = false;
                 notes.push(format!(
@@ -604,6 +609,53 @@ impl Modules {
                 }
                 Some(other)
             }
+        }
+    }
+
+    /// Every request still asked of the module at `at`, which went silent, dropped at once (ICA-265), in at most two
+    /// lines. One for those that never answered: module requests are sent only in a sweep whose standard values
+    /// answered, so the vehicle was awake and these are not answered on this vehicle (the Tacoma's engine and
+    /// transmission computers to service 21). One for those that answered before, with the pacer's `why` (stopped
+    /// answering: the ignition off?).
+    fn drop_module(&mut self, at: Place, why: &str, notes: &mut Vec<String>) {
+        let mine: Vec<usize> = (0..self.items.len())
+            .filter(|i| self.asked[*i] && moddata::place(self.item(*i).0) == at)
+            .collect();
+        let Some(first) = mine.first() else {
+            return;
+        };
+        let module = self.item(*first).0.module.label();
+        let (never, stopped): (Vec<usize>, Vec<usize>) =
+            mine.iter().partition(|i| self.answers[**i] == 0);
+        let labels = |of: &[usize]| {
+            of.iter()
+                .map(|i| self.item(*i).1.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !never.is_empty() {
+            let values: usize = never.iter().map(|i| self.item(*i).1.values.len()).sum();
+            let (is, its) = if never.len() == 1 {
+                ("is", "its column stays")
+            } else {
+                ("are", "their columns stay")
+            };
+            notes.push(format!(
+                "Module data {module} not answered on this vehicle: {} ({values} value{}) {is} no longer read, and \
+                 {its} empty",
+                labels(&never),
+                if values == 1 { "" } else { "s" },
+            ));
+        }
+        if !stopped.is_empty() {
+            let is = if stopped.len() == 1 { "is" } else { "are" };
+            notes.push(format!(
+                "Module data {module} {} {is} no longer read: {why}",
+                labels(&stopped)
+            ));
+        }
+        for i in mine {
+            self.asked[i] = false;
         }
     }
 
@@ -5134,6 +5186,131 @@ mod tests {
         assert!(
             matches!(md.ask(tires, &mut elm, &mut notes), Some(Ok(d)) if !d.is_empty()),
             "the module beside it does not: {notes:?}"
+        );
+    }
+
+    /// ICA-265: a module whose requests never answer (the Tacoma's engine and transmission computers to service 21) is
+    /// said once, as not answered on this vehicle, and all its requests are dropped with it; a module that answered and
+    /// then went quiet still says it stopped answering. Each request is asked in turn twice over, as a recording does.
+    #[test]
+    fn a_module_that_never_answered_is_said_once_and_not_as_stopped() {
+        let profiles = crate::vehicles::builtin();
+        let module = |tx: &str, kind: &str, n: u8| {
+            let mut t = format!(
+                "format = 1\n[module]\nname = \"{kind}\"\ntx = 0x{tx}\nkind = \"{kind}\"\n"
+            );
+            for ident in 1..=n {
+                t += &format!(
+                    "[[request]]\nservice = 0x21\nident = 0x{ident:02X}\n\
+                     [[request.value]]\nid = \"V{ident}\"\nname = \"Value {ident}\"\nbyte = 0\nbits = 8\n"
+                );
+            }
+            (format!("{tx}.toml"), t)
+        };
+        let files = vec![
+            (
+                "set.toml".to_string(),
+                "format = 1\nname = \"silent\"\nmake = \"toyota\"\n\n[source]\nfrom = \"hand\"\n"
+                    .to_string(),
+            ),
+            module("7E0", "engine", 5),
+            module("7E1", "transmission", 4),
+        ];
+        let set = moddata::load_files(&files, "test", &profiles)
+            .unwrap()
+            .on_vehicle(&profiles, Some("toyota"));
+        fn counted(_: Duration) {}
+        fn never() -> Option<String> {
+            None
+        }
+        let mut md = Modules::new(
+            set,
+            Scope::default(),
+            Pacer::new(Instant::now, counted, never),
+        );
+        assert_eq!(md.items.len(), 9);
+
+        /// The engine computer (7E0) never answers service 21; the transmission's (7E1) answers while `awake`.
+        struct Quiet {
+            awake: bool,
+        }
+        impl Link for Quiet {
+            fn request(
+                &mut self,
+                _: &[u8],
+            ) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+                unreachable!()
+            }
+            fn request_to(
+                &mut self,
+                tx: u32,
+                rx: u32,
+                data: &[u8],
+            ) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+                Ok(match (tx, data) {
+                    (0x7E1, [0x21, ident]) if self.awake => vec![crate::elm::Answer {
+                        from: format!("{rx:03X}"),
+                        data: vec![0x61, *ident, 42],
+                    }],
+                    _ => Vec::new(),
+                })
+            }
+            fn protocol(&self) -> crate::elm::Protocol {
+                crate::elm::Protocol::Can11At500
+            }
+            fn adapter(&self) -> String {
+                "quiet".into()
+            }
+            fn voltage(&mut self) -> Option<f64> {
+                None
+            }
+        }
+        let mut link = Quiet { awake: true };
+        let mut notes = Vec::new();
+        let turn = |md: &mut Modules, link: &mut Quiet, notes: &mut Vec<String>| {
+            for i in 0..md.items.len() {
+                if md.asked[i] {
+                    md.ask(i, link, notes);
+                }
+            }
+        };
+        // the transmission answers every request once, then goes quiet (the ignition off) for two turns
+        turn(&mut md, &mut link, &mut notes);
+        link.awake = false;
+        turn(&mut md, &mut link, &mut notes);
+        turn(&mut md, &mut link, &mut notes);
+
+        let engine: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.starts_with("Module data 7E0"))
+            .collect();
+        assert_eq!(
+            engine.len(),
+            1,
+            "one line for the engine computer: {notes:?}"
+        );
+        assert!(
+            engine[0].contains("not answered on this vehicle") && !engine[0].contains("stopped"),
+            "{engine:?}"
+        );
+        assert!(
+            engine[0].contains("21 01, 21 02, 21 03, 21 04, 21 05 (5 values)"),
+            "{engine:?}"
+        );
+        let transmission: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.starts_with("Module data 7E1"))
+            .collect();
+        assert_eq!(transmission.len(), 1, "{notes:?}");
+        assert!(
+            transmission[0].contains("7E1 stopped answering (ignition off?)")
+                && !transmission[0].contains("not answered on this vehicle"),
+            "{transmission:?}"
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            md.asked.iter().all(|a| !a),
+            "every request of both is dropped"
         );
     }
 
