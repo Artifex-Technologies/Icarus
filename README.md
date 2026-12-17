@@ -2575,7 +2575,8 @@ equipment or monitoring (by its name, description or category, held by bytes per
 it is saved, and the change is logged (from the window and from `icarus set` and `icarus version`, which also print the
 Review). What a definition classified for an image is kept in the config folder (`emissions-held.txt`, capped), so a
 re-exported or renamed definition opened later does not take the class away. No delete recipes, presets or one-click
-features, ever; Tasks, recipes and presets will not touch those tables (ICA-144 holds that refusal: it is not built yet).
+features, ever; Tasks, recipes and presets will not touch those tables: `refuse` in `crates/icarus-core/src/tasks.rs` turns away any element
+named, described or classed as emissions equipment or monitoring, a diagnostic switch or monitor enable, or the stored odometer.
 
 - Ship one-click emissions "delete" features. Thresholds and calibration values (what sets what off) are ordinary maps, and
   emissions readings (oxygen sensors, lambda, fuel trims, catalyst temperature, monitors) are part of the live data.
@@ -2585,7 +2586,7 @@ features, ever; Tasks, recipes and presets will not touch those tables (ICA-144 
 
 ## Version
 
-`VERSION` is Icarus's own version (1.0.0 since 2026-11-11, its first numbered release), for when it is packaged. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
+`VERSION` is Icarus's own version (1.1.0 since 2026-12-16; 1.0.0, its first numbered release, came on 2026-11-11); its package is `icarus-git` `VERSION-<build number>`. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
 
 ## Artifex Ecosystem
 
