@@ -183,7 +183,7 @@ pub const MAPS: &[Spec] = &[
     },
     Spec {
         id: "knock-learned",
-        title: "Knock retard: knock correction, learned value",
+        title: "Knock learning: the timing the engine computer has learned it may add",
         sources: &[
             Source::Named("Knock correction, learned value (700 22 105C)"),
             Source::Named("Knock correction, learned value ("),
@@ -342,11 +342,22 @@ struct Col {
     lowest: Option<f64>,
 }
 
+/// A column's name as recordings are pooled by it. Toyota's knock values carried no unit before ICA-268; they are the
+/// same degrees, so a recording made before is pooled with one made after.
+fn pooled_name(name: &str) -> String {
+    let bare = name.strip_suffix(" []").unwrap_or(name);
+    if bare.to_lowercase().starts_with("knock ") && bare.ends_with("(700 22 105C)") {
+        format!("{bare} [°]")
+    } else {
+        name.to_string()
+    }
+}
+
 impl Col {
     fn of(s: &Series, c: usize, source: usize) -> Col {
         let v = s.cols[c].iter().flatten().filter(|v| v.is_finite());
         Col {
-            name: s.names[c].clone(),
+            name: pooled_name(&s.names[c]),
             source,
             readings: v.clone().count(),
             lowest: v.copied().reduce(f64::min),

@@ -142,7 +142,7 @@ pub static PIDS: &[Pid] = &[
     pid!(0x39, "Wide-band lambda (current), bank 2 sensor 2", "λ", lambda, "A current-type wide-band sensor after the catalyst on bank 2."),
     pid!(0x3A, "Wide-band lambda (current), bank 2 sensor 3", "λ", lambda, "A third current-type sensor on bank 2."),
     pid!(0x3B, "Wide-band lambda (current), bank 2 sensor 4", "λ", lambda, "A fourth current-type sensor on bank 2."),
-    pid!(0x3C, "Catalyst temperature, bank 1 sensor 1", "°C", cat_temp, "Catalytic converter temperature. Too rich or misfiring makes it climb; above ~1650 °F (900 °C) it is being damaged."),
+    pid!(0x3C, "Catalyst temperature, bank 1 sensor 1", "°C", cat_temp, "Catalytic converter temperature, worked out by many engine computers rather than measured (then it is old until the engine has run). Too rich or misfiring makes it climb; above ~1650 °F (900 °C) it is being damaged."),
     pid!(0x3D, "Catalyst temperature, bank 2 sensor 1", "°C", cat_temp, "As bank 1."),
     pid!(0x3E, "Catalyst temperature, bank 1 sensor 2", "°C", cat_temp, "Further down the catalyst."),
     pid!(0x3F, "Catalyst temperature, bank 2 sensor 2", "°C", cat_temp, "Further down the catalyst."),

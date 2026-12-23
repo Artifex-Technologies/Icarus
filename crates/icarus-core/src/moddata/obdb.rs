@@ -267,6 +267,70 @@ pub const CORRECTIONS: &[Correction] = &[
         fix: Fix::Unchecked,
         why: "Toyota's technician handbook gives the misfire margin in percent, not rpm; its scale is not known",
     },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        id: "TACOMA_KNOCK_CORRECT_LEARNED_VALUE",
+        given: "scalar",
+        fix: Fix::Unit("°"),
+        why: "degrees of crank angle: the timing follows it one for one where the engine is near knock",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        id: "TACOMA_KNOCK_FEEDBACK_VALUE",
+        given: "scalar",
+        fix: Fix::Unit("°"),
+        why: "degrees of crank angle, at rest at -3: the timing follows it as it does the learned value",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        id: "TACOMA_YAW_1",
+        given: "scalar",
+        fix: Fix::Unit("°/s"),
+        why: "degrees a second, as the turns by GPS show",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        id: "TACOMA_YAW_2",
+        given: "scalar",
+        fix: Fix::Unit("°/s"),
+        why: "degrees a second; on my truck it repeats sensor 1",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        id: "TACOMA_ZP_YAW",
+        given: "scalar",
+        fix: Fix::Unit("°/s"),
+        why: "degrees a second, as the yaw rate it is the zero of",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        id: "TACOMA_YAW",
+        given: "scalar",
+        fix: Fix::Unit("°/s"),
+        why: "degrees a second, as the yaw rate sensors",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        id: "TACOMA_ZERO_POINT_OF_YAW_RATE",
+        given: "scalar",
+        fix: Fix::Unit("°/s"),
+        why: "degrees a second, as the yaw rate it is the zero of",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7C4,
+        id: "TACOMA_EVAPORATOR_TARGET_TEMP",
+        given: "scalar",
+        fix: Fix::Unit("°C"),
+        why: "a temperature: 3 °C (37 °F) in 488 of 496 answers, as an evaporator is held just above freezing",
+    },
 ];
 
 /// The correction for signal `s` of a command sent on `hdr`, in a set from OBDb repository `repo`, from `table`.
@@ -292,15 +356,14 @@ pub struct Layout {
     /// As `Correction::repo`.
     pub repo: &'static str,
     pub hdr: u32,
-    /// The identifier read with service 22.
+    /// 0x21 or 0x22, and the identifier read with it.
+    pub service: u8,
     pub ident: u16,
     /// The SHA-256 of OBDb's `signals` for the command (`fingerprint`): none of OBDb's data is kept here.
     pub given: &'static str,
-    /// OBDb's own values stay, beside `values`; false: `values` stand in their place.
-    pub keep: bool,
-    /// Every value of the command is kept but not offered by default: it has nothing to show on the vehicle checked.
-    pub hide: bool,
-    pub values: fn() -> Vec<ValueDef>,
+    /// OBDb's values as read from its file, put right: changed, added to, taken out, or hidden (kept, but with nothing to
+    /// show on the vehicle checked). A value it changes gets a note saying why.
+    pub apply: fn(&mut Vec<ValueDef>),
     /// As `Correction::why`.
     pub why: &'static str,
 }
@@ -340,25 +403,24 @@ fn fingerprint(signals: Option<&Value>) -> String {
     sha256_hex(text.as_bytes())
 }
 
-/// The commands Icarus lays out itself (ICA-268), each from about 500 answers of my truck (2017, the 3.5 V6) over 13
+/// The commands Icarus puts right itself (ICA-268), each from about 500 answers of my truck (2017, the 3.5 V6) over 13
 /// drives. A value whose meaning changed has a name of its own, so a recording made before is never pooled with one made
 /// after under one name.
 pub const LAYOUTS: &[Layout] = &[
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x1017,
         given: "9502476f2baeb69c34730c8f8709f00f1faa6289ea1652ff39d0794986cf2220",
-        keep: false,
-        hide: false,
-        values: || {
+        apply: |vs| {
             let mut v = ValueDef::new("TACOMA_INJ_VOL", "Injection volume per injection", 0, 16);
             v.path = "Engine".into();
             v.div = 320.0;
             v.unit = "µL".into();
             v.decimals = Some(1);
             v.about = "Fuel one cylinder gets at each injection, port and direct together; 0 while fuel is cut.".into();
-            vec![v]
+            *vs = vec![v];
         },
         why: "microliters, a tenth of OBDb's number: in 138 steady warm readings this scale gives 0.96 to 1.02 of the \
               fuel the measured air needs, where OBDb's reads liters",
@@ -366,11 +428,10 @@ pub const LAYOUTS: &[Layout] = &[
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x1019,
         given: "471577f114fca8c76507a4b3a2ec806fadb114d17433030810d4cb6500855ca8",
-        keep: false,
-        hide: false,
-        values: || {
+        apply: |vs| {
             let mut time = ValueDef::new("TACOMA_DIRECT_INJ_TIME", "Direct injector time", 0, 16);
             time.path = "Engine".into();
             time.div = 1000.0;
@@ -386,7 +447,7 @@ pub const LAYOUTS: &[Layout] = &[
             at.about = "Degrees of crank angle, most likely before top dead center; 0 while the direct injectors rest \
                         (port injection only, or fuel cut)."
                 .into();
-            vec![time, at]
+            *vs = vec![time, at];
         },
         why: "two 16-bit numbers, not a one-byte state: the direct injector time, which with the rail pressure gives the \
               injection volume, and the timing, exactly 0 whenever only the port injectors run",
@@ -394,11 +455,10 @@ pub const LAYOUTS: &[Layout] = &[
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x1059,
         given: "06cf55148d8423d9d6fd93c5a74004b65c98effe167c5319639810da10ad761b",
-        keep: false,
-        hide: false,
-        values: || {
+        apply: |vs| {
             let mut v = ValueDef::new(
                 "TACOMA_ACCEL_PEDAL",
                 "Accelerator pedal as the engine computer reads it",
@@ -413,7 +473,7 @@ pub const LAYOUTS: &[Layout] = &[
             v.about = "0 with the foot off, 100 at the floor. The standard pedal positions are the sensors' own readings, \
                        which start above 0 and stop short of 100."
                 .into();
-            vec![v]
+            *vs = vec![v];
         },
         why: "the engine computer's own percent is in bytes 4 and 5: 0 in all 170 answers with the foot off and never \
               above 100, where OBDb's formula on the sensor byte read 6 points low in the middle and 88 to 95 at 100",
@@ -421,15 +481,15 @@ pub const LAYOUTS: &[Layout] = &[
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x1084,
         given: "5520340444cbaa5fe19b0833b6be8b91fb49fb5cfc94f413b0c965ea855fcf0a",
-        keep: false,
-        hide: true,
-        values: || {
+        apply: |vs| {
             let mut v = ValueDef::new("TACOMA_STATUS_1084", "Status bytes (not rough idle)", 0, 32);
             v.path = "Engine".into();
             v.kind = ValueKind::Hex;
-            vec![v]
+            v.hidden = true;
+            *vs = vec![v];
         },
         why: "not the rough idle of four cylinders: the same four bytes in all 507 answers, idling, driving and with the \
               engine off, on a six-cylinder engine",
@@ -437,11 +497,10 @@ pub const LAYOUTS: &[Layout] = &[
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x10A5,
         given: "b3b93584271070aa2d5c3e8e1e2c6115764d15f515767bd656f6d0ea3933dbc6",
-        keep: true,
-        hide: false,
-        values: || {
+        apply: |vs| {
             let mut seen = ValueDef::new("TACOMA_IGNITIONS", "Ignitions in the detection window", 1, 16);
             seen.path = "Engine".into();
             seen.about = "Starts again at 600 (200 engine turns). When it runs is not known.".into();
@@ -449,7 +508,7 @@ pub const LAYOUTS: &[Layout] = &[
             margin.path = "Engine".into();
             margin.null_above = Some(255.0);
             margin.about = "Higher is further from a misfire. A raw number: its scale is not known.".into();
-            vec![seen, margin]
+            vs.extend([seen, margin]);
         },
         why: "five bytes, not one: the misfire count OBDb names, a count of ignitions (0 to 601) and a margin byte \
               (255: not worked out)",
@@ -457,30 +516,341 @@ pub const LAYOUTS: &[Layout] = &[
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x10AA,
         given: "51a17b957d62924b33ab9308a277405f86896c3967736f9c653b1d3e562a7a9b",
-        keep: true,
-        hide: true,
-        values: Vec::new,
+        apply: |vs| hide(vs, &[]),
         why: "one byte, always 00 in 505 answers, on the 3.5 V6, so OBDb's three values never fill there",
     },
     Layout {
         repo: "Toyota-Tacoma",
         hdr: 0x700,
+        service: 0x22,
         ident: 0x1F6D,
         given: "28fe03420dcb3620122291eae3fa4d59365ae02d87c7ce292fa6ff18c5453498",
-        keep: true,
-        hide: false,
-        values: || {
+        apply: |vs| {
             let mut v = ValueDef::new("TACOMA_LOW_FUEL_PRESSURE_TARGET", "Low fuel pressure, target", 6, 16);
             v.path = "Fuel".into();
             v.mul = 10.0;
             v.unit = "kPa".into();
-            vec![v]
+            vs.extend([v]);
         },
         why: "the low-pressure target OBDb leaves out, bytes 6 and 7: 300, 400 or 530 kPa, with the pressure following it",
     },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x106F,
+        given: "67b4defba2aca0d431a3382ed5fd2e0cbcdfabbe59b6569088d30d2cfe83588c",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div, v.max) = (10.0, 1024.0, Some(640.0));
+            }
+        },
+        why: "a count is 10/1024 of a degree: the parked cam reads 30.000 on it, 29.996 on OBDb's scale",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1071,
+        given: "48465eb36fdf3070decbbb0ce4be286ad64847d0c2f60a8978b743f7b04b6464",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div, v.max) = (10.0, 1024.0, Some(640.0));
+            }
+        },
+        why: "a count is 10/1024 of a degree: the parked cam reads 30.000 on it, 29.996 on OBDb's scale",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1087,
+        given: "3ab823e7c4e510bc76d624040bb90255f5864b7590af5d340ae240a0fe907f92",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div, v.max) = (10.0, 1024.0, Some(640.0));
+            }
+        },
+        why: "a count is 10/1024 of a degree: the parked cam reads 30.000 on it, 29.996 on OBDb's scale",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1088,
+        given: "45662ef5f3f49b1c734f9cb556b123014c69f69a9f9cd3e1b004296a373e686b",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div, v.max) = (10.0, 1024.0, Some(640.0));
+            }
+        },
+        why: "a count is 10/1024 of a degree: the parked cam reads 30.000 on it, 29.996 on OBDb's scale",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1F3D,
+        given: "df728d2a201df767396ca68e0f9ab34c25b2841e2200db04fd531c3a01903f62",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div, v.max) = (1.0, 10.0, Some(6513.5));
+                v.unit = "°C".into();
+            }
+        },
+        why: "the same reading in °C, as OBDb gives bank 1's, so the four can be read side by side",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1F3F,
+        given: "bab733532465512c20215d5db2121fdaa5519c76e85fcc1e821cb8d9ae834d81",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div, v.max) = (1.0, 10.0, Some(6513.5));
+                v.unit = "°C".into();
+            }
+        },
+        why: "the same reading in °C, as OBDb gives bank 1's, so the four can be read side by side",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x701,
+        service: 0x22,
+        ident: 0x1627,
+        given: "7a26799b70bb988af799317e1718dab5ab18799308d18b86d7c454ef272d5e06",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div) = (1.0, 256.0);
+                (v.min, v.max) = (Some(-40.0), Some(176.0));
+                v.unit = "°C".into();
+            }
+        },
+        why: "the same reading in °C, as the engine computer's copy of it is given",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x701,
+        service: 0x22,
+        ident: 0x1628,
+        given: "1ca06dc933a7c3279795fcf7be3ccd92fce1b77413eeab31fd1709f59226a7a3",
+        apply: |vs| {
+            for v in vs {
+                (v.mul, v.div) = (1.0, 256.0);
+                (v.min, v.max) = (Some(-40.0), Some(176.0));
+                v.unit = "°C".into();
+            }
+        },
+        why: "the same reading in °C, as the engine computer's copy of it is given",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x15FA,
+        given: "fcf8a3d13de9ec8f43feb1ff6fe99071e76e35b0427460af46417450fffea7f2",
+        apply: |vs| vs.iter_mut().for_each(|v| v.div = 163.84),
+        why: "a full 16384 counts is 100 %, so 163.84 counts a percent; OBDb rounds it to 164",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1621,
+        given: "48e73c38861a35f68056cfcfe9caae2f8ed3b48f5fcb684ef81c18d9798c6c10",
+        apply: |vs| {
+            vs.iter_mut().for_each(|v| {
+                v.about = "The gear the transmission is asking for: it changes about a second before the engine speed \
+                           follows, and reads 1 in Park and Reverse."
+                    .into();
+            })
+        },
+        why: "the gear asked for, not the one engaged: it changes about a second before the engine speed does, and reads 1 in Park and Reverse",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x107B,
+        given: "4ebca6bc9e3c21d35c3435fe0666e51f56e1f3bc73c6e41246c35d7a01f45226",
+        apply: |vs| {
+            vs.iter_mut().for_each(|v| {
+                v.name = "Intake air temperature, slow copy".into();
+                v.about = "Holds what it read at the last shutdown until about two minutes after a start: the standard \
+                           intake air temperature is the one to go by."
+                    .into();
+            })
+        },
+        why: "it holds the last shutdown's reading until about two minutes after a start, up to 32 °F off, so it is not named like the standard value",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x106C,
+        given: "a137f5bfff268db45516a84d061762702f4324518f30b21022198aebd1da4453",
+        apply: |vs| {
+            vs.iter_mut().for_each(|v| {
+                v.about = "On my truck always the same as the standard distance since codes were cleared: one counter, or \
+                           two reset together."
+                    .into();
+            })
+        },
+        why: "equal in every answer to the standard distance since codes were cleared",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        service: 0x22,
+        ident: 0x1089,
+        given: "35c8dc0957d89ef0e366e941a08ea486399ea40ea10297fd0d2837503fe4fa11",
+        apply: |vs| {
+            vs.iter_mut().for_each(|v| {
+                v.about = "The scale is in question: it reads about 71 % where the duty that holds the cam still reads \
+                           about 50 %."
+                    .into();
+            })
+        },
+        why: "its scale is in question (about 71 % where the holding duty itself reads about 50 %); shown as OBDb has it",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        service: 0x21,
+        ident: 0x05,
+        given: "1145eda246627f7ae558ea2b9339607f28d6e0a488a33780df56a7ca200441bd",
+        apply: |vs| {
+            named(vs, "TACOMA_DECEL", |v| {
+                v.name = "Acceleration, forward (braking is below 0)".into();
+            });
+            named(vs, "TACOMA_DECEL_2", |v| v.name = "Acceleration, sideways".into());
+        },
+        why: "the first sensor reads above 0 when speeding up, and the second is the sideways one",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        service: 0x21,
+        ident: 0x3D,
+        given: "9d9aa3d41f3ea8f719a93430c9657de01bb022a60ebeedb55ebcb49b15ab8578",
+        apply: |vs| {
+            hide(vs, &["TACOMA_SLIP_WARN", "TACOMA_BUZZER", "TACOMA_ECB_WARN"])
+        },
+        why: "this truck's brake computer never fills the slip light's, the buzzer's and the electronic brake light's bits",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        service: 0x21,
+        ident: 0x5F,
+        given: "d20ba0112e5f9dd11ebfcd7b19a8bb18e82b2e7a8949135426907e850b12ad77",
+        apply: |vs| {
+            hide(
+                vs,
+                &["TACOMA_RR_WHEEL_EBD_CTRL", "TACOMA_RL_WHEEL_EBD_CTRL", "TACOMA_PBA_CTRL"],
+            )
+        },
+        why: "this truck's brake computer never fills the rear brake force and the predictive brake bits",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        service: 0x21,
+        ident: 0xBC,
+        given: "26c3033bc374666c3be533e8cfce472c8f550d02ba81ad5c7903a3458ec1df1c",
+        apply: |vs| hide(vs, &[]),
+        why: "this truck's brake computer never fills the hazard switch bit",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7B0,
+        service: 0x21,
+        ident: 0xBE,
+        given: "b79849bb6de55b41d009b3bec134553a5aad53b14a4fed6432f8aad66f4737c9",
+        apply: |vs| {
+            hide(
+                vs,
+                &[
+                    "TACOMA_STROKE_OPEN",
+                    "TACOMA_FR_WHEEL_CYLINDER_OPEN",
+                    "TACOMA_ACCUMULATOR_OPEN",
+                    "TACOMA_HV_COMMUNICATION_OPEN",
+                ],
+            )
+        },
+        why: "this truck's brake computer never fills the stroke, front right wheel cylinder, accumulator and HV bits",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7C0,
+        service: 0x21,
+        ident: 0x12,
+        given: "96bf90846c6fabcc70d2581a300d5a5c196552924773bec80a3d5c03df57c1c6",
+        apply: |vs| {
+            named(vs, "TACOMA_EOP_LIGHT", |v| {
+                v.name = "Oil pressure low, by its switch".into();
+                (v.byte, v.bit) = (3, 3);
+                v.about = "On with the engine stopped.".into();
+            });
+        },
+        why: "my truck leaves an unused byte out (six bytes, not OBDb's eight), so the oil pressure switch is one byte earlier: on in both answers with the engine stopped, off in all 496 with it running",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7C0,
+        service: 0x21,
+        ident: 0x29,
+        given: "ad831c8425ea1638e6cb5c5bd99f91dab4e51b86e8aa7ed15fdec6c979924edb",
+        apply: |vs| {
+            vs.iter_mut().for_each(|v| {
+                v.name = "Fuel in the tank, unsmoothed".into();
+                v.div = 2.0;
+                v.max = Some(127.5);
+                v.about = "The tank sender as it moves with the fuel; it stops rising near 19 gallons.".into();
+            })
+        },
+        why: "half a liter a count, not a liter (0.53 measured over a tank): OBDb's scale put 104 liters in an 80 liter tank",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7C0,
+        service: 0x21,
+        ident: 0x23,
+        given: "69ef5bd7e237aa349f0496196aae09bb8c6ed482f9de57e3df16623faaa71165",
+        apply: |vs| vs.iter_mut().for_each(|v| v.null_below = Some(16.0)),
+        why: "it stops at 16 °C (61 °F) however cold the engine is, so that reading says nothing",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x7C4,
+        service: 0x21,
+        ident: 0x26,
+        given: "dfaa0eb299c1b13de585e11620cbec88f34ff7cad525bc741c6809e7c57056e5",
+        apply: |vs| {
+            vs.iter_mut()
+                .for_each(|v| (v.null_below, v.null_above) = (Some(16.35), Some(90.55)))
+        },
+        why: "it stops at 16 and at 91 °C (61 and 195 °F), so those two readings say nothing",
+    },
 ];
+
+/// Changes the value `id` of `vs`.
+fn named(vs: &mut [ValueDef], id: &str, change: impl FnOnce(&mut ValueDef)) {
+    if let Some(v) = vs.iter_mut().find(|v| v.id == id) {
+        change(v);
+    }
+}
+
+/// Hides the values `ids` of `vs`; every one when none is named.
+fn hide(vs: &mut [ValueDef], ids: &[&str]) {
+    for v in vs {
+        v.hidden |= ids.is_empty() || ids.contains(&v.id.as_str());
+    }
+}
 
 /// One signal as a value; Err(reason) when it cannot be imported.
 fn signal(s: &Value) -> Result<ValueDef, String> {
@@ -817,7 +1187,7 @@ fn parse_with(
         let mut values: Vec<ValueDef> = Vec::new();
         let layout = layouts.iter().find(|l| {
             repo_name.is_some_and(|r| l.repo.eq_ignore_ascii_case(r))
-                && (l.hdr, 0x22, l.ident) == (tx, service, ident)
+                && (l.hdr, l.service, l.ident) == (tx, service, ident)
                 && ext.is_none()
         });
         let layout = layout.filter(|l| {
@@ -835,7 +1205,6 @@ fn parse_with(
             .and_then(|s| s.as_array())
             .into_iter()
             .flatten()
-            .filter(|_| layout.is_none_or(|l| l.keep))
         {
             let sid = s
                 .get("id")
@@ -885,12 +1254,15 @@ fn parse_with(
             }
         }
         if let Some(l) = layout {
-            for mut v in (l.values)() {
-                v.note = format!("laid out by Icarus, not as OBDb has it: {}", l.why);
-                values.push(v);
-            }
-            for v in &mut values {
-                v.hidden |= l.hide;
+            let given = values.clone();
+            (l.apply)(&mut values);
+            for v in values.iter_mut().filter(|v| !given.contains(v)) {
+                let said = format!("put right by Icarus, not as OBDb has it: {}", l.why);
+                v.note = if v.note.is_empty() {
+                    said
+                } else {
+                    format!("{}; {said}", v.note)
+                };
             }
             out.corrected.push(format!("{what}: {}", l.why));
         }
@@ -1598,7 +1970,7 @@ mod tests {
     }
 
     /// Each of Icarus's own corrections takes hold on a signal as its entry describes it (a one-signal set written from
-    /// the entry, in its repository's folder), and gives a unit Icarus shows as it is, or none.
+    /// the entry, in its repository's folder), and gives its unit, or none.
     #[test]
     fn each_correction_takes_hold() {
         for c in CORRECTIONS {
@@ -1621,7 +1993,7 @@ mod tests {
                 Fix::Unchecked => "",
             };
             assert_eq!(v.unit, want, "{}", c.id);
-            assert_eq!(crate::moddata::units::shown(&v.unit, 1.0, true).1, want);
+            assert_eq!(crate::moddata::units::shown(&v.unit, 1.0, false).1, want);
             assert!(!c.why.is_empty(), "{}", c.id);
             assert_eq!(
                 (i.corrected.len(), i.unchecked.len()),
@@ -1650,16 +2022,16 @@ mod tests {
         let respaced = r#"[ {"name":"A","fmt":{"unit":"percent","len":8,"div":2},"id":"TOY_A"} ]"#;
         let given: &'static str =
             Box::leak(fingerprint(Some(&serde_json::from_str(checked).unwrap())).into_boxed_str());
-        let layout = |keep, hide| Layout {
+        let layout = |apply| Layout {
             repo: "Toy-Truck",
             hdr: 0x7A0,
+            service: 0x22,
             ident: 0x4A20,
             given,
-            keep,
-            hide,
-            values: || vec![ValueDef::new("TOY_B", "B", 1, 16)],
+            apply,
             why: "made up: two bytes",
         };
+        let instead = || layout(|vs| *vs = vec![ValueDef::new("TOY_B", "B", 1, 16)]);
         let from = |signals: &str, path: &str, l: Layout| {
             let opts = Options {
                 path: path.into(),
@@ -1677,18 +2049,25 @@ mod tests {
         };
         let path = "toy-truck/signalsets/v3/default.json";
         for signals in [checked, respaced] {
-            let i = from(signals, path, layout(false, false));
+            let i = from(signals, path, instead());
             assert_eq!(ids(&i), [("TOY_B".to_string(), false)]);
             assert_eq!(i.corrected, ["7A0 22 4A20: made up: two bytes"]);
             assert_eq!(i.modules[0].requests[0].min_len, Some(3));
         }
-        let both = from(checked, path, layout(true, true));
+        let both = from(
+            checked,
+            path,
+            layout(|vs| {
+                vs.push(ValueDef::new("TOY_B", "B", 1, 16));
+                hide(vs, &["TOY_A"]);
+            }),
+        );
         assert_eq!(
             ids(&both),
-            [("TOY_A".to_string(), true), ("TOY_B".to_string(), true)]
+            [("TOY_A".to_string(), true), ("TOY_B".to_string(), false)]
         );
         // changed by OBDb since: as OBDb has it, and said
-        let changed = from(&checked.replace("2", "4"), path, layout(false, false));
+        let changed = from(&checked.replace("2", "4"), path, instead());
         assert_eq!(ids(&changed), [("TOY_A".to_string(), false)]);
         assert!(changed.corrected.is_empty());
         assert!(
@@ -1700,11 +2079,7 @@ mod tests {
             changed.notes
         );
         // another repository's set: left alone, with nothing said
-        let other = from(
-            checked,
-            "Toy-Van/signalsets/v3/default.json",
-            layout(false, false),
-        );
+        let other = from(checked, "Toy-Van/signalsets/v3/default.json", instead());
         assert_eq!(ids(&other), [("TOY_A".to_string(), false)]);
         assert!(!other.notes.iter().any(|n| n.contains("OBDb changed")));
     }
@@ -1712,22 +2087,35 @@ mod tests {
     /// Icarus's own layouts, on made-up answers: each value sound and named once, and reading what its bytes say.
     #[test]
     fn each_layout_reads_what_its_bytes_say() {
-        let of = |ident: u16| LAYOUTS.iter().find(|l| l.ident == ident).unwrap();
+        // what an entry makes of values named as OBDb names them, each one byte at 0 with its bounds unset
+        let made = |hdr: u32, ident: u16, ids: &[&str]| {
+            let l = LAYOUTS
+                .iter()
+                .find(|l| (l.hdr, l.ident) == (hdr, ident))
+                .unwrap();
+            let mut vs = ids
+                .iter()
+                .map(|id| ValueDef::new(id, id, 0, 8))
+                .collect::<Vec<_>>();
+            (l.apply)(&mut vs);
+            vs
+        };
         let read = |ident: u16, id: &str, data: &[u8]| {
-            let v = (of(ident).values)()
+            let v = made(0x700, ident, &[])
                 .into_iter()
                 .find(|v| v.id == id)
                 .unwrap();
             decode(&v, data).map(|d| d.shown)
         };
         for l in LAYOUTS {
-            let values = (l.values)();
+            let values = made(l.hdr, l.ident, &["TOY_A"]);
             for v in &values {
                 super::super::check_value(v).unwrap();
                 assert_eq!(values.iter().filter(|q| q.id == v.id).count(), 1);
             }
-            assert!(l.given.len() == 64 && !l.why.is_empty());
-            assert!(l.keep || !values.is_empty());
+            assert!(l.given.len() == 64 && !l.why.is_empty() && !values.is_empty());
+            let same = |q: &&Layout| (q.hdr, q.service, q.ident) == (l.hdr, l.service, l.ident);
+            assert_eq!(LAYOUTS.iter().filter(same).count(), 1);
         }
         let number = |x: f64| Shown::Number(x);
         assert_eq!(
@@ -1780,7 +2168,42 @@ mod tests {
             .unwrap(),
             number(400.0)
         );
+        // changed in place: 16-bit raw values under OBDb's names
+        let wide = |hdr, ident, data: &[u8]| {
+            let mut v = made(hdr, ident, &["TOY_A"]).remove(0);
+            v.bits = 16;
+            decode(&v, data).unwrap().shown
+        };
+        assert_eq!(wide(0x700, 0x106F, &[0x0C, 0x00]), number(30.0));
+        assert_eq!(wide(0x700, 0x15FA, &[0x40, 0x00]), number(100.0));
+        assert_eq!(made(0x700, 0x1F3D, &["TOY_A"])[0].unit, "°C");
+        assert_eq!(made(0x701, 0x1627, &["TOY_A"])[0].unit, "°C");
+        // the oil pressure switch, one byte earlier than OBDb has it
+        let oil = |b3: u8| {
+            let mut v = made(0x7C0, 0x12, &["TACOMA_EOP_LIGHT"]).remove(0);
+            v.bits = 1;
+            decode(&v, &[0, 0, 0, b3, 0, 0]).unwrap().shown
+        };
+        assert_eq!((oil(0x10), oil(0xEF)), (number(1.0), number(0.0)));
+        assert_eq!(
+            decode(&made(0x7C0, 0x29, &["TOY_A"])[0], &[145])
+                .unwrap()
+                .shown,
+            number(72.5)
+        );
+        let brake = made(0x7B0, 0x3D, &["TACOMA_ABS_WARN", "TACOMA_BUZZER"]);
+        assert_eq!((brake[0].hidden, brake[1].hidden), (false, true));
+        // a reading stuck at its end is no reading
+        let mut ac = made(0x7C4, 0x26, &["TOY_A"]).remove(0);
+        (ac.mul, ac.div, ac.add) = (0.35, 1.0, 1.3);
+        let shown = |raw: u8| decode(&ac, &[raw]).unwrap().shown;
+        assert_eq!(
+            (shown(0x2B), shown(0xFF)),
+            (Shown::NoReading, Shown::NoReading)
+        );
+        assert!(matches!(shown(0x80), Shown::Number(_)));
     }
+
     /// A module's commands with and without the tester's address are one module's, in either order; two different
     /// addresses stay two (ICA-268: my truck's tire module came in as two files, and neither was read).
     #[test]

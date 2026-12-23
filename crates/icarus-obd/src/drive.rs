@@ -1392,7 +1392,7 @@ impl Recorder {
         if let Some(md) = &plan.modules {
             for i in 0..md.items.len() {
                 let (m, r) = md.item(i);
-                for v in &r.values {
+                for v in r.values.iter().filter(|v| !v.hidden) {
                     value_cols.push((i, v.id.clone()));
                     names.push(value_name(m, r, &v.name, &v.unit));
                 }
@@ -2050,7 +2050,7 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
     for r in &decoded {
         let (label, _) = label_of(&r.key).unwrap_or_default();
         let req = r.req.unwrap();
-        for v in &req.values {
+        for v in req.values.iter().filter(|v| !v.hidden) {
             let base = format!("{} ({label} {})", v.name, req.label());
             names.push(if v.unit.is_empty() {
                 base
@@ -2080,7 +2080,7 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
                 Some(Outcome::Values(vs)) => vs,
                 _ => Vec::new(),
             };
-            for v in &req.values {
+            for v in req.values.iter().filter(|v| !v.hidden) {
                 let c = match vs.iter().find(|x| x.id == v.id).map(|x| &x.shown) {
                     Some(Shown::Number(x)) => Cell::Num(*x),
                     Some(Shown::State(t) | Shown::Text(t) | Shown::Hex(t)) => Cell::Text(t.clone()),
