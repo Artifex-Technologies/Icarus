@@ -83,7 +83,9 @@ impl Check {
             ""
         };
         match source {
-            Source::Module => "Measured by the engine computer (PID 42).".into(),
+            Source::Module => "Measured by the engine computer (PID 42), which can read a few tenths of a volt under the \
+                               battery's own terminals."
+                .into(),
             Source::Adapter => format!(
                 "Measured by the adapter at the OBD port (ATRV): the engine computer gives no voltage here (PID 42), \
                  and an adapter's own reading can be off (a clone's by about 1.5 V).{multimeter}"
@@ -178,6 +180,47 @@ pub fn judge(volts: &[f64], running: bool, battery: Battery) -> Option<Check> {
     })
 }
 
+/// The least a sound battery reads with the key on and the engine off: the lights, pumps and modules that wakes hold it
+/// well under its resting voltage (my truck's reads 11.4 to 11.7 V there, and starts at once).
+pub const KEY_ON_LOW: f64 = 11.0;
+
+/// A stopped engine's voltage read with the key on (the engine computer answers only then), judged for what it can say:
+/// no state of charge, since the loads the key brings hold the voltage down, unless it is high in spite of them. Read as
+/// a resting voltage, a sound battery would be called empty (ICA-270).
+fn key_on(c: Check, battery: Battery) -> Check {
+    if c.ok {
+        return Check {
+            verdict: format!(
+                "{} It was read with the key on, so the battery holds at least that.",
+                c.verdict
+            ),
+            ..c
+        };
+    }
+    let v = c.avg;
+    let how = "For its state of charge: measure at the battery after an hour with the key off.";
+    let (verdict, ok) = if v >= KEY_ON_LOW {
+        (
+            format!(
+                "{v:.2} V with the key on and the engine off: what the key turns on holds the voltage down, so this does \
+                 not say how charged the {} battery is, and is not low by itself. {how}",
+                battery.name()
+            ),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "{v:.2} V with the key on and the engine off is low, even with what the key turns on: charge the {} \
+                 battery and have it tested. {how}",
+                battery.name()
+            ),
+            false,
+        )
+    };
+    Check { verdict, ok, ..c }
+}
+
 /// Samples for `seconds` (every half second) and judges.
 pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check, String> {
     let e = |x: ObdError| x.to_string();
@@ -191,6 +234,8 @@ pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check
     // how many of them the engine computer gave, and how many the adapter (ICA-111)
     let (mut module, mut adapter) = (0usize, 0usize);
     let mut rpm_max: f64 = 0.0;
+    // the engine computer answered: the key is on
+    let mut awake = false;
     let end = Instant::now() + Duration::from_secs(seconds.max(2));
     while Instant::now() < end {
         let t0 = Instant::now();
@@ -210,6 +255,7 @@ pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check
             volts.push(v);
         }
         if let Ok(r) = j1979::read(elm, 0x0C) {
+            awake |= !r.is_empty();
             rpm_max = rpm_max.max(first(r).unwrap_or(0.0));
         }
         std::thread::sleep(Duration::from_millis(500).saturating_sub(t0.elapsed()));
@@ -219,7 +265,15 @@ pub fn check(elm: &mut dyn Link, seconds: u64, battery: Battery) -> Result<Check
         (0, _) => Source::Adapter,
         _ => Source::Both,
     };
-    judge(&volts, rpm_max >= 400.0, battery)
+    let running = rpm_max >= 400.0;
+    judge(&volts, running, battery)
+        .map(|c| {
+            if !running && (awake || module > 0) {
+                key_on(c, battery)
+            } else {
+                c
+            }
+        })
         .map(|c| c.measured_by(source, battery))
         .ok_or_else(|| "no voltage could be read".into())
 }
@@ -250,6 +304,23 @@ mod tests {
         assert_eq!(Battery::parse("AGM"), Some(Battery::Agm));
     }
 
+    /// ICA-270: the key on and the engine off is not a rested battery: 11.6 V there is no empty one, 10.6 V is low
+    /// whatever is on, and a good reading in spite of the loads still counts.
+    #[test]
+    fn a_reading_with_the_key_on_is_not_a_resting_one() {
+        let at = |v: f64| key_on(judge(&[v], false, Battery::Agm).unwrap(), Battery::Agm);
+        assert!(!judge(&[11.6], false, Battery::Agm).unwrap().ok);
+        let c = at(11.6);
+        assert!(
+            c.ok && c.verdict.contains("does not say how charged"),
+            "{c:?}"
+        );
+        assert!(!c.verdict.contains("Charge it soon"));
+        assert!(!at(10.6).ok);
+        let c = at(12.7);
+        assert!(c.ok && c.verdict.contains("at least that"), "{c:?}");
+    }
+
     #[test]
     fn the_simulated_vehicle() {
         let mut elm = Elm::connect(Box::new(crate::sim::SimCar::new())).unwrap();
@@ -259,7 +330,7 @@ mod tests {
         assert_eq!(c.source, Some(Source::Module));
         assert!(
             c.verdict
-                .ends_with("Measured by the engine computer (PID 42)."),
+                .contains("Measured by the engine computer (PID 42)"),
             "{}",
             c.verdict
         );

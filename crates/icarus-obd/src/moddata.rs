@@ -1106,10 +1106,18 @@ pub fn read_files(files: &[(String, String)], place: &str) -> Result<SetFiles, S
         .ok_or_else(|| format!("{place}: no set.toml"))?;
     let set = md::parse_set(&set_text.1).map_err(|e| format!("{place}: {e}"))?;
     let (mut modules, mut problems) = (Vec::new(), Vec::new());
+    let mut own = OwnNames::default();
     for (name, text) in files
         .iter()
         .filter(|f| f.0 != "set.toml" && f.0.ends_with(".toml"))
     {
+        if name == OWN_NAMES {
+            match toml::from_str(text) {
+                Ok(o) => own = o,
+                Err(e) => problems.push((format!("{place}/{name}"), e.to_string())),
+            }
+            continue;
+        }
         match md::parse_module(text, name) {
             Ok(m) => modules.push(ModuleDef {
                 file: name.clone(),
@@ -1118,7 +1126,88 @@ pub fn read_files(files: &[(String, String)], place: &str) -> Result<SetFiles, S
             Err(e) => problems.push((format!("{place}/{name}"), e)),
         }
     }
+    own.put_on(&mut modules);
     Ok((set, modules, problems))
+}
+
+/// The file in a set's folder that holds the names I gave its values (ICA-270). An imported set's module files are its
+/// source's, and importing it again writes them anew: a name kept beside them stays (`write_set`).
+pub const OWN_NAMES: &str = "own-names.toml";
+
+/// One value named: the module as its file's label has it ("7E0", "750.2A"), the value's id, its name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OwnName {
+    module: String,
+    value: String,
+    name: String,
+    /// The day it was named (YYYY-MM-DD).
+    on: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OwnNames {
+    #[serde(default, rename = "value")]
+    values: Vec<OwnName>,
+}
+
+impl OwnNames {
+    /// Puts each name on its value, the source's own name kept in the value's note. A name whose value the set no longer
+    /// has does nothing.
+    fn put_on(&self, modules: &mut [ModuleDef]) {
+        for o in &self.values {
+            for m in modules
+                .iter_mut()
+                .filter(|m| m.module.label().eq_ignore_ascii_case(&o.module))
+            {
+                for v in m.requests.iter_mut().flat_map(|r| &mut r.values) {
+                    if v.id.eq_ignore_ascii_case(&o.value) && v.name != o.name {
+                        let said = format!("named by hand on {} (was \"{}\")", o.on, v.name);
+                        v.note = if v.note.is_empty() {
+                            said
+                        } else {
+                            format!("{}; {said}", v.note)
+                        };
+                        v.name = o.name.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Names the value `id` of `module` (its label) in the set in `dir`, in `OWN_NAMES`: the last name given stands. Returns
+/// the file.
+pub fn name_own(
+    dir: &Path,
+    module: &str,
+    id: &str,
+    name: &str,
+    today: &str,
+) -> Result<PathBuf, String> {
+    crate::guest::writes("a module-data set")?;
+    let path = dir.join(OWN_NAMES);
+    let e = |x: &dyn std::fmt::Display| format!("{}: {x}", path.display());
+    let mut own: OwnNames = match std::fs::read_to_string(&path) {
+        Ok(t) => toml::from_str(&t).map_err(|x| e(&x))?,
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => OwnNames::default(),
+        Err(x) => return Err(e(&x)),
+    };
+    own.values
+        .retain(|o| !(o.module.eq_ignore_ascii_case(module) && o.value.eq_ignore_ascii_case(id)));
+    own.values.push(OwnName {
+        module: module.into(),
+        value: id.into(),
+        name: name.into(),
+        on: today.into(),
+    });
+    let text = format!(
+        "# Icarus: the names I gave this set's values (icarus data name). Importing the set again keeps them.\n\n{}",
+        toml::to_string(&own).map_err(|x| e(&x))?
+    );
+    let tmp = dir.join(format!("{OWN_NAMES}.new"));
+    std::fs::write(&tmp, text).map_err(|x| e(&x))?;
+    std::fs::rename(&tmp, &path).map_err(|x| e(&x))?;
+    Ok(path)
 }
 
 /// A set's folder read from disk.
@@ -1400,6 +1489,8 @@ pub fn write_set(root: &Path, imp: &Imported, replace: bool) -> Result<PathBuf, 
         .ok_or("the import has no set information")?;
     md::check_set(set)?;
     let dir = root.join(&set.name);
+    // the names I gave its values are mine, not the source's: they stay
+    let own = std::fs::read(dir.join(OWN_NAMES)).ok();
     if dir.exists() {
         if !replace {
             return Err(format!(
@@ -1413,6 +1504,10 @@ pub fn write_set(root: &Path, imp: &Imported, replace: bool) -> Result<PathBuf, 
     for (name, text) in md::set_files(set, &imp.modules) {
         let p = dir.join(&name);
         std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    if let Some(own) = own {
+        let p = dir.join(OWN_NAMES);
+        std::fs::write(&p, own).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     Ok(dir)
 }

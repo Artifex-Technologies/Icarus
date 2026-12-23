@@ -314,6 +314,11 @@ pub fn analyze(
         (Some(t), Some(p)) if p > 50.0 => p * 1000.0 / (287.05 * (t + 273.15)),
         _ => 1.225,
     };
+    notes.push(
+        "The road is taken as level: its slope is not read, and 1 % of climb is worth about 5 % of the power in 3rd gear \
+         (it reads low uphill, high downhill)."
+            .into(),
+    );
     let m = setup.weight_lb * LB_KG;
     let m_eff = m * (1.0 + setup.rotating_pct / 100.0);
     let cda = setup.cd * setup.frontal_area_ft2 * FT2_M2;
@@ -622,6 +627,30 @@ pub fn no_pull_words(s: &Series, prefer_gps: bool, floored: &wot::Options) -> St
     )
 }
 
+/// How far from a pull (seconds) its air is read: both values are asked for in turn, a minute or so apart.
+const AIR_AROUND_S: f64 = 90.0;
+
+/// The air a pull from `from` to `to` was made in, by column `c`: the mean of its readings then and up to `AIR_AROUND_S`
+/// either side, else the reading nearest in time. A drive's own mean is another air: over a pass the pressure moves by a
+/// tenth, and the intake is hot after every stop (ICA-270).
+fn air_at(s: &Series, c: Option<usize>, from: f64, to: f64) -> Option<f64> {
+    // (the reading, how long before or after the pull)
+    let read: Vec<(f64, f64)> = s.cols[c?]
+        .iter()
+        .zip(&s.t)
+        .filter_map(|(v, t)| Some(((*v)?, (from - t).max(t - to).max(0.0))))
+        .collect();
+    let near: Vec<f64> = read
+        .iter()
+        .filter(|r| r.1 <= AIR_AROUND_S)
+        .map(|r| r.0)
+        .collect();
+    if near.is_empty() {
+        return read.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|r| r.0);
+    }
+    Some(near.iter().sum::<f64>() / near.len() as f64)
+}
+
 /// The climbs of `pulls_in_series`; with no `floored`, whatever the throttle and the pedal read.
 fn climbs(s: &Series, prefer_gps: bool, floored: Option<&wot::Options>) -> Vec<Pull> {
     let rpm = s.find(&["engine speed"]);
@@ -650,14 +679,7 @@ fn climbs(s: &Series, prefer_gps: bool, floored: Option<&wot::Options>) -> Vec<P
             (a, b) => Some(a.is_some_and(|x| x >= o.throttle) || b.is_some_and(|x| x >= o.pedal)),
         }
     };
-    let mean_of = |c: Option<usize>| {
-        c.and_then(|c| {
-            let v: Vec<f64> = s.cols[c].iter().flatten().copied().collect();
-            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
-        })
-    };
-    let iat = mean_of(s.find(&["intake air temp"]));
-    let baro = mean_of(s.find(&["barometric"]));
+    let (iat, baro) = (s.find(&["intake air temp"]), s.find(&["barometric"]));
     let mut out = vec![];
     let mut cur: Vec<usize> = vec![];
     let mut peak = 0.0f64;
@@ -680,8 +702,8 @@ fn climbs(s: &Series, prefer_gps: bool, floored: Option<&wot::Options>) -> Vec<P
                             kmh: s.cols[speed][i].unwrap_or(0.0),
                         })
                         .collect(),
-                    iat_c: iat,
-                    baro_kpa: baro,
+                    iat_c: air_at(s, iat, s.t[a], s.t[b]),
+                    baro_kpa: air_at(s, baro, s.t[a], s.t[b]),
                     gps: use_gps,
                 });
             }
@@ -804,6 +826,24 @@ pub fn record_pull(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ICA-270: a pull is corrected for the air it was made in, not for the whole drive's.
+    #[test]
+    fn a_pulls_air_is_read_around_it() {
+        let s = Series {
+            t: vec![0.0, 100.0, 1000.0, 1010.0, 2000.0],
+            names: vec!["Barometric pressure [kPa]".into()],
+            cols: vec![vec![Some(90.0), Some(88.0), Some(80.0), None, Some(70.0)]],
+        };
+        assert_eq!(air_at(&s, Some(0), 1005.0, 1012.0), Some(80.0));
+        assert_eq!(air_at(&s, Some(0), 50.0, 60.0), Some(89.0), "both near it");
+        assert_eq!(
+            air_at(&s, Some(0), 1500.0, 1510.0),
+            Some(70.0),
+            "the nearest"
+        );
+        assert_eq!(air_at(&s, None, 0.0, 1.0), None);
+    }
 
     fn setup() -> Setup {
         Setup {

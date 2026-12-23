@@ -550,6 +550,32 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
         for p in problems {
             eprintln!("note: {p}");
         }
+        // looked for in every set
+        if args.opt("find").is_some() || args.opt("module").is_some() {
+            let module = args.opt("module").map(hex_id).transpose()?;
+            let find = args.opt("find").map(str::to_lowercase);
+            let has = |s: &&Loaded| {
+                s.modules
+                    .iter()
+                    .filter(|m| module.is_none_or(|t| m.module.tx == t))
+                    .flat_map(|m| &m.requests)
+                    .any(|r| {
+                        find.as_ref()
+                            .is_none_or(|f| r.values.iter().any(|v| is_found(r, v, f)))
+                    })
+            };
+            let found: Vec<&Loaded> = sets.iter().filter(has).collect();
+            if found.is_empty() {
+                println!("Nothing of that in any of the {} set(s).", sets.len());
+            }
+            for (i, s) in found.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                print_set(s, &args)?;
+            }
+            return Ok(());
+        }
         if sets.is_empty() {
             println!("No module-data sets yet: icarus import obdb FILE.json (a vehicle's signal set from github.com/OBDb).");
         }
@@ -585,7 +611,27 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
         }
         return Ok(());
     };
-    let s = moddata::load_set(name, user.as_deref(), &all)?;
+    print_set(&moddata::load_set(name, user.as_deref(), &all)?, &args)
+}
+
+/// Whether `find` (lower case) names a request itself: its number, "1017", or with its service, "22 1017".
+fn names_request(r: &md::RequestDef, find: &str) -> bool {
+    let label = r.label().to_lowercase();
+    find == label
+        || find == label.replace(' ', "")
+        || label.split_once(' ').is_some_and(|(_, id)| find == id)
+}
+
+/// Whether a value of `r` is what `find` (lower case) looks for: in its id, name or path, or its request (`names_request`).
+fn is_found(r: &md::RequestDef, v: &ValueDef, find: &str) -> bool {
+    names_request(r, find)
+        || [&v.id, &v.name, &v.path]
+            .iter()
+            .any(|t| t.to_lowercase().contains(find))
+}
+
+/// `icarus data SET [--module ID] [--find TEXT] [--sample] [--refused]`: a set's values.
+fn print_set(s: &Loaded, args: &Args) -> Result<(), String> {
     let module = args.opt("module").map(hex_id).transpose()?;
     let find = args.opt("find").map(str::to_lowercase);
     println!("{} ({}; {})", s.set.name, s.set.source.from, s.source);
@@ -593,6 +639,13 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
         .modules
         .iter()
         .filter(|m| module.is_none_or(|t| m.module.tx == t))
+        .filter(|m| {
+            find.as_ref().is_none_or(|f| {
+                m.requests
+                    .iter()
+                    .any(|r| r.values.iter().any(|v| is_found(r, v, f)))
+            })
+        })
     {
         let reach = moddata::reachable(m)
             .err()
@@ -609,13 +662,7 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
             let vals: Vec<&ValueDef> = r
                 .values
                 .iter()
-                .filter(|v| {
-                    find.as_ref().is_none_or(|f| {
-                        [&v.id, &v.name, &v.path]
-                            .iter()
-                            .any(|t| t.to_lowercase().contains(f))
-                    })
-                })
+                .filter(|v| find.as_ref().is_none_or(|f| is_found(r, v, f)))
                 .collect();
             if vals.is_empty() {
                 continue;
@@ -653,7 +700,14 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
             }
         }
     }
-    if args.opt("refused").is_some() || !s.refused.is_empty() {
+    if args.opt("refused").is_none() && (module.is_some() || find.is_some()) {
+        if !s.refused.is_empty() {
+            println!(
+                "\n{} refused in this set (--refused lists them)",
+                s.refused.len()
+            );
+        }
+    } else if args.opt("refused").is_some() || !s.refused.is_empty() {
         println!("\nRefused ({}):", s.refused.len());
         for (w, why) in &s.refused {
             println!("  {w}: {why}");
@@ -727,7 +781,8 @@ struct Named {
     id: String,
 }
 
-/// Names (and lays out) a value of a set learned from a capture in `root` (the user's data folder) and writes its module
+/// Names a value of any set but a built-in one, and lays out one of a set learned from a capture (an imported set's
+/// value is only named, beside its files: `moddata::name_own`), in `root` (the user's data folder) and writes its module
 /// file back, checked as Icarus checks every module file when it reads it. Without `--keep` the value itself is renamed
 /// and laid out anew; with it, the value stays and a new one (`--id`) is added beside it, for an answer that holds
 /// several values. A layout (`--bit`, `--bits`, `--signed`, `--mul`, `--div`, `--add`, `--unit`) makes it a number
@@ -747,15 +802,19 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
         ));
     }
     let (info, _, _) = moddata::read_dir(&dir)?;
-    if !matches!(
+    // an imported set's files are its source's: only a value's name is given, in a file of its own (ICA-270)
+    let imported = !matches!(
         info.source.from.as_str(),
         "Bluetooth capture" | "bus capture"
-    ) {
-        return Err(format!(
-            "{set} came from {}, not from a capture: icarus data name names a capture's values (edit this set's files by \
-             hand, then icarus data check FILE.toml)",
-            info.source.from
-        ));
+    );
+    if imported {
+        if let Some((o, _)) = args.opts.iter().find(|o| o.0 != "name") {
+            return Err(format!(
+                "{set} came from {}, not from a capture: only a value's --name can be given (--{o} would lay it out \
+                 anew: edit this set's files by hand, then icarus data check FILE.toml)",
+                info.source.from
+            ));
+        }
     }
     // the module's file: the one whose module is MODULE ("7E0", "750.40", or its request ID) and holds VALUE_ID
     let wanted_tx = hex_id(module).ok();
@@ -764,7 +823,11 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
         .map_err(|x| format!("{}: {x}", dir.display()))?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "toml") && !p.ends_with("set.toml"))
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "toml")
+                && !p.ends_with("set.toml")
+                && !p.ends_with(moddata::OWN_NAMES)
+        })
         .collect();
     paths.sort();
     for p in paths {
@@ -803,6 +866,17 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
         }
     };
     let old = m.requests[ri].values[vi].clone();
+    if imported {
+        let own = moddata::name_own(&dir, &m.module.label(), &old.id, name, today)?;
+        m.requests[ri].values[vi].name = name.to_string();
+        return Ok(Named {
+            set: set.clone(),
+            path: own,
+            module: m,
+            request: ri,
+            id: old.id,
+        });
+    }
     let keep = args.opt("keep").is_some();
     let mut v = old.clone();
     match args.opt("id") {
@@ -975,6 +1049,13 @@ fn data_name(args: &Args) -> Result<(), String> {
     }
     for l in sample_lines(r, &[n.id.as_str()], units::us_customary())? {
         println!("{l}");
+    }
+    if n.path.ends_with(moddata::OWN_NAMES) {
+        println!(
+            "Importing the set again keeps this name. A view that finds a value by the name its set gave it (icarus logs \
+             observed) does not find it under a new one."
+        );
+        return Ok(());
     }
     println!(
         "Not checked yet: icarus data {} --sample shows every value; once it matches a gauge or the app on the vehicle, \
@@ -1933,10 +2014,20 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         );
     }
     let find = args.opt("find").map(str::to_lowercase);
+    // the values of a request looked for by its number
+    let by_number: std::collections::BTreeSet<&str> = chosen
+        .iter()
+        .flat_map(|m| &m.requests)
+        .filter(|r| find.as_ref().is_some_and(|f| names_request(r, f)))
+        .flat_map(|r| r.values.iter().map(|v| v.id.as_str()))
+        .collect();
     let only = |v: &ValueDef| match &find {
-        Some(f) => [&v.id, &v.name, &v.path]
-            .iter()
-            .any(|t| t.to_lowercase().contains(f)),
+        Some(f) => {
+            by_number.contains(v.id.as_str())
+                || [&v.id, &v.name, &v.path]
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(f))
+        }
         None => !v.hidden,
     };
     let every = args
@@ -3050,9 +3141,50 @@ mod tests {
             "format = 1\nname = \"hand\"\n\n[source]\nfrom = \"hand\"\n",
         )
         .unwrap();
-        assert!(e(&["name", "hand", "7E0", "X", "--name", "y"]).contains("not from a capture"));
+        std::fs::write(
+            root.join("hand/7E0.toml"),
+            "format = 1\n[module]\nname = \"Engine\"\ntx = 0x7E0\nkind = \"engine\"\n[[request]]\nservice = 0x22\n\
+             ident = 0x1017\n[[request.value]]\nid = \"X\"\nname = \"Volume\"\nbyte = 0\nbits = 8\n",
+        )
+        .unwrap();
+        let hand = ["name", "hand", "7E0", "X", "--name", "y", "--bits", "4"];
+        assert!(e(&hand).contains("not from a capture"));
+        // ICA-270: a set from elsewhere: the name goes beside its files, and stays when it is imported again
+        name(&["name", "hand", "7E0", "x", "--name", "Fuel volume"]).unwrap();
+        let shown = || {
+            let s = moddata::load_set("hand", Some(&root), &all).unwrap();
+            assert!(s.refused.is_empty(), "{:?}", s.refused);
+            let v = &s.modules[0].requests[0].values[0];
+            (v.name.clone(), v.note.clone())
+        };
+        let named = "named by hand on 2026-11-21 (was \"Volume\")".to_string();
+        assert_eq!(shown(), ("Fuel volume".to_string(), named.clone()));
+        let (info, mut modules, _) = moddata::read_dir(&root.join("hand")).unwrap();
+        modules[0].requests[0].values[0].name = "Volume".into();
+        modules[0].requests[0].values[0].note.clear();
+        let mut again = l.imp.clone();
+        (again.set, again.modules) = (Some(info), modules);
+        moddata::write_set(&root, &again, true).unwrap();
+        assert_eq!(shown(), ("Fuel volume".to_string(), named));
         let again = moddata::load_set("truck", Some(&root), &all).unwrap();
         assert_eq!(again.modules, s.modules, "a refused naming changes nothing");
+    }
+
+    /// ICA-270: what is looked for is a value's words, or a request by its number, whole: "10" is no request's.
+    #[test]
+    fn a_value_is_found_by_its_requests_number() {
+        let m = md::parse_module(
+            "format = 1\n[module]\nname = \"Engine\"\ntx = 0x700\nkind = \"engine\"\n[[request]]\nservice = 0x22\n\
+             ident = 0x101A\n[[request.value]]\nid = \"VOL\"\nname = \"Injection volume\"\nbyte = 0\nbits = 8\n",
+            "700.toml",
+        )
+        .unwrap();
+        let r = &m.requests[0];
+        let found = |f: &str| is_found(r, &r.values[0], f);
+        assert!(["101a", "22 101a", "22101a", "volume", "vol"]
+            .iter()
+            .all(|f| found(f)));
+        assert!(!["10", "101", "22", "pressure"].iter().any(|f| found(f)));
     }
 
     /// ICA-128: a number obd suggest names "low byte first" is named so (`--low-byte-first`), and decodes its sample that

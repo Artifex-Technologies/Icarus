@@ -642,7 +642,8 @@ enrichment) and each bank's wide-band lambda; the throttle commanded for each pe
 drive-by-wire map); the shift points (road speed at each upshift, downshift and on/off lock-up change by the same pedal's
 bands, corrected by the vehicle's saved tires, else as reported and said so); and the speed limiter and rev limit as
 `logs limits` finds them. Only rows with the engine warm and running count, and the engine maps leave out fuel cut and
-the second either side of it. Columns are found by their names and PIDs, and each table reads one column over every
+the second either side of it, and the second after the pedal is let up. Shift points are grouped by how far the pedal is
+above its rest, since a pedal sensor does not rest at 0. Columns are found by their names and PIDs, and each table reads one column over every
 recording: a value kept in two columns (PID 4C and PID 11, PID 49 and Toyota's own pedal, which rest at different
 readings) is never mixed, and a recording that holds only the other is named as not pooled. A table whose columns no
 recording holds is skipped and said so. The Logs page has the same tables under Observed maps, the medians colored as a
@@ -659,7 +660,7 @@ drives do.
 ### Events: a lock, a door, the gear
 
 ```sh
-icarus logs events drive-A.csv
+icarus logs events drive-A.csv          # the first 40; --all lists every one
 icarus logs events doors.csv            # an icarus obd data --every 500 --csv doors.csv recording
 ```
 
@@ -667,8 +668,9 @@ Each change of a state-like value in a recording, with its time, the speed in mp
 values at that moment: "0:42 driver door: closed -> open (speed 0 mph, engine 700 rpm, door lock unlocked)". A value
 is state-like when its column names no unit and its readings are words (a module value with named states: locked,
 open, 4H, D) or whole numbers that are not a counter (a 0/1 A/C clutch bit, a gear number), at most 8 different ones. A
-counter is a value named for counting ("count", "counter", "cycles") that only ever rises through three values or more,
-such as a misfire count; a gear that only upshifts in a short drive is still a state. A column whose name ends in a unit
+counter is a value named for counting ("count", "counter", "cycles"), such as a misfire count. A gear read once on the way
+from one to a third is listed, a value two modules give is listed once, and beside each change stand only the values that
+changed in the recording. A column whose name ends in a unit
 in brackets is never one, the empty `[]` included: every standard value is written that way, so engine speed, a
 temperature or the warm-ups since the codes were cleared never are. A state counts only once it holds for two reads of
 that value in a row, the first state too, so a read glitch (closed, open, closed), even on the very first read, is no
@@ -1467,6 +1469,10 @@ icarus import buslog drive.log --make toyota             # a bus log; either nam
 icarus data obdlink --sample                             # each identifier and the answers seen
 icarus data name obdlink 7E0 RAW_22_1234 --name "Coolant temperature" --byte 1 --bits 8 --add -40 --unit °C
 ```
+
+A value of an imported set (OBDb's, say) can be given a name of my own too, `--name` only: it is kept beside the set's
+files, and importing the set again keeps it. `icarus data --find 1017` looks in every set, by a value's name or by the
+request's number.
 
 It gives a transcript (CSV: time, module, request, answer, to match against a screen recording of the app) and a
 module-data set: every identifier a module answered on a data read (`22`, `21`) becomes a request with one unnamed

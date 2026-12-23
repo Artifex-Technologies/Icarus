@@ -20,6 +20,10 @@ pub const RUNNING_RPM: f64 = 400.0;
 pub const MIN_ROWS: usize = 10;
 /// The air flow bands (g/s) the fuel trims are grouped by.
 pub const AIR_FLOW: &[f64] = &[0.0, 4.0, 8.0, 15.0, 30.0, 60.0, 200.0];
+/// The engine speeds (rpm) the fuel trims are grouped by as well: an engine with both port and direct injectors changes
+/// over between them by engine speed (my truck's at about 2,300 rpm), and its trims step there at the same air flow, so
+/// one air flow band over both would show how it was driven, not the fuel (ICA-270).
+pub const TRIM_RPM: &[f64] = &[0.0, 2300.0, 20000.0];
 /// The engine speed (rpm) and engine load (%) bands timing is grouped by; the top load band reaches 101 so 100 % is in it.
 pub const RPM: &[f64] = &[1000.0, 1800.0, 2600.0, 3600.0, 5500.0];
 pub const LOAD: &[f64] = &[20.0, 40.0, 60.0, 80.0, 101.0];
@@ -74,7 +78,7 @@ impl Table {
 
     pub fn title(self) -> &'static str {
         match self {
-            Table::Trims => "Total fuel trim (short + long term), bank 1 / bank 2, %, by air flow",
+            Table::Trims => "Total fuel trim (short + long term), bank 1 / bank 2, %, by air flow and engine speed",
             Table::Timing => {
                 "Timing advance (degrees before top dead center) by engine speed and load"
             }
@@ -84,7 +88,7 @@ impl Table {
     /// The first column's heading.
     pub fn by(self) -> &'static str {
         match self {
-            Table::Trims => "Air flow",
+            Table::Trims => "Air flow, engine speed",
             Table::Timing => "Engine speed, load",
         }
     }
@@ -214,14 +218,14 @@ fn one(name: &str, text: &str) -> Result<(Recording, Cells, Cells), String> {
     let bank2 = |i: usize| total(r.trims[2], r.trims[3], i);
     let advance = |i: usize| at(s, r.timing, i);
     let kept = (0..s.t.len()).filter(|i| base(*i)).count();
-    let by_air = match r.maf {
-        Some(m) => cells(
+    let by_air = match (r.maf, r.rpm) {
+        (Some(m), Some(rp)) => cells(
             s,
-            &[(m, Cut(AIR_FLOW))],
+            &[(m, Cut(AIR_FLOW)), (rp, Cut(TRIM_RPM))],
             |i| base(i) && (bank1(i).is_some() || bank2(i).is_some()),
             &[&bank1, &bank2],
         ),
-        None => Cells::new(),
+        _ => Cells::new(),
     };
     let by_speed = match (r.rpm, r.load) {
         (Some(rp), Some(l)) => cells(
@@ -434,7 +438,14 @@ fn assemble(parts: Vec<(Recording, Cells, Cells)>, min_rows: usize) -> Compariso
         air.push(a);
         speed.push(s);
     }
-    c.trims = groups(&air, |k| format!("{} g/s", band(AIR_FLOW, k[0], f64::MAX)));
+    c.trims = groups(&air, |k| {
+        format!(
+            "{} g/s, {} {:.0} rpm",
+            band(AIR_FLOW, k[0], f64::MAX),
+            if k[1] == 0 { "under" } else { "over" },
+            TRIM_RPM[1]
+        )
+    });
     c.timing = groups(&speed, speed_load_label);
     c
 }
@@ -914,7 +925,11 @@ mod tests {
         assert_eq!(c.cell_text(Table::Timing, hi, 1), "20.0° (12 rows)");
         assert_eq!(c.difference_text(Table::Timing, hi, 1), "-5.0°");
         // trims by air flow: 15-30 g/s holds both 2200 rpm groups (23 rows), bank 1 -3 in A and -1 in B
-        let air = c.trims.iter().find(|g| g.label == "15-30 g/s").unwrap();
+        let air = c
+            .trims
+            .iter()
+            .find(|g| g.label == "15-30 g/s, under 2300 rpm")
+            .unwrap();
         assert_eq!(air.cells[0].rows, 23);
         assert_eq!(c.value(air, 0, 0), Some(-3.0));
         assert_eq!(c.value(air, 0, 1), Some(-2.0));

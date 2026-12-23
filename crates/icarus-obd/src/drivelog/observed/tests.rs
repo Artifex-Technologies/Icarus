@@ -579,12 +579,12 @@ fn shift_points_from_a_made_up_gear_sequence() {
             st.median
         );
     };
-    // light pulls: pedal 25 %, the 20-30 % band (1); heavy: 50 %, 45-60 % (3)
+    // rest 15.7 %; light pulls: pedal 25 %, 9.3 over it, the 2-10 band (1); heavy: 50 %, 34.3 over it, 20-35 (3)
     near(at(Change::Up(1, 2), 1), 20.0, 3);
     near(at(Change::Up(3, 4), 1), 60.0, 3);
     near(at(Change::Up(1, 2), 3), 30.0, 2);
     near(at(Change::Up(4, 5), 3), 95.0, 2);
-    // downshifts with the pedal at rest (0-20 %), all five pulls: the first row in the lower gear is under the mark
+    // downshifts with the foot off (0), all five pulls: the first row in the lower gear is under the mark
     let down = at(Change::Down(4, 3), 0).unwrap();
     assert_eq!(down.count, 5);
     assert!((down.median - 49.5 * 1.1 * 0.621371).abs() < 0.01);
@@ -604,7 +604,13 @@ fn shift_points_from_a_made_up_gear_sequence() {
     assert_eq!(cnt.caption, "Shifts");
     assert_eq!(
         med.lines[0],
-        ["Shift \\ pedal %", "0-20", "20-30", "30-45", "45-60"]
+        [
+            "Shift \\ pedal above rest",
+            "foot off",
+            "2-10",
+            "10-20",
+            "20-35"
+        ]
     );
     let row = |what: &str| {
         med.lines
@@ -633,6 +639,38 @@ fn shift_points_from_a_made_up_gear_sequence() {
     let cold = gear_csv(&d, 1).replace(",90,", ",40,");
     let oc = obs(vec![input("cold.csv", cold)]);
     assert!(oc.shifts[0].is_empty());
+}
+
+/// ICA-270: the second after the pedal is let up is in no map over engine load, and a sensor held at the end of its range
+/// is told from one whose readings thin out toward their lowest.
+#[test]
+fn lifts_are_left_out_and_a_sensors_stop_is_found() {
+    let mut text = String::from("time_s,\"Accelerator pedal position D [%]\"");
+    for (i, p) in [30.0, 30.0, 27.0, 16.0, 16.0, 16.0, 16.0, 40.0]
+        .iter()
+        .enumerate()
+    {
+        text += &format!("\n{:.1},{p}", i as f64 * 0.5);
+    }
+    let s = crate::drivelog::series(&text).unwrap();
+    assert_eq!(
+        after_lifts(&s, Some(0)),
+        [false, false, false, true, true, true, false, false],
+        "27 to 16 is a lift; 30 to 27 and pressing on are not"
+    );
+    assert!(after_lifts(&s, None).iter().all(|l| !l));
+    let cells = |of: &[(f64, usize)]| -> Samples {
+        let v = of.iter().flat_map(|(x, n)| vec![*x; *n]).collect();
+        BTreeMap::from([((8, 9), v)])
+    };
+    let stop = |of: &[(f64, usize)]| stop_of([cells(of)].iter());
+    assert_eq!(stop(&[(0.81, 24), (0.82, 8), (0.83, 13)]), Some((0.81, 24)));
+    assert_eq!(
+        stop(&[(0.81, 10), (0.82, 15), (0.83, 30)]),
+        None,
+        "thins out"
+    );
+    assert_eq!(stop(&[(0.81, 4), (0.90, 50)]), None, "too few");
 }
 
 /// ICA-264 review: the shift points' pedal is the pedal map's (one pedal for the run), its rest said beside them; a
