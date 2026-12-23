@@ -90,7 +90,10 @@ its messages into a session; `icarus mcp` does not ask it. On any module, a writ
 whose answer had not come is dropped at the unlock, so no answer after it teaches anything. No maker's addresses are built
 in: my truck's go in from its own identity reads once I have confirmed them. Until then a module behind a gateway that
 nothing names (no kind, only its address for a name, and no entry in the make's profile) gets no module data (ICA-269): a
-Toyota keeps its smart key behind the same gateway as the doors and the tire pressures. An import keeps such a module's
+Toyota keeps its smart key behind the same gateway as the doors and the tire pressures. The bus learner reads the address
+byte in front of each frame there and asks the fence by it (ICA-274), so it learns the main body and keeps off the smart
+key, and off any module there that nothing names; what it learns carries the byte (`ext`), and the write paths refuse such
+an entry (`fence::not_sent_behind`), since they address a module by its CAN ID alone. An import keeps such a module's
 reads in its file, so giving the file a kind is all it takes to read them.
 
 ## What a code read says besides the codes (2026-11-29)

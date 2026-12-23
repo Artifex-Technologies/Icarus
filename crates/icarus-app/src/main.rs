@@ -4144,8 +4144,8 @@ impl App {
                         ui.label(RichText::new(&s.name).strong());
                         ui.label(
                             RichText::new(format!(
-                                "{:03X}, routine {:04X}{}{}{}",
-                                s.module,
+                                "{}, routine {:04X}{}{}{}",
+                                s.at(),
                                 s.routine,
                                 if s.wired { ", cable only" } else { "" },
                                 if s.checked {
@@ -4190,8 +4190,8 @@ impl App {
             card(ui, pal, &t.name, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "module {:03X}, {}, up to {} s{}{}",
-                        t.module,
+                        "module {}, {}, up to {} s{}{}",
+                        t.at(),
                         t.protocol.label(),
                         t.max_seconds,
                         if t.checked {
@@ -5181,8 +5181,8 @@ impl App {
             card(ui, pal, &d.name, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "module {:03X}, {}{}{}",
-                        d.module,
+                        "module {}, {}{}{}",
+                        d.at(),
                         d.protocol.label(),
                         if d.checked {
                             ""
@@ -5390,7 +5390,7 @@ impl App {
             card(
                 ui,
                 pal,
-                &format!("Setting {:X} on module {:03X}", ls.def.id, ls.def.module),
+                &format!("Setting {:X} on module {}", ls.def.id, ls.def.at()),
                 |ui| {
                     ui.label(RichText::new("The other tool changed this and the module took it. \"was\" is what it read just before. Name the setting and its values; it is added unchecked, to be changed only parked with the engine off.").weak());
                     ui.add_enabled_ui(!ls.added, |ui| {
@@ -5439,7 +5439,7 @@ impl App {
             card(
                 ui,
                 pal,
-                &format!("Output test {:X} on module {:03X}", t.id, t.module),
+                &format!("Output test {:X} on module {}", t.id, t.at()),
                 |ui| {
                     ui.label(RichText::new("The other tool ran this output test. Name it after what it drives; it is added unchecked, with the most cautious conditions.").weak());
                     ui.add_enabled_ui(!*added, |ui| {
@@ -5467,10 +5467,7 @@ impl App {
             card(
                 ui,
                 pal,
-                &format!(
-                    "Service routine {:04X} on module {:03X}",
-                    s.routine, s.module
-                ),
+                &format!("Service routine {:04X} on module {}", s.routine, s.at()),
                 |ui| {
                     ui.label(RichText::new("The other tool started this routine and the module took it. Name it after what it does (a relearn, a reset...); it is added unchecked, run only parked with the engine off, over a cable, for 30 s at most, in the extended session.").weak());
                     ui.label(RichText::new(service_detail(s)).monospace().small());
@@ -6991,9 +6988,9 @@ impl eframe::App for App {
                 );
                 ui.add_space(6.0);
                 ui.label(format!(
-                    "Routine {:04X} in module {:03X}{}.",
+                    "Routine {:04X} in module {}{}.",
                     def.routine,
-                    def.module,
+                    def.at(),
                     if def.checked {
                         ""
                     } else {
@@ -7123,8 +7120,8 @@ impl eframe::App for App {
                 );
                 ui.add_space(6.0);
                 ui.label(format!(
-                    "This writes module {:03X}'s memory. The value there now is read and kept in the vehicle's Logs folder first; the new one is read back afterwards, and if the module did not take it the old one is written back.",
-                    def.module
+                    "This writes module {}'s memory. The value there now is read and kept in the vehicle's Logs folder first; the new one is read back afterwards, and if the module did not take it the old one is written back.",
+                    def.at()
                 ));
                 let conds: Vec<&str> = def.conditions.iter().map(|c| c.describe()).collect();
                 if !conds.is_empty() {
@@ -7210,8 +7207,8 @@ fn service_detail(s: &icarus_obd::service::ServiceDef) -> String {
         )
     };
     format!(
-        "module {:03X} (answers {:03X}), routine {:04X}, {params}",
-        s.module,
+        "module {} (answers {:03X}), routine {:04X}, {params}",
+        s.at(),
         s.rx(),
         s.routine
     )

@@ -182,21 +182,6 @@ fn make_ids(frames: &[BusFrame]) -> (BTreeSet<u32>, BTreeSet<u32>) {
     (bmw, gm)
 }
 
-/// Whether a message is a known service's request or answer (or a refusal).
-fn known(m: &[u8]) -> bool {
-    match m.first() {
-        Some(0x7F) => m.len() >= 3,
-        Some(&s) => {
-            diag::service_name(if diag::is_request(s) {
-                s
-            } else {
-                s.wrapping_sub(0x40)
-            }) != "another service"
-        }
-        None => false,
-    }
-}
-
 /// How one ID's frames read with an address byte in front of each (`ext`) or without: (whole messages of a known
 /// service, frames that fit no message). Each address byte is its own sender.
 fn fit(frames: &[&[u8]], ext: bool) -> (usize, usize) {
@@ -211,8 +196,12 @@ fn fit(frames: &[&[u8]], ext: bool) -> (usize, usize) {
                 continue;
             }
         };
-        match isotp.feed(addr, body) {
-            Fed::Message(m) if known(&m) => good += 1,
+        let fed = match addr {
+            Some(_) => isotp.feed_behind(addr, body),
+            None => isotp.feed(addr, body),
+        };
+        match fed {
+            Fed::Message(m) if diag::known(&m) => good += 1,
             Fed::Broken(_) => broken += 1,
             _ => {}
         }
@@ -344,7 +333,11 @@ pub fn read(text: &str) -> Result<Read, String> {
         } else {
             (None, &f.data[..])
         };
-        match isotp.feed((f.id, addr), body) {
+        let fed = match addr {
+            Some(_) => isotp.feed_behind((f.id, addr), body),
+            None => isotp.feed((f.id, addr), body),
+        };
+        match fed {
             Fed::Message(data) if !data.is_empty() => msgs.push(Msg {
                 at: f.at,
                 ids: f.ids,

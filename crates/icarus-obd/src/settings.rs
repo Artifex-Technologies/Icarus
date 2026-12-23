@@ -52,6 +52,10 @@ pub struct SettingDef {
     pub module: u16,
     #[serde(default)]
     pub rx: Option<u16>,
+    /// The address byte of a module behind a gateway (Toyota's body modules at 750). Such an entry is learned and shown;
+    /// nothing is sent to it yet (`fence::not_sent_behind`, ICA-274).
+    #[serde(default)]
+    pub ext: Option<u8>,
     pub protocol: Protocol,
     /// The data identifier (2 bytes for UDS, 1 for KWP2000).
     pub id: u16,
@@ -136,6 +140,14 @@ const KNOWN_UNITS: &[&str] = &[
 impl SettingDef {
     pub fn rx(&self) -> u16 {
         self.rx.unwrap_or(self.module + 8)
+    }
+
+    /// Where the module is: its request ID, and its address byte behind a gateway ("7C0", "750.40").
+    pub fn at(&self) -> crate::fence::At {
+        crate::fence::At {
+            id: self.module,
+            ext: self.ext,
+        }
     }
 
     /// Why this definition is refused, whatever it says.
@@ -493,7 +505,10 @@ impl SettingDef {
         if let Some(why) = self.refused() {
             return Err(why);
         }
-        match crate::fence::current().refuses(self.module.into(), self.rx().into()) {
+        match crate::fence::current()
+            .refuses_at(self.at(), self.rx().into())
+            .or_else(|| crate::fence::not_sent_behind(self.at()))
+        {
             Some(why) => Err(why),
             None => Ok(()),
         }
@@ -625,6 +640,9 @@ fn send(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer, Stri
 /// that stayed busy (false), after which the module may have done what was asked all the same.
 fn send_told(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer, (bool, String)> {
     check(data).map_err(|e| (false, e))?;
+    if let Some(why) = crate::fence::not_sent_behind(s.at()) {
+        return Err((false, why));
+    }
     for _ in 0..4 {
         let a = link
             .request_to(s.module.into(), s.rx().into(), data)
@@ -796,6 +814,10 @@ fn append(log: &Path, c: &Change) -> Result<(), String> {
 /// same bits under another name, or a whole-value setting beside it) is never taken for it, and an undo puts back only the
 /// setting it names (ICA-201). A setting renamed since its change has no change under its new name.
 pub fn last_change(log: &Path, s: &SettingDef) -> Option<Change> {
+    // the log's lines hold no address byte, and nothing behind a gateway is changed: no line there is this setting's
+    if s.ext.is_some() {
+        return None;
+    }
     let text = std::fs::read_to_string(log).ok()?;
     text.lines().rev().find_map(|l| {
         let f: Vec<&str> = l.split('\t').collect();
@@ -1039,6 +1061,9 @@ pub fn to_toml(s: &SettingDef) -> String {
     );
     if let Some(rx) = s.rx {
         t += &format!("rx = 0x{rx:03X}\n");
+    }
+    if let Some(ext) = s.ext {
+        t += &format!("ext = 0x{ext:02X}\n");
     }
     t += &format!(
         "protocol = \"{}\"\nid = 0x{:X}\n",
