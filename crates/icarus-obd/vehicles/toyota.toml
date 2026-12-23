@@ -81,3 +81,21 @@ source = "public sources"
 [codes.C1241]
 meaning = "Low battery voltage (or abnormally high) at the skid control (ABS/VSC) module: often a weak battery or poor connection, not the module"
 source = "public sources"
+
+# What the modules send without being asked (ICA-268), found on my own truck: bus logs of November 2026 against its OBD-II
+# values, GPS and what I did at the time. Another model may use an ID for something else, so each name says whose it is.
+[bus]
+"024" = "yaw rate, forward and side acceleration (2017 Tacoma)"
+"025" = "steering angle and rate (2017 Tacoma)"
+"0AA" = "wheel speeds (2017 Tacoma)"
+"0B4" = "vehicle speed, as the dash shows it (2017 Tacoma)"
+"1C4" = "engine speed, engine running (2017 Tacoma)"
+"1D0" = "turbine speed, gear asked for, lock-up (2017 Tacoma)"
+"226" = "brake pressure and brake switch (2017 Tacoma)"
+"232" = "wheel pulse counters (2017 Tacoma)"
+"2C1" = "engine torque and accelerator pedal (2017 Tacoma)"
+"3BC" = "shift lever and S range (2017 Tacoma)"
+"3D3" = "fuel used (2017 Tacoma)"
+"4B1" = "transmission output shaft speed (2017 Tacoma)"
+"614" = "turn signals (2017 Tacoma)"
+"620" = "parking brake (2017 Tacoma)"

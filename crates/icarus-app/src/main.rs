@@ -6055,6 +6055,7 @@ impl App {
                                     at_transmission: self.t_at_transmission,
                                     stock_ratio: gear,
                                     installed_ratio: installed,
+                                    measured: None,
                                 };
                                 match icarus_obd::garage::set_tires(&vin, Some(t)) {
                                     Ok(()) => {

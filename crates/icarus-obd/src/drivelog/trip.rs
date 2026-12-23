@@ -875,8 +875,14 @@ pub fn basis_in(dir: &Path, tires: Option<&Path>, fuel: bool) -> Basis {
             Ok(f) => Basis {
                 speed_factor: f,
                 speed_from: format!(
-                    "the vehicle's speed x{f:.3} for its tires ({} on it, {} stock)",
-                    t.installed, t.stock
+                    "the vehicle's speed x{f:.3} for its tires ({} on it, {} stock{})",
+                    t.installed,
+                    t.stock,
+                    if t.measured.is_some() {
+                        ", measured"
+                    } else {
+                        ""
+                    }
                 ),
                 blend: Blend::default(),
                 fuel: Corrections::default(),

@@ -1366,6 +1366,7 @@ mod tests {
             at_transmission: true,
             stock_ratio: Some(3.5),
             installed_ratio: Some(4.0),
+            measured: None,
         };
         let g = Gearing {
             transmission: vec![3.5, 2.0, 1.4, 1.0, 0.75],
@@ -1736,6 +1737,7 @@ mod tests {
                 at_transmission: false,
                 stock_ratio: Some(3.5),
                 installed_ratio: Some(4.0),
+                measured: None,
             }),
         )
         .unwrap();
