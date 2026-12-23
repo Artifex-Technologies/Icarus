@@ -114,7 +114,7 @@ pub static PIDS: &[Pid] = &[
     pid!(0x19, "O2 sensor bank 2 sensor 2", "V", o2_volts, "After the catalyst on bank 2."),
     pid!(0x1A, "O2 sensor bank 2 sensor 3", "V", o2_volts, "As bank 1 sensor 3, on bank 2."),
     pid!(0x1B, "O2 sensor bank 2 sensor 4", "V", o2_volts, "As bank 1 sensor 4, on bank 2."),
-    pid!(0x1F, "Run time since start", "s", ab, "Seconds since the engine started."),
+    pid!(0x1F, "Run time since start", "s", ab, "Seconds since the engine started, by the engine computer's own clock: it can run a percent or two off."),
     pid!(0x21, "Distance with the check-engine light on", "km", ab, "How far the vehicle went while the MIL was lit."),
     pid!(0x22, "Fuel rail pressure (relative to the manifold)", "kPa", |b| ab(b).map(|v| v * 0.079), "Fuel pressure above the intake manifold's, on port-injected engines that report it this way."),
     pid!(0x23, "Fuel rail pressure", "kPa", |b| ab(b).map(|v| v * 10.0), "Direct-injection or diesel rail pressure."),

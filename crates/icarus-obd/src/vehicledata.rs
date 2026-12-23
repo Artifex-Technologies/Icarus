@@ -252,6 +252,7 @@ fn chosen_set(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, Strin
         all_years: false,
         refused_before: state.refused_keys(),
         retry: false,
+        silent: crate::silent::Silent::beside(state_path.as_deref()),
     };
     Ok(Chosen {
         set,

@@ -125,6 +125,27 @@ pub fn stamp() -> String {
     }
 }
 
+/// Today, local time: 2026-11-27.
+fn today() -> String {
+    stamp().chars().take(10).collect()
+}
+
+/// Requests in words by module: "7E0 21 03, 21 04; 7B1 22 1001" of ("7E0 21 03", ..), ("7E0 21 04", ..), ("7B1 22 1001", ..).
+fn by_module(of: &[(String, Vec<String>)]) -> String {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (at, _) in of {
+        let (module, request) = at.split_once(' ').unwrap_or((at, ""));
+        match out.iter_mut().find(|o| o.0 == module) {
+            Some(o) => o.1.push(request),
+            None => out.push((module, vec![request])),
+        }
+    }
+    out.iter()
+        .map(|(m, rs)| format!("{m} {}", rs.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Now, local time, for a part's `# began:` line: 2026-11-27 18:30:05.
 pub fn began_now() -> String {
     unsafe {
@@ -308,6 +329,11 @@ pub struct Modules {
     turn_last: bool,
     /// The requests the gates kept out: (where, its values' names), so a watched name only they carry is said as such.
     gated: Vec<(String, Vec<String>)>,
+    /// Those left out since the vehicle never answered them (`silent`), in the same way.
+    unheard: Vec<(String, Vec<String>)>,
+    /// Requests that got no usable answer when asked (silence, a refusal, an answer too short), or whose module was silent
+    /// altogether.
+    empty: Vec<bool>,
     /// What the gates kept out, in words (said once when the recording starts).
     pub left_out: Vec<String>,
 }
@@ -317,6 +343,8 @@ impl Modules {
     /// (`scope`), and the pacer every request goes through. The default values are watched (`WATCH_DEFAULT`).
     pub fn new(set: Loaded, scope: Scope, pacer: Pacer) -> Modules {
         let (mut items, mut left_out, mut gated) = (Vec::new(), Vec::new(), Vec::new());
+        let mut unheard: Vec<(String, Vec<String>)> = Vec::new();
+        let silent = scope.silent.left_out(&today(), &set.set.source.imported);
         for (mi, m) in set.modules.iter().enumerate() {
             for (ri, r) in m.requests.iter().enumerate() {
                 // a request with nothing but hidden values has nothing to show (ICA-268)
@@ -324,6 +352,11 @@ impl Modules {
                     continue;
                 }
                 match moddata::may_send(&set.gates, m, r, &scope) {
+                    // not answered on the last drives: not asked, no column (ICA-269)
+                    Ok(()) if silent.contains(&moddata::key(m, r)) => unheard.push((
+                        format!("{} {}", m.module.label(), r.label()),
+                        r.values.iter().map(|v| v.name.clone()).collect(),
+                    )),
                     Ok(()) => items.push((mi, ri)),
                     Err(o) => {
                         let at = format!("{} {}", m.module.label(), r.label());
@@ -333,7 +366,19 @@ impl Modules {
                 }
             }
         }
+        if !unheard.is_empty() {
+            left_out.push(format!(
+                "{} request(s) not answered on the last {} drives or more ({}): asked again after {} days without, or \
+                 when the set is imported again",
+                unheard.len(),
+                crate::silent::DRIVES,
+                by_module(&unheard),
+                crate::silent::AGAIN_DAYS
+            ));
+        }
         Modules {
+            empty: vec![false; items.len()],
+            unheard,
             asked: vec![true; items.len()],
             answers: vec![0; items.len()],
             set,
@@ -440,6 +485,12 @@ impl Modules {
                     .filter(|g| g.1.iter().any(|v| watched(v, w)))
                     .map(|g| g.0.as_str())
                     .collect();
+                let unheard: Vec<&str> = self
+                    .unheard
+                    .iter()
+                    .filter(|g| g.1.iter().any(|v| watched(v, w)))
+                    .map(|g| g.0.as_str())
+                    .collect();
                 unmatched.push(if !slow.is_empty() {
                     format!(
                         "\"{w}\" is only in request(s) read every {WATCH_SLOWEST_EVERY:.0} s or less often ({}), left in turn",
@@ -450,11 +501,36 @@ impl Modules {
                         "\"{w}\" is only in request(s) the gates leave out ({}), not read",
                         gated.join(", ")
                     )
+                } else if !unheard.is_empty() {
+                    format!(
+                        "\"{w}\" is only in request(s) this vehicle has not answered on its last drives ({})",
+                        unheard.join(", ")
+                    )
                 } else {
                     format!("no value of the set {set} is named \"{w}\"")
                 });
             }
-            for (at, i, _) in best {
+            // one value two modules answer to the same request (a truck's lock-up state at its engine and its transmission)
+            // is watched at the first; the other stays in turn (ICA-269)
+            let same = |a: usize, b: usize| {
+                let ((_, ra), (_, rb)) = (self.item(a), self.item(b));
+                let named = |r: &RequestDef| {
+                    r.values
+                        .iter()
+                        .filter(|v| watched(&v.name, w))
+                        .map(|v| v.name.to_lowercase())
+                        .collect::<Vec<_>>()
+                };
+                (ra.service, ra.ident) == (rb.service, rb.ident) && named(ra) == named(rb)
+            };
+            best.sort_by_key(|b| b.0);
+            let mut once: Vec<(Place, usize, (f64, usize))> = Vec::new();
+            for b in best {
+                if !once.iter().any(|o| same(o.1, b.1)) {
+                    once.push(b);
+                }
+            }
+            for (at, i, _) in once {
                 match chosen.iter_mut().find(|c| c.1 == i) {
                     Some(c) => c.2.push(w.clone()),
                     None => chosen.push((at, i, vec![w.clone()])),
@@ -605,8 +681,11 @@ impl Modules {
                 } else {
                     self.resting.remove(&at);
                 }
-                if other.is_ok() {
-                    self.answers[i] += 1;
+                match &other {
+                    Ok(_) => self.answers[i] += 1,
+                    // busy, or a link that failed, says nothing of the request
+                    Err(Outcome::Refused(0x21) | Outcome::Failed(_)) => {}
+                    Err(_) => self.empty[i] = true,
                 }
                 Some(other)
             }
@@ -655,9 +734,29 @@ impl Modules {
                 labels(&stopped)
             ));
         }
+        let all_silent = stopped.is_empty()
+            && (0..self.items.len())
+                .all(|i| self.answers[i] == 0 || moddata::place(self.item(i).0) != at);
         for i in mine {
             self.asked[i] = false;
+            self.empty[i] |= all_silent;
         }
+    }
+
+    /// Keeps, for the vehicle's next recordings, which requests answered on this drive and which never did (`silent`).
+    fn keep_silent(&mut self) -> Result<(), String> {
+        let keys = |of: &dyn Fn(usize) -> bool| {
+            (0..self.items.len())
+                .filter(|i| of(*i))
+                .map(|i| {
+                    let (m, r) = self.item(i);
+                    moddata::key(m, r)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let answered = keys(&|i| self.answers[i] > 0);
+        let silent = keys(&|i| self.answers[i] == 0 && self.empty[i]);
+        self.scope.silent.keep(&answered, &silent, &today())
     }
 
     /// The module requests of one sweep, sent: the one in turn when one is due, then the watched ones in turn (at most
@@ -1283,6 +1382,9 @@ pub struct Recorder {
     stop: Option<(f64, Stop)>,
     /// The part was closed for this stop, and the next begins when it ends.
     resting: Option<Stop>,
+    /// Seconds with the engine running so far, and the last sweep's time (`silent::MIN_RUNNING_S`).
+    running_s: f64,
+    swept: Option<f64>,
     /// The last sweep had values: no answer right after it is not taken for the vehicle asleep.
     answering: bool,
     /// What the adapter said in place of an answer, since the vehicle last answered ("CAN ERROR", "NO DATA").
@@ -1455,6 +1557,8 @@ impl Recorder {
             close_after: None,
             stop: None,
             resting: None,
+            running_s: 0.0,
+            swept: None,
             answering: false,
             silence: None,
             charger: false,
@@ -1684,6 +1788,14 @@ impl Recorder {
         if let Some(p) = self.part.take() {
             self.closed.push(p.close()?);
         }
+        if self.running_s >= crate::silent::MIN_RUNNING_S {
+            if let Some(m) = &mut self.modules {
+                // a file that cannot be written costs only that the next drive asks again: never the drive just recorded
+                if let Err(e) = m.keep_silent() {
+                    crate::audit::log(&format!("unanswered module data not kept: {e}"));
+                }
+            }
+        }
         Ok(std::mem::take(&mut self.closed))
     }
 
@@ -1769,6 +1881,12 @@ impl Recorder {
             self.answering = false;
         }
         s.rpm = s.values.iter().find(|v| v.0 == 0x0C).map(|v| v.1);
+        // (a gap of more than a few seconds is a stop or a lost link, not driving)
+        if let Some(last) = self.swept.replace(t) {
+            if s.running() == Some(true) && (0.0..5.0).contains(&(t - last)) {
+                self.running_s += t - last;
+            }
+        }
         s.notes.extend(self.gps_news());
         // a value read in turn that never answered in the first minute is no longer asked (ICA-87)
         if !turn.is_empty() {
@@ -5217,6 +5335,50 @@ mod tests {
         );
     }
 
+    /// ICA-269: one value that two modules answer to the same request (my truck's lock-up state, at the engine computer and
+    /// the transmission's) is watched at the first; under another name, or in another request, both are.
+    #[test]
+    fn one_value_at_two_modules_is_watched_once() {
+        let profiles = crate::vehicles::builtin();
+        let watched_at = |ident: &str, name: &str| {
+            let module = |tx: &str, kind: &str, ident: &str, name: &str| {
+                (
+                    format!("{tx}.toml"),
+                    format!(
+                        "format = 1\n[module]\nname = \"{kind}\"\ntx = 0x{tx}\nkind = \"{kind}\"\n\
+                         [[request]]\nservice = 0x22\nident = {ident}\n\
+                         [[request.value]]\nid = \"L{tx}\"\nname = \"{name}\"\nbyte = 0\nbits = 8\n"
+                    ),
+                )
+            };
+            let files = vec![
+                (
+                    "set.toml".to_string(),
+                    "format = 1\nname = \"twice\"\nmake = \"toyota\"\n\n[source]\nfrom = \"hand\"\n"
+                        .to_string(),
+                ),
+                module("700", "engine", "0x1F20", "Lock up state"),
+                module("701", "transmission", ident, name),
+            ];
+            let set = moddata::load_files(&files, "test", &profiles)
+                .unwrap()
+                .on_vehicle(&profiles, Some("toyota"));
+            fn never() -> Option<String> {
+                None
+            }
+            let pacer = Pacer::new(Instant::now, std::thread::sleep, never);
+            let md = Modules::new(set, Scope::default(), pacer);
+            assert_eq!(md.items.len(), 2, "both still read");
+            md.priority
+                .iter()
+                .map(|i| md.item(*i).0.module.tx)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(watched_at("0x1F20", "Lock up state"), [0x700]);
+        assert_eq!(watched_at("0x1F21", "Lock up state"), [0x700, 0x701]);
+        assert_eq!(watched_at("0x1F20", "Lock up command"), [0x700, 0x701]);
+    }
+
     /// ICA-265: a module whose requests never answer (the Tacoma's engine and transmission computers to service 21) is
     /// said once, as not answered on this vehicle, and all its requests are dropped with it; a module that answered and
     /// then went quiet still says it stopped answering. Each request is asked in turn twice over, as a recording does.
@@ -5339,6 +5501,34 @@ mod tests {
         assert!(
             md.asked.iter().all(|a| !a),
             "every request of both is dropped"
+        );
+
+        // ICA-269: remembered beside the vehicle's state, and after the third such drive left out of the next one, columns
+        // and all, while the module that answered stays
+        let dir = scratch("silent");
+        let state = dir.join("module-data.toml");
+        let beside = || crate::silent::Silent::beside(Some(&state));
+        let next = |set: &Loaded| {
+            let scope = Scope {
+                silent: beside(),
+                ..Default::default()
+            };
+            Modules::new(set.clone(), scope, Pacer::new(Instant::now, counted, never))
+        };
+        for drive in 0..3 {
+            assert_eq!(next(&md.set).items.len(), 9, "drive {drive}");
+            md.scope.silent = beside();
+            md.keep_silent().unwrap();
+        }
+        let after = next(&md.set);
+        assert_eq!(after.items.len(), 4);
+        assert!((0..4).all(|i| after.item(i).0.module.tx == 0x7E1));
+        assert_eq!(after.left_out.len(), 1, "one line: {:?}", after.left_out);
+        assert!(
+            after.left_out[0].starts_with("5 request(s) not answered on the last 3 drives")
+                && after.left_out[0].contains("(7E0 21 01, 21 02, 21 03, 21 04, 21 05)"),
+            "{:?}",
+            after.left_out
         );
     }
 

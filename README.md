@@ -1097,6 +1097,9 @@ Use in the speedometer check). Positions are shown only with `--position`, and w
 GPS on purpose: `icarus obd live ... --csv FILE --gps SOURCE`, or a recording with the GPS setting on, add latitude,
 longitude, GPS speed and elevation columns (empty while there is no fresh fix; elevation in meters, as every value in
 the file is metric, and shown in feet where US units are chosen). Nothing is sent anywhere.
+A vehicle that gives its barometric pressure gets one more column, "Elevation from barometric pressure (estimated)": it is
+rough. The pressure comes in whole kilopascals, so it moves in steps of about 300 feet, and it carries the day's weather
+(on my truck up to 270 feet off on average over a drive, 760 at worst): fit for a mountain pass, not for a grade.
 
 **Recording with GPS is a setting.** The Tools page's GPS source and Live data's "with GPS positions" are kept (in
 `~/.config/icarus/recording.toml`), and every recording follows them: the window's Record drive and `icarus record`, by
@@ -2027,7 +2030,12 @@ time through module data's gates and pacer. Each module request's raw answer is 
 values, so `icarus record redecode` decodes an old drive again once the set is improved. A module that leaves three
 reads in a row unanswered is asked nothing more that drive, and all its requests go with it, said in one line: "not
 answered on this vehicle" for those that never answered (the standard values were answering, so the vehicle was
-awake), and "stopped answering (ignition off?)" for those that answered before. Each part file begins with
+awake), and "stopped answering (ignition off?)" for those that answered before. A request that got no answer on three
+drives in a row (five minutes or more with the engine running) is left out of the next recordings, its columns too, and
+said in one line at the start. It is asked again after 30 days, or when the set is imported again; one answer forgets it.
+The count is in the vehicle's `Definitions/module-data-silent.toml`; delete the file to have everything asked again.
+Module values are read just after the standard ones of their row (about a quarter of a second), and the row's time is its
+start: allow for that when setting two values against each other. Each part file begins with
 `#` lines in one order: the adapter, the vehicle's garage folder name (never the VIN), the module-data set, the
 calibration the modules reported when it connected (`# calibration:`, "Comparing drives"), when the part began, the
 tank it runs on (a fuel line worked out when the file is read goes here too), the GPS (`# gps:`: the GPS followed and
