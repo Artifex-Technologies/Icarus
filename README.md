@@ -486,7 +486,8 @@ recorded"). A recording that names no calibration is left out of `--by-calibrati
 ### Full-throttle stretches
 
 ```sh
-icarus logs wot drive.csv [--pedal 90] [--throttle 70] [--margin 0.03]
+icarus logs wot drive.csv [--vin VIN] [--pedal 90] [--throttle 70] [--margin 0.03]
+icarus garage pedal 62     # what this vehicle's pedal reads when it counts as floored, in place of 90; "off" forgets it
 ```
 
 Each full-throttle stretch of a drive, with the lambda the engine computer aimed for (commanded lambda) beside what each
@@ -496,10 +497,12 @@ throttle the engine runs on its tables, richer than 1.00 on purpose; measured la
 the fuel delivered fell short of what the tables asked for.
 
 - **A stretch** is the rows in a row with the accelerator pedal at 90 % or more, or the throttle position at 70 % or
-  more, for a second or longer (a gap of more than 2 s between rows ends one). Either counts: the engine computer may
+  more, for a second or longer (90 % unless the vehicle has its own figure, `icarus garage pedal`; a gap of more than 2 s between rows ends one). Either counts: the engine computer may
   hold the throttle plate short of wide open with the pedal on the floor, and a pedal sensor need not read 90 % there
   (the value is a share of the sensor's 5 V). Each stretch says the throttle the engine computer gave and the pedal;
-  a drive with no stretch says the highest of each, so the bar can be set (`--pedal 75`). A recording without a pedal
+  a drive with no stretch says the highest of each, so the bar can be set (`--pedal 75` for one look, `icarus garage pedal 62` for the vehicle, kept in its
+  `gearing.toml`; the Logs page and `dyno log` go by it too; `--vin` for an old recording
+  that names no vehicle). A recording without a pedal
   column is looked at by the throttle alone, and says so.
 - **The rules count rows**, so they hold at two rows a second (what I record at) as at ten. The first two rows of a
   stretch are not judged (the mixture and the sensor are catching up with the pedal). A bank is flagged **LEAN** only
@@ -879,6 +882,8 @@ recorder stop 300 rpm short of it and leaves points near it out; it cannot stop 
 start with no limit saved unless I say `--no-limit`, and then warns. `--seconds` is held to 1 to 300. A speed from GPS or from
 the vehicle is used for the whole pull, never mixed. The test pulls are simulated with the same force model the analysis
 uses, so they check the arithmetic, not the physics: repeat real runs agreeing within their bands is still to be shown.
+`log` takes a pull where the throttle reads 70 % or the pedal 90 %, or the vehicle's own pedal figure (`icarus garage
+pedal`); with none found it says whether the engine speed never climbed that way or it did short of full throttle.
 
 - The vehicle's weight with driver and fuel, frontal area, drag coefficient and rolling resistance are entered once and kept
   per vehicle in `dyno.toml` in its folder (the Tools page's Rough dyno card enters them too).

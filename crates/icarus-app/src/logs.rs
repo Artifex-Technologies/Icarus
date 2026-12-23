@@ -780,7 +780,11 @@ impl Logs {
                     });
                     self.tuning = series.as_ref().ok().map(|s| {
                         (
-                            wot::of_series(s, wot::Options::default()),
+                            // floored as the recording's own vehicle reads it (ICA-270)
+                            wot::of_series(
+                                s,
+                                wot::Options::of_recording(Some(p), &t).unwrap_or_default(),
+                            ),
                             drivetrain.and_then(Result::err),
                         )
                     });

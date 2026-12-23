@@ -10,7 +10,8 @@
 //! Either one counts: a drive-by-wire engine computer may hold the throttle plate short of wide open with the pedal on
 //! the floor, and a pedal sensor need not read 90 % there (the value is a share of the sensor's 5 V), so the throttle
 //! the engine computer gave and the pedal are both said for every stretch, and the highest of each when no stretch is
-//! found.
+//! found. What the pedal reads on the floor is kept per vehicle (`derived::Gearing::full_pedal`, `icarus garage pedal`,
+//! ICA-270) and used in place of `FULL_PEDAL` for its recordings.
 //!
 //! Every rule counts rows as well as seconds, so it holds at two rows a second as at ten. The first `SETTLE_ROWS` rows
 //! of a stretch and its first `SETTLE_S` are not judged (the mixture and the sensor are still catching up with the
@@ -65,6 +66,24 @@ impl Default for Options {
             pedal: FULL_PEDAL,
             margin: LEAN_MARGIN,
         }
+    }
+}
+
+impl Options {
+    /// The defaults with the pedal reading that counts as floored on the vehicle whose folder is `dir`
+    /// (`derived::Gearing::full_pedal`), when it has one. A file that does not read is said, never taken as empty.
+    pub fn of_vehicle(dir: Option<&std::path::Path>) -> Result<Options, String> {
+        let d = Options::default();
+        let own = dir.map(crate::derived::load).transpose()?;
+        Ok(Options {
+            pedal: own.and_then(|g| g.full_pedal).unwrap_or(d.pedal),
+            ..d
+        })
+    }
+
+    /// `of_vehicle` for the vehicle a recording is of (`trip::vehicle_dir_of`).
+    pub fn of_recording(path: Option<&std::path::Path>, text: &str) -> Result<Options, String> {
+        Options::of_vehicle(super::trip::vehicle_dir_of(path, text).as_deref())
     }
 }
 
@@ -160,6 +179,12 @@ pub struct Summary {
     pub lacking: Vec<&'static str>,
 }
 
+/// Under this pedal reading (percent) nothing is said of a sensor that stops short: no pedal on the floor reads less.
+pub const FLOORED_AT_LEAST: f64 = 50.0;
+/// The pedal's own figure, and how to keep it.
+pub const PEDAL_ADVICE: &str = "If the pedal was on the floor in this drive, its sensor reads less there than Icarus looks \
+    for: `icarus garage pedal 62` keeps this vehicle's own figure (a little under the highest it reads floored)";
+
 /// What a recording with neither column lacks.
 pub const NO_TRIGGER: &str = "accelerator pedal or throttle position";
 
@@ -182,6 +207,14 @@ impl Summary {
                  pedal column, so the throttle alone is looked at"
             ),
         }
+    }
+
+    /// What to do when the pedal was floored and yet no stretch was found: its sensor may stop short of the figure looked
+    /// for. Said when it went at least halfway (a gentle drive needs no such advice).
+    pub fn pedal_advice(&self) -> Option<String> {
+        self.top_pedal
+            .filter(|t| (FLOORED_AT_LEAST..self.options.pedal).contains(t))
+            .map(|_| PEDAL_ADVICE.to_string())
     }
 
     /// How far the pedal and the throttle went: "the pedal reached 41 % and the throttle 18 % at most".
@@ -516,9 +549,12 @@ pub fn words(name: &str, w: &Summary) -> String {
     }
     if w.stretches.is_empty() {
         o.push_str(&format!(
-            "No full-throttle stretch in this drive ({}); {}.\n",
+            "No full-throttle stretch in this drive ({}); {}.{}\n",
             w.rule(),
-            w.reached()
+            w.reached(),
+            w.pedal_advice()
+                .map(|a| format!(" {a}."))
+                .unwrap_or_default()
         ));
         return o;
     }
@@ -622,9 +658,12 @@ pub fn lines(w: &Summary, speed: &dyn Fn(f64, f64) -> String) -> Vec<(String, bo
     if w.stretches.is_empty() {
         return vec![(
             format!(
-                "No full-throttle stretch in this drive ({}); {}.",
+                "No full-throttle stretch in this drive ({}); {}.{}",
                 w.rule(),
-                w.reached()
+                w.reached(),
+                w.pedal_advice()
+                    .map(|a| format!(" {a}."))
+                    .unwrap_or_default()
             ),
             false,
         )];

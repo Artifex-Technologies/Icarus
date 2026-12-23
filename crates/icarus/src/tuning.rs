@@ -11,13 +11,16 @@ use icarus_obd::drivelog::{self, compare, onmap, preview, wot};
 use icarus_obd::{calibration, derived};
 
 pub const WOT_USAGE: &str =
-    "usage: icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]   (a recording's path, or its file name in the logs folders)";
+    "usage: icarus logs wot FILE [--vin VIN] [--pedal 90] [--throttle 70] [--margin 0.03]   (a recording's path, or its file name in the logs folders)";
 pub const DERIVED_USAGE: &str = "usage: icarus logs derived FILE [--vin VIN]";
 pub const HISTOGRAM_USAGE: &str = "usage: icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits 10] [--clamp]
    FILE: a recording's path, or its file name in the logs folders. TABLE: a map or a curve of the definition, by its title.
    --x, --y: the recording's column that goes along the table's columns and along its rows (\"engine speed\"; enough of the name to fit one column).
    --value: the column to average in each cell (\"total fuel trim, bank 1\"); left out, the readings are only counted.
    --min-hits: the fewest readings a cell's average is given for. --clamp: count the readings past the ends of the axes in the edge cells.";
+const PEDAL_USAGE: &str = "usage: icarus garage pedal [VIN] PERCENT    what the accelerator pedal reads (live data's \"Accelerator pedal position D\") once it counts as floored
+       icarus garage pedal [VIN]            what is kept
+       icarus garage pedal [VIN] off        forget it: 90 % counts again";
 const GEARS_USAGE: &str = "usage: icarus garage gears [VIN] FIRST SECOND... [--axle 3.91] [--tire 265/70R17] [--revs-per-mile 640]   (each forward gear's ratio, first gear first, from the service manual)
        icarus garage gears [VIN]        what is entered
        icarus garage gears [VIN] off    forget it";
@@ -60,7 +63,15 @@ pub fn cmd_wot(args: &crate::Args) -> Result<(), String> {
             })
             .transpose()
     };
-    let d = wot::Options::default();
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // what counts as floored on the recording's own vehicle (ICA-270)
+    let d = match args.opt("vin") {
+        Some(v) => {
+            let vin = icarus_obd::vin::decode(v)?.vin;
+            wot::Options::of_vehicle(Some(&icarus_obd::fuel::which_vehicle(Some(&vin))?.1))?
+        }
+        None => wot::Options::of_recording(Some(&path), &text)?,
+    };
     let options = wot::Options {
         throttle: number(
             "throttle",
@@ -321,6 +332,50 @@ pub fn compare_by_calibration(
     Ok(())
 }
 
+/// `icarus garage pedal [VIN] ...` (ICA-270): what the pedal reads when it counts as floored on this vehicle, for the
+/// full-throttle stretches (`logs wot`, the Drive logs page) and the pulls (`dyno log`).
+pub fn cmd_pedal(a: &[String]) -> Result<(), String> {
+    let (vin, dir, rest) = vehicle(a, "pedal")?;
+    let kept = |g: Option<f64>| match g {
+        Some(p) => format!("{vin}: the pedal counts as floored from {p} % on."),
+        None => format!(
+            "{vin}: no figure of its own: the pedal counts as floored from {:.0} % on.",
+            wot::FULL_PEDAL
+        ),
+    };
+    let new = match rest {
+        [] => {
+            let g = dir.as_deref().map(derived::load).transpose()?;
+            println!("{}", kept(g.and_then(|g| g.full_pedal)));
+            return Ok(());
+        }
+        [w] if w == "off" => None,
+        [w] => Some(
+            w.trim_end_matches('%')
+                .parse::<f64>()
+                .map_err(|_| format!("{w:?} is not a percentage\n{PEDAL_USAGE}"))?,
+        ),
+        _ => return Err(PEDAL_USAGE.into()),
+    };
+    icarus_obd::guest::writes("the vehicle's pedal figure")?;
+    let dir = match (dir, new) {
+        (Some(d), _) => d,
+        // nothing kept, nothing to forget
+        (None, None) => {
+            println!("{}", kept(None));
+            return Ok(());
+        }
+        (None, Some(_)) => icarus_obd::garage::ensure(&vin)
+            .map_err(|e| format!("{vin}: its folder could not be made: {e}"))?,
+    };
+    let (g, path) = derived::update(&dir, |g| {
+        g.full_pedal = new;
+        Ok(())
+    })?;
+    println!("{}\n({})", kept(g.full_pedal), path.display());
+    Ok(())
+}
+
 /// `icarus garage gears [VIN] ...`: the vehicle's gear ratios, as entered from its service manual.
 pub fn cmd_gears(a: &[String]) -> Result<(), String> {
     let (vin, dir, rest) = vehicle(a, "gears")?;
@@ -340,7 +395,20 @@ pub fn cmd_gears(a: &[String]) -> Result<(), String> {
     if args.pos == ["off"] {
         // a guest session changes nothing kept for any vehicle (ICA-172)
         icarus_obd::guest::writes("the vehicle's gearing")?;
-        if let Some(d) = &dir {
+        // the pedal's figure is not gearing: it stays
+        let pedal = dir
+            .as_deref()
+            .and_then(|d| derived::load(d).ok())
+            .and_then(|g| g.full_pedal);
+        if let (Some(d), Some(_)) = (&dir, pedal) {
+            derived::update(d, |g| {
+                *g = derived::Gearing {
+                    full_pedal: pedal,
+                    ..Default::default()
+                };
+                Ok(())
+            })?;
+        } else if let Some(d) = &dir {
             match std::fs::remove_file(d.join(derived::FILE)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

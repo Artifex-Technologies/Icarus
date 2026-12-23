@@ -105,6 +105,11 @@ pub struct Gearing {
     /// The tire maker's revolutions per mile, in place of the figure worked out from the size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revs_per_mile: Option<f64>,
+    /// What the accelerator pedal reads (standard value 49, percent) once it counts as pressed to the floor on this
+    /// vehicle (ICA-270): the value is a share of the sensor's 5 V, and many a sensor stops near 70 % there. An older
+    /// Icarus keeps the key as one of my own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_pedal: Option<f64>,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -112,7 +117,8 @@ pub struct Gearing {
 const HEAD: &str = "# Icarus: this vehicle's gearing, entered from its service manual (never guessed), for the gear in use worked out\n\
 # from engine speed and road speed. transmission = each forward gear's ratio, first gear first; axle = the axle ratio in\n\
 # it now (left out: the one saved with the tires); tire = the tire on it now (left out: the installed tire saved with the\n\
-# tires); revs_per_mile = the tire maker's figure (optional). Keys of your own are kept when Icarus saves; comments other\n\
+# tires); revs_per_mile = the tire maker's figure (optional); full_pedal = what the accelerator pedal reads, in\n\
+# percent, when it counts as floored (icarus garage pedal). Keys of your own are kept when Icarus saves; comments other\n\
 # than these lines are not. On this computer only.\n";
 
 impl Gearing {
@@ -148,13 +154,20 @@ impl Gearing {
                 ));
             }
         }
+        if let Some(p) = self.full_pedal {
+            if !(p.is_finite() && (30.0..=100.0).contains(&p)) {
+                return Err(format!(
+                    "full_pedal = {p}: what the pedal reads pressed to the floor, 30 to 100 percent"
+                ));
+            }
+        }
         if let Some(t) = &self.tire {
             icarus_core::tires::Tire::parse(t).map_err(|e| format!("tire: {e}"))?;
         }
         Ok(())
     }
 
-    /// Nothing entered.
+    /// No gearing entered (the pedal's figure, `full_pedal`, is not gearing).
     pub fn is_empty(&self) -> bool {
         self.transmission.is_empty()
             && self.axle.is_none()
