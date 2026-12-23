@@ -291,6 +291,20 @@ fn related(ids: Ids, (tx, ext): (u32, Option<u8>), (rx, rx_ext): (u32, Option<u8
 }
 
 /// Reads a bus log down to its diagnostic exchanges.
+/// Frames enough that a whole bus always has some beginning with 08-0F and with 33 or more.
+const CUT_FRAMES: usize = 1000;
+
+/// Whether a log looks written by the adapter reader Icarus had before 2026-11-14, which took each frame's first byte for
+/// a message's length: 08-0F and 33 and up were dropped, the others cut to it (ICA-271).
+fn cut_short(frames: &[BusFrame]) -> bool {
+    frames.len() >= CUT_FRAMES
+        && frames.iter().any(|f| !diagnostic(f.ids, f.id))
+        && !frames
+            .iter()
+            .filter_map(|f| f.data.first())
+            .any(|b| (0x08..=0x0F).contains(b) || *b >= 0x33)
+}
+
 pub fn read(text: &str) -> Result<Read, String> {
     let mut frames = Vec::new();
     let (mut lines, mut last) = (0usize, 0.0);
@@ -307,6 +321,7 @@ pub fn read(text: &str) -> Result<Read, String> {
         );
     }
     let total = frames.len();
+    let cut = cut_short(&frames);
     // candump -l (and -t a) writes the computer's clock, seconds since 1970; icarus bus watch counts from 0
     let first = frames.iter().map(|f| f.at).fold(f64::INFINITY, f64::min);
     let epoch = (first >= EPOCH_TIMES).then_some(first);
@@ -447,6 +462,14 @@ pub fn read(text: &str) -> Result<Read, String> {
         frames.len(),
         ex.len()
     )];
+    if cut {
+        notes.push(
+            "this log looks cut short: not one of its frames begins with 08 to 0F or with 33 or more, as a whole bus's \
+             always do. Icarus wrote its logs so before 2026-11-14 (a frame cut or dropped by its first byte): what is \
+             missing here says nothing of the vehicle"
+                .into(),
+        );
+    }
     if broken > 0 {
         notes.push(format!(
             "{broken} diagnostic frame(s) that did not fit a message (a part lost or repeated)"
@@ -475,6 +498,31 @@ pub fn read(text: &str) -> Result<Read, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ICA-271: a whole-bus log from before 2026-11-14 is known by what it cannot hold.
+    #[test]
+    fn a_log_cut_by_first_byte_is_said() {
+        let log = |other: u8| -> String {
+            (0..1200)
+                .map(|i| {
+                    let first = if i == 700 { other } else { 0x02 };
+                    format!("{:.3}  0B4  {first:02X} 00 1A\n", i as f64 * 0.01)
+                })
+                .collect()
+        };
+        let said = |text: &str| {
+            let r = read(text).unwrap();
+            r.notes.iter().any(|n| n.contains("looks cut short"))
+        };
+        assert!(said(&log(0x07)));
+        assert!(!said(&log(0x33)) && !said(&log(0x0A)));
+        let short: String = log(0x07)
+            .lines()
+            .take(900)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(!said(&short), "too few frames to tell");
+    }
 
     /// A bus log as `icarus bus watch --raw` prints it, with the watch's own words in between (made-up identifiers).
     const LOG: &str = "watching for 60 s (Ctrl+C stops); nothing is sent onto the bus...

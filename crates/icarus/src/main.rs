@@ -4991,6 +4991,10 @@ fn bus_watch(
         printed = an.logged;
         start.elapsed().as_secs_f64() < secs && !actuator::interrupted()
     };
+    if raw {
+        println!("# began: {}", icarus_obd::report::now());
+        println!("# private: a vehicle can send its VIN on the bus by itself, so this file stays out of repositories");
+    }
     eprintln!("watching for {secs} s (Ctrl+C stops); nothing is sent onto the bus...");
     // the watch's result is kept until the frames are saved: a watch that fails (an unplugged adapter) saves what it got
     let ended: Result<String, String> = (|| {
@@ -5056,7 +5060,11 @@ fn bus_watch(
             );
         }
     }
-    let ended = ended?;
+    // a watch that broke off still gives its table, and then says so
+    let (ended, broke) = match ended {
+        Ok(e) => (e, None),
+        Err(e) => (format!("ended early: {e}"), Some(e)),
+    };
     let now = start.elapsed().as_secs_f64();
     println!(
         "\n{} frames{}, {} IDs ({ended}). Bytes that changed in the last second are marked *; IDs whose last frame was CAN FD are marked FD:",
@@ -5090,11 +5098,14 @@ fn bus_watch(
             format!("{id:03X}")
         };
         println!(
-            "  {shown:>8}{}  {:7.1} Hz  {:>7}  {}",
+            "  {shown:>8}{}  {:7.1} Hz  {:>7}  {}{}",
             if s.fd { " FD" } else { "   " },
-            s.hz(),
+            s.hz(now),
             s.count,
-            bytes.join(" ")
+            bytes.join(" "),
+            s.burst(now)
+                .map(|(a, b)| format!("  (only from {a:.1} s to {b:.1} s)"))
+                .unwrap_or_default()
         );
     }
     if let Some(d) = &dbc {
@@ -5151,7 +5162,10 @@ fn bus_watch(
             println!("  {l}");
         }
     }
-    Ok(an)
+    match broke {
+        Some(e) => Err(e),
+        None => Ok(an),
+    }
 }
 
 /// `icarus learn`: nothing to or from a key module of `fence` (`fence::current`) is learned or written down.

@@ -50,8 +50,15 @@ A Y-splitter on the OBD port carries both: the other tool on one branch, an adap
 only. `icarus bus watch --adapter /dev/ttyUSB0 --raw --seconds 600 > drive.log` (an OBDLink EX or another STN adapter
 in monitor mode), or `candump -l can0` on a CAN interface. Then `icarus import buslog drive.log`. A `candump -l` log
 holds the computer's clock: the transcript's `clock_utc` is that clock (UTC) for each request, and `time_s` counts from
-the log's first frame. `icarus bus watch --raw` holds no time of day: `time_s` counts from when watching began and
-`clock_utc` stays empty.
+the log's first frame. `icarus bus watch --raw` begins with a `# began:` line (the local time watching began); its
+`time_s` counts from there and `clock_utc` stays empty.
+
+Two things to know when reading a whole-bus log:
+- **Times.** An adapter hands frames over in batches, over USB as over Bluetooth, and each frame gets the time its batch
+  came: on my truck 16 to 25 ms at a time. The order is right; a gap or a rate under about 50 ms is the batch's, not the bus's.
+  A watch shorter than a second holds only about half of what the bus sent in it.
+- **Logs from before 2026-11-14** are cut short by a fault fixed that day: frames were dropped or shortened by their first
+  byte. `icarus import buslog` says so when a log looks like one.
 
 ## What is kept (privacy)
 

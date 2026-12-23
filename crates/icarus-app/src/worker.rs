@@ -298,7 +298,7 @@ pub(crate) fn view(
                 (
                     *id,
                     s.count,
-                    s.hz(),
+                    s.hz(now),
                     s.data.clone(),
                     s.changed_at
                         .iter()
