@@ -279,6 +279,37 @@ pub struct Trip {
     pub hardest_brake: Option<Moment>,
     /// None without fuel rate or mass air flow.
     pub fuel: Option<Fuel>,
+    pub pace: Option<Pace>,
+}
+
+/// How fast a recording was made (ICA-118): worked out from its rows, so an older one has it too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace {
+    /// Rows a second, the time between rows further apart than `GAP_S` left out.
+    pub rows_a_second: f64,
+    /// Numbers in a row, on average, the time and the GPS's own not counted.
+    pub values_a_row: f64,
+}
+
+/// `s`'s pace; None with no two rows close together.
+pub fn pace(s: &Series) -> Option<Pace> {
+    let steps = || {
+        s.t.windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|dt| *dt > 0.0 && *dt <= GAP_S)
+    };
+    let seconds: f64 = steps().sum();
+    let values: usize = s
+        .names
+        .iter()
+        .zip(&s.cols)
+        .filter(|(n, _)| !n.to_lowercase().starts_with("gps"))
+        .map(|(_, c)| c.iter().flatten().count())
+        .sum();
+    (seconds > 0.0).then(|| Pace {
+        rows_a_second: steps().count() as f64 / seconds,
+        values_a_row: values as f64 / s.t.len() as f64,
+    })
 }
 
 impl Trip {
@@ -598,6 +629,7 @@ pub fn of_series(s: &Series, basis: &Basis) -> Option<Trip> {
         hardest_accel,
         hardest_brake,
         fuel,
+        pace: pace(s),
     })
 }
 
@@ -752,6 +784,12 @@ pub fn lines(t: &Trip) -> Vec<String> {
         speeds.push_str(&format!("; top {top:.0} mph"));
     }
     v.push(format!("{speeds}."));
+    if let Some(p) = t.pace {
+        v.push(format!(
+            "Recorded at {:.1} rows a second, {:.0} numbers in a row on average.",
+            p.rows_a_second, p.values_a_row
+        ));
+    }
     if t.implausible > 0 || t.out_of_order > 0 {
         let mut parts = vec![];
         if t.implausible > 0 {
@@ -1279,6 +1317,25 @@ mod tests {
             b.fuel.note.contains("does not read") && b.fuel.each.is_empty(),
             "{}",
             b.fuel.note
+        );
+    }
+
+    /// ICA-118: two rows a second with a stop in the recording; the empty cells and the GPS's columns are not counted.
+    #[test]
+    fn the_pace_of_a_recording_comes_from_its_rows() {
+        let text = "time_s,Vehicle speed [km/h],Engine speed [rpm],GPS speed [mph]\n\
+                    0,10,900,6\n0.5,10,,6\n1,10,900,6\n100,10,,6\n100.5,10,900,6\n";
+        let s = series(text).unwrap();
+        let p = pace(&s).unwrap();
+        assert!((p.rows_a_second - 2.0).abs() < 1e-9, "{p:?}");
+        assert!((p.values_a_row - 1.6).abs() < 1e-9, "{p:?}");
+        let t = of_series(&s, &Basis::as_read("a test")).unwrap();
+        assert!(
+            lines(&t).contains(
+                &"Recorded at 2.0 rows a second, 2 numbers in a row on average.".to_string()
+            ),
+            "{:?}",
+            lines(&t)
         );
     }
 }

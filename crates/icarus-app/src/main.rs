@@ -3737,6 +3737,19 @@ impl App {
                 .weak(),
             );
         });
+        // ICA-118: how fast the values come, all of them together
+        if let Some(r) = readings_a_second(&self.history) {
+            let fresh = self
+                .reading_seen
+                .values()
+                .any(|t| t.elapsed() < std::time::Duration::from_secs(3));
+            if fresh {
+                ui.label(RichText::new(format!("{r:.1} readings a second")).weak())
+                    .on_hover_text(
+                        "All the values together, over the last five seconds. Fewer values chosen come more often each.",
+                    );
+            }
+        }
         // ICA-218: the module values read every sweep, and the rows a second once known
         if let Some(r) = &self.recording {
             for line in &r.said {
@@ -6617,6 +6630,41 @@ fn card(ui: &mut egui::Ui, pal: &theme::Palette, title: &str, body: impl FnOnce(
             body(ui);
         });
     ui.add_space(8.0);
+}
+
+/// The readings a second over the last `PACE_S` of the live values, every value's together (ICA-118). None until they
+/// have come for a second.
+fn readings_a_second(history: &HashMap<u8, VecDeque<(f64, f64)>>) -> Option<f64> {
+    const PACE_S: f64 = 5.0;
+    let at = || history.values().flatten().map(|r| r.0);
+    let last = at().fold(f64::MIN, f64::max);
+    let within = || at().filter(|t| *t > last - PACE_S);
+    let first = within().fold(f64::MAX, f64::min);
+    // the first round of values marks the beginning: what came after it is counted
+    let n = within().filter(|t| *t > first).count();
+    (last - first >= 1.0).then(|| n as f64 / (last - first))
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    #[test]
+    fn live_readings_are_counted_over_the_last_five_seconds() {
+        let mut h: HashMap<u8, VecDeque<(f64, f64)>> = HashMap::new();
+        assert_eq!(readings_a_second(&h), None);
+        // two values, four times a second for ten seconds; an older, slower stretch before it does not count
+        for i in 0..40 {
+            let t = 100.0 + f64::from(i) * 0.25;
+            h.entry(0x0C).or_default().push_back((t, 800.0));
+            h.entry(0x0D).or_default().push_back((t, 0.0));
+        }
+        h.entry(0x05).or_default().push_back((3.0, 80.0));
+        let r = readings_a_second(&h).unwrap();
+        assert!((r - 8.0).abs() < 1e-9, "{r}");
+        h.values_mut().for_each(|v| v.truncate(2));
+        assert_eq!(readings_a_second(&h), None, "not for a second yet");
+    }
 }
 
 /// A CAN ID as written: three digits for 11-bit, eight for 29-bit.
