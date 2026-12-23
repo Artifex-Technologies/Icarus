@@ -49,7 +49,7 @@ pub struct Profile {
     #[serde(default, deserialize_with = "codes_from")]
     pub codes: BTreeMap<String, Vec<CodeMeaning>>,
     /// CAN IDs the maker's modules send on the bus without being asked (wheel speeds, the gear, the doors), by their hex
-    /// ID: `[bus]` with `"0B4" = "wheel speeds"`; the Bus page shows the name beside the ID (`bus_names`).
+    /// ID: `[bus]` with `"0AA" = "wheel speeds"`; the Bus page shows the name beside the ID (`bus_names`).
     #[serde(default)]
     pub bus: BTreeMap<String, String>,
     /// Actuator tests (`[[test]]` entries; see `actuator`).

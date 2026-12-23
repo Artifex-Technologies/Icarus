@@ -913,3 +913,19 @@ fn a_median_and_the_bands_in_words() {
     assert_eq!(Change::Down(3, 2).words(), "3-2 downshift");
     assert_eq!(Change::LockOff(None).words(), "lock-up off");
 }
+
+/// ICA-268: the knock values had no unit before, and degrees since: one column either way, so the drives before a change
+/// of tune are pooled with the ones after it. Any other column keeps its name.
+#[test]
+fn knock_columns_with_and_without_their_unit_are_one() {
+    let unit = "Knock feedback value (700 22 105C) [°]";
+    for old in [
+        "Knock feedback value (700 22 105C)",
+        "Knock feedback value (700 22 105C) []",
+        unit,
+    ] {
+        assert_eq!(super::pooled_name(old), unit);
+    }
+    let other = "Knock feedback value (7E0 21 01)";
+    assert_eq!(super::pooled_name(other), other);
+}
