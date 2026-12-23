@@ -1082,7 +1082,7 @@ pub struct SimBus {
 impl SimBus {
     /// Puts a module with a clock on the bus (ICA-152): requests to `timed.tx` go to it, not to the simulated car, and
     /// its answers come back from `timed.rx` at scaled real times (each frame's `at` is when it was released, in seconds
-    /// from the module's start), a silent module taking the whole of a `recv`'s timeout. Single-frame requests only.
+    /// from the module's start), a silent module taking the whole of a `recv`'s timeout.
     pub fn with_timed(mut self, timed: crate::simtime::Timed) -> SimBus {
         self.timed = Some(timed);
         self
@@ -1166,6 +1166,10 @@ impl SimBus {
 
     /// The module's answers to a whole request on `to`.
     fn answer(&mut self, to: u32, ext: Option<u8>, req: &[u8]) {
+        if let Some(t) = self.timed.as_mut().filter(|t| t.tx == to) {
+            t.request(req);
+            return;
+        }
         let functional = to == self.car.functional() && ext.is_none();
         // other nodes on the bus while a tester present is answered (`SimCar::with_chatter`, `with_chatter_once`): a raw
         // interface hears them all
@@ -1200,7 +1204,10 @@ impl SimBus {
 
     /// The module's flow control to a long request from the tester.
     fn flow_control(&mut self, to: u32, ext: Option<u8>) {
-        let from = self.car.answer_id_of(to);
+        let from = match self.timed.as_ref().filter(|t| t.tx == to) {
+            Some(t) => t.rx,
+            None => self.car.answer_id_of(to),
+        };
         for _ in 0..self.waits {
             self.out.extend(Self::control(from, ext, 0x31, 0, 0));
         }
@@ -1240,15 +1247,6 @@ impl Frames for SimBus {
         // a mis-set interface: the frame is an error on the bus, heard by no module, and reported back
         if let Some((_, t)) = self.failing.filter(|(ok, _)| self.sent.len() > *ok) {
             self.trouble = Some(t);
-            return Ok(());
-        }
-        if let Some(t) = self.timed.as_mut().filter(|t| t.tx == f.id) {
-            if let Some(&pci) = f.data.first() {
-                let n = (pci & 0x0F) as usize;
-                if pci >> 4 == 0 && n > 0 && f.data.len() > n {
-                    t.request(&f.data[1..=n]);
-                }
-            }
             return Ok(());
         }
         let ext = match self.car.gateway() {

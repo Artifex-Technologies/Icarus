@@ -75,9 +75,24 @@ impl Reply {
     }
 }
 
+/// What a backend that keeps its own sessions, lock and boot mode (`Backend::whole`) does with a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whole {
+    /// It keeps none of its own: the timed module's are used.
+    NotMine,
+    /// It says nothing.
+    Silent,
+    Answer(Reply),
+}
+
 /// The services the timed module hands on: the work behind 31, 34, 35, 36, 37 and the like.
 pub trait Backend {
     fn handle(&mut self, request: &[u8]) -> Reply;
+    /// Every request at its virtual time, for a backend that is a whole module (`progecu::ProgEcu`): the timed module then
+    /// only keeps the clock (the answer after half of P2, "response pending" and "busy" while it works).
+    fn whole(&mut self, _now: Duration, _request: &[u8]) -> Whole {
+        Whole::NotMine
+    }
     /// The session was dropped by S3 (or by a change to the default session).
     fn session_dropped(&mut self) {}
     /// Services that need the extended session (the identity reads, 22, do not).
@@ -198,6 +213,11 @@ impl TimedEcu {
             self.put(quick, vec![0x7F, sid, 0x21]);
             return;
         }
+        match self.backend.whole(now, req) {
+            Whole::NotMine => {}
+            Whole::Silent => return,
+            Whole::Answer(r) => return self.answer(now, sid, r),
+        }
         match sid {
             0x10 => {
                 let sub = req.get(1).copied().unwrap_or(0) & 0x7F;
@@ -245,26 +265,34 @@ impl TimedEcu {
             }
             _ => {
                 let r = self.backend.handle(req);
-                let first = quick;
-                let done = now + r.busy.max(self.profile.times.p2 / 2);
-                if done > first {
-                    let gap = self
-                        .profile
-                        .pending_gap
-                        .unwrap_or(self.profile.times.p2_star.mul_f64(0.75))
-                        .max(Duration::from_millis(1));
-                    let mut t = first;
-                    // a busy of hours at a 1 ms gap would queue millions of entries: a request gets at most MAX_PENDING
-                    let mut n = 0;
-                    while t < done && n < MAX_PENDING {
-                        self.put(t, vec![0x7F, sid, 0x78]);
-                        t += gap;
-                        n += 1;
-                    }
-                }
-                self.busy_until = done;
-                self.put(done, r.data);
+                self.answer(now, sid, r);
             }
+        }
+    }
+
+    /// Queues a service's answer, with "response pending" while the work goes on.
+    fn answer(&mut self, now: Duration, sid: u8, r: Reply) {
+        let first = now + self.profile.times.p2 / 2;
+        let done = now + r.busy.max(self.profile.times.p2 / 2);
+        if done > first {
+            let gap = self
+                .profile
+                .pending_gap
+                .unwrap_or(self.profile.times.p2_star.mul_f64(0.75))
+                .max(Duration::from_millis(1));
+            let mut t = first;
+            // a busy of hours at a 1 ms gap would queue millions of entries: a request gets at most MAX_PENDING
+            let mut n = 0;
+            while t < done && n < MAX_PENDING {
+                self.put(t, vec![0x7F, sid, 0x78]);
+                t += gap;
+                n += 1;
+            }
+        }
+        self.busy_until = done;
+        // work that never ends has no last answer
+        if !r.data.is_empty() {
+            self.put(done, r.data);
         }
     }
 

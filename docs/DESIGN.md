@@ -672,7 +672,7 @@ path; the entry that does (M9) must call it before the first frame, as the flow 
   simulator, and every test that does not ask for a clock, answers as before.
 - **Not done**: no real family, no CLI or window entry (nothing reaches a real `Target`); the bench ECU's own `sim:bench`
   answers are as they were (the flash simulator is its own made-up ECU, `FlashEcu`, not `SimCar`'s `BenchEcu`, whose services
-  stay refused); `SimCar`'s answers stay instant (the timed module sits beside it on the link); the same-hardware family list
+  stay refused); the write path runs against `FlashEcu` only, not yet against the fuller `ProgEcu` (ICA-151); `SimCar`'s answers stay instant (the timed module sits beside it on the link); the same-hardware family list
   stays an inference until ICA-197 and ICA-193; the rehearsal question (one spare's whole backup onto another) waits for my
   answer.
 
@@ -1520,7 +1520,41 @@ trying the bench rules before a real one is on my bench. The rules it keeps:
    simulated vehicle's own. Three of its codes are SAE J2012's own; B2799 is in the range J2012 leaves to the maker,
    and its meaning (the engine immobilizer system) is Toyota's.
 
-The programming side (sessions, security access, erasing and downloading, boot mode) is not in it. What a failed outside-tool task leaves behind is: `fault=sag|interrupted-read|eeprom|boot` (ICA-196), with `vin=truck` and `cal=other` beside them for ICA-195.
+The programming side is a separate made-up ECU (below), not in `sim:bench`. What a failed outside-tool task leaves behind is
+here: `fault=sag|interrupted-read|eeprom|boot` (ICA-196), with `vin=truck` and `cal=other` beside them for ICA-195.
+
+### The programming ECU (ICA-151)
+
+`crates/icarus-obd/src/progecu.rs` (`ProgEcu`) is one made-up ECU to rehearse a whole programming session on. It compiles
+only for the crate's tests or with the non-default `flash-sim` feature, as the write path does, so the installed Icarus has
+none of it and no command, window or `icarus mcp` tool reaches it. The tests drive it over `canlink::SimBus` and
+`passthru::SimPassThru` (`simtime::Timed`), and on a virtual clock.
+
+1. **Generic and invented.** ISO 14229-1 from memory, no maker's sequence. The memory layout, the erase and check-memory
+   routine IDs, the seed and key (`InventedKey`, replaceable through `KeyAlgorithm`), the part numbers and the image are
+   made up.
+2. **The session**: 10 03, 10 02 (only after 10 03 unless `extended_first` is off), 27, an erase, 34, the 36 blocks, 37,
+   check-memory with the CRC-32 the calibration area should have, 11 01. After `51 01` it is silent for its reset time and
+   comes back in the default session, locked, the transfer dropped. The memory is read back with 23 or 35. S3 of silence
+   drops the session. The rev limiter in its own calibration is where its simulated engine cuts.
+3. **Refusals** come from one place, in ISO 14229-1's order: 11, 7F, 33, 13, 12; then what the service itself checks (7E,
+   22, 24, 31, 35, 36, 37, 70, 72, 73, 93, 14). A download longer than the whole memory is refused 70 with nothing
+   allocated. Three wrong keys lock it out for a time a reset does not shorten.
+4. **A repeated block counter** is answered again and written once (`Repeat::AnswerAgain`, ISO 14229-1's rule as I remember
+   it: its text is not public, and AUTOSAR's public specification only points to it). `Repeat::Refuse` answers 73 instead.
+   A flash loop has to work with both until the standard's text or a real module says which.
+5. **Boot mode.** An erase sets "programming incomplete", cleared only by a passing check-memory. A reset or a power-up with
+   it set, or with a wrong checksum in the image, comes up answering only 10, 11, 27, 31, 34, 36, 37 and 3E.
+6. **The protected area** stands for immobilizer data. A calibration write or a calibration-area restore cannot read, erase
+   or write it. It is read only for a whole-module backup, and written only by a whole restore: `Grant::whole_restore` asks
+   for the restore gate's own "go" (ICA-157) for the ECU the backup came from or a same-part replacement, and a byte that
+   differs from the backup's is refused. The boot area is never written.
+7. **Faults** are one-shot switches (`Fault`): power lost in a block or in an erase, the link dropped after a block, an
+   erase that is pending for ever or goes silent, a voltage dip, a supply sagging below 11.8 V, a wrong identity, a flipped
+   bit, a corrupt read, a 72 on one block, and a bench read cut short. The states of a failed bench task (ICA-196) are
+   `simecu`'s own.
+8. **My own image** (`ProgEcu::load`): an image file and its checksum description (checksum.rs's TOML), both named by path,
+   with the layout given beside them. The files are only read and stay outside the repository.
 
 ## Checking a bench ECM (ICA-193)
 
