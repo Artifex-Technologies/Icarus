@@ -1670,6 +1670,7 @@ pub fn obd_suggest(args: &Args, from: &[String]) -> Result<(), String> {
         all_years: args.opt("all-years").is_some(),
         refused_before: o.state.refused_keys(),
         retry: args.opt("all").is_some(),
+        ..Default::default()
     };
     actuator::catch_interrupt();
     println!(
@@ -1978,6 +1979,7 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
             all_years: args.opt("all-years").is_some(),
             refused_before: state.refused_keys(),
             retry: args.opt("all").is_some(),
+            ..Default::default()
         },
         only: &only,
         us,

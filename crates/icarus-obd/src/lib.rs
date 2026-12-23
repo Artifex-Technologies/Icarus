@@ -95,6 +95,7 @@ pub mod roles;
 pub mod service;
 pub mod sessionread;
 pub mod settings;
+pub mod silent;
 pub mod sim;
 pub mod simecu;
 pub mod simtime;

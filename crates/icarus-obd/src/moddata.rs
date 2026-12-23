@@ -1531,6 +1531,9 @@ pub struct Scope {
     /// Requests this vehicle refused before (from its state): skipped, unless `retry`.
     pub refused_before: BTreeSet<Key>,
     pub retry: bool,
+    /// Requests this vehicle never answered while driving: a recording leaves them out (`silent`, ICA-269), and nothing
+    /// else looks at them.
+    pub silent: crate::silent::Silent,
 }
 
 /// A module as the pacer and a vehicle's state tell modules apart: its request ID and, behind a gateway, its address
