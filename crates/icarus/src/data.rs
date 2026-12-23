@@ -1721,11 +1721,20 @@ fn named_module<'s>(set: &'s Loaded, p: &str) -> Result<&'s ModuleDef, String> {
     {
         return Ok(m);
     }
+    let missing = |what: String| {
+        format!(
+            "{} has no module {what} (icarus data {} lists them)",
+            set.set.name, set.set.name
+        )
+    };
+    // a module behind a gateway that the set does not have: its name is right all the same
+    if let Some((id, address)) = p.split_once('.') {
+        if let (Ok(tx), Ok(ext)) = (hex_id(id), u8::from_str_radix(address, 16)) {
+            return Err(missing(format!("{tx:03X}.{ext:02X}")));
+        }
+    }
     let tx = hex_id(p)?;
-    set.module(tx).ok_or(format!(
-        "{} has no module {tx:03X} (icarus data {} lists them)",
-        set.set.name, set.set.name
-    ))
+    set.module(tx).ok_or_else(|| missing(format!("{tx:03X}")))
 }
 
 /// `icarus obd suggest [MODULE...] [--seconds N] [--set SET]` (ICA-7, ICA-128, `naming`): the standard values and the
@@ -2124,6 +2133,17 @@ mod tests {
             year: Some(2025),
             ..Default::default()
         }
+    }
+
+    /// A set without the module asked for says so, also for one behind a gateway: its name is not called wrong.
+    #[test]
+    fn a_module_the_set_does_not_have_is_named_as_it_was_asked_for() {
+        let set = sim();
+        let why = |p: &str| named_module(&set, p).err().unwrap();
+        assert!(why("750.2a").starts_with("sim has no module 750.2A ("));
+        assert!(why("123").starts_with("sim has no module 123 ("));
+        assert_eq!(why("tires"), "tires is not a module ID in hex");
+        assert_eq!(why("750.tires"), "750.tires is not a module ID in hex");
     }
 
     #[test]
