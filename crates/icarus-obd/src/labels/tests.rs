@@ -206,11 +206,11 @@ fn proposals_carry_their_evidence_and_are_stored_unverified_outside_the_reposito
     let dir = TestDir::new("proposals");
     let path = store_in(dir.path(), "bench-drive", &props).unwrap();
     assert!(path.starts_with(dir.path()));
-    let back = load_in(dir.path(), "bench-drive");
+    let back = load_in(dir.path(), "bench-drive").unwrap();
     assert_eq!(back, props);
     // storing again replaces the same proposal and keeps the others
     store_in(dir.path(), "bench-drive", &props[..1]).unwrap();
-    assert_eq!(load_in(dir.path(), "bench-drive").len(), 2);
+    assert_eq!(load_in(dir.path(), "bench-drive").unwrap().len(), 2);
     // never marked verified here, never in a repository, never under a name that leaves the folder
     let mut verified = props[0].clone();
     verified.status = "verified".into();
@@ -476,6 +476,95 @@ fn the_bytes_of_an_unnamed_request_get_their_kind_and_scaling() {
     assert!(props.iter().all(|p| !p.place.ends_with("byte 3")));
     let again = refs_of(&[(0x0C, vec![(0.0, 1.0)])]);
     assert_eq!(again[0].1.len(), 1);
+}
+
+/// Every scaling a proposal can name has a layout that gives the same number for every raw value of two bytes.
+#[test]
+fn every_scaling_has_a_layout_that_gives_the_same_number() {
+    for d in SCALINGS {
+        let (mul, div, add) = layout(d.name, d.unit).unwrap();
+        for raw in 0..=u16::MAX {
+            let x = f64::from(raw);
+            let (want, got) = ((d.scale)(x), x * mul / div + add);
+            assert!(
+                (want - got).abs() < 1e-3,
+                "{} {}: {raw} is {want}, not {got}",
+                d.name,
+                d.unit
+            );
+        }
+    }
+    assert_eq!(layout("x/4", "rpm"), Some((1.0, 4.0, 0.0)));
+    assert_eq!(layout("x/2.55", "%"), Some((1.0, 2.55, 0.0)));
+    assert_eq!(layout("x-40", "°C"), Some((1.0, 1.0, -40.0)));
+    assert_eq!(layout("x/4", "°C"), None);
+}
+
+#[test]
+fn a_place_says_its_module_request_and_bytes() {
+    let of = |place: &str| Proposal::new(place, "x", "y", vec![]).field();
+    let field = |module: &str, request: &str, byte, bytes| {
+        Some(Field {
+            module: module.into(),
+            request: request.into(),
+            byte,
+            bytes,
+        })
+    };
+    assert_eq!(of("7E0 22 1F06 bytes 0-1"), field("7E0", "22 1F06", 0, 2));
+    assert_eq!(of("750.2A 21 30 byte 12"), field("750.2A", "21 30", 12, 1));
+    for none in [
+        "CAN 1A0 byte 3",
+        "CAN 1A0 bytes 2-3",
+        "CAN 1A0 signal byte_1",
+        "7E0 22 1F06",
+        "7E0 22 1F06 bytes 3-1",
+        "7E0 22 1F06 byte x",
+        "",
+    ] {
+        assert_eq!(of(none), None, "{none}");
+    }
+}
+
+/// A number read in the list stays that proposal's when a later run stores more, a confirmed one stays confirmed, and a file
+/// that cannot be read is refused and left as it is.
+#[test]
+fn kept_proposals_keep_their_numbers_and_their_confirmation() {
+    let dir = TestDir::new("proposal-numbers");
+    let p = |place: &str, r: &str| Proposal::new(place, "engine speed", "a drive", vec![r.into()]);
+    store_in(
+        dir.path(),
+        "latest",
+        &[p("a", "1"), p("b", "1"), p("c", "1")],
+    )
+    .unwrap();
+    assert!(open_in(dir.path(), "latest", 0).is_err() && open_in(dir.path(), "latest", 4).is_err());
+    let done = confirm_in(dir.path(), "latest", 2, "2026-12-23 as RPM in truck").unwrap();
+    assert_eq!(done.status, "confirmed 2026-12-23 as RPM in truck");
+    assert!(confirm_in(dir.path(), "latest", 2, "again").is_err());
+    store_in(
+        dir.path(),
+        "latest",
+        &[p("d", "2"), p("b", "2"), p("a", "2")],
+    )
+    .unwrap();
+    let kept = load_in(dir.path(), "latest").unwrap();
+    let shown: Vec<(&str, &str)> = kept
+        .iter()
+        .map(|p| (p.place.as_str(), p.evidence[0].as_str()))
+        .collect();
+    assert_eq!(shown, [("a", "2"), ("b", "1"), ("c", "1"), ("d", "2")]);
+    assert_eq!(kept[1], done);
+    assert_eq!(names_in(dir.path()), ["latest"]);
+    assert_eq!(load_in(dir.path(), "none"), Ok(vec![]));
+    assert!(load_in(dir.path(), "../latest").is_err());
+    let file = dir.path().join("latest.toml");
+    std::fs::write(&file, "[[proposal]]\nplace = ").unwrap();
+    assert!(store_in(dir.path(), "latest", &[p("a", "3")]).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "[[proposal]]\nplace = "
+    );
 }
 
 /// ICA-129: the checklist's lock holds for what a command passes: no speed, or a speed above 0, locks the driver's screen.

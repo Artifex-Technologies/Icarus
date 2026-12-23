@@ -1812,7 +1812,19 @@ while the speed is above 0 or not given, a passenger may mark a drive step, and 
 a DBC file and counts what it names, labels each unnamed byte of a run kept by `obd suggest` (`label_reads`: features,
 scaling guesses, `propose`) and maps a candump or ASC capture's broadcast frames (`map_frames`, by the DBC's names where it
 has them); every result is shown with its evidence and stored unverified (`store_in`). Nothing is written into a vehicle's
-profile, nothing is sent to a vehicle, and confirming a proposal stays a step I type (ICA-73, not built). The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
+profile, and nothing is sent to a vehicle.
+
+Confirming one is a step I type. `icarus data proposals` lists what is kept, numbered (a later run keeps the numbers: the same
+proposal is replaced where it stands), and `icarus data confirm SET N --name TEXT` writes number N into the module-data set
+its reads came from: the name typed is the confirmation, and there is no default. The value goes in beside the placeholder
+its bytes belong to, with the proposal's bytes and scaling (`labels::layout`), through the same function and checks as
+`icarus data name`; it stays "not checked" until the vehicle's own reading is compared (`icarus obd data --check`). Refused,
+with nothing written: a broadcast frame's proposal (nothing asks for it, so it belongs in no set), bytes a named value covers
+already, a proposal confirmed before, and a set whose files are not Icarus's own (`capture::made_here`: a capture's, an
+adapter transcript's or the identifier sweep's are; a database's or a hand-written one's are not). A proposals file that
+cannot be read is left as it is, since it may hold confirmed ones.
+
+The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
 (`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
 field changes, only rising or falling, a counter by a fixed step that wraps, zero while the engine is off, the lag at which it
 follows a standard value), scaling guesses checked against the standard values (x-40 as degrees C or F, rpm as x/4, km/h or
@@ -1823,8 +1835,8 @@ passive mapping of broadcast frames, with a DBC file I downloaded myself (`icaru
 at runtime from my own copy only, outside any repository, after its license is checked (whole SPDX identifiers; a license
 file counts only in its own folder or up to the project's root and only when it names opendbc), never bundled. Every result is a
 proposal with its evidence, marked "unverified", kept in the state folder (`~/.local/state/icarus/proposals`), never in the
-repository or a vehicle profile; one made from a DBC names the file's name and SHA-256, never its folder, as its source. It stays unverified until I confirm it
-(ICA-73), and Norn ranks only the ambiguous ones (ICA-72); neither is built yet. Nothing there sends a request.
+repository or a vehicle profile; one made from a DBC names the file's name and SHA-256, never its folder, as its source. It stays unverified until I confirm it; confirming in the window (ICA-73) and Norn's ranking of the
+ambiguous ones (ICA-72) are not built yet. Nothing there sends a request.
 
 The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
 module can set, more identification values at the cluster (one holding the VIN, one behind security access), and at

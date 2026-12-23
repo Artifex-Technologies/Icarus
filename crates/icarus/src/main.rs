@@ -297,6 +297,12 @@ Module data (definition files; nothing is sent to a vehicle):
                                              --high-byte-first undo them); --keep keeps the placeholder
                                              and adds the named value beside it (one answer, several values). The file
                                              is checked and written back; the samples show what it decodes to
+  icarus data proposals [--store NAME]       the labels icarus obd dbc proposed for unnamed bytes, numbered, each with what
+                                             it rests on
+  icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME]
+                                             keep proposal N under the name you type: the value is added to SET with the
+                                             proposal's bytes and scaling, not checked until the vehicle's own reading is
+                                             compared (obd data --check). Only a set made from a capture or a sweep
 
 Bus (watching only: nothing is sent onto the bus):
   icarus bus watch (--adapter A | --can can0) [--seconds N] [--raw] [--diagnostic] [--dbc FILE]
@@ -3512,18 +3518,7 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
     }
     say!("Proposals (unverified guesses to check; none is written into a profile):");
     for p in &found {
-        say!(
-            "  {}: {}{} [{}; source: {}]{}",
-            p.place,
-            p.what,
-            p.scaling
-                .as_ref()
-                .map(|s| format!(" as {s} {}", p.unit))
-                .unwrap_or_default(),
-            p.status,
-            p.source,
-            if p.ambiguous { " (ambiguous)" } else { "" }
-        );
+        say!("  {}", p.line());
         for e in &p.evidence {
             say!("      {e}");
         }
@@ -3533,7 +3528,7 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
     let dir = labels::proposals_dir().ok_or("no state folder to keep proposals in")?;
     let path = labels::store_in(&dir, args.opt("store").unwrap_or("latest"), &found)?;
     say!(
-        "{} proposal(s) kept, unverified, in {} (outside the repository). They stay unverified until I confirm each by typing it; nothing here changes a vehicle's profile.",
+        "{} proposal(s) kept, unverified, in {} (outside the repository). They stay unverified until you confirm each by typing its name (icarus data proposals, then icarus data confirm); nothing here changes a vehicle's profile.",
         found.len(),
         path.display()
     );

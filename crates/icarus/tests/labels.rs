@@ -163,3 +163,132 @@ fn a_dbc_proposal_names_its_file_and_is_kept_unverified_outside_the_repository()
     );
     assert!(!o.status.success());
 }
+
+/// ICA-129, the whole way through the command: a capture gives a set of unnamed values, a drive's reads give proposals for
+/// them, and one I confirm by typing its name is a value of the set that decodes, still not checked.
+#[test]
+fn a_proposal_is_listed_and_confirmed_into_the_set_its_reads_came_from() {
+    let home = icarus_obd::TestDir::new("labels-confirm");
+    let work = icarus_obd::TestDir::new("labels-confirm-files");
+    let run = |args: &[&str]| icarus(home.path(), args);
+    let done = |args: &[&str]| {
+        let o = run(args);
+        assert!(o.status.success(), "{args:?}: {}", out(&o));
+        out(&o)
+    };
+    // another tool asked the engine for 22 1234 once: 800 rpm as x/4, a counter, 90 °C as x-40
+    let log = work.path().join("truck.log");
+    std::fs::write(
+        &log,
+        "   0.100       7E0  03 22 12 34 00 00 00 00\n   0.110       7E8  07 62 12 34 0C 80 03 82\n",
+    )
+    .unwrap();
+    done(&[
+        "import",
+        "buslog",
+        log.to_str().unwrap(),
+        "--name",
+        "truck",
+        "--make",
+        "toyota",
+    ]);
+    let t = |i: usize| i as f64 * 0.2;
+    let rpm = |i: usize| (800.0 + 1200.0 * (t(i) / 7.0).sin().powi(2)).round();
+    let coolant = |i: usize| (55.0 + 35.0 * i as f64 / 600.0).round();
+    let standard =
+        |pid, name: &str, unit: &str, f: &dyn Fn(usize) -> f64| icarus_obd::naming::Standard {
+            pid,
+            name: name.into(),
+            unit: unit.into(),
+            reads: (0..600).map(|i| (t(i), f(i))).collect(),
+        };
+    let session = icarus_obd::naming::Session {
+        standard: vec![
+            standard(0x0C, "Engine speed", "rpm", &rpm),
+            standard(0x05, "Coolant temperature", "°C", &coolant),
+        ],
+        unknown: vec![icarus_obd::naming::Unknown {
+            module: "7E0".into(),
+            request: "22 1234".into(),
+            named: vec![],
+            reads: (0..600)
+                .map(|i| {
+                    let r = ((rpm(i) * 4.0) as u16).to_be_bytes();
+                    (
+                        t(i),
+                        vec![r[0], r[1], (i % 16) as u8, (coolant(i) + 40.0) as u8],
+                    )
+                })
+                .collect(),
+        }],
+        ..Default::default()
+    };
+    let reads = work.path().join("run.txt");
+    std::fs::write(&reads, icarus_obd::naming::reads_text(&session, "truck")).unwrap();
+    assert!(done(&["data", "proposals"]).contains("No proposals kept"));
+    let propose = || done(&["obd", "dbc", "--reads", reads.to_str().unwrap()]);
+    assert!(propose().contains("icarus data confirm"));
+    let listed = done(&["data", "proposals"]);
+    let number = |what: &str| {
+        listed
+            .lines()
+            .find(|l| l.contains(what))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or_else(|| panic!("{what}: {listed}"))
+            .to_string()
+    };
+    let n = number("bytes 0-1: engine speed as x/4 rpm");
+    // no name typed: said what it is, nothing written
+    let o = run(&["data", "confirm", "truck", &n]);
+    assert!(
+        !o.status.success() && out(&o).contains("type its name"),
+        "{}",
+        out(&o)
+    );
+    let set = || done(&["data", "truck", "--sample"]);
+    assert!(!set().contains("Engine speed"));
+    let said = done(&["data", "confirm", "truck", &n, "--name", "Engine speed"]);
+    assert!(
+        said.contains("confirmed ") && said.contains("ENGINE_SPEED"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Not checked yet") && said.contains("800"),
+        "{said}"
+    );
+    let shown = set();
+    assert!(
+        shown.contains("Engine speed") && shown.contains("800"),
+        "{shown}"
+    );
+    assert!(shown.contains("1 of 2 values named by hand"), "{shown}");
+    // the same drive read again leaves it confirmed under its number, and once is enough
+    propose();
+    let again = done(&["data", "proposals"]);
+    assert_eq!(again.matches("[confirmed ").count(), 1, "{again}");
+    let o = run(&["data", "confirm", "truck", &n, "--name", "Engine speed"]);
+    assert!(
+        !o.status.success() && out(&o).contains("not open"),
+        "{}",
+        out(&o)
+    );
+    // a file that cannot be read is not "none kept", and a later run leaves it as it is
+    let file = home.path().join("state/icarus/proposals/latest.toml");
+    std::fs::write(&file, "[[proposal]]\nplace = ").unwrap();
+    for args in [
+        &["data", "proposals"][..],
+        &["obd", "dbc", "--reads", reads.to_str().unwrap()],
+    ] {
+        let o = run(args);
+        assert!(
+            !o.status.success() && out(&o).contains("not a file of proposals"),
+            "{}",
+            out(&o)
+        );
+        assert!(!out(&o).contains("No proposals kept"), "{}", out(&o));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "[[proposal]]\nplace = "
+    );
+}

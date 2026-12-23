@@ -33,25 +33,42 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const ATTRIBUTION: &str =
     "learned from a capture of another tool: values unnamed and not verified";
 
-/// The attribution of a set learned from a capture as its values get named by hand (`icarus data name`, ICA-61): `named`
-/// of the `total` values a capture made (its placeholders and the values named from them). Naming is not checking: the set
-/// still says its values are not verified.
-pub fn attribution_named(named: usize, total: usize) -> String {
-    if named == 0 {
-        ATTRIBUTION.into()
+/// How the attribution of a set Icarus made from a vehicle's answers begins: learned from a capture, or found by its own
+/// identifier sweep (`icarus obd discover`, `find`).
+const MADE_HERE: [&str; 2] = [
+    "learned from a capture of another tool",
+    "found by Icarus's identifier sweep (ICA-126)",
+];
+
+/// The attribution `now` of a set Icarus made from answers, brought up to date as its values get named by hand (`icarus
+/// data name`, ICA-61): `named` of the `total` values it was made with (its placeholders and the values named from them).
+/// Naming is not checking: the set still says its values are not verified. None for any other attribution: one written by
+/// hand is kept.
+pub fn attribution_named(now: &str, named: usize, total: usize) -> Option<String> {
+    let head = MADE_HERE
+        .iter()
+        .find(|h| now.strip_prefix(**h).is_some_and(|r| r.starts_with(':')))?;
+    Some(if named == 0 {
+        format!("{head}: values unnamed and not verified")
     } else if named >= total {
-        "learned from a capture of another tool: values named by hand, not verified".into()
+        format!("{head}: values named by hand, not verified")
     } else {
-        format!(
-            "learned from a capture of another tool: {named} of {total} values named by hand, the rest unnamed; not verified"
-        )
-    }
+        format!("{head}: {named} of {total} values named by hand, the rest unnamed; not verified")
+    })
 }
 
-/// Whether a set's attribution is one a capture wrote (and so may be brought up to date): a hand-written one is kept.
-pub fn is_capture_attribution(a: &str) -> bool {
-    a.starts_with("learned from a capture of another tool:")
+/// Whether Icarus made this set's files itself, from the answers in a capture, an adapter's transcript or its own identifier
+/// sweep: only such a set's values are laid out by `icarus data name`. The files of one imported from a database are its
+/// source's, and those of one written by hand are the writer's.
+pub fn made_here(s: &Source) -> bool {
+    matches!(
+        s.from.as_str(),
+        "Bluetooth capture" | "bus capture" | "adapter transcript" | SWEEP
+    ) || attribution_named(&s.attribution, 0, 0).is_some()
 }
+
+/// `source.from` of a set found by Icarus's identifier sweep ("hand" before 2026-12-23).
+pub const SWEEP: &str = "identifier sweep";
 
 /// A capture's values in these modules: (named by hand, all of them). A placeholder's note says "not named, not checked";
 /// a named one's "named by hand".

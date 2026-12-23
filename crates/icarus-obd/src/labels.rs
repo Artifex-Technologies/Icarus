@@ -4,8 +4,9 @@
 //! **State.** `icarus obd checklist --step N --speed MPH` enters marks through `Checklist::enter` (the speed lock), and
 //! `icarus obd dbc [FILE] --reads RUN --frames CAPTURE` runs `label_reads` (features, `guess_scalings`, `propose`) over the
 //! unnamed bytes of a run kept by `obd suggest` and `map_frames` over a capture, shows the proposals and keeps them with
-//! `store_in`. Confirming a proposal (ICA-73) and Norn's ranking are not built. On top of what is already built (typed
-//! marks while reading, `icarus obd suggest` and `icarus learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7)
+//! `store_in`. `icarus data proposals` lists them and `icarus data confirm SET N --name TEXT` writes one into the module-data
+//! set it belongs to, under the name I type (`Proposal::field`, `layout`, `confirm_in`). Confirming in the window (ICA-73)
+//! and Norn's ranking are not built. On top of what is already built (typed marks while reading, `icarus obd suggest` and `icarus learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7)
 //! this adds
 //!
 //! - **per-field features** (`features`): how often a field changes, whether it only rises or only falls, whether it counts
@@ -24,7 +25,9 @@
 //!
 //! Every result is a **proposal** (`Proposal`): kept with the evidence it rests on, marked "unverified", in Icarus's state
 //! folder (`proposals_dir`), never in the repository and never in a vehicle profile. It stays unverified until I confirm it
-//! (ICA-73), and Norn ranks only the ambiguous ones (ICA-72): neither is built here, nor is a ranking by Norn. Nothing in this file sends a request.
+//! by typing its name; a value named that way is still "not checked" until the vehicle's own reading is compared
+//! (`icarus obd data --check`). Norn is to rank only the ambiguous ones (ICA-72, not built). Nothing in this file sends a
+//! request.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -477,6 +480,23 @@ const SCALINGS: &[ScalingDef] = &[
     },
 ];
 
+/// The scaling a proposal names, as a module-data value holds it: (mul, div, add), the value being raw * mul / div + add in
+/// `unit`. None for a scaling Icarus does not have.
+pub fn layout(scaling: &str, unit: &str) -> Option<(f64, f64, f64)> {
+    let d = SCALINGS
+        .iter()
+        .find(|d| d.name == scaling && d.unit == unit)?;
+    // every scaling is a straight line: what it adds at 0, and its slope, as the divisor it was written as when below 1
+    let add = (d.scale)(0.0);
+    let slope = (d.scale)(1.0) - add;
+    let tidy = |x: f64| (x * 1e6).round() / 1e6;
+    Some(if slope < 1.0 {
+        (1.0, tidy(1.0 / slope), add)
+    } else {
+        (tidy(slope), 1.0, add)
+    })
+}
+
 /// A scaling that fits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScalingGuess {
@@ -709,7 +729,7 @@ pub struct Proposal {
     pub unit: String,
     /// What it rests on, in words.
     pub evidence: Vec<String>,
-    /// Always "unverified" until I confirm it (ICA-73).
+    /// "unverified" until I confirm it (`confirm_in`), then "confirmed" with the day and the value it became.
     pub status: String,
     /// More than one proposal fits the place: for Norn to rank (ICA-72).
     #[serde(default)]
@@ -718,7 +738,58 @@ pub struct Proposal {
 
 pub const UNVERIFIED: &str = "unverified";
 
+/// Where a proposal made from a module's answers sits: `byte` and `bytes` count the answer's data, after the echo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// The module's label ("7E0", "750.2A").
+    pub module: String,
+    /// The request ("22 1F06").
+    pub request: String,
+    pub byte: usize,
+    pub bytes: usize,
+}
+
 impl Proposal {
+    /// The module, request and bytes this proposal is about ("7E0 22 1F06 bytes 0-1"); None for a broadcast frame's ("CAN
+    /// 1A0 byte 3"), which no request reads.
+    pub fn field(&self) -> Option<Field> {
+        let (head, at) = self.place.rsplit_once(" byte")?;
+        let (module, request) = head.split_once(' ')?;
+        if module == "CAN" {
+            return None;
+        }
+        let (byte, bytes) = match at.strip_prefix("s ") {
+            Some(range) => {
+                let (a, b) = range.split_once('-')?;
+                let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
+                (a, b.checked_sub(a)? + 1)
+            }
+            None => (at.strip_prefix(' ')?.parse().ok()?, 1),
+        };
+        Some(Field {
+            module: module.into(),
+            request: request.into(),
+            byte,
+            bytes,
+        })
+    }
+
+    /// What is proposed, in one line: "engine speed as x/4 rpm [unverified; source: ...] (ambiguous)".
+    pub fn line(&self) -> String {
+        format!(
+            "{}: {}{} [{}; source: {}]{}",
+            self.place,
+            self.what,
+            self.scaling
+                .as_ref()
+                .map(|s| format!(" as {s} {}", self.unit))
+                .unwrap_or_default(),
+            self.status,
+            self.source,
+            if self.ambiguous { " (ambiguous)" } else { "" }
+        )
+    }
+
     fn new(place: &str, what: &str, source: &str, evidence: Vec<String>) -> Proposal {
         Proposal {
             place: place.into(),
@@ -818,9 +889,8 @@ struct File {
     proposals: Vec<Proposal>,
 }
 
-/// Keeps `proposals` in `dir` as `NAME.toml`, added to the ones kept there (the same place, what and source replace the
-/// old one). Refused inside a git working tree, for a name that is not plain, and for a proposal not marked unverified.
-pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBuf, String> {
+/// The file `name` is kept in, for a plain name only (it never leaves `dir`).
+fn file_of(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty()
         || !name
             .chars()
@@ -828,6 +898,23 @@ pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBu
     {
         return Err(format!("{name:?} is not a plain name for proposals"));
     }
+    Ok(dir.join(format!("{name}.toml")))
+}
+
+/// Writes `proposals` over `path`, whole or not at all.
+fn write(path: &Path, proposals: Vec<Proposal>) -> Result<(), String> {
+    let text = toml::to_string_pretty(&File { proposals }).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("toml.new");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Keeps `proposals` in `dir` as `NAME.toml`, added to the ones kept there. The same place, what and source replace the old
+/// one where it stood, so a number read in the list stays that proposal's, and one I confirmed stays as it is. Refused
+/// inside a git working tree, for a name that is not plain, for a proposal not marked unverified, and over a file that
+/// cannot be read (it may hold confirmed ones).
+pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBuf, String> {
+    let path = file_of(dir, name)?;
     if let Some(p) = proposals.iter().find(|p| p.status != UNVERIFIED) {
         return Err(format!(
             "{} {}: a proposal is stored unverified, and stays so until I confirm it",
@@ -835,29 +922,73 @@ pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBu
         ));
     }
     crate::backup::outside_repo(dir, "proposals")?;
+    let mut kept = load_in(dir, name)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("{name}.toml"));
-    let mut file: File = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| toml::from_str(&t).ok())
-        .unwrap_or_default();
     for p in proposals {
-        file.proposals
-            .retain(|q| (&q.place, &q.what, &q.source) != (&p.place, &p.what, &p.source));
-        file.proposals.push(p.clone());
+        match kept
+            .iter_mut()
+            .find(|q| (&q.place, &q.what, &q.source) == (&p.place, &p.what, &p.source))
+        {
+            Some(q) if q.status == UNVERIFIED => *q = p.clone(),
+            Some(_) => {}
+            None => kept.push(p.clone()),
+        }
     }
-    let text = toml::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    write(&path, kept)?;
     Ok(path)
 }
 
-/// The proposals kept as `NAME.toml` in `dir`.
-pub fn load_in(dir: &Path, name: &str) -> Vec<Proposal> {
-    std::fs::read_to_string(dir.join(format!("{name}.toml")))
-        .ok()
-        .and_then(|t| toml::from_str::<File>(&t).ok())
-        .map(|f| f.proposals)
-        .unwrap_or_default()
+/// The proposals kept as `NAME.toml` in `dir`, in the order they are numbered (from 1); none when there is no such file.
+pub fn load_in(dir: &Path, name: &str) -> Result<Vec<Proposal>, String> {
+    let path = file_of(dir, name)?;
+    match std::fs::read_to_string(&path) {
+        Ok(t) => toml::from_str::<File>(&t)
+            .map(|f| f.proposals)
+            .map_err(|e| format!("{}: not a file of proposals ({e})", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The names proposals are kept under in `dir`, sorted.
+pub fn names_in(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                .filter_map(|p| p.file_stem()?.to_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Proposal `n` (from 1) of `NAME.toml`, still to be confirmed.
+pub fn open_in(dir: &Path, name: &str, n: usize) -> Result<Proposal, String> {
+    let all = load_in(dir, name)?;
+    let p = n
+        .checked_sub(1)
+        .and_then(|i| all.get(i))
+        .ok_or_else(|| format!("no proposal {n} in {name:?}, which holds {}", all.len()))?;
+    if p.status != UNVERIFIED {
+        return Err(format!(
+            "proposal {n} is not open: {} ({})",
+            p.place, p.status
+        ));
+    }
+    Ok(p.clone())
+}
+
+/// Marks proposal `n` of `NAME.toml` confirmed, `became` saying the day and the value it is now; gives it back so marked.
+pub fn confirm_in(dir: &Path, name: &str, n: usize, became: &str) -> Result<Proposal, String> {
+    let mut p = open_in(dir, name, n)?;
+    p.status = format!("confirmed {became}");
+    let mut all = load_in(dir, name)?;
+    all[n - 1] = p.clone();
+    write(&file_of(dir, name)?, all)?;
+    Ok(p)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

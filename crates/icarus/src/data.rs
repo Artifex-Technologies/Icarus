@@ -6,7 +6,9 @@ use super::{connect, e, parse_args, profiles, Args};
 use icarus_core::moddata::{self as md, capture, obdb, units, ModuleDef, Shown, ValueDef};
 use icarus_obd::link::Link;
 use icarus_obd::moddata::{self, Loaded, Outcome, Pacer, Scope, State};
-use icarus_obd::{actuator, garage, j1979, naming, report, sessionread, uds, vehicles, vin};
+use icarus_obd::{
+    actuator, garage, j1979, labels, naming, report, sessionread, uds, vehicles, vin,
+};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -529,13 +531,14 @@ fn years(y: &[[u16; 2]]) -> String {
 }
 
 /// The options `icarus data` takes with a value.
-const DATA_OPTIONS: [&str; 13] = [
+const DATA_OPTIONS: [&str; 14] = [
     "module", "find", "make", "name", "id", "byte", "bit", "bits", "mul", "div", "add", "unit",
-    "kind",
+    "kind", "store",
 ];
 
 /// `icarus data [SET] [--module ID] [--find TEXT] [--sample] [--refused]`, `icarus data check FILE.toml [--make NAME]`,
-/// `icarus data name SET MODULE VALUE_ID --name TEXT ...`
+/// `icarus data name SET MODULE VALUE_ID --name TEXT ...`, `icarus data proposals [--store NAME]`,
+/// `icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME]`
 pub fn cmd_data(a: &[String]) -> Result<(), String> {
     let args = parse_args(a, &DATA_OPTIONS)?;
     let all = profiles();
@@ -543,6 +546,8 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
     match args.pos.first().map(String::as_str) {
         Some("check") => return data_check(&args, &all),
         Some("name") => return data_name(&args),
+        Some("proposals") => return data_proposals(&args),
+        Some("confirm") => return data_confirm(&args),
         _ => {}
     }
     let Some(name) = args.pos.first() else {
@@ -802,16 +807,14 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
         ));
     }
     let (info, _, _) = moddata::read_dir(&dir)?;
-    // an imported set's files are its source's: only a value's name is given, in a file of its own (ICA-270)
-    let imported = !matches!(
-        info.source.from.as_str(),
-        "Bluetooth capture" | "bus capture"
-    );
+    // the files of an imported set, or of one written by hand, are not Icarus's to lay out: only a value's name is given,
+    // in a file of its own (ICA-270)
+    let imported = !capture::made_here(&info.source);
     if imported {
         if let Some((o, _)) = args.opts.iter().find(|o| o.0 != "name") {
             return Err(format!(
-                "{set} came from {}, not from a capture: only a value's --name can be given (--{o} would lay it out \
-                 anew: edit this set's files by hand, then icarus data check FILE.toml)",
+                "{set} came from {}, not from a capture or a sweep: only a value's --name can be given (--{o} would lay \
+                 it out anew: edit this set's files by hand, then icarus data check FILE.toml)",
                 info.source.from
             ));
         }
@@ -1018,15 +1021,14 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
     })
 }
 
-/// Brings a capture set's attribution up to date with its naming (ICA-61): how many of its values are named by hand. A
-/// hand-written attribution is left alone.
+/// Brings the attribution of a set Icarus made from answers up to date with its naming (ICA-61): how many of its values are
+/// named by hand. A hand-written attribution is left alone.
 fn named_attribution(dir: &std::path::Path) -> Result<(), String> {
     let (mut info, modules, _) = moddata::read_dir(dir)?;
-    if !capture::is_capture_attribution(&info.source.attribution) {
-        return Ok(());
-    }
     let (named, total) = capture::naming_counts(&modules);
-    let now = capture::attribution_named(named, total);
+    let Some(now) = capture::attribution_named(&info.source.attribution, named, total) else {
+        return Ok(());
+    };
     if now == info.source.attribution {
         return Ok(());
     }
@@ -1040,7 +1042,11 @@ fn named_attribution(dir: &std::path::Path) -> Result<(), String> {
 /// `icarus data name SET MODULE VALUE_ID --name TEXT ...` (see `name_value`).
 fn data_name(args: &Args) -> Result<(), String> {
     let root = moddata::user_dir().ok_or("no config folder")?;
-    let n = name_value(&root, args, &today())?;
+    show_named(&name_value(&root, args, &today())?)
+}
+
+/// What naming a value wrote: the value, what its samples decode to, and how to check it.
+fn show_named(n: &Named) -> Result<(), String> {
     let r = &n.module.requests[n.request];
     let label = n.module.module.label();
     println!("{label} {}: written to {}", r.label(), n.path.display());
@@ -1065,6 +1071,219 @@ fn data_name(args: &Args) -> Result<(), String> {
         n.id
     );
     Ok(())
+}
+
+const CONFIRM_USAGE: &str =
+    "usage: icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME] (icarus data proposals numbers them)";
+
+/// `icarus data proposals [--store NAME]` (ICA-129): the proposals `icarus obd dbc` kept, numbered as `icarus data confirm`
+/// takes them, each with what it rests on. Only shown: nothing is changed.
+fn data_proposals(args: &Args) -> Result<(), String> {
+    if args.pos.len() > 1 || args.opts.iter().any(|o| o.0 != "store") {
+        return Err("usage: icarus data proposals [--store NAME]".into());
+    }
+    let dir = labels::proposals_dir().ok_or("no state folder with proposals")?;
+    let names = match args.opt("store") {
+        Some(n) => vec![n.to_string()],
+        None => labels::names_in(&dir),
+    };
+    let (mut shown, mut unread) = (0, 0);
+    for name in names {
+        // one damaged file does not hide the others
+        let all = match labels::load_in(&dir, &name) {
+            Ok(all) => all,
+            Err(why) => {
+                eprintln!("note: {why}");
+                unread += 1;
+                continue;
+            }
+        };
+        if !all.is_empty() {
+            println!("{name}:");
+        }
+        for (i, p) in all.iter().enumerate() {
+            shown += 1;
+            println!("  {:>3}  {}", i + 1, p.line());
+            for e in &p.evidence {
+                println!("         {e}");
+            }
+        }
+    }
+    if shown == 0 && unread > 0 {
+        return Err("no proposals shown: what is kept could not be read".into());
+    }
+    if shown == 0 {
+        println!("No proposals kept (icarus obd dbc --reads RUN makes them from a run icarus obd suggest kept).");
+        return Ok(());
+    }
+    println!(
+        "\nEach is a guess to check. To keep one under the name you type: icarus data confirm SET N --name TEXT (with \
+         --store NAME for any but \"latest\"). A broadcast frame's (CAN ...) is not asked for, so it goes in no set."
+    );
+    Ok(())
+}
+
+/// The value ID a name gives: its letters and digits in capitals, every other run of characters an underscore, and a number
+/// after it when the module has that ID already.
+fn id_from(name: &str, taken: &[&str]) -> String {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let base = if words.is_empty() {
+        "VALUE".to_string()
+    } else {
+        words.join("_")
+    };
+    let free = |id: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(id));
+    if free(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}_{n}"))
+        .find(|id| free(id))
+        .expect("some number is free")
+}
+
+/// Confirms proposal N of the ones kept in `dir` (`--store`, "latest" as `icarus obd dbc` keeps them): the name I type is
+/// the confirmation, and there is no default. The value is written into SET beside the placeholder its bytes belong to,
+/// laid out as the proposal says, by `name_value` and so checked as every naming is; then the proposal is marked. Refused:
+/// a broadcast frame's, bytes a named value covers already, and a set Icarus did not make from answers.
+fn confirm_proposal(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    args: &Args,
+    today: &str,
+) -> Result<(labels::Proposal, Named), String> {
+    icarus_obd::guest::writes("a module-data set")?;
+    let [_, set, n] = args.pos.as_slice() else {
+        return Err(CONFIRM_USAGE.into());
+    };
+    if let Some((o, _)) = args
+        .opts
+        .iter()
+        .find(|o| !matches!(o.0.as_str(), "name" | "id" | "store"))
+    {
+        return Err(format!(
+            "--{o} is not for confirming (a proposal has its layout; icarus data name lays a value out by hand)\n{CONFIRM_USAGE}"
+        ));
+    }
+    let store = args.opt("store").unwrap_or("latest");
+    let n: usize = n
+        .parse()
+        .map_err(|_| format!("{n:?} is not a proposal's number\n{CONFIRM_USAGE}"))?;
+    let p = labels::open_in(dir, store, n)?;
+    let name = args.opt("name").map(str::trim).unwrap_or_default();
+    if name.is_empty() {
+        return Err(format!(
+            "proposal {n} is {}\nto confirm it, type its name: --name TEXT",
+            p.line()
+        ));
+    }
+    let f = p.field().ok_or_else(|| {
+        format!(
+            "{} is a broadcast frame's: nothing asks for it, so it goes in no module-data set",
+            p.place
+        )
+    })?;
+    let (mul, div, add) = match &p.scaling {
+        None => (1.0, 1.0, 0.0),
+        Some(s) => labels::layout(s, &p.unit).ok_or_else(|| {
+            format!(
+                "Icarus does not have the scaling {s:?}: lay the value out with icarus data name"
+            )
+        })?,
+    };
+    md::check_set_name(set)?;
+    let (_, modules, _) = moddata::read_dir(&root.join(set))
+        .map_err(|x| format!("no set {set:?} to put it in ({x}); icarus data lists the sets"))?;
+    let of_module = || {
+        modules
+            .iter()
+            .filter(|m| m.module.label().eq_ignore_ascii_case(&f.module))
+    };
+    let requests: Vec<&md::RequestDef> = of_module()
+        .flat_map(|m| &m.requests)
+        .filter(|r| r.label().eq_ignore_ascii_case(&f.request))
+        .collect();
+    let unnamed = |v: &&ValueDef| v.note.contains("not named");
+    // the bytes a value covers, as `naming::named_bytes` counts them
+    let covers = |v: &ValueDef| {
+        let bits = v.bit as usize + v.bits as usize;
+        v.byte..v.byte + bits.div_ceil(8).max(1)
+    };
+    let field = f.byte..f.byte + f.bytes;
+    let values = || requests.iter().flat_map(|r| &r.values);
+    if let Some(v) = values()
+        .filter(|v| !unnamed(v))
+        .find(|v| covers(v).start < field.end && field.start < covers(v).end)
+    {
+        return Err(format!(
+            "{} is named already in {set}: {} ({})",
+            p.place, v.name, v.id
+        ));
+    }
+    let raw = values()
+        .filter(unnamed)
+        .find(|v| covers(v).start <= field.start && field.end <= covers(v).end)
+        .ok_or_else(|| {
+            format!(
+                "{set} has no unnamed value over {}: a proposal is confirmed in the set its reads came from, one made \
+                 from a capture or a sweep",
+                p.place
+            )
+        })?;
+    let taken: Vec<&str> = of_module()
+        .flat_map(|m| &m.requests)
+        .flat_map(|r| &r.values)
+        .map(|v| v.id.as_str())
+        .collect();
+    let mut opts: Vec<(String, String)> = vec![
+        ("keep".into(), "yes".into()),
+        (
+            "id".into(),
+            args.opt("id")
+                .map_or_else(|| id_from(name, &taken), String::from),
+        ),
+        ("name".into(), name.into()),
+        ("byte".into(), f.byte.to_string()),
+        ("bits".into(), (f.bytes * 8).to_string()),
+        ("mul".into(), mul.to_string()),
+        ("div".into(), div.to_string()),
+        ("add".into(), add.to_string()),
+    ];
+    if !p.unit.is_empty() {
+        opts.push(("unit".into(), p.unit.clone()));
+    }
+    let named = name_value(
+        root,
+        &Args {
+            pos: vec!["name".into(), set.clone(), f.module.clone(), raw.id.clone()],
+            opts,
+        },
+        today,
+    )?;
+    let p = labels::confirm_in(dir, store, n, &format!("{today} as {} in {set}", named.id))
+        .map_err(|x| {
+            format!(
+                "{} is written in {set}, but the proposal could not be marked confirmed: {x}",
+                named.id
+            )
+        })?;
+    Ok((p, named))
+}
+
+/// `icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME]` (see `confirm_proposal`).
+fn data_confirm(args: &Args) -> Result<(), String> {
+    let root = moddata::user_dir().ok_or("no config folder")?;
+    let dir = labels::proposals_dir().ok_or("no state folder with proposals")?;
+    let (p, named) = confirm_proposal(&root, &dir, args, &today())?;
+    println!("{}", p.line());
+    for e in &p.evidence {
+        println!("      {e}");
+    }
+    show_named(&named)
 }
 
 fn data_check(args: &Args, all: &[vehicles::Profile]) -> Result<(), String> {
@@ -3171,7 +3390,7 @@ mod tests {
         )
         .unwrap();
         let hand = ["name", "hand", "7E0", "X", "--name", "y", "--bits", "4"];
-        assert!(e(&hand).contains("not from a capture"));
+        assert!(e(&hand).contains("not from a capture or a sweep"));
         // ICA-270: a set from elsewhere: the name goes beside its files, and stays when it is imported again
         name(&["name", "hand", "7E0", "x", "--name", "Fuel volume"]).unwrap();
         let shown = || {
@@ -3191,6 +3410,226 @@ mod tests {
         assert_eq!(shown(), ("Fuel volume".to_string(), named));
         let again = moddata::load_set("truck", Some(&root), &all).unwrap();
         assert_eq!(again.modules, s.modules, "a refused naming changes nothing");
+    }
+
+    /// A set Icarus made itself, by its identifier sweep (marked "hand" until 2026-12-23) or from an adapter's transcript,
+    /// has its placeholders laid out as a capture's are, and says how many are named.
+    #[test]
+    fn a_value_the_sweep_found_is_laid_out() {
+        use icarus_obd::discover::sweep;
+        let root = icarus_obd::TestDir::new("name-sweep");
+        let found = md::parse_module(
+            "format = 1\n[module]\nname = \"Tires\"\ntx = 0x750\next = 0x2A\n[[request]]\nservice = 0x21\nident = 0x30\n\
+             [[request.value]]\nid = \"RAW_21_30\"\nname = \"21 30 (4 bytes)\"\nbyte = 0\nbits = 32\nkind = \"hex\"\n\
+             note = \"found by Icarus's identifier sweep: not named, not checked; answered 4 byte(s)\"\n",
+            "750.2A.toml",
+        )
+        .unwrap();
+        for from in ["identifier sweep", "hand", "adapter transcript"] {
+            let mut imp = sweep::set_of(
+                "found-toyota",
+                None,
+                "2026-12-23",
+                None,
+                vec![found.clone()],
+            );
+            let set = imp.set.as_mut().unwrap();
+            assert_eq!(set.source.from, "identifier sweep");
+            set.source.from = from.into();
+            if from == "adapter transcript" {
+                // its attribution may be my own words: where it came from still counts
+                set.source.attribution = "my own notes".into();
+            }
+            moddata::write_set(&root, &imp, true).unwrap();
+            let a = [
+                "name",
+                "found-toyota",
+                "750.2A",
+                "RAW_21_30",
+                "--keep",
+                "--id",
+                "LF",
+                "--name",
+                "Left front",
+                "--byte",
+                "0",
+                "--bits",
+                "8",
+                "--div",
+                "4",
+                "--unit",
+                "psi",
+            ]
+            .map(String::from);
+            let n = name_value(&root, &parse_args(&a, &DATA_OPTIONS).unwrap(), "2026-12-23")
+                .unwrap_or_else(|e| panic!("{from}: {e}"));
+            assert_eq!(n.id, "LF");
+            let (info, modules, problems) = moddata::read_dir(&root.join("found-toyota")).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            let v = &modules[0].requests[0].values;
+            assert_eq!((v.len(), v[1].div, v[1].checked), (2, 4.0, false));
+            let said = &info.source.attribution;
+            if from == "adapter transcript" {
+                assert_eq!(said, "my own notes");
+            } else {
+                assert!(
+                    said.contains("sweep") && said.contains("1 of 2 values named"),
+                    "{said}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_id_comes_from_the_name_typed() {
+        assert_eq!(id_from("Engine speed", &[]), "ENGINE_SPEED");
+        assert_eq!(id_from("  Tire 1 (LF), psi", &[]), "TIRE_1_LF_PSI");
+        assert_eq!(id_from("Oil", &["oil", "OIL_2"]), "OIL_3");
+        assert_eq!(id_from("油", &[]), "VALUE");
+    }
+
+    /// ICA-129: a proposal goes into a set only under a name I type, laid out as it says, once; whatever is refused leaves
+    /// the set and the proposals as they were.
+    #[test]
+    fn a_proposal_is_confirmed_by_typing_its_name() {
+        let root = icarus_obd::TestDir::new("confirm-sets");
+        let dir = icarus_obd::TestDir::new("confirm-proposals");
+        let all = vehicles::builtin();
+        let l = learn(CAPTURE.as_bytes(), "truck.log", None, None, false, &all).unwrap();
+        moddata::write_set(&root, &l.imp, false).unwrap();
+        let p = |place: &str, what: &str, scaling: Option<&str>, unit: &str| labels::Proposal {
+            place: place.into(),
+            what: what.into(),
+            source: "features and scalings from a drive".into(),
+            scaling: scaling.map(String::from),
+            unit: unit.into(),
+            evidence: vec!["seen".into()],
+            status: labels::UNVERIFIED.into(),
+            ambiguous: false,
+        };
+        labels::store_in(
+            dir.path(),
+            "latest",
+            &[
+                p(
+                    "7E0 22 1234 byte 1",
+                    "coolant temperature",
+                    Some("x-40"),
+                    "°C",
+                ),
+                p("7E0 22 1234 bytes 0-1", "engine speed", Some("x/4"), "rpm"),
+                p("7E0 22 2345 byte 2", "message counter", None, ""),
+                p("CAN 1A0 byte 3", "road speed", Some("x"), "km/h"),
+                p("7E0 22 1234 byte 0", "engine load", Some("x*9"), "%"),
+                p("7E0 22 1234 byte 7", "a total", None, ""),
+            ],
+        )
+        .unwrap();
+        let confirm = |words: &[&str]| {
+            let a: Vec<String> = ["confirm"]
+                .iter()
+                .chain(words)
+                .map(|s| s.to_string())
+                .collect();
+            confirm_proposal(
+                &root,
+                dir.path(),
+                &parse_args(&a, &DATA_OPTIONS).unwrap(),
+                "2026-12-23",
+            )
+        };
+        let state = || {
+            let (info, modules, _) = moddata::read_dir(&root.join("truck")).unwrap();
+            (
+                info.source.attribution,
+                modules,
+                labels::load_in(dir.path(), "latest").unwrap(),
+            )
+        };
+        let before = state();
+        for (words, why) in [
+            (&["truck", "1"][..], "type its name"),
+            (&["truck", "1", "--name", "  "], "type its name"),
+            (&["truck", "0", "--name", "x"], "no proposal 0"),
+            (&["truck", "7", "--name", "x"], "no proposal 7"),
+            (&["truck", "one", "--name", "x"], "not a proposal's number"),
+            (
+                &["truck", "1", "--name", "x", "--store", "other"],
+                "no proposal 1",
+            ),
+            (
+                &["truck", "1", "--name", "x", "--store", "../latest"],
+                "plain name",
+            ),
+            (
+                &["truck", "1", "--name", "x", "--add", "3"],
+                "--add is not for confirming",
+            ),
+            (&["nowhere", "1", "--name", "x"], "no set"),
+            (&["../truck", "1", "--name", "x"], "set name"),
+            (&["truck", "4", "--name", "Speed"], "broadcast frame"),
+            (
+                &["truck", "5", "--name", "Load"],
+                "does not have the scaling",
+            ),
+            (&["truck", "6", "--name", "Total"], "no unnamed value over"),
+            (
+                &["truck", "1", "--name", "x", "--id", "RAW_22_1234"],
+                "used twice",
+            ),
+        ] {
+            let e = confirm(words)
+                .err()
+                .unwrap_or_else(|| panic!("{words:?} went through"));
+            assert!(e.contains(why), "{words:?}: {e}");
+            assert_eq!(state(), before, "{words:?}");
+        }
+        let (marked, n) = confirm(&["truck", "1", "--name", "Coolant temperature"]).unwrap();
+        assert_eq!(
+            marked.status,
+            "confirmed 2026-12-23 as COOLANT_TEMPERATURE in truck"
+        );
+        let v = n.module.requests[n.request].values.last().unwrap();
+        assert_eq!(
+            (
+                v.name.as_str(),
+                v.byte,
+                v.bits,
+                v.add,
+                v.div,
+                v.unit.as_str(),
+                v.checked
+            ),
+            ("Coolant temperature", 1, 8, -40.0, 1.0, "°C", false)
+        );
+        // the placeholder stays for the other bytes, and byte 1 is taken: once is enough, and a pair over it is refused
+        assert_eq!(n.module.requests[n.request].values.len(), 2);
+        let e = confirm(&["truck", "1", "--name", "Again"]).err().unwrap();
+        assert!(
+            e.contains("not open") && e.contains("COOLANT_TEMPERATURE"),
+            "{e}"
+        );
+        let e = confirm(&["truck", "2", "--name", "Engine speed"])
+            .err()
+            .unwrap();
+        assert!(
+            e.contains("named already") && e.contains("Coolant temperature"),
+            "{e}"
+        );
+        // one with no scaling is the raw number
+        let (_, n) = confirm(&["truck", "3", "--name", "Counter", "--id", "CNT"]).unwrap();
+        let v = n.module.requests[n.request].values.last().unwrap();
+        assert_eq!(
+            (v.id.as_str(), v.byte, v.mul, v.div, v.add),
+            ("CNT", 2, 1.0, 1.0, 0.0)
+        );
+        // the set reads back whole and says how many are named
+        let s = moddata::load_set("truck", Some(&root), &all).unwrap();
+        assert!(
+            s.set.source.attribution.contains("2 of"),
+            "{}",
+            s.set.source.attribution
+        );
     }
 
     /// ICA-270: what is looked for is a value's words, or a request by its number, whole: "10" is no request's.

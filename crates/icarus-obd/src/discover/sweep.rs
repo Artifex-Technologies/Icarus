@@ -894,7 +894,7 @@ pub fn set_of(
                 models: vec![],
                 years: vec![],
                 source: Source {
-                    from: "hand".into(),
+                    from: icarus_core::moddata::capture::SWEEP.into(),
                     file: String::new(),
                     sha256: String::new(),
                     imported: today.into(),
