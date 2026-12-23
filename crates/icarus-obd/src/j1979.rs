@@ -218,6 +218,15 @@ pub fn read(elm: &mut dyn Link, n: u8) -> Result<Vec<Reading>, ObdError> {
         .collect())
 }
 
+/// Every module's whole answer to the live value `n`, bytes as they came (`41 n ...`, or a refusal), whether Icarus has a
+/// formula for it or not. None when no module answered.
+pub fn raw(elm: &mut dyn Link, n: u8) -> Result<Vec<Answer>, ObdError> {
+    match elm.request(&[0x01, n]) {
+        Err(ObdError::NoData) => Ok(vec![]),
+        r => r,
+    }
+}
+
 /// Data bytes after the PID in a service 01 answer (SAE J1979), for every PID Icarus decodes and the bit maps; None for
 /// the rest. Several values in one answer are split by these lengths.
 pub fn data_len(pid: u8) -> Option<usize> {
@@ -1165,6 +1174,19 @@ pub fn cvns(elm: &mut dyn Link) -> Result<Vec<(String, Vec<String>)>, ObdError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A raw read asks service 01 and gives the bytes as they came; a value nobody answers is an empty list, no error.
+    #[test]
+    fn a_raw_read_gives_the_bytes_as_they_came() {
+        let mut elm =
+            crate::elm::Elm::connect(Box::new(crate::sim::SimCar::new().with_obd_standard(0x2A)))
+                .unwrap();
+        let a = raw(&mut elm, 0x1C).unwrap();
+        assert!(a.iter().any(|a| a.data == [0x41, 0x1C, 0x2A]), "{a:?}");
+        assert!(super::pid(0x6D).is_none(), "6D has a formula: pick another");
+        let a = raw(&mut elm, 0x6D).unwrap();
+        assert!(a.iter().all(|a| a.refusal().is_some()), "{a:?}");
+    }
 
     /// ICA-127: `Pid::encode` gives the bytes that read back as the value, for every live value with a one- or
     /// two-byte answer (the nearest the bytes can say), keeps a byte the value does not depend on, and has no answer
