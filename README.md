@@ -740,6 +740,8 @@ idling and its share of the engine's running time, the stops and the longest, th
 acceleration and braking (the largest rise and fall of the speed over 3 s, in mph a second). Most of them are
 estimates, and every line says so and what it rests on:
 
+- **How fast it was recorded** is in the rows themselves: rows a second and how many numbers each holds on average, for
+  older recordings too. Live data shows its readings a second while it reads.
 - **Distance** is the speed the vehicle reports integrated over the drive, multiplied by the factor for the tires saved
   for it (`icarus garage tires`): the reading is right only on the tires and axle ratio it left the factory with. A
   recording made with GPS has the distance between its fixes beside it.
