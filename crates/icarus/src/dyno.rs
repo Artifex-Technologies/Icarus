@@ -203,13 +203,16 @@ fn log(args: &crate::Args) -> Result<(), String> {
     let path = crate::fuel::resolve(file, &drivelog::folders())?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let series = drivelog::series(&text)?;
-    let pulls = dyno::pulls_in_series(&series, args.opt("prefer-gps").is_some());
+    let (gps, floored) = (
+        args.opt("prefer-gps").is_some(),
+        drivelog::wot::Options::of_vehicle(Some(&dir))?,
+    );
+    let pulls = dyno::pulls_in_series(&series, gps, &floored);
     if pulls.is_empty() {
         return Err(format!(
-            "no pull in {}: it needs engine speed and vehicle speed, with the engine speed climbing at least {:.0} rpm, {:.0} rpm a second",
+            "no pull in {}: {}",
             path.display(),
-            dyno::MIN_SPAN_RPM,
-            dyno::MIN_RISE_RPM_S
+            dyno::no_pull_words(&series, gps, &floored)
         ));
     }
     let (setup, drivetrain) = inputs(&vin, &dir)?;

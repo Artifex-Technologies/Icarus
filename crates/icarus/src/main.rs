@@ -330,7 +330,7 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              # calibration: line: the calibration IDs and CVNs read when it was
                                              connected to), the one that ran first the one the others are measured
                                              against: before and after a tune or a dealer reflash
-  icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]
+  icarus logs wot FILE [--vin VIN] [--pedal 90] [--throttle 70] [--margin 0.03]
                                              each full-throttle stretch (the accelerator pedal at 90 % or more, or the
                                              throttle position at 70 % or more, for a second or longer) with commanded
                                              lambda beside what each bank's front wide-band sensor measured, as lambda
@@ -504,6 +504,9 @@ Vehicles:
                                              from its service manual, kept in gearing.toml in its folder: the gear
                                              by ratio is worked out from them (logs derived, obd live --derived, Live
                                              data). Without ratios: what is entered; off forgets it
+  icarus garage pedal [VIN] PERCENT|off      what the accelerator pedal reads once it counts as floored on this vehicle
+                                             (many sensors stop near 70 %, not 100): used by logs wot, the Drive logs
+                                             page and dyno log in place of 90
   icarus garage calibrations [VIN]           every calibration this vehicle's modules have reported (calibration IDs
                                              and CVNs, read each time Icarus connects), with when each was first and
                                              last seen (calibrations.toml in its folder)
@@ -5431,7 +5434,7 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
 ~/Documents/Icarus/logs or a vehicle's Logs folder; the first is the one the others are measured against)
        icarus logs compare --by-fuel [A B...] [--vin VIN] [--min-rows N]   (pooled by estimated blend)
        icarus logs compare --by-calibration [A B...] [--vin VIN] [--min-rows N]   (pooled by the calibration each ran)
-       icarus logs wot FILE [--pedal 90] [--throttle 70] [--margin 0.03]   (full-throttle stretches: commanded and measured lambda)
+       icarus logs wot FILE [--vin VIN] [--pedal 90] [--throttle 70] [--margin 0.03]   (full-throttle stretches: commanded and measured lambda)
        icarus logs derived FILE [--vin VIN]   (manifold vacuum, AFR as lambda x 14.7, total trims, the gear in use)
        icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits N] [--clamp]   (a recording on a table's own axes)
        icarus logs experiment NAME [A B] [--min-seconds S] [--vin VIN]
@@ -5714,6 +5717,7 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
         }
         [what, rest @ ..] if what == "service" => maintenance::cmd_service(rest),
         [what, rest @ ..] if what == "gears" => tuning::cmd_gears(rest),
+        [what, rest @ ..] if what == "pedal" => tuning::cmd_pedal(rest),
         [what, rest @ ..] if what == "calibrations" => tuning::cmd_calibrations(rest),
         [what, v, on] if what == "session-reads" && (on == "on" || on == "off") => {
             let i = vin::decode(v)?;

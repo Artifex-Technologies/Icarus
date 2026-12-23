@@ -26,7 +26,7 @@
 //! real pull on a known vehicle, are still to be shown.
 
 use crate::derived::Drivetrain;
-use crate::drivelog::Series;
+use crate::drivelog::{wot, Series};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -67,8 +67,6 @@ pub const MAX_PULL_ROWS: usize = 2000;
 pub const STOP_BELOW_LIMIT_RPM: f64 = 300.0;
 /// Longest a label is kept in a run's file name.
 const LABEL_FILE_CHARS: usize = 40;
-const FULL_THROTTLE: f64 = 70.0;
-const FULL_PEDAL: f64 = 90.0;
 
 /// What a vehicle's pulls need: entered by me, kept per VIN.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -596,8 +594,36 @@ pub fn compare(before: &Run, after: &Run) -> String {
 
 /// Pulls in a recording: stretches where engine speed climbs steadily (at full throttle too, when the log has the
 /// throttle or pedal), `MIN_RISE_RPM_S` or faster, over `MIN_SPAN_RPM` or more and `MIN_PULL_S` or longer. Speed is GPS
-/// speed when the log has it and `prefer_gps`, else the vehicle's own.
-pub fn pulls_in_series(s: &Series, prefer_gps: bool) -> Vec<Pull> {
+/// speed when the log has it and `prefer_gps`, else the vehicle's own. `floored` is what counts as full throttle, the
+/// vehicle's own (`wot::Options::of_vehicle`).
+pub fn pulls_in_series(s: &Series, prefer_gps: bool, floored: &wot::Options) -> Vec<Pull> {
+    climbs(s, prefer_gps, Some(floored))
+}
+
+/// Why a recording has no pull in it, in words: the engine speed never climbed that way, or it did with the throttle and
+/// the pedal short of what counts as full.
+pub fn no_pull_words(s: &Series, prefer_gps: bool, floored: &wot::Options) -> String {
+    let part = climbs(s, prefer_gps, None).len();
+    if part == 0 {
+        return format!(
+            "it needs engine speed and vehicle speed, with the engine speed climbing at least {MIN_SPAN_RPM:.0} rpm, \
+             {MIN_RISE_RPM_S:.0} rpm a second"
+        );
+    }
+    let w = wot::of_series(s, *floored);
+    format!(
+        "the engine speed climbs like a pull {part} time{}, but not at full throttle ({}); {}{}",
+        if part == 1 { "" } else { "s" },
+        w.rule(),
+        w.reached(),
+        w.pedal_advice()
+            .map(|a| format!(". {a}"))
+            .unwrap_or_default()
+    )
+}
+
+/// The climbs of `pulls_in_series`; with no `floored`, whatever the throttle and the pedal read.
+fn climbs(s: &Series, prefer_gps: bool, floored: Option<&wot::Options>) -> Vec<Pull> {
     let rpm = s.find(&["engine speed"]);
     let own = s.find(&["vehicle speed"]);
     let gps = s
@@ -610,12 +636,19 @@ pub fn pulls_in_series(s: &Series, prefer_gps: bool) -> Vec<Pull> {
     };
     let use_gps = Some(speed) == gps;
     let throttle = s.find(&["throttle position"]);
-    let pedal = s.find(&["accelerator pedal"]);
+    // the pedal's own sensor, not a module's value of the same name read now and then
+    let pedal = s
+        .find(&["accelerator pedal position d"])
+        .or_else(|| s.find(&["accelerator pedal position"]))
+        .or_else(|| s.find(&["accelerator pedal"]));
     let col_at = |c: Option<usize>, i: usize| c.and_then(|c| s.cols[c][i]);
     // Some(false): the log has a throttle or pedal and it is not wide open here
-    let full = |i: usize| match (col_at(throttle, i), col_at(pedal, i)) {
-        (None, None) => None,
-        (a, b) => Some(a.is_some_and(|x| x >= FULL_THROTTLE) || b.is_some_and(|x| x >= FULL_PEDAL)),
+    let full = |i: usize| {
+        let o = floored?;
+        match (col_at(throttle, i), col_at(pedal, i)) {
+            (None, None) => None,
+            (a, b) => Some(a.is_some_and(|x| x >= o.throttle) || b.is_some_and(|x| x >= o.pedal)),
+        }
     };
     let mean_of = |c: Option<usize>| {
         c.and_then(|c| {
@@ -687,7 +720,7 @@ pub fn best_stretch(pull: &Pull) -> Option<Pull> {
             pull.samples.iter().map(|x| Some(x.kmh)).collect(),
         ],
     };
-    pulls_in_series(&s, false)
+    climbs(&s, false, None)
         .into_iter()
         .map(|mut p| {
             p.iat_c = pull.iat_c;
@@ -947,7 +980,7 @@ mod tests {
             s.cols[0].push(Some(1500.0 + i as f64 * 3.0));
             s.cols[1].push(Some(30.0 + i as f64 * 0.01));
         }
-        assert!(pulls_in_series(&s, false).is_empty());
+        assert!(pulls_in_series(&s, false, &wot::Options::default()).is_empty());
     }
 
     #[test]
@@ -1067,11 +1100,56 @@ mod tests {
             s.cols[1].push(Some(p.kmh));
             s.cols[2].push(Some(85.0));
         }
-        let found = pulls_in_series(&s, false);
+        let found = pulls_in_series(&s, false, &wot::Options::default());
         assert_eq!(found.len(), 1);
         assert!(found[0].samples.len() >= pull.samples.len() - 2);
         let run = analyze(&found[0], &setup(), None, "log", DATE).unwrap();
         assert!(run.peak_hp > 150.0);
+    }
+
+    /// ICA-270: a pedal sensor that stops at 70 % on the floor, and a throttle the engine computer holds at 60 %: no pull
+    /// by the general figures, said with its reason, and found with the vehicle's own.
+    #[test]
+    fn a_pull_is_found_by_the_vehicles_own_pedal_figure() {
+        let pull = simulate(10.0, true);
+        let s = Series {
+            t: pull.samples.iter().map(|p| p.t).collect(),
+            names: vec![
+                "Engine speed [rpm]".into(),
+                "Vehicle speed [km/h]".into(),
+                "Throttle position [%]".into(),
+                // a module's own value of a like name, read once: not the column to go by
+                "Accelerator pedal (700 22 1059) [%]".into(),
+                "Accelerator pedal position D [%]".into(),
+            ],
+            cols: vec![
+                pull.samples.iter().map(|p| Some(p.rpm)).collect(),
+                pull.samples.iter().map(|p| Some(p.kmh)).collect(),
+                vec![Some(60.0); pull.samples.len()],
+                vec![None; pull.samples.len()],
+                vec![Some(70.0); pull.samples.len()],
+            ],
+        };
+        let general = wot::Options::default();
+        assert!(pulls_in_series(&s, false, &general).is_empty());
+        let why = no_pull_words(&s, false, &general);
+        assert!(
+            why.contains("climbs like a pull 1 time, but not at full throttle")
+                && why.contains("the pedal reached 70 % and the throttle 60 % at most")
+                && why.contains("icarus garage pedal"),
+            "{why}"
+        );
+        let own = wot::Options {
+            pedal: 62.0,
+            ..general
+        };
+        assert_eq!(pulls_in_series(&s, false, &own).len(), 1);
+        // a recording that never climbs says that instead
+        let flat = Series {
+            cols: s.cols.iter().map(|c| vec![c[0]; c.len()]).collect(),
+            ..s
+        };
+        assert!(no_pull_words(&flat, false, &own).contains("climbing at least 1000 rpm"));
     }
 
     #[test]

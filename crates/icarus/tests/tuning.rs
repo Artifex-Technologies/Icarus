@@ -187,6 +187,48 @@ fn gear_drive(vehicle: Option<&str>, held: &[(f64, f64)], gear: Option<u8>) -> S
     s
 }
 
+/// ICA-270: a vehicle whose pedal sensor reads 70 % on the floor: `logs wot` finds nothing by the general 90 % and says
+/// what to do; with the vehicle's own figure kept (`icarus garage pedal`) it finds the stretch, and forgetting the
+/// gearing leaves that figure.
+#[test]
+fn a_vehicles_own_pedal_figure_finds_its_full_throttle() {
+    let home = Home::new("pedal");
+    home.ok(&["garage", VIN, "1989 Made-up Truck"]);
+    let text = pull_drive(true, |_| 0.84)
+        .replace(",82.0,95.0,", ",60.0,70.0,")
+        .replace(
+            "# adapter: made-up adapter\n",
+            "# adapter: made-up adapter\n# vehicle: 1989 Made-up Truck\n",
+        );
+    std::fs::write(home.logs().join("pull.csv"), text).unwrap();
+    let out = home.ok(&["logs", "wot", "pull.csv"]);
+    assert!(
+        out.contains("No full-throttle stretch") && out.contains("icarus garage pedal 62"),
+        "{out}"
+    );
+    let out = home.ok(&["garage", "pedal", VIN, "62"]);
+    assert!(out.contains("floored from 62 % on"), "{out}");
+    home.ok(&["garage", "gears", VIN, "3.5", "2.0", "1.0"]);
+    home.ok(&["garage", "gears", VIN, "off"]);
+    let out = home.ok(&["garage", "pedal", VIN]);
+    assert!(out.contains("floored from 62 % on"), "{out}");
+    let out = home.ok(&["logs", "wot", "pull.csv"]);
+    assert!(
+        out.contains("1 full-throttle stretch (accelerator pedal 62 % or more"),
+        "{out}"
+    );
+    // a recording that names no vehicle goes by the general figure, unless told whose it is
+    let text = std::fs::read_to_string(home.logs().join("pull.csv")).unwrap();
+    let nameless = text.replace("# vehicle: 1989 Made-up Truck\n", "");
+    std::fs::write(home.logs().join("old.csv"), nameless).unwrap();
+    let out = home.ok(&["logs", "wot", "old.csv"]);
+    assert!(out.contains("No full-throttle stretch"), "{out}");
+    let out = home.ok(&["logs", "wot", "old.csv", "--vin", VIN]);
+    assert!(out.contains("1 full-throttle stretch"), "{out}");
+    let out = home.ok(&["garage", "pedal", VIN, "off"]);
+    assert!(out.contains("from 90 % on"), "{out}");
+}
+
 /// ICA-119: the ratios entered with `icarus garage gears` (kept in the vehicle's gearing.toml) give each row's gear in
 /// `icarus logs derived`, with vacuum and AFR worked by hand; without ratios no gear is guessed; a recording holding
 /// the transmission's own gear value shows that as the gear in use.
