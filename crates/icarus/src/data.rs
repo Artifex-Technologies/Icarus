@@ -1390,15 +1390,34 @@ fn confirm_proposal(
         let bits = v.bit as usize + v.bits as usize;
         v.byte..v.byte + bits.div_ceil(8).max(1)
     };
-    if let Some(v) = r
-        .values
+    // as the set is shown: a name kept beside its files is one too
+    let (_, shown, _) = moddata::read_dir(&folder)?;
+    if let Some(v) = shown
         .iter()
+        .filter(|o| moddata::place(o) == moddata::place(&m))
+        .flat_map(|o| &o.requests)
+        .filter(|o| (o.service, o.ident) == (r.service, r.ident))
+        .flat_map(|o| &o.values)
         .filter(|v| !capture::placeholder(v))
         .find(|v| covers(v).start < field.end && field.start < covers(v).end)
     {
         return Err(format!(
-            "{} is named already in {set}: {} ({})",
-            p.place, v.name, v.id
+            "{} is named already in {set}: {} ({}){}",
+            p.place,
+            v.name,
+            v.id,
+            // the whole answer under one name, not laid out yet
+            if v.kind == md::ValueKind::Hex && covers(v).len() > field.len() {
+                format!(
+                    "; it stands for {} bytes: give it its own first (icarus data name {set} {} {} --name TEXT --byte N \
+                     --bits 8)",
+                    covers(v).len(),
+                    f.module,
+                    v.id
+                )
+            } else {
+                String::new()
+            }
         ));
     }
     let known = r
@@ -3909,8 +3928,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&n.before[0]).unwrap(), mine);
         let (_, n) = confirm(&["truck", "3", "--name", "Count"]).unwrap();
         assert!(n.before.is_empty(), "{:?}", n.before);
-        // a placeholder named without --keep, narrowed to its own byte, leaves the others to be confirmed
+        // a whole answer under one name, kept beside the set as an older Icarus did: it stands for every byte of it
         moddata::write_set(&root, &l.imp, true).unwrap();
+        moddata::name_own(
+            &root.join("truck"),
+            "7E0",
+            "RAW_22_1234",
+            "Oil",
+            "2026-12-20",
+        )
+        .unwrap();
+        let e = confirm(&["truck", "1", "--name", "x"]).err().unwrap();
+        assert!(
+            e.contains("Oil (RAW_22_1234); it stands for 2 bytes"),
+            "{e}"
+        );
+        // named again without --keep and narrowed to its own byte, it leaves the others to be confirmed
         let a = [
             "name",
             "truck",

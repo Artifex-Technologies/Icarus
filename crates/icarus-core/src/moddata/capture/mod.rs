@@ -33,20 +33,18 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const ATTRIBUTION: &str =
     "learned from a capture of another tool: values unnamed and not verified";
 
-/// How the attribution of a set Icarus made from a vehicle's answers begins: learned from a capture, or found by its own
-/// identifier sweep (`icarus obd discover`, `find`).
-const MADE_HERE: [&str; 2] = [
-    "learned from a capture of another tool",
-    "found by Icarus's identifier sweep (ICA-126)",
-];
+/// How the attribution of a set learned from a capture begins, and of one its own identifier sweep found (`icarus obd
+/// discover`, `find`).
+const CAPTURED: &str = "learned from a capture of another tool";
+const SWEPT: &str = "found by Icarus's identifier sweep (ICA-126)";
 
 /// The attribution `now` of a set Icarus made from answers, brought up to date as its values get named by hand (`icarus
 /// data name`, ICA-61): `named` of the `total` values it was made with (its placeholders and the values named from them).
 /// Naming is not checking: the set still says its values are not verified. None for any other attribution, and for one with
 /// words of mine in it: those are kept.
 pub fn attribution_named(now: &str, named: usize, total: usize) -> Option<String> {
-    let (head, said) = MADE_HERE
-        .iter()
+    let (head, said) = [CAPTURED, SWEPT]
+        .into_iter()
         .find_map(|h| Some((h, now.strip_prefix(h)?.strip_prefix(": ")?)))?;
     let counts = |s: &str| {
         s.split_once(" of ")
@@ -71,26 +69,25 @@ pub fn attribution_named(now: &str, named: usize, total: usize) -> Option<String
 }
 
 /// Whether Icarus made this set's files itself, from the answers in a capture, an adapter's transcript or its own identifier
-/// sweep: only such a set's values are laid out by `icarus data name`. The files of one imported from a database are its
-/// source's, and those of one written by hand are the writer's.
+/// sweep ("hand", with the sweep's own words, before 2026-12-23): only such a set's values are laid out by `icarus data
+/// name`. The files of one imported from a database are its source's, and those of one written by hand are the writer's.
 pub fn made_here(s: &Source) -> bool {
     matches!(
         s.from.as_str(),
         "Bluetooth capture" | "bus capture" | "adapter transcript" | SWEEP
-    ) || MADE_HERE.iter().any(|h| {
-        s.attribution
-            .strip_prefix(h)
+    ) || s.from == "hand"
+        && s.attribution
+            .strip_prefix(SWEPT)
             .is_some_and(|r| r.starts_with(':'))
-    })
 }
 
-/// `source.from` of a set found by Icarus's identifier sweep ("hand" before 2026-12-23).
+/// `source.from` of a set found by Icarus's identifier sweep.
 pub const SWEEP: &str = "identifier sweep";
 
-/// Whether `v` is a placeholder still: an answer's raw bytes, as a capture or a sweep left them, that nobody has named. Its note
-/// says so in these words (a database's own note may say "not named" of something else).
+/// Whether `v` is a placeholder still: an answer's raw bytes, as a capture or a sweep left them, that nobody has named, here or
+/// in the names kept beside the set. Its note says so in these words (a database's may say "not named" of something else).
 pub fn placeholder(v: &ValueDef) -> bool {
-    v.note.contains("not named, not checked")
+    v.note.contains("not named, not checked") && !named_by_hand(v)
 }
 
 /// Whether `v` was named by hand (`icarus data name`, `icarus data confirm`), as its note says.
@@ -1386,13 +1383,24 @@ mod tests {
         ));
         assert!(!of("so it is not named like the standard value"));
         assert!(!of("named by hand on 2026-12-23; not checked"));
+        // a name kept beside the set's files is put on after what the note said
+        assert!(!of(
+            "not named, not checked; named by hand on 2026-12-20 (was \"22 1234\")"
+        ));
     }
 
     /// Only what Icarus wrote is brought up to date: an attribution with words of mine in it stays as it is, and the set is
     /// still one Icarus made.
     #[test]
     fn an_attribution_with_words_of_mine_is_kept() {
-        for head in MADE_HERE {
+        let here = |from: &str, attribution: &str| {
+            made_here(&Source {
+                from: from.into(),
+                attribution: attribution.into(),
+                ..Default::default()
+            })
+        };
+        for head in [CAPTURED, SWEPT] {
             for said in [
                 "values unnamed and not verified",
                 "3 of 12 values named by hand, the rest unnamed; not verified",
@@ -1413,19 +1421,13 @@ mod tests {
             ] {
                 let attribution = format!("{head}: {said}");
                 assert_eq!(attribution_named(&attribution, 1, 2), None, "{said}");
-                let from = "hand".to_string();
-                assert!(made_here(&Source {
-                    from,
-                    attribution,
-                    ..Default::default()
-                }));
+                assert!(here("bus capture", &attribution));
+                // a sweep's set said "hand" once; a capture's never did, so one that does is mine
+                assert_eq!(here("hand", &attribution), head == SWEPT);
+                assert!(!here("OBDb", &attribution));
             }
         }
-        assert!(!made_here(&Source {
-            from: "hand".into(),
-            attribution: "learned from a book".into(),
-            ..Default::default()
-        }));
+        assert!(here(SWEEP, "my own notes") && !here("hand", "my own notes"));
     }
 
     /// A value that holds a VIN-shaped run (17 or more capitals and digits, without I, O and Q) has that run masked

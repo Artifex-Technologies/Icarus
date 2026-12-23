@@ -743,9 +743,6 @@ pub struct Proposal {
 
 pub const UNVERIFIED: &str = "unverified";
 
-/// The most bytes one answer holds (ISO 15765-2's 12-bit length).
-const ANSWER_BYTES: usize = 4095;
-
 /// Where a proposal made from a module's answers sits: `byte` and `bytes` count the answer's data, after the echo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -780,7 +777,7 @@ impl Proposal {
                     (at, at)
                 }
             };
-            (first <= last && last < ANSWER_BYTES).then(|| Field {
+            (first <= last && last < icarus_core::moddata::MAX_BYTES).then(|| Field {
                 module: module.into(),
                 request: request.into(),
                 byte: first,
