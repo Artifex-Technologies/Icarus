@@ -11,7 +11,7 @@ bidirectional shop scanner, a tuning suite and a bus analyser: on Linux, for man
 | Area | What Icarus has |
 | --- | --- |
 | Codes | every module (UDS, KWP2000), meanings, where to start, parts and look-up links, freeze frame, a UDS module's own snapshot records beside its codes (ICA-176), readiness (since the clear and this drive cycle, PID 41), the OBD standard the vehicle meets (PID 1C) and the monitors' in-use counters (09 08 / 0B; ICA-173), a "codes recently cleared?" verdict (ICA-174), a misfire summary (ICA-175), reports, clearing (report first), Mode 06 test results (CAN); a health check (`obd health`, the Vehicle page's card; ICA-214): failed codes, monitors, misfire counts and total fuel trims per bank (warm, closed loop; a cruise only when steady) with the signed gap between banks, each beside the vehicle's own earlier checks (`Logs/health-history.jsonl`, one JSON line a check; none for a blank VIN or one that names no vehicle), drift said in words (5 points or more), reads only |
-| Live data | 92 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (a named watch list kept in `recording.toml`: everyday, hills and snow built in, mine beside them, one marked for every recording; `--watch-list NAME`, `--watch NAME`; matched as whole words, an entry the set does not have named at the start, one request a module and name) every sweep, a list's slower entries (`slow:`, such as everyday's misfire count) one every 2 s or so in turn among them, in the place of the request in turn, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
+| Live data | 94 standard values with graphs; recording a drive from the window or with no window (`icarus record`, and `--auto` with its user service `icarus-record`: starts when the engine runs, ends once it has been off a while; ICA-208), one recorder for both (`icarus_obd::drive`): every value the vehicle offers (the fast ones every sweep, the rest in turn) and each module's own values from the vehicle's module-data set through module data's gates and pacer, their raw answers kept so `icarus record redecode` reads old drives with a better set (ICA-44), the watched ones (a named watch list kept in `recording.toml`: everyday, hills and snow built in, mine beside them, one marked for every recording; `--watch-list NAME`, `--watch NAME`; matched as whole words, an entry the set does not have named at the start, one request a module and name) every sweep, a list's slower entries (`slow:`, such as everyday's misfire count) one every 2 s or so in turn among them, in the place of the request in turn, two requests a sweep within a 150 ms budget, never waiting on a busy module (one that answers busy is left alone a while), the rest in turn (one every other row while watching), the rows a second said after 10 s (ICA-218); a part file per ignition cycle; laptop kept awake; the adapter held alone; goes on through adapter glitches, opening the adapter again (ICA-112); a tone and a notice when it starts, stalls, resumes and stops (ICA-209); the Logs page (fuel trims by driving condition, charts on one time line, following a recording as it is written; Compare, two drives or more side by side at matching conditions, as `icarus logs compare`, each drive with the fuel it ran on, or pooled by estimated blend with `--by-fuel`, ICA-211); what an A/B question still needs (`icarus logs experiment NAME A B`: seconds each side has in each engine speed and load group, what driving is missing in words, done when every group both sides reached has the minimum; kept in the vehicle's `experiments.toml`, ICA-212); `drive_logs` for assistants; each recording tied to the calibration that ran it (ICA-113: the calibration IDs and CVNs read once at connect in a `# calibration:` line of every part, never the VIN, and kept with when each set was first and last seen in the vehicle's `calibrations.toml`; a read that came back in part is the set last seen, said as not read, never a new calibration; the Logs page lists drives under their calibration, `icarus logs compare --by-calibration` pools them, the first to run measured against); each full-throttle stretch (the pedal or the throttle plate) with commanded lambda beside each bank's measured lambda, one leaner than commanded in three rows in a row flagged, a limiter's fuel cut and the rows around it left out (`icarus logs wot`, the Logs page; ICA-114); derived values (ICA-119: manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, live and in logs, and the gear in use: the transmission's own value where a recording holds it, else by ratio from engine speed, corrected road speed and the ratios entered for the vehicle in its `gearing.toml`, never guessed, named only where the ratio holds) |
 | Bidirectional | actuator tests, fenced (hold-to-run, conditions, airbag ban, key modules fenced by address) |
 | Configuration | tires/gears calculator, speedometer check (at a steady speed, `gps speed`; the reported speed against GPS over a whole recorded drive, `logs speedo`, ICA-116), battery and charging check, a cranking test (ICA-182, `crank.rs`: only voltage reads while I start the engine, as fast as the adapter answers; the lowest reading and the drop judged by the battery maker's figure, else rules of thumb, a dip too shallow to have been seen said as "not caught", the sample rate said; kept in the vehicle's `cranking.toml` under the per-vehicle rules) |
 | Maintenance | each vehicle's maintenance log in its folder (`maintenance.toml`, plain and hand-editable: services by kind with date, odometer and note; intervals per kind in miles and/or months), what is due by miles or months, `icarus garage service` and the Garage page's Maintenance card (ICA-185); the odometer typed in, a vehicle's reading (A6, the module-data set's odometer, a recording's) only offered to confirm, never changed; before and after a service (`garage service compare`, the card's Before and after): the last drives before it pooled against the first after (each row counted once, each drive once: copies and decoded-again files taken once), by when each part began (the recorder's `# began:` line in every part), by ICA-210's comparison under the service's name, a side under the minimum rows said plainly, misfire counts when recorded, over the drives that carry them; another vehicle's drives left out by the recording's `# vehicle:` line (its garage folder's name, never the VIN); worked out beside the window, which never waits on the files (ICA-215) |
@@ -690,7 +690,7 @@ sends every kind of change at it and walks everything sent.
   whole backup of this ECM (else a warning). With `--replacement-part N --replacement-bench LABEL`: the label number must be
   in the same hardware family (`data/ecm-families.toml`, with bulletin sources: 2016-2017 automatic 89661-04K50 to 04K55,
   T-SB-0077-16 and T-SB-0062-18; the 6MT's 04K60 to 04K64 are another family, T-SB-0043-20; an inference from the reflash
-  bulletins until bench identity reads confirm it, ICA-157's same-part, which is not built, so nothing here confirms it), a
+  bulletins until bench identity reads confirm it, which ICA-157's same-part gate asks for; that gate is simulator only, so nothing here confirms it), a
   bench baseline must exist for it, and its calibration IDs are checked against Toyota's published IDs
   (`~/.config/icarus/ecm-calibrations.toml`, `ids = [...]`; Icarus ships none, and says so when there is no list).
 - **`icarus ecu swap after LABEL`**: reads again and diffs against the before: "VIN differs: Toyota VIN write needed",
@@ -1853,8 +1853,7 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   bytes they change. It catches only what something has classified. An edit that touches those bytes shows a plain-words
   warning before it is saved and is logged (the version file's `emissions` ranges, and the action log; the command's
   `set` and `version` paths log and print the Review too); nothing stops it, and there is no delete recipe, preset or
-  one-click feature, ever. Tasks, recipes and presets are to refuse such tables: ICA-144 holds that refusal and its
-  test, and it is not built in this change, so nothing enforces it yet. The ranges are also appended to
+  one-click feature, ever. Tasks and recipes refuse such tables in code (`tasks::refuse`, ICA-144, with its tests). The ranges are also appended to
   `emissions-held.txt` in the config folder (per image hash, merged on load, 1 MiB cap), so the class outlives the
   process; in memory at most 256 images are held. Words are matched after splitting camelCase (`KfEgrDuty`).
 - **Sidecar version 3 (ICA-140).** `maps = [{ title = "Spark", soft_min, soft_max, level, live, does, raise, lower,
@@ -1997,8 +1996,8 @@ checks they rest on are done. The rules:
    without it (and without anything that uses it: a linked axis, a formula's linked value), listing each. While ICA-55
    is open, no A2L element is exported. Once a check is listed in `CHECKS_DONE`, its elements are written. The reader
    still reads the `icarus_unchecked` children the first writer wrote, so such a file keeps its gate in Icarus.
-4. **Emissions words kept.** ICA-135 is not built yet, so a `Definition` carries no emissions class. What it will
-   classify by (each element's title, description and categories, which hold an A2L's `FUNCTION`s) is written
+4. **Emissions words kept.** A `Definition` carries no emissions class of its own: `emissions` (ICA-135) works it out
+   from the words. What it classifies by (each element's title, description and categories, which hold an A2L's `FUNCTION`s) is written
    unchanged and read back the same, so a re-export cannot drop a class.
 5. **Never over a file it came from, nor over another by surprise.** `xdf::save` refuses an output that is one of the
    files the definition was read from (the definition and each base it was built from), however the path is written
@@ -2135,8 +2134,8 @@ actuator test: declined (my decision, 2026-11-27). The row's mention of a valve 
 - A phone on the USB tether as the GPS (`phone`) is tested on a stand-in on this computer's loopback only: no phone
   app has been tried with Icarus. A USB Ethernet adapter or dock on the cdc_ether or cdc_ncm driver with a gateway
   would be taken for a tether; the source says which interface and driver it took.
-- The phone connecting in (`listen`) is tested on this computer's loopback only, with a made-up tether: no phone app
-  has connected to it yet.
+- The phone connecting in (`listen`) has been used on my own drives with one phone app, over the USB tether and UDP; a
+  connection over TCP and other apps are tested on this computer's loopback only.
 
 - The bench check (ICA-193) is tested on the simulated bench ECM only: no real ECM has been on my bench yet. Its
   supply limits are Icarus's defaults, from no source, and the addresses that tell a vehicle from a bench are the
@@ -2147,12 +2146,14 @@ actuator test: declined (my decision, 2026-11-27). The row's mention of a valve 
   keeps as refused: `icarus obd data --all` asks those again. A calibration names a module by its OBD-II answer ID
   only, so a module's other request ID (Toyota's engine at 700 beside 7E0) learns of the change by its own identity
   read.
-- Everything is tested against the simulated vehicle and adapter (`sim`), and a replay only on captures written for
-  the tests; nothing has been tried on a real vehicle yet, and
-  each make's module addresses are marked "not yet checked".
-- No maker's actuator test or setting IDs are known yet: they are learned on a vehicle by watching another tool.
-- Icarus does not read or write an ECU's memory, and knows no ECU family's checksum description yet (edited images are
-  saved as files only).
+- The automated tests use the simulated vehicle and adapter (`sim`) and captures written for them. On a real vehicle
+  Icarus has only been used on my own Tacoma: connecting, live values, module data, codes and drive recordings. No other
+  make has been tried, and each make's module addresses are marked "not yet checked".
+- No maker's actuator test, setting or service routine IDs are known yet: they are learned on a vehicle by watching
+  another tool. The pages and commands that run them are built, and the built-in profiles hold no entry for them.
+- The installed Icarus does not read or write an ECU's memory: the write path (ICA-157) is simulator only and is not in
+  that build, and the vault (ICA-156) keeps what an outside tool read. No ECU family's checksum description is known yet
+  (edited images are saved as files only).
 - A module's snapshot record is split only by a definition's sample answer (a length). Imported module-data sets carry
   no sample answers, so with one of those a record is decoded as far as its first identifier's values and the rest
   stays raw; a sample comes from a capture, or is written into the definition by hand. Every record of a code is read
@@ -2162,10 +2163,13 @@ actuator test: declined (my decision, 2026-11-27). The row's mention of a valve 
   tank, and a tank counts only where both fill-ups give the odometer.
 - The simulated vehicle gives the counters since a clear (PIDs 21, 30, 31, 4D, 4E) only when a test asks for them
   (`SimCar::since_clear`), so on `sim` the "codes recently cleared?" verdict reads "cannot tell".
-- Not supported yet: BMW's gateway (its answers carry the tester's address, not the module's), clearing codes of modules
-  behind a gateway (Toyota's give their identity, codes and module data, read only), 29-bit module IDs (Honda) and
-  GM's body range, Ford's medium-speed CAN, Mode 06 on older protocols,
-  DDT2000 modules on K-line, diagnostics through SocketCAN adapters (they watch the bus only), service functions (relearns, resets, TPMS, injector coding).
+- Not supported yet: module data from BMW's gateway (its answers carry the tester's address, not the module's); clearing
+  the codes of one module behind a gateway (Toyota's give their identity, codes and module data, read only) or on 29-bit
+  CAN; module data on 29-bit CAN (Honda), on Ford's medium-speed CAN and on K-line (DDT2000's modules among them): those
+  modules give identity and codes at most.
+- Built, and unverified on hardware: 29-bit modules on an 11-bit vehicle, GMLAN's codes, Mode 06 on the older protocols,
+  and Ford's medium-speed CAN, which needs an adapter that can switch to it and a module written down with
+  `bus = "ms-can"` (no built-in profile names one). An `slcan:` adapter only watches the bus.
 
 ## Interfaces
 
@@ -2247,8 +2251,8 @@ on it sends a write or flashes anything.
   window so far: a rev limit within the recipe's band and the factory redline, kept as a new version beside the image
   (`tasks::save_version`); nothing is written to the vehicle or over a file. The other verified tasks say their wizard is not
   in the window yet.
-- **Grayed**: Back up my ECU and Write my tune, each missing condition in words (whole-ECU reads and the flash gates, ICA-155
-  and ICA-156, are not built).
+- **Grayed**: Back up my ECU and Write my tune, each missing condition in words. The gates (ICA-155) and the vault
+  (ICA-156 part 1) are built; Icarus's own whole-ECU read (part 2) and a write to a real ECU are not.
 - **Emissions rule**: no task kind, recipe or preset deletes or disables emissions equipment or monitoring. `tasks::refuse`
   refuses, by code, an element whose words name emissions equipment, a diagnostic switch, a monitor enable or the odometer,
   or whose bytes `emissions` classifies (shared axes included) or holds for the image; a recipe naming one is refused whole.
