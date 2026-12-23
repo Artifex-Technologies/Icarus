@@ -57,7 +57,7 @@ same name replaces a built-in one. Addresses from public sources carry `checked 
 `[[module]]`'s `tx`/`rx` are 11-bit CAN IDs (up to `0x7FF`) or 29-bit ones written with all eight digits (`0x18DA30F1`,
 answered from `0x18DAF130` unless `rx` is given); `[[range]]` (`from`, `to`, `answer_offset`, `name`) names up to 64
 11-bit request IDs a scan asks, each answered `answer_offset` higher. A `[[module]]`'s optional `kind` says what it is;
-`"immobilizer"`, `"smart-key"` and `"certification"` fence it by address (identity reads only; no test, setting, routine
+`"immobilizer"`, `"smart-key"`, `"certification"`, `"power-source"` and `"steering-lock"` fence it by address (identity reads only; no test, setting, routine
 or clear; nothing learned from it), and an entry of any profile aimed at it is left out when the profiles load. A
 `[[setting]]`'s optional `mask` (as long as its values) names its bits of an identifier other settings share; a change,
 its read-back and its undo touch only those. A `[[setting]]` has `values` (named byte values) or, since ICA-186,

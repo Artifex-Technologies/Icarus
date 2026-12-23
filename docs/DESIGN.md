@@ -78,15 +78,20 @@ writes stay refused. The Read-Only switch refuses a blank VIN (none, or filler s
 switched, since it cannot tell a bench ECU from that vehicle.
 
 **The key modules' fence** (ICA-101, `crates/icarus-obd/src/fence.rs`). Immobilizer, smart-key and certification
-modules are fenced by address, whatever a definition calls itself: a profile's `[[module]]` or a module-data file's
-`[module]` gives the kind (`kind = "immobilizer"`, `"smart-key"`, `"certification"`; IDs are u32, so 29-bit modules fit).
+modules, and since ICA-269 power-source control (what a start button switches the power on through) and the steering lock,
+are fenced by address, whatever a definition calls itself: a profile's `[[module]]` or a module-data file's
+`[module]` gives the kind (`kind = "immobilizer"`, `"smart-key"`, `"certification"`, `"power-source"`,
+`"steering-lock"`; IDs are u32, so 29-bit modules fit).
 Actuator tests, settings (reading them too), service routines and clearing codes refuse such a module before anything is
 sent; an entry aimed at one is left out when the profiles load; module data and the as-built sweep give it identity only,
 whichever file names it (a key module one set's file names gets no data request from another set's file on its address
 either, and the sweep asks the whole fence, profiles and sets); the bus learner learns nothing from it and does not write
 its messages into a session; `icarus mcp` does not ask it. On any module, a write the tool sent before a `27` unlock and
 whose answer had not come is dropped at the unlock, so no answer after it teaches anything. No maker's addresses are built
-in: my truck's go in from its own identity reads once I have confirmed them.
+in: my truck's go in from its own identity reads once I have confirmed them. Until then a module behind a gateway that
+nothing names (no kind, only its address for a name, and no entry in the make's profile) gets no module data (ICA-269): a
+Toyota keeps its smart key behind the same gateway as the doors and the tire pressures. An import keeps such a module's
+reads in its file, so giving the file a kind is all it takes to read them.
 
 ## What a code read says besides the codes (2026-11-29)
 

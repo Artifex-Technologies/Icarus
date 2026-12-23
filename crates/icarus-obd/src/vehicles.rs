@@ -239,8 +239,9 @@ pub struct ModuleAddr {
     /// "hs-can" (the default, OBD pins 6 and 14) or another bus the adapter has to switch to ("ms-can" on older Fords).
     #[serde(default)]
     pub bus: Option<String>,
-    /// What the module is, when the file says. "immobilizer", "smart-key" and "certification" fence it (`fence`): its
-    /// identity is read and nothing else, and nothing is learned from it. Other words are kept as written.
+    /// What the module is, when the file says. "immobilizer", "smart-key", "certification", "power-source" and
+    /// "steering-lock" fence it (`fence`): its identity is read and nothing else, and nothing is learned from it. Other
+    /// words are kept as written.
     #[serde(default)]
     pub kind: String,
     /// True once Icarus has seen the module answer there on a real vehicle.

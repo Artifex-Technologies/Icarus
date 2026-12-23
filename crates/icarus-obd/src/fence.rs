@@ -1,12 +1,14 @@
-//! The key modules' fence (ICA-101): immobilizer, smart-key and key-certification modules. They hold what lets the vehicle
-//! start, so Icarus writes nothing to them, runs no test or routine in them, clears none of their codes, and learns nothing
-//! from them: a dealer tool's key registration watched on the bus never becomes a setting, a test or a service entry. They
-//! get the identity reads Icarus already makes and nothing else (module data and the as-built sweep send them nothing,
-//! whichever file names them: a key module one set's file names is fenced in every set, and the sweep asks `current`),
-//! and nothing from them goes to an assistant (`icarus mcp`) or into a learning session.
+//! The key modules' fence (ICA-101): immobilizer, smart-key, key-certification, power-source and steering-lock modules
+//! (the last two since ICA-269). They hold what lets the vehicle start, so Icarus writes nothing to them, runs no test or
+//! routine in them, clears none of their codes, and learns nothing from them: a dealer tool's key registration watched on
+//! the bus never becomes a setting, a test or a service entry. They get the identity reads Icarus already makes and nothing
+//! else (module data and the as-built sweep send them nothing, whichever file names them: a key module one set's file names
+//! is fenced in every set, and the sweep asks `current`), and nothing from them goes to an assistant (`icarus mcp`) or into
+//! a learning session.
 //!
 //! They are fenced by address, whatever a definition calls itself: a vehicle profile's `[[module]]` or a module-data file's
-//! `[module]` gives the kind (`kind = "immobilizer"`, `"smart-key"` or `"certification"`; a name in those words counts too),
+//! `[module]` gives the kind (`kind = "immobilizer"`, `"smart-key"`, `"certification"`, `"power-source"` or
+//! `"steering-lock"`; a name in those words counts too),
 //! and every write path (`actuator`, `settings`, `service`, `clear`), the bus learner (`bus`), the module-data gates
 //! (`moddata::Gates`, with the other sets' key modules added by `moddata::load_all`) and the as-built sweep (`asbuilt`)
 //! look the address up here. IDs are u32 from the start, so a 29-bit module fits beside an 11-bit one.
@@ -14,7 +16,9 @@
 //! path, the bus learner) the whole gateway ID is fenced.
 //!
 //! No maker's addresses are built in: a vehicle's are written down from its own identity reads once I have confirmed them,
-//! never guessed (an unconfirmed address could fence the wrong module, or miss the right one).
+//! never guessed (an unconfirmed address could fence the wrong module, or miss the right one). Until then a module behind a
+//! gateway that nothing names gets its identity read and no module data (`moddata::Gates::unknown_kind`), since it could be
+//! one of these.
 
 use crate::vehicles::Profile;
 use icarus_core::moddata::ModuleHead;
@@ -28,10 +32,20 @@ pub enum Kind {
     SmartKey,
     /// The key-certification module (Toyota's certification ECU), which checks a key before the engine may start.
     Certification,
+    /// The module a start button switches the power on through (Toyota's power source control).
+    PowerSource,
+    /// The steering lock, which frees the steering for a key it knows.
+    SteeringLock,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Immobilizer, Kind::SmartKey, Kind::Certification];
+    pub const ALL: [Kind; 5] = [
+        Kind::Immobilizer,
+        Kind::SmartKey,
+        Kind::Certification,
+        Kind::PowerSource,
+        Kind::SteeringLock,
+    ];
 
     /// The word a file gives it.
     pub fn word(self) -> &'static str {
@@ -39,13 +53,16 @@ impl Kind {
             Kind::Immobilizer => "immobilizer",
             Kind::SmartKey => "smart-key",
             Kind::Certification => "certification",
+            Kind::PowerSource => "power-source",
+            Kind::SteeringLock => "steering-lock",
         }
     }
 
     /// The kind a module's file gives it (`kind`), else the one its name says, when it is a key module. Matched by words,
     /// so British spelling, "smart key" written apart and a maker's plural all count: "immobilizer", "immobiliser",
     /// "transponder", "anti-theft", "theft deterrent" and Ford's "PATS" are an immobilizer; "smart key", "keyless" and
-    /// "key" on its own a smart-key module; "certification" a certification module.
+    /// "key" on its own a smart-key module; "certification" a certification module; "power source" a power-source module;
+    /// "steering" with "lock" anywhere after it ("steering column lock") a steering-lock module.
     pub fn of(kind: &str, name: &str) -> Option<Kind> {
         Kind::in_words(kind).or_else(|| Kind::in_words(name))
     }
@@ -71,6 +88,14 @@ impl Kind {
             Some(Kind::Immobilizer)
         } else if starts("smartkey") || starts("keyless") || pair("smart", "key") || word("key") {
             Some(Kind::SmartKey)
+        } else if starts("powersource") || pair("power", "source") {
+            Some(Kind::PowerSource)
+        } else if starts("steeringlock")
+            || w.iter()
+                .position(|x| *x == "steering")
+                .is_some_and(|at| w[at..].iter().any(|x| x.starts_with("lock")))
+        {
+            Some(Kind::SteeringLock)
         } else {
             None
         }
@@ -290,6 +315,11 @@ mod tests {
             ("key module", Kind::SmartKey),
             ("certification", Kind::Certification),
             ("Certification ECU (smart key)", Kind::Certification),
+            ("power-source", Kind::PowerSource),
+            ("Power source control", Kind::PowerSource),
+            ("steering-lock", Kind::SteeringLock),
+            ("Steering Lock ECU", Kind::SteeringLock),
+            ("steering column lock", Kind::SteeringLock),
         ] {
             assert_eq!(Kind::of(text, ""), Some(kind), "{text}");
             assert_eq!(Kind::of("", text), Some(kind), "{text} as a name");
@@ -303,6 +333,11 @@ mod tests {
             "patsy",
             "combination meter",
             "airbags (SRS)",
+            "power steering",
+            "power windows",
+            "steering angle sensor",
+            "door lock",
+            "anti-lock brakes",
         ] {
             assert_eq!(Kind::of(text, text), None, "{text}");
         }

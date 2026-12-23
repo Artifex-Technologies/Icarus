@@ -199,8 +199,9 @@ fn a_module_kept_to_identity_is_sent_nothing_more_with_discover() {
     // an address nothing names
     let (said, tires) = module("750.2A", true, "tires.txt");
     assert!(
-        said.contains("what 750.2A is, is not known: the toyota profile names no module at 750.2A")
-            && said.contains("nothing was sent to it"),
+        said.contains(
+            "what 750.2A is, is not known, and a module behind a gateway could be a key module"
+        ) && said.contains("nothing was sent to it"),
         "{said}"
     );
     assert_eq!(sent_to(&tires, "750"), IDENTITY_AND_CODES);

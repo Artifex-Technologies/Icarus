@@ -285,6 +285,11 @@ pub struct Gates {
     /// The request IDs the make's profile names without an extended address (a module there is of known kind): 11-bit, and
     /// 29-bit written whole.
     named: BTreeSet<u32>,
+    /// The modules behind a gateway the make's profile names: (request ID, address byte).
+    named_behind: BTreeSet<(u32, u8)>,
+    /// An import keeps the reads of a module behind a gateway that nothing names (`gate_imported`): they stay in its file,
+    /// refused each time the set is loaded, until its file says what it is (`unnamed_behind_gateway`).
+    importing: bool,
     /// Every address a vehicle profile (any make's) names as its airbag or occupant module: (request ID, extended
     /// address), and the answer IDs of those without one; 11- and 29-bit. A module there is the airbag module whatever its
     /// own file says.
@@ -293,7 +298,7 @@ pub struct Gates {
     /// Addresses (request ID, extended address) the vehicle's profile names as a chassis or driver-assist module (with
     /// the make unknown, every profile's): (the profile's id, the name it gives, what kind of module that is).
     chassis_at: BTreeMap<(u16, Option<u8>), (String, String, &'static str)>,
-    /// The immobilizer, smart-key and certification modules every vehicle profile names (`fence`), and those other sets'
+    /// The key modules (immobilizer, smart-key...) every vehicle profile names (`fence`), and those other sets'
     /// files name (`load_all`) or the caller knows of (`fence_also`).
     fence: crate::fence::Fence,
     /// For each module with several files in the set (variants, ICA-184), the file picked for this vehicle
@@ -571,6 +576,15 @@ impl Gates {
                         .collect()
                 })
                 .unwrap_or_default(),
+            named_behind: profile
+                .map(|p| {
+                    p.modules
+                        .iter()
+                        .filter_map(|a| a.ext.map(|e| (a.tx, e)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            importing: false,
             picks: BTreeMap::new(),
         }
     }
@@ -598,6 +612,11 @@ impl Gates {
                     });
                 }
                 g.named = g.named.intersection(&other.named).copied().collect();
+                g.named_behind = g
+                    .named_behind
+                    .intersection(&other.named_behind)
+                    .copied()
+                    .collect();
                 for (k, v) in other.chassis_at {
                     g.chassis_at.entry(k).or_insert(v);
                 }
@@ -609,6 +628,7 @@ impl Gates {
                     ));
                 }
                 g.named.clear();
+                g.named_behind.clear();
                 for (k, v) in chassis_named(profiles) {
                     g.chassis_at.entry(k).or_insert(v);
                 }
@@ -698,6 +718,8 @@ impl Gates {
     ///
     /// Module data and the sweeps give such a module identity only, and clearing its codes is refused
     /// (`clear::refused_on`).
+    ///
+    /// A module behind a gateway that nothing names could be a key module instead, on any make: `unnamed_behind_gateway`.
     pub fn unknown_kind(&self, h: &ModuleHead) -> Option<String> {
         if !h.kind.trim().is_empty() {
             return None;
@@ -708,16 +730,20 @@ impl Gates {
             Ids::Kline => false,
         };
         if named {
-            return None;
+            return self.unnamed_behind_gateway(h);
         }
         let hint = "give it a kind in its file, e.g. kind = \"body\", once you know what it is";
         match h.ids {
-            Ids::Can11 => self.caution.as_ref().map(|why| {
-                format!(
-                    "refused: what {:03X} is, is not known, and {why}, so it could be the airbag module ({hint})",
-                    h.tx
-                )
-            }),
+            Ids::Can11 => self
+                .caution
+                .as_ref()
+                .map(|why| {
+                    format!(
+                        "refused: what {:03X} is, is not known, and {why}, so it could be the airbag module ({hint})",
+                        h.tx
+                    )
+                })
+                .or_else(|| self.unnamed_behind_gateway(h)),
             Ids::Can29 | Ids::Kline => Some(format!(
                 "refused: what {} is, is not known, and the airbag list cannot tell a {} module apart yet, so it could \
                  be the airbag module: identity only ({hint})",
@@ -729,6 +755,27 @@ impl Gates {
                 }
             )),
         }
+    }
+
+    /// Why a module behind a gateway gets its identity read and nothing else while nothing says what it is (ICA-269): its
+    /// file gives it no kind and only its address for a name (`only_an_address`), and the make's profile names nothing at
+    /// its address byte. Toyota keeps its smart key behind the same gateway as the doors and the tire pressures (750), and
+    /// the fence knows a key module only by its kind, its name or an address a file gives it, so such a module could be one.
+    /// A module on a request ID of its own is read as before.
+    fn unnamed_behind_gateway(&self, h: &ModuleHead) -> Option<String> {
+        let ext = h.ext?;
+        if self.importing
+            || !h.kind.trim().is_empty()
+            || !only_an_address(&h.name)
+            || self.named_behind.contains(&(h.tx, ext))
+        {
+            return None;
+        }
+        Some(format!(
+            "refused: what {} is, is not known, and a module behind a gateway could be a key module (the smart key, the \
+             immobilizer): identity only (give it a kind in its file, e.g. kind = \"body\", once you know what it is)",
+            h.label()
+        ))
     }
 
     /// The gates for a vehicle of `make` (a profile's id; None: not known) with no module-data set: what clearing codes
@@ -898,6 +945,19 @@ fn data_request_id_refused(tx: u32, ext: Option<u8>, profiles: &[Profile]) -> Op
     None
 }
 
+/// Whether a module's name says only where the module is, not what it is, as an import names one it knows nothing about:
+/// "module (750.B5)", "module", "750.2A" or no name. "ACC" and "EBD", all hexadecimal digits too, are names.
+fn only_an_address(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let at = name
+        .strip_prefix("module")
+        .unwrap_or(&name)
+        .trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace());
+    at.is_empty()
+        || (at.chars().any(|c| c.is_ascii_digit())
+            && at.chars().all(|c| c.is_ascii_hexdigit() || c == '.'))
+}
+
 /// Why Icarus cannot reach this module yet, if it cannot.
 pub fn reachable(m: &ModuleDef) -> Result<(), &'static str> {
     let h = &m.module;
@@ -1028,7 +1088,8 @@ fn whole_refusals(modules: &[ModuleDef], gates: &Gates) -> Vec<Option<String>> {
 /// The gates applied to an import before it is written: refused requests move to `left_out`.
 pub fn gate_imported(imp: &mut Imported, profiles: &[Profile]) {
     let make = imp.set.as_ref().map(|s| s.make.clone()).unwrap_or_default();
-    let gates = Gates::new(profiles, &imp.modules, &make);
+    let mut gates = Gates::new(profiles, &imp.modules, &make);
+    gates.importing = true;
     let refused = gate(&mut imp.modules, &gates);
     imp.left_out.extend(refused);
 }
@@ -3421,6 +3482,114 @@ mod tests {
         assert_eq!(set_refused("toy-truck", None), None);
         // an unread VIN's state is not the simulation's file, nor kept anywhere another vehicle would read it
         assert_eq!(state_path(None).unwrap(), None);
+    }
+
+    /// ICA-269: a module behind a gateway that nothing names could be a key module (Toyota keeps the smart key behind 750,
+    /// with the doors and the tire pressures), so on every make it gets its identity read and no data request. A kind, a
+    /// name of its own or the make's profile naming its address byte lets it be read, and a module on a request ID of its
+    /// own is read as before.
+    #[test]
+    fn a_module_behind_a_gateway_that_nothing_names_gets_no_data_request() {
+        let profiles = crate::vehicles::builtin();
+        let behind = |ext: u8, name: &str, kind: &str| {
+            let mut m = module(
+                "0x750",
+                &format!("rx = 0x758\next = 0x{ext:02X}\ntester = 0x{ext:02X}"),
+            );
+            m.module.kind = kind.into();
+            m.module.name = name.into();
+            m
+        };
+        let toyota = |m: &ModuleDef| Gates::new(&profiles, std::slice::from_ref(m), "toyota");
+        for (ext, name) in [
+            (0xB5, "module (750.B5)"),
+            (0xAD, " Module (750.AD) "),
+            (0xB5, "750.B5"),
+            (0xB5, "module"),
+            (0xB5, ""),
+        ] {
+            let m = behind(ext, name, "");
+            let why = toyota(&m)
+                .module_refused(&m)
+                .unwrap_or_else(|| panic!("{name:?}"));
+            assert!(
+                why.contains(&format!("750.{ext:02X}")) && why.contains("could be a key module"),
+                "{name:?}: {why}"
+            );
+        }
+        for m in [
+            behind(0xB5, "module (750.B5)", "body"),
+            behind(0x42, "blind spot monitor", ""),
+            behind(0x42, "ACC", ""),
+            // the Toyota profile names the main body there
+            behind(0x40, "module (750.40)", ""),
+        ] {
+            assert_eq!(toyota(&m).module_refused(&m), None, "{:?}", m.module);
+        }
+        // the profile's name counts only on a vehicle of that make
+        let body = behind(0x40, "module (750.40)", "");
+        for make in [None, Some("subaru")] {
+            let set = std::slice::from_ref(&body);
+            let gates = Gates::for_vehicle(&profiles, set, "toyota", make);
+            assert!(gates.module_refused(&body).is_some(), "{make:?}");
+        }
+        // a kind that says a key module fences it as one
+        let power = behind(0xE9, "module (750.E9)", "power-source");
+        assert_eq!(
+            toyota(&power).module_refused(&power).as_deref(),
+            Some("power-source module: identity only")
+        );
+        // a request ID of its own: as before
+        let mut own = module("0x7B4", "");
+        own.module.kind.clear();
+        own.module.name = "module (7B4)".into();
+        assert_eq!(toyota(&own).module_refused(&own), None);
+    }
+
+    /// ICA-269: an import keeps what it found on a module behind a gateway that nothing names, so the reads are not lost;
+    /// the set refuses them each time it is loaded, and giving the module's file a kind is all it takes to read them.
+    #[test]
+    fn an_import_keeps_the_reads_of_an_unnamed_module_and_the_set_refuses_them_until_it_is_named() {
+        let profiles = crate::vehicles::builtin();
+        let set = "format = 1\nname = \"t\"\nmake = \"toyota\"\n[source]\nfrom = \"hand\"\n";
+        let file = |kind: &str| {
+            format!(
+                "format = 1\n[module]\nname = \"module (750.52)\"\ntx = 0x750\nrx = 0x758\next = 0x52\n{kind}\
+                 [[request]]\nservice = 0x21\nident = 0xE1\n\
+                 [[request.value]]\nid = \"X\"\nname = \"x\"\nbyte = 0\nbits = 8\n"
+            )
+        };
+        let mut imp = Imported {
+            set: Some(md::parse_set(set).unwrap()),
+            modules: vec![md::parse_module(&file(""), "750.52.toml").unwrap()],
+            ..Default::default()
+        };
+        gate_imported(&mut imp, &profiles);
+        assert!(imp.left_out.is_empty(), "{:?}", imp.left_out);
+        assert_eq!(imp.modules[0].requests.len(), 1, "kept in its file");
+        let load = |kind: &str| {
+            let files = [
+                ("set.toml".to_string(), set.to_string()),
+                ("750.52.toml".to_string(), file(kind)),
+            ];
+            load_files(&files, "a test", &profiles)
+                .unwrap()
+                .on_vehicle(&profiles, Some("toyota"))
+        };
+        let unnamed = load("");
+        assert!(unnamed.modules[0].requests.is_empty());
+        assert!(
+            unnamed
+                .refused
+                .iter()
+                .any(|(what, why)| what.contains("750.52") && why.contains("could be a key module")),
+            "{:?}",
+            unnamed.refused
+        );
+        assert_eq!(load("kind = \"body\"\n").modules[0].requests.len(), 1);
+        assert!(load("kind = \"smart-key\"\n").modules[0]
+            .requests
+            .is_empty());
     }
 
     #[test]

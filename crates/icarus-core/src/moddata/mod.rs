@@ -197,7 +197,7 @@ pub struct ModuleHead {
     #[serde(default)]
     pub dialect: Option<Dialect>,
     /// The source's word for what the module is ("engine", "transmission", "airbag"...); "airbag", and the key modules'
-    /// "immobilizer", "smart-key" and "certification", mean identity only.
+    /// "immobilizer", "smart-key", "certification", "power-source" and "steering-lock", mean identity only.
     #[serde(default)]
     pub kind: String,
     /// Identity fingerprints (what the module's identification values read), to tell variants apart: several files on
