@@ -69,6 +69,10 @@ pub const SET_SCALE_WITHIN: f64 = 0.10;
 pub const SCALING_R: f64 = 0.9;
 /// No value is drawn between two reads further apart than this, in seconds.
 pub const MAX_GAP: f64 = 3.0;
+/// How old (s) the standard values may get within a pass before they are read again: a set of a hundred requests takes ten
+/// seconds and more to go through, and read once a pass its standard values would lie further apart than `MAX_GAP`, so
+/// nothing could be compared.
+const STANDARD_EVERY: f64 = 1.0;
 /// The bytes of an answer compared, from its start (a field past them is not tried).
 pub const MAX_COMPARED: usize = 128;
 /// The furthest first byte a named span may give (ISO-TP's longest message), as a file of timed reads says it.
@@ -1388,7 +1392,8 @@ pub struct Sampled {
 }
 
 /// Reads the standard values (`pids`, those the vehicle gives) and every request of `modules`, in turn, until `done` says
-/// to stop (it is given the seconds since `start`), taking the marks `marks` gives at the start of each pass (when each
+/// to stop (it is given the seconds since `start`), the standard values at the start of each pass and again within it
+/// once they are `STANDARD_EVERY` old, taking the marks `marks` gives at the start of each pass (when each
 /// was said, and its name). A request whose first answer has no byte left unnamed is not asked again; one the gates or the
 /// vehicle refuse is listed once in `left_out`.
 #[allow(clippy::too_many_arguments)]
@@ -1453,22 +1458,15 @@ pub fn sample(
         for (at, name) in marks() {
             s.marks.push((secs(at.max(start)), name));
         }
-        if let Ok(read) = j1979::read_many(link, &given) {
-            let t = secs(now());
-            for (p, readings) in read {
-                // the engine module's (7E8) when several answer
-                let r = readings
-                    .iter()
-                    .find(|r| r.from.eq_ignore_ascii_case("7E8"))
-                    .or(readings.first());
-                if let (Some(r), Some(st)) = (r, s.standard.iter_mut().find(|st| st.pid == p)) {
-                    st.reads.push((t, r.value));
-                }
-            }
-        }
+        read_standard(link, &given, &mut s.standard, &|| secs(now()));
+        let mut standard_at = secs(now());
         for (k, (m, r, u)) in asks.iter().enumerate() {
             if dropped[k] {
                 continue;
+            }
+            if secs(now()) - standard_at >= STANDARD_EVERY {
+                read_standard(link, &given, &mut s.standard, &|| secs(now()));
+                standard_at = secs(now());
             }
             match moddata::fetch_request(link, pacer, gates, m, r, scope) {
                 Ok(d) => {
@@ -1482,6 +1480,9 @@ pub fn sample(
                     unk.reads.push((t, d));
                 }
                 Err(Outcome::NotDue) => {}
+                // one that has answered is asked again after a passing failure (a lost answer, a busy module): the pacer
+                // says when to stop (`Skipped`: a refusal that lasts, too many failures in a row, a module gone silent)
+                Err(o) if !matches!(o, Outcome::Skipped(_)) && !s.unknown[*u].reads.is_empty() => {}
                 Err(o) => {
                     dropped[k] = true;
                     out.left_out.push((
@@ -1497,6 +1498,29 @@ pub fn sample(
     }
     s.unknown.retain(|u| !u.reads.is_empty());
     out
+}
+
+/// The standard values `given` read once, each kept with the time (`secs`) its answer was in.
+fn read_standard(
+    link: &mut dyn Link,
+    given: &[u8],
+    standard: &mut [Standard],
+    secs: &dyn Fn() -> f64,
+) {
+    let Ok(read) = j1979::read_many(link, given) else {
+        return;
+    };
+    let t = secs();
+    for (p, readings) in read {
+        // the engine module's (7E8) when several answer
+        let r = readings
+            .iter()
+            .find(|r| r.from.eq_ignore_ascii_case("7E8"))
+            .or(readings.first());
+        if let (Some(r), Some(st)) = (r, standard.iter_mut().find(|st| st.pid == p)) {
+            st.reads.push((t, r.value));
+        }
+    }
 }
 
 /// The bytes a request's named values cover: (first byte, count). A capture's placeholder (its note says "not named") names
@@ -2850,6 +2874,138 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("brake pressed", 2, 0, 1), ("brake released", 2, 1, 0)]
         );
+    }
+
+    /// A set whose requests take longer to go through than two reads may lie apart (the truck's 178 take ten seconds and
+    /// more) has its standard values read again within a pass: every answer can be compared.
+    #[test]
+    fn a_long_pass_reads_the_standard_values_again() {
+        let set = moddata::load_set("sim", None, &crate::vehicles::builtin()).unwrap();
+        let mut elm = crate::elm::Elm::connect(Box::new(crate::sim::SimCar::new())).unwrap();
+        let mut looks = 0;
+        // each request of the module's three takes 1.5 s
+        let mut pacer = Pacer::new(fake_now, fake_sleep, never)
+            .with_gap(std::time::Duration::from_millis(1500));
+        let scope = Scope {
+            year: Some(2025),
+            ..Default::default()
+        };
+        let got = sample(
+            &mut elm,
+            &mut pacer,
+            &set.gates,
+            std::slice::from_ref(set.module(0x700).unwrap()),
+            &scope,
+            PIDS,
+            &fake_now,
+            &mut |t| {
+                looks += 1;
+                t > 60.0 || looks > 100_000
+            },
+            &mut Vec::new,
+        );
+        let s = &got.session;
+        assert!(got.passes > 5 && s.unknown.len() >= 3, "{}", got.passes);
+        let rpm = s.standard.iter().find(|v| v.pid == 0x0C).unwrap();
+        let times: Vec<f64> = rpm.reads.iter().map(|r| r.0).collect();
+        let apart = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        assert!(apart <= MAX_GAP, "standard values {apart} s apart");
+        for u in &s.unknown {
+            for (t, _) in u.reads.iter().filter(|r| r.0 < times[times.len() - 1]) {
+                assert!(
+                    times
+                        .iter()
+                        .any(|x| x <= t && t - x <= STANDARD_EVERY + 1.5),
+                    "{} at {t}",
+                    u.request
+                );
+            }
+        }
+    }
+
+    /// A lost answer now and then does not end the reading of a request that has answered; one that never answers is asked
+    /// once and listed.
+    #[test]
+    fn a_lost_answer_does_not_end_a_requests_reads() {
+        /// A link that loses the answers to the module requests `lost` says (counted from 1).
+        struct Losing<'a>(&'a mut dyn Link, usize, fn(usize, &[u8]) -> bool);
+        impl Link for Losing<'_> {
+            fn request(
+                &mut self,
+                d: &[u8],
+            ) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+                self.0.request(d)
+            }
+            fn request_to(
+                &mut self,
+                tx: u32,
+                rx: u32,
+                d: &[u8],
+            ) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+                self.1 += 1;
+                let answer = self.0.request_to(tx, rx, d);
+                if (self.2)(self.1, d) {
+                    return Err(crate::elm::ObdError::NoData);
+                }
+                answer
+            }
+            fn protocol(&self) -> crate::elm::Protocol {
+                self.0.protocol()
+            }
+            fn adapter(&self) -> String {
+                self.0.adapter()
+            }
+            fn voltage(&mut self) -> Option<f64> {
+                self.0.voltage()
+            }
+        }
+        let set = moddata::load_set("sim", None, &crate::vehicles::builtin()).unwrap();
+        let mut elm = crate::elm::Elm::connect(Box::new(crate::sim::SimCar::new())).unwrap();
+        // every tenth answer is lost, and all of 22 1F07's
+        let mut looks = 0;
+        let mut link = Losing(&mut elm, 0, |n, d| n % 10 == 0 || d == [0x22, 0x1F, 0x07]);
+        let mut pacer = Pacer::new(fake_now, fake_sleep, never);
+        let scope = Scope {
+            year: Some(2025),
+            ..Default::default()
+        };
+        let got = sample(
+            &mut link,
+            &mut pacer,
+            &set.gates,
+            std::slice::from_ref(set.module(0x700).unwrap()),
+            &scope,
+            PIDS,
+            &fake_now,
+            &mut |t| {
+                looks += 1;
+                t > 20.0 || looks > 100_000
+            },
+            &mut Vec::new,
+        );
+        let reads = |request: &str| {
+            let u = got.session.unknown.iter().find(|u| u.request == request);
+            u.map_or(0, |u| u.reads.len())
+        };
+        assert!(got.passes > 50, "{}", got.passes);
+        // 22 1F06 is read every pass, 22 1F01 once a second
+        assert!(
+            reads("22 1F06") > got.passes * 3 / 4 && reads("22 1F01") > 14,
+            "{} and {} reads in {} passes",
+            reads("22 1F06"),
+            reads("22 1F01"),
+            got.passes
+        );
+        for request in ["700 22 1F01", "700 22 1F06"] {
+            assert!(
+                got.left_out.iter().all(|l| l.0 != request),
+                "{:?}",
+                got.left_out
+            );
+        }
+        assert_eq!(reads("22 1F07"), 0);
+        let listed = got.left_out.iter().filter(|l| l.0 == "700 22 1F07");
+        assert_eq!(listed.count(), 1, "{:?}", got.left_out);
     }
 
     #[test]

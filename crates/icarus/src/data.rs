@@ -1762,7 +1762,10 @@ pub fn obd_suggest(args: &Args, from: &[String]) -> Result<(), String> {
         retry: args.opt("all").is_some(),
         ..Default::default()
     };
+    // however it is stopped (Ctrl+C, a kill, the terminal closed), the reads so far are kept
     actuator::catch_interrupt();
+    actuator::catch_terminate();
+    actuator::catch_hangup();
     println!(
         "Reading the standard values and {} module(s) of set {} in turn for {secs} s (Ctrl+C stops early). Keep the engine \
          running; values that rise and fall (rev it, or drive) are what can be matched. To name what changes with \
