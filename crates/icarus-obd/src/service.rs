@@ -26,6 +26,10 @@ pub struct ServiceDef {
     pub module: u16,
     #[serde(default)]
     pub rx: Option<u16>,
+    /// The address byte of a module behind a gateway (Toyota's body modules at 750). Such an entry is learned and shown;
+    /// nothing is sent to it yet (`fence::not_sent_behind`, ICA-274).
+    #[serde(default)]
+    pub ext: Option<u8>,
     /// The routine's identifier (UDS `31 01 <hi> <lo>`).
     pub routine: u16,
     /// The routine's start parameters (up to 8 bytes).
@@ -59,6 +63,14 @@ const MIN_VOLTS: f64 = 12.0;
 impl ServiceDef {
     pub fn rx(&self) -> u16 {
         self.rx.unwrap_or(self.module + 8)
+    }
+
+    /// Where the module is: its request ID, and its address byte behind a gateway ("7C0", "750.40").
+    pub fn at(&self) -> crate::fence::At {
+        crate::fence::At {
+            id: self.module,
+            ext: self.ext,
+        }
     }
 
     /// Why this definition is refused, whatever it says.
@@ -144,6 +156,9 @@ pub fn check(data: &[u8]) -> Result<(), String> {
 
 fn send(link: &mut dyn Link, s: &ServiceDef, data: &[u8]) -> Result<Answer, String> {
     check(data)?;
+    if let Some(why) = crate::fence::not_sent_behind(s.at()) {
+        return Err(why);
+    }
     for _ in 0..8 {
         let a = link
             .request_to(s.module.into(), s.rx().into(), data)
@@ -191,11 +206,16 @@ pub fn run(link: &mut dyn Link, s: &ServiceDef, wired: bool) -> Result<String, S
     if let Some(why) = s.refused() {
         return Err(why);
     }
-    if let Some(why) = crate::fence::current().refuses(s.module.into(), s.rx().into()) {
+    if let Some(why) = crate::fence::current().refuses_at(s.at(), s.rx().into()) {
         log(&format!(
-            "refused {:03X} {:04X} \"{}\": a key module",
-            s.module, s.routine, s.name
+            "refused {} {:04X} \"{}\": a key module",
+            s.at(),
+            s.routine,
+            s.name
         ));
+        return Err(why);
+    }
+    if let Some(why) = crate::fence::not_sent_behind(s.at()) {
         return Err(why);
     }
     crate::lock::writes_allowed(link)?;
@@ -275,6 +295,9 @@ pub fn to_toml(s: &ServiceDef) -> String {
     );
     if let Some(rx) = s.rx {
         t += &format!("rx = 0x{rx:03X}\n");
+    }
+    if let Some(ext) = s.ext {
+        t += &format!("ext = 0x{ext:02X}\n");
     }
     if !s.params.is_empty() {
         t += &format!(

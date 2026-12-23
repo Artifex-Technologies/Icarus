@@ -394,10 +394,16 @@ impl State {
                         }
                     }
                 };
-                if self.cea.is_some() && frame.len() > 1 {
+                let behind = self.cea.is_some() && frame.len() > 1;
+                if behind {
                     frame.remove(0); // the extended address byte
                 }
-                match self.isotp.feed(from, &frame) {
+                let fed = if behind {
+                    self.isotp.feed_behind(from, &frame)
+                } else {
+                    self.isotp.feed(from, &frame)
+                };
+                match fed {
                     Fed::Message(data) => out.push(Reply { from, data }),
                     Fed::Broken(_) => unreadable = true,
                     Fed::Partial | Fed::FlowControl => {}

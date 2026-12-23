@@ -4099,9 +4099,9 @@ fn obd_services(elm: &mut dyn Link) -> Result<(), String> {
     for s in &list {
         let conds: Vec<&str> = s.conditions.iter().map(|c| c.describe()).collect();
         println!(
-            "{}  ({:03X}, routine {:04X}{}{})",
+            "{}  ({}, routine {:04X}{}{})",
             s.name,
-            s.module,
+            s.at(),
             s.routine,
             if s.wired { ", wired only" } else { "" },
             if s.checked {
@@ -4142,10 +4142,10 @@ fn obd_service(args: &Args) -> Result<(), String> {
             "no service routine {name:?} for this vehicle (icarus obd services)"
         ))?;
     println!(
-        "{}: routine {:04X} in {:03X}{}.",
+        "{}: routine {:04X} in {}{}.",
         s.name,
         s.routine,
-        s.module,
+        s.at(),
         if s.checked {
             ""
         } else {
@@ -4193,9 +4193,9 @@ fn obd_tests(elm: &mut dyn Link) -> Result<(), String> {
     for t in &tests {
         let conds: Vec<&str> = t.conditions.iter().map(|c| c.describe()).collect();
         println!(
-            "{}  ({:03X}, {:?}, up to {} s{})",
+            "{}  ({}, {:?}, up to {} s{})",
             t.name,
-            t.module,
+            t.at(),
             t.protocol,
             t.max_seconds,
             if t.checked {
@@ -4257,9 +4257,9 @@ fn obd_test(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         .unwrap_or(3)
         .clamp(1, t.max_seconds);
     println!(
-        "{} on module {:03X} for {secs} s{}",
+        "{} on module {} for {secs} s{}",
         t.name,
-        t.module,
+        t.at(),
         if t.control == actuator::Control::Percent {
             format!(", set to {value} %")
         } else {
@@ -4324,9 +4324,9 @@ fn obd_settings(elm: &mut dyn Link) -> Result<(), String> {
             Err(x) => format!("could not read it: {x}"),
         };
         println!(
-            "{}  ({:03X}, {}{})",
+            "{}  ({}, {}{})",
             s.name,
-            s.module,
+            s.at(),
             s.protocol.label(),
             if s.checked {
                 ""
@@ -4400,9 +4400,9 @@ fn obd_setting(args: &Args, undo: bool) -> Result<(), String> {
     };
     let (now, _) = settings::read(&mut elm, s)?;
     println!(
-        "{} on module {:03X}: {} -> {}",
+        "{} on module {}: {} -> {}",
         s.name,
-        s.module,
+        s.at(),
         s.show(&now),
         s.show(&target)
     );
@@ -5366,9 +5366,9 @@ fn learn_summary(an: &bus::Analyzer, saved: &std::path::Path) -> String {
         };
         let _ = writeln!(
             t,
-            "\nroutine {:04X} on module {:03X} (answers {:03X}), {params}: \"{}\"\n{}",
+            "\nroutine {:04X} on module {} (answers {:03X}), {params}: \"{}\"\n{}",
             s.routine,
-            s.module,
+            s.at(),
             s.rx(),
             s.name,
             icarus_obd::service::to_toml(s)

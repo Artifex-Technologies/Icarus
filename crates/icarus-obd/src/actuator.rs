@@ -87,6 +87,10 @@ pub struct TestDef {
     pub module: u16,
     #[serde(default)]
     pub rx: Option<u16>,
+    /// The address byte of a module behind a gateway (Toyota's body modules at 750). Such an entry is learned and shown;
+    /// nothing is sent to it yet (`fence::not_sent_behind`, ICA-274).
+    #[serde(default)]
+    pub ext: Option<u8>,
     pub protocol: Protocol,
     /// The output's identifier (2 bytes for UDS, 1 for KWP2000).
     pub id: u16,
@@ -116,6 +120,14 @@ pub struct TestDef {
 impl TestDef {
     pub fn rx(&self) -> u16 {
         self.rx.unwrap_or(self.module + 8)
+    }
+
+    /// Where the module is: its request ID, and its address byte behind a gateway ("7C0", "750.40").
+    pub fn at(&self) -> crate::fence::At {
+        crate::fence::At {
+            id: self.module,
+            ext: self.ext,
+        }
     }
 
     /// Why this definition is refused, whatever it says.
@@ -305,6 +317,9 @@ pub fn check(data: &[u8]) -> Result<(), String> {
 
 fn send(elm: &mut dyn Link, t: &TestDef, data: &[u8]) -> Result<Answer, String> {
     check(data)?;
+    if let Some(why) = crate::fence::not_sent_behind(t.at()) {
+        return Err(why);
+    }
     for _ in 0..4 {
         let a = elm
             .request_to(t.module.into(), t.rx().into(), data)
@@ -497,11 +512,15 @@ pub fn start(elm: &mut dyn Link, def: &TestDef, value: f64) -> Result<Running, S
     if let Some(why) = def.refused() {
         return Err(why);
     }
-    if let Some(why) = crate::fence::current().refuses(def.module.into(), def.rx().into()) {
+    if let Some(why) = crate::fence::current().refuses_at(def.at(), def.rx().into()) {
         log(&format!(
-            "refused {:03X} \"{}\": a key module",
-            def.module, def.name
+            "refused {} \"{}\": a key module",
+            def.at(),
+            def.name
         ));
+        return Err(why);
+    }
+    if let Some(why) = crate::fence::not_sent_behind(def.at()) {
         return Err(why);
     }
     crate::lock::writes_allowed(elm)?;

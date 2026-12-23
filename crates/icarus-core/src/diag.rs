@@ -24,15 +24,26 @@ pub enum Frame<'a> {
 
 /// What a frame's data is, if it is an ISO-TP frame at all.
 pub fn frame(b: &[u8]) -> Option<Frame<'_>> {
+    frame_over(b, 7)
+}
+
+/// `frame` for a frame with an address byte in front (a module behind a gateway, Toyota's 750), `b` being what follows
+/// that byte: a single frame holds one byte less there, so a message of seven bytes already comes in parts (ICA-274).
+pub fn frame_behind(b: &[u8]) -> Option<Frame<'_>> {
+    frame_over(b, 6)
+}
+
+/// The frame in `b`, where a single frame holds at most `single` bytes and a longer message comes in parts.
+fn frame_over(b: &[u8], single: usize) -> Option<Frame<'_>> {
     let &pci = b.first()?;
     match pci >> 4 {
         0 => {
             let n = (pci & 0x0F) as usize;
-            (n > 0 && n <= 7 && b.len() > n).then(|| Frame::Single(&b[1..=n]))
+            (n > 0 && n <= single && b.len() > n).then(|| Frame::Single(&b[1..=n]))
         }
         1 => {
             let len = (((pci & 0x0F) as usize) << 8) | *b.get(1)? as usize;
-            (len > 7 && b.len() > 2).then(|| Frame::First { len, data: &b[2..] })
+            (len > single && b.len() > 2).then(|| Frame::First { len, data: &b[2..] })
         }
         2 => (b.len() > 1).then(|| Frame::Consecutive {
             seq: pci & 0x0F,
@@ -80,7 +91,16 @@ impl<K: Eq + Hash> Reassembler<K> {
     /// One frame from `key`. A single or first frame while a message from the same sender is still open drops the open one
     /// (the sender gave up on it).
     pub fn feed(&mut self, key: K, b: &[u8]) -> Fed {
-        match frame(b) {
+        self.take(key, frame(b))
+    }
+
+    /// `feed` for a frame with an address byte in front, `b` being what follows it (`frame_behind`).
+    pub fn feed_behind(&mut self, key: K, b: &[u8]) -> Fed {
+        self.take(key, frame_behind(b))
+    }
+
+    fn take(&mut self, key: K, frame: Option<Frame<'_>>) -> Fed {
+        match frame {
             None => Fed::Broken("not an ISO-TP frame"),
             Some(Frame::FlowControl) => Fed::FlowControl,
             Some(Frame::Single(d)) => {
@@ -123,6 +143,21 @@ pub fn is_request(sid: u8) -> bool {
 /// Whether a service byte is an answer: positive (0x40-0x7E, 0xC0-0xFE) or a refusal (7F).
 pub fn is_answer(sid: u8) -> bool {
     !is_request(sid) && sid != 0xFF
+}
+
+/// Whether a message is a known service's request or answer (or a refusal).
+pub fn known(m: &[u8]) -> bool {
+    match m.first() {
+        Some(0x7F) => m.len() >= 3,
+        Some(&s) => {
+            service_name(if is_request(s) {
+                s
+            } else {
+                s.wrapping_sub(0x40)
+            }) != "another service"
+        }
+        None => false,
+    }
 }
 
 /// The request service an answer answers (a refusal names it in its second byte).
@@ -217,6 +252,23 @@ mod tests {
             "dropped"
         );
         assert!(matches!(r.feed(3, &[0x21, 7]), Fed::Broken(_)));
+    }
+
+    /// ICA-274, and A1 of the 2026-12-23 study: behind a gateway each frame gives a byte to the address, so a message of
+    /// seven bytes comes as a first frame and one more; without the address byte it is a single frame, and a first frame
+    /// saying seven is not one.
+    #[test]
+    fn a_seven_byte_message_behind_a_gateway_comes_in_two_frames() {
+        let (first, next) = ([0x10, 0x07, 0x61, 0x30, 1, 2, 3], [0x21, 4, 5]);
+        let mut r = Reassembler::default();
+        assert_eq!(r.feed_behind(0x2A, &first), Fed::Partial);
+        assert_eq!(
+            r.feed_behind(0x2A, &next),
+            Fed::Message(vec![0x61, 0x30, 1, 2, 3, 4, 5])
+        );
+        assert_eq!(frame(&first), None);
+        assert_eq!(frame_behind(&[0x10, 0x06, 0x61, 0x30, 1, 2, 3]), None);
+        assert_eq!(frame_behind(&[0x07, 0x61, 0x30, 1, 2, 3, 4, 5]), None);
     }
 
     #[test]

@@ -22,6 +22,7 @@
 
 use crate::vehicles::Profile;
 use icarus_core::moddata::ModuleHead;
+use std::collections::BTreeSet;
 
 /// The kinds of key module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,6 +103,40 @@ impl Kind {
     }
 }
 
+/// Where a module on 11-bit CAN is: its CAN ID and, behind a gateway, its address byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct At {
+    pub id: u16,
+    pub ext: Option<u8>,
+}
+
+impl From<u16> for At {
+    fn from(id: u16) -> At {
+        At { id, ext: None }
+    }
+}
+
+/// "7E0", or "750.40" behind a gateway.
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.ext {
+            Some(e) => write!(f, "{:03X}.{e:02X}", self.id),
+            None => write!(f, "{:03X}", self.id),
+        }
+    }
+}
+
+/// Why a test, setting or routine for a module behind a gateway is not sent, when it is for one (ICA-274): the write paths
+/// address a module by its CAN ID alone, so what they sent would carry no address byte.
+pub fn not_sent_behind(at: At) -> Option<String> {
+    at.ext.map(|_| {
+        format!(
+            "refused: {at} is behind a gateway: Icarus learns what another tool does there and keeps it, but sends no \
+             test, setting or routine there yet"
+        )
+    })
+}
+
 /// One fenced module: where it is and what it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fenced {
@@ -133,6 +168,12 @@ impl Fenced {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fence {
     modules: Vec<Fenced>,
+    /// The gateways' (request, answer) IDs on 11-bit CAN: a frame there starts with the address byte of the module it is
+    /// for, or from (Toyota's 750 and 758).
+    gateways: BTreeSet<(u16, u16)>,
+    /// The modules behind a gateway that a profile or a module-data file names, key modules or not: (request ID, address
+    /// byte). What is behind a gateway and not here could be a key module, so the bus learner keeps off it (ICA-274).
+    named_behind: BTreeSet<(u32, u8)>,
 }
 
 impl Fence {
@@ -141,6 +182,7 @@ impl Fence {
     pub fn of(profiles: &[Profile]) -> Fence {
         let mut f = Fence::default();
         for m in profiles.iter().flat_map(crate::vehicles::named) {
+            f.behind(m.tx, m.rx(), m.ext, &m.kind, &m.name);
             if let Some(kind) = Kind::of(&m.kind, &m.name) {
                 f.push(Fenced {
                     tx: m.tx,
@@ -165,6 +207,10 @@ impl Fence {
     /// Adds the key modules among module-data files' modules (by their `kind`, or their name).
     pub fn add_modules<'a>(&mut self, heads: impl IntoIterator<Item = &'a ModuleHead>) {
         for h in heads {
+            // a gateway whose answers carry another byte than the module's own (BMW's tester address) is not read here
+            if h.tester.is_none_or(|t| Some(t) == h.ext) {
+                self.behind(h.tx, h.rx(), h.ext, &h.kind, &h.name);
+            }
             if let Some(kind) = Kind::of(&h.kind, &h.name) {
                 self.push(Fenced {
                     tx: h.tx,
@@ -175,6 +221,30 @@ impl Fence {
                 });
             }
         }
+    }
+
+    /// Keeps the gateway a module with an address byte is behind, and the module when its file says what it is.
+    fn behind(&mut self, tx: u32, rx: u32, ext: Option<u8>, kind: &str, name: &str) {
+        let (Some(ext), 0x700..=0x7FF, 0x700..=0x7FF) = (ext, tx, rx) else {
+            return;
+        };
+        self.gateways.insert((tx as u16, rx as u16));
+        if !kind.trim().is_empty() || !crate::moddata::only_an_address(name) {
+            self.named_behind.insert((tx, ext));
+        }
+    }
+
+    /// The gateway a CAN ID belongs to, as its (request, answer) IDs, if it is one's.
+    pub fn gateway(&self, id: u16) -> Option<(u16, u16)> {
+        self.gateways
+            .iter()
+            .find(|(tx, rx)| *tx == id || *rx == id)
+            .copied()
+    }
+
+    /// Whether a profile or a module-data file says what the module at address byte `ext` behind the gateway at `tx` is.
+    pub fn names_behind(&self, tx: u32, ext: u8) -> bool {
+        self.named_behind.contains(&(tx, ext))
     }
 
     pub fn push(&mut self, f: Fenced) {
@@ -188,6 +258,8 @@ impl Fence {
         for f in &other.modules {
             self.push(f.clone());
         }
+        self.gateways.extend(&other.gateways);
+        self.named_behind.extend(&other.named_behind);
     }
 
     pub fn modules(&self) -> &[Fenced] {
@@ -217,11 +289,24 @@ impl Fence {
     /// (`on_id`).
     pub fn refuses(&self, tx: u32, rx: u32) -> Option<String> {
         let f = self.on_id(tx).or_else(|| self.on_id(rx))?;
-        Some(format!(
+        Some(Self::never_written(f))
+    }
+
+    /// `refuses` for an entry that says where its module is: with an address byte only the key module at that byte (or one
+    /// named at the gateway's ID with none) refuses it (`at`), so the main body is not taken for the smart key beside it.
+    pub fn refuses_at(&self, at: At, rx: u32) -> Option<String> {
+        match at.ext {
+            Some(_) => self.at(at.id.into(), at.ext, rx).map(Self::never_written),
+            None => self.refuses(at.id.into(), rx),
+        }
+    }
+
+    fn never_written(f: &Fenced) -> String {
+        format!(
             "refused: {} is fenced: Icarus never writes to a key module, tests it, runs a routine in it or clears its \
              codes, whatever a definition calls itself",
             f.describe()
-        ))
+        )
     }
 }
 
@@ -624,5 +709,65 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-274: a setting, test or routine for a module behind a gateway is refused before anything is sent, a key
+    /// module's as one; and none goes into the make's file, which an older Icarus must still read.
+    #[test]
+    fn nothing_is_sent_to_a_module_behind_a_gateway() {
+        let entries = |ext: u8| {
+            let p = crate::vehicles::parse(
+                "x",
+                "a test",
+                &format!(
+                    "name = \"x\"\n\
+                     [[setting]]\nname = \"s\"\nmodule = 0x750\next = {ext}\nprotocol = \"uds\"\nid = 0x1001\nvalues = {{ on = [1] }}\n\
+                     [[test]]\nname = \"t\"\nmodule = 0x750\next = {ext}\nprotocol = \"uds\"\nid = 0x2001\n\
+                     [[service]]\nname = \"r\"\nmodule = 0x750\next = {ext}\nroutine = 0x1234\n"
+                ),
+            )
+            .unwrap();
+            (
+                p.settings[0].clone(),
+                p.tests[0].clone(),
+                p.services[0].clone(),
+            )
+        };
+        let mut key = Fence::builtin();
+        key.push(Fenced {
+            tx: 0x750,
+            rx: 0x758,
+            ext: Some(0xB5),
+            kind: Kind::SmartKey,
+            name: "module (750.B5)".into(),
+        });
+        fence_for_test(Some(key));
+        for (ext, why) in [(0x40, "750.40 is behind a gateway"), (0xB5, "is fenced")] {
+            let (s, t, r) = entries(ext);
+            let mut link =
+                crate::elm::Elm::connect(Box::new(crate::sim::SimCar::engine_off())).unwrap();
+            let log = std::env::temp_dir().join("icarus-never-written.tsv");
+            for said in [
+                crate::settings::read(&mut link, &s)
+                    .map(|_| ())
+                    .unwrap_err(),
+                crate::settings::change(&mut link, &s, &[1], &log)
+                    .map(|_| ())
+                    .unwrap_err(),
+                crate::actuator::start(&mut link, &t, 1.0)
+                    .map(|_| ())
+                    .unwrap_err(),
+                crate::service::run(&mut link, &r, true).unwrap_err(),
+            ] {
+                assert!(said.contains(why), "{said}");
+            }
+            assert!(!log.exists());
+        }
+        let (s, ..) = entries(0x40);
+        let said =
+            crate::vehicles::add_setting_to_user_file("toyota", &crate::settings::to_toml(&s))
+                .unwrap_err();
+        assert!(said.contains("stays in its learning session"), "{said}");
+        fence_for_test(None);
     }
 }

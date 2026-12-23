@@ -947,7 +947,7 @@ fn data_request_id_refused(tx: u32, ext: Option<u8>, profiles: &[Profile]) -> Op
 
 /// Whether a module's name says only where the module is, not what it is, as an import names one it knows nothing about:
 /// "module (750.B5)", "module", "750.2A" or no name. "ACC" and "EBD", all hexadecimal digits too, are names.
-fn only_an_address(name: &str) -> bool {
+pub(crate) fn only_an_address(name: &str) -> bool {
     let name = name.trim().to_lowercase();
     let at = name
         .strip_prefix("module")

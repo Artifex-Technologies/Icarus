@@ -13,11 +13,17 @@
 //! assistant, sees them; and on any module, a write, routine or output test the other tool sent after it unlocked the
 //! module with security access (`27`), since it may need access Icarus never uses. The module counts as unlocked until it
 //! confirms it is back in its default session (`50 01`, KWP2000's `50 81`) or reset (`51`).
+//!
+//! Behind a gateway (Toyota's body modules at 750, ICA-274) each frame starts with the address byte of the module it is for
+//! or from. Requests, answers, sessions and unlocks are kept per module by that byte, a learned entry carries it (`ext`),
+//! and the fence is asked by it, so the main body is learned while the smart key beside it stays fenced. A module there that
+//! neither a profile nor a module-data file names could be a key module: one note says so, and nothing else is kept of it.
 //! The VIN and a module's serial number are masked in what the log says (`capture::mask_message`), and a write of
 //! either is never learned.
 
 use crate::actuator::{Condition, Control, Protocol, TestDef};
 use crate::elm::Protocol as Bus;
+use crate::fence::At;
 use crate::settings::SettingDef;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -199,8 +205,9 @@ pub struct Analyzer {
     /// Keyed by (ID, 29-bit?): an extended ID of 0x7FF or below is a different message from the standard ID of the same
     /// number (ICA-251).
     pub ids: BTreeMap<(u32, bool), IdStats>,
-    /// ISO-TP messages being put together, per ID (`icarus_core::diag`, shared with the capture importers).
-    partial: icarus_core::diag::Reassembler<u32>,
+    /// ISO-TP messages being put together, per ID and, behind a gateway, address byte
+    /// (`icarus_core::diag`, shared with the capture importers).
+    partial: icarus_core::diag::Reassembler<(u32, Option<u8>)>,
     /// What the diagnostic messages said, newest last (at most 500).
     pub log: VecDeque<String>,
     /// Actuator tests seen run by another tool.
@@ -210,22 +217,22 @@ pub struct Analyzer {
     /// Module settings seen changed by another tool (the module accepted the write).
     pub settings: Vec<SettingDef>,
     /// The last value each (module, identifier, KWP2000?) was read as, and writes waiting for the module's answer.
-    read_values: HashMap<(u16, u16, bool), Vec<u8>>,
-    pending_writes: HashMap<(u16, u16, bool), Vec<u8>>,
+    read_values: HashMap<(At, u16, bool), Vec<u8>>,
+    pending_writes: HashMap<(At, u16, bool), Vec<u8>>,
     /// Routine starts (`31 01`) waiting for the module's answer, by (module, routine), as the entry each would be, with
     /// when it was sent (or last said pending): one is learned when the module says it started (`71 01`), noted when it
     /// refuses (`7F 31`) or gives no answer in time (`ANSWER_WAIT`).
-    pending_routines: HashMap<(u16, u16), Waiting<crate::service::ServiceDef>>,
+    pending_routines: HashMap<(At, u16), Waiting<crate::service::ServiceDef>>,
     /// Output tests (`2F .. 03`, `30 .. 07`) waiting for the module's answer, by (module, output, KWP2000?), the same way:
     /// learned on `6F` / `70`, noted on a refusal or no answer (ICA-221).
-    pending_tests: HashMap<(u16, u16, bool), Waiting<TestDef>>,
+    pending_tests: HashMap<(At, u16, bool), Waiting<TestDef>>,
     /// Answer IDs the profiles give that are not their request ID + 8 (VW's cluster: 714 answered on 77E), each with the
     /// request IDs answered there (`answering`).
     answer_ids: HashMap<u16, Vec<u16>>,
     /// The time of the frame being read.
     now: f64,
     /// Modules another tool has in the extended diagnostic session.
-    extended: HashSet<u16>,
+    extended: HashSet<At>,
     /// What the person said they were about to do in the other tool (`mark`), with the time: newest last.
     pub marks: Vec<(f64, String)>,
     /// The mark that names what is learned next, until it has named one.
@@ -249,11 +256,20 @@ pub struct Analyzer {
     /// The key modules (`fence`): nothing to or from them is learned or put in words.
     pub fence: crate::fence::Fence,
     /// Modules (by request ID) the other tool sent security access (27) to, until they are back in their default session.
-    unlocked: HashSet<u16>,
+    unlocked: HashSet<At>,
     /// Learned settings (by their place in `settings`) whose first write changed nothing the read before it showed, so
     /// their mask is not known yet: the next write on them that changes known bits gives them theirs (ICA-102).
     unmasked: HashSet<usize>,
+    /// Per gateway (its request ID), how many of its frames read only with an address byte in front, and only without: on
+    /// a make that has an ordinary module at that ID, they read without (`behind`, ICA-274).
+    gateway_reads: HashMap<u16, (u64, u64)>,
 }
+
+/// The ID every module hears.
+const EVERY: At = At {
+    id: 0x7DF,
+    ext: None,
+};
 
 impl Analyzer {
     /// An analyzer that keeps away from the key modules of `fence` (`fence::current()` for a real watch).
@@ -279,23 +295,36 @@ impl Analyzer {
         self
     }
 
-    /// The request IDs an answer on `answer` can be to: the profiles' pairing first, then `answer` - 8, then the
-    /// functional request 7DF for the engine-side answers 7E8-7EF.
-    fn requests_for(&self, answer: u16) -> Vec<u16> {
-        let mut v = self.answer_ids.get(&answer).cloned().unwrap_or_default();
-        let plus8 = answer.wrapping_sub(8);
+    /// The modules an answer from `answer` can be of: behind a gateway, the one at the same address byte; else the
+    /// profiles' pairing first, then `answer` - 8, then the functional request 7DF for the engine-side answers 7E8-7EF.
+    fn requests_for(&self, answer: At) -> Vec<At> {
+        if answer.ext.is_some() {
+            let tx = self.fence.gateway(answer.id).map(|(tx, _)| tx);
+            return vec![At {
+                id: tx.unwrap_or(answer.id.wrapping_sub(8)),
+                ext: answer.ext,
+            }];
+        }
+        let mut v: Vec<At> = self
+            .answer_ids
+            .get(&answer.id)
+            .into_iter()
+            .flatten()
+            .map(|&tx| tx.into())
+            .collect();
+        let plus8 = answer.id.wrapping_sub(8).into();
         if !v.contains(&plus8) {
             v.push(plus8);
         }
-        if (0x7E8..=0x7EF).contains(&answer) {
-            v.push(0x7DF);
+        if (0x7E8..=0x7EF).contains(&answer.id) {
+            v.push(EVERY);
         }
         v
     }
 
-    /// The request on `answer` that `waiting` finds: (the ID it was sent on, the module's own request ID). A request sent
-    /// to every module (7DF) and answered on 7E8-7EF belongs to that module's physical request ID, 7E0-7E7.
-    fn waiting_request(&self, answer: u16, waiting: impl Fn(u16) -> bool) -> Option<(u16, u16)> {
+    /// The request on `answer` that `waiting` finds: (where it was sent, the module's own address). A request sent to
+    /// every module (7DF) and answered on 7E8-7EF belongs to that module's physical request ID, 7E0-7E7.
+    fn waiting_request(&self, answer: At, waiting: impl Fn(At) -> bool) -> Option<(At, At)> {
         self.requests_for(answer)
             .into_iter()
             .find(|&c| waiting(c))
@@ -303,17 +332,49 @@ impl Analyzer {
     }
 
     /// The module a request on `sent` answered on `answer` is: `sent` itself, or for 7DF the answer's physical request ID.
-    fn module_of(sent: u16, answer: u16) -> u16 {
-        if sent == 0x7DF {
-            answer.wrapping_sub(8)
+    fn module_of(sent: At, answer: At) -> At {
+        if sent == EVERY {
+            answer.id.wrapping_sub(8).into()
         } else {
             sent
         }
     }
 
     /// The `rx` a learned entry for `module` answered on `answer` needs: none when it is the usual + 8.
-    fn rx_of(module: u16, answer: u16) -> Option<u16> {
-        (answer != module.wrapping_add(8)).then_some(answer)
+    fn rx_of(module: At, answer: At) -> Option<u16> {
+        (answer.id != module.id.wrapping_add(8)).then_some(answer.id)
+    }
+
+    /// The module behind a gateway a frame on `id` is for or from, by the address byte in front of its data: Some((its
+    /// address, the gateway's answer ID)) when `id` is a gateway's (`Fence::gateway`) and its frames read that way.
+    ///
+    /// Which make this is, the bus does not say, and on another make the same ID can be an ordinary module's: so the
+    /// frames that read only one way are counted, and the ID is a gateway's unless more of them read without the byte. A
+    /// real gateway's frames always read with it, so a key module's are never taken for an ordinary module's.
+    fn behind(&mut self, id: u16, data: &[u8]) -> Option<(At, u16)> {
+        use icarus_core::diag::{frame, frame_behind, known, Frame};
+        let (tx, rx) = self.fence.gateway(id)?;
+        let (&ext, body) = data.split_first()?;
+        // a message's start or a flow control says something of how the ID is read; a later part does not
+        let starts = |f: Option<Frame<'_>>| match f {
+            Some(Frame::Single(m)) => known(m),
+            Some(Frame::First { data, .. }) => known(data),
+            Some(Frame::FlowControl) => true,
+            _ => false,
+        };
+        let reads = self.gateway_reads.entry(tx).or_default();
+        match (starts(frame_behind(body)), starts(frame(data))) {
+            (true, false) => reads.0 += 1,
+            (false, true) => reads.1 += 1,
+            _ => {}
+        }
+        (reads.0 >= reads.1).then_some((
+            At {
+                id: tx,
+                ext: Some(ext),
+            },
+            rx,
+        ))
     }
 
     /// The mark of `mark` (a place in `marks`), used up, if it is still the one naming what is learned next: an item
@@ -392,10 +453,16 @@ impl Analyzer {
         s.last = f.at;
         // a key module's frame: counted in the table, never put together, put in words or learned from
         // the fence names 11-bit IDs (and 29-bit ones above 7FF): a 29-bit frame numbered 7FF or less is another message
-        let fenced = if f.ext && f.id <= 0x7FF {
+        let behind = if f.ext || f.id > 0x7FF {
             None
         } else {
-            self.fence.on_id(f.id)
+            self.behind(f.id as u16, &f.data)
+        };
+        let fenced = match behind {
+            _ if f.ext && f.id <= 0x7FF => None,
+            // behind a gateway, the key module at this address byte (ICA-274)
+            Some((at, rx)) => self.fence.at(at.id.into(), at.ext, rx.into()),
+            None => self.fence.on_id(f.id),
         };
         if let Some(k) = fenced {
             let what = format!(
@@ -405,9 +472,23 @@ impl Analyzer {
             self.note(what);
             return;
         }
+        if let Some((at, _)) = behind {
+            if !(at.ext).is_some_and(|e| self.fence.names_behind(at.id.into(), e)) {
+                self.note(format!(
+                    "{at}: what it is, is not known, and a module behind a gateway could be a key module (the smart key, the \
+                     immobilizer): nothing to or from it is learned or written down here, until its module-data file or the \
+                     make's profile says what it is"
+                ));
+                return;
+            }
+        }
         if !f.ext && (0x700..=0x7FF).contains(&f.id) {
-            if let Some(msg) = self.isotp(f) {
-                self.diagnostic(f.id, &msg, f.at);
+            let from = At {
+                id: f.id as u16,
+                ext: behind.and_then(|(at, _)| at.ext),
+            };
+            if let Some(msg) = self.isotp(from, &f.data) {
+                self.diagnostic(from, &msg, f.at);
             }
         }
         if f.ext {
@@ -422,30 +503,36 @@ impl Analyzer {
     }
 
     /// Only called for 11-bit frames (`add` checks `!f.ext`), so `partial`'s bare ID keys never mix the two kinds.
-    fn isotp(&mut self, f: &Frame) -> Option<Vec<u8>> {
-        // CAN FD frames, and the frames after an FD first frame (the last may be as short as a classic one), are put
-        // together by `isotpfd`; every other frame as before
-        if crate::isotpfd::is_fd_len(f.data.len()) || self.fd_partial.is_open(&f.id) {
-            return match self.fd_partial.feed(f.id, &f.data) {
+    fn isotp(&mut self, from: At, data: &[u8]) -> Option<Vec<u8>> {
+        let id = u32::from(from.id);
+        // behind a gateway the message is what follows the address byte
+        let fed = if from.ext.is_some() {
+            self.partial.feed_behind((id, from.ext), data.get(1..)?)
+        } else if crate::isotpfd::is_fd_len(data.len()) || self.fd_partial.is_open(&id) {
+            // CAN FD frames, and the frames after an FD first frame (the last may be as short as a classic one), are put
+            // together by `isotpfd`; every other frame as before
+            return match self.fd_partial.feed(id, data) {
                 crate::isotpfd::Fed::Message(m) => Some(m),
                 _ => None,
             };
-        }
-        match self.partial.feed(f.id, &f.data) {
+        } else {
+            self.partial.feed((id, None), data)
+        };
+        match fed {
             icarus_core::diag::Fed::Message(m) => Some(m),
             _ => None, // part of a message, flow control, or a frame that does not fit
         }
     }
 
-    fn diagnostic(&mut self, id: u32, msg: &[u8], at: f64) {
+    fn diagnostic(&mut self, id: At, msg: &[u8], at: f64) {
         let Some(&sid) = msg.first() else { return };
         let answer = sid >= 0x40;
-        let arrow = if id == 0x7DF {
+        let arrow = if id == EVERY {
             "7DF to every module".to_string()
         } else if answer {
-            format!("{id:03X} answer")
+            format!("{id} answer")
         } else {
-            format!("{id:03X} request")
+            format!("{id} request")
         };
         // the VIN and a module's serial number never reach the log (ICA-106): it is shown, saved with a learning session
         // and handed to `icarus mcp`'s learning_sessions, so to a model that may be in the cloud. Learning sees the bytes.
@@ -462,13 +549,13 @@ impl Analyzer {
         while self.log.len() > 500 {
             self.log.pop_front();
         }
-        self.learn(id as u16, msg);
+        self.learn(id, msg);
     }
 
     /// A data identifier another tool read and then changed (the module said yes) becomes a setting: the value before is
     /// "was", each value written "set", "set-2", ... (unchecked, parked conditions). An answer is paired with its request
     /// by `requests_for` (the profiles' answer IDs, else ID - 8).
-    fn learn_setting(&mut self, id: u16, msg: &[u8]) {
+    fn learn_setting(&mut self, id: At, msg: &[u8]) {
         match msg {
             [0x10, 0x03] => {
                 self.extended.insert(id);
@@ -493,7 +580,7 @@ impl Analyzer {
             // the VIN (2E F190, KWP2000's 3B 90) and a module's serial number (2E F18C) are identity, not a setting: a
             // setting learned from one would carry it into the session and the vehicle's profile
             [0x2E, 0xF1, 0x90 | 0x8C, ..] | [0x3B, 0x90, ..] => self.note(format!(
-                "{id:03X}: a write of the VIN or of the module's serial number: identity, never learned"
+                "{id}: a write of the VIN or of the module's serial number: identity, never learned"
             )),
             [0x2E, hi, lo, v @ ..] if !v.is_empty() && v.len() <= 16 => {
                 self.pending_writes
@@ -504,11 +591,11 @@ impl Analyzer {
                     .insert((id, *lid as u16, true), v.to_vec());
             }
             [0x2E, hi, lo, v @ ..] => self.note(format!(
-                "{id:03X}: a write of {} bytes to {hi:02X}{lo:02X}, too long for a setting (coding, or a block of several settings)",
+                "{id}: a write of {} bytes to {hi:02X}{lo:02X}, too long for a setting (coding, or a block of several settings)",
                 v.len()
             )),
             [0x3B, lid, v @ ..] => self.note(format!(
-                "{id:03X}: a write of {} bytes to local identifier {lid:02X}, too long for a setting (coding, or a block of several settings)",
+                "{id}: a write of {} bytes to local identifier {lid:02X}, too long for a setting (coding, or a block of several settings)",
                 v.len()
             )),
             [0x6E, hi, lo, ..] => {
@@ -530,27 +617,27 @@ impl Analyzer {
                 self.pending_writes
                     .retain(|k, _| !(sent.contains(&k.0) && k.2 == kwp));
                 self.note(format!(
-                    "{who:03X} refused the tool's {}: {}",
+                    "{who} refused the tool's {}: {}",
                     service(*sid),
                     crate::uds::nrc(*code)
                 ));
             }
             // a routine's start is learned as a service entry (`learn`); its stop and results are only noted
             [0x31, kind @ (0x02 | 0x03), hi, lo, ..] => self.note(format!(
-                "{id:03X}: routine {hi:02X}{lo:02X} ({}): part of a service function the tool ran",
+                "{id}: routine {hi:02X}{lo:02X} ({}): part of a service function the tool ran",
                 if *kind == 0x02 { "stop" } else { "result" }
             )),
-            [0x3D, ..] => self.note(format!("{id:03X}: a write to memory by address: never learned")),
-            [0x34 | 0x36, ..] => self.note(format!("{id:03X}: programming (a download to the module): flashing, never learned")),
+            [0x3D, ..] => self.note(format!("{id}: a write to memory by address: never learned")),
+            [0x34 | 0x36, ..] => self.note(format!("{id}: programming (a download to the module): flashing, never learned")),
             [0x2F, hi, lo, p, ..] if *p != 0x00 && *p != 0x03 => self.note(format!(
-                "{id:03X}: output control {hi:02X}{lo:02X} with control type {p:02X} (only short-term adjustment, 03, is learned)"
+                "{id}: output control {hi:02X}{lo:02X} with control type {p:02X} (only short-term adjustment, 03, is learned)"
             )),
             _ => {}
         }
     }
 
     /// The module answering on `answer` took a write of `did`: the write waiting for it becomes a setting.
-    fn setting_written(&mut self, answer: u16, did: u16, protocol: Protocol) {
+    fn setting_written(&mut self, answer: At, did: u16, protocol: Protocol) {
         let kwp = protocol == Protocol::Kwp;
         let Some((sent, tx)) =
             self.waiting_request(answer, |c| self.pending_writes.contains_key(&(c, did, kwp)))
@@ -588,7 +675,7 @@ impl Analyzer {
             _ => true,
         };
         let same_id = |s: &SettingDef| {
-            s.module == tx
+            s.at() == tx
                 && s.rx == rx
                 && s.id == did
                 && s.protocol == protocol
@@ -628,7 +715,7 @@ impl Analyzer {
         }
         values.insert("set".to_string(), value);
         let mut default = format!(
-            "Learned: setting {did:0w$X} on {tx:03X}",
+            "Learned: setting {did:0w$X} on {tx}",
             w = if protocol == Protocol::Uds { 4 } else { 2 }
         );
         if let Some(c) = changed.as_ref().filter(|_| beside) {
@@ -636,7 +723,8 @@ impl Analyzer {
         }
         let s = SettingDef {
             name: self.name_for(default, false),
-            module: tx,
+            module: tx.id,
+            ext: tx.ext,
             rx,
             protocol,
             id: did,
@@ -651,13 +739,13 @@ impl Analyzer {
         };
         match s
             .refused()
-            .or_else(|| self.fence.refuses(tx.into(), s.rx().into()))
+            .or_else(|| self.fence.refuses_at(tx, s.rx().into()))
         {
             None => {
                 self.name_for(String::new(), true);
                 if beside {
                     self.note(format!(
-                        "{tx:03X} {did:X}: the tool changed other bits of an identifier a setting was learned on, so \
+                        "{tx} {did:X}: the tool changed other bits of an identifier a setting was learned on, so \
                          \"{}\" is learned as a setting of its own beside it (its own mask); if they are one setting, \
                          give them one entry",
                         s.name
@@ -668,7 +756,7 @@ impl Analyzer {
                 }
                 self.settings.push(s);
             }
-            Some(why) => self.note(format!("{tx:03X} {did:X}: {why}")),
+            Some(why) => self.note(format!("{tx} {did:X}: {why}")),
         }
     }
 
@@ -676,7 +764,7 @@ impl Analyzer {
     /// default session (UDS `50 01`, KWP2000 `50 81`) or was reset (`51`). Returns whether `msg`, sent to `tx`, is a write,
     /// routine or output test the tool sent to an unlocked module: those are noted, never learned (they may need access
     /// Icarus never uses).
-    fn after_unlock(&mut self, tx: u16, msg: &[u8]) -> bool {
+    fn after_unlock(&mut self, tx: At, msg: &[u8]) -> bool {
         match msg {
             [0x27, level, ..] => {
                 // a write sent before the unlock and still waiting for its answer is not learned from an answer that
@@ -686,8 +774,8 @@ impl Analyzer {
                 self.pending_tests.retain(|k, _| k.0 != tx);
                 if self.unlocked.insert(tx) {
                     self.note(format!(
-                        "{tx:03X}: security access (level {level:02X}): the tool unlocked the module. Icarus never does \
-                         this, so no write, routine or output test the tool sends {tx:03X} from here on is learned, until \
+                        "{tx}: security access (level {level:02X}): the tool unlocked the module. Icarus never does \
+                         this, so no write, routine or output test the tool sends {tx} from here on is learned, until \
                          the module is back in its default session"
                     ));
                 }
@@ -697,7 +785,7 @@ impl Analyzer {
                 for module in self.requests_for(tx) {
                     if self.unlocked.remove(&module) {
                         self.note(format!(
-                            "{module:03X} is back in its default session (locked again): what the tool does on it is \
+                            "{module} is back in its default session (locked again): what the tool does on it is \
                              learned again"
                         ));
                     }
@@ -739,14 +827,14 @@ impl Analyzer {
             _ => return false,
         };
         self.note(format!(
-            "{tx:03X}: {what} after security access (27): it may need access Icarus never uses, so it is not learned"
+            "{tx}: {what} after security access (27): it may need access Icarus never uses, so it is not learned"
         ));
         true
     }
 
     /// The module answering on `answer` said "response pending" (`7F sid 78`): the requests of that service waiting on it
     /// wait on from now.
-    fn still_pending(&mut self, answer: u16, sid: u8) {
+    fn still_pending(&mut self, answer: At, sid: u8) {
         let now = self.now;
         let sent = self.requests_for(answer);
         match sid {
@@ -765,11 +853,11 @@ impl Analyzer {
 
     /// The module answering on `answer` refused the tool's routine control (`7F 31 xx`) or output control (`7F 2F xx`,
     /// `7F 30 xx`): what of that service was waiting on it is noted with the refusal in words, not learned.
-    fn refused_pending(&mut self, answer: u16, sid: u8, code: u8) {
+    fn refused_pending(&mut self, answer: At, sid: u8, code: u8) {
         let sent = self.requests_for(answer);
-        let (mut what, first): (Vec<String>, Option<u16>) = match sid {
+        let (mut what, first): (Vec<String>, Option<At>) = match sid {
             0x31 => {
-                let keys: Vec<(u16, u16)> = self
+                let keys: Vec<(At, u16)> = self
                     .pending_routines
                     .keys()
                     .filter(|k| sent.contains(&k.0))
@@ -813,7 +901,7 @@ impl Analyzer {
             what.join(", ")
         };
         self.note(format!(
-            "{who:03X} refused the tool's {what}: {}",
+            "{who} refused the tool's {what}: {}",
             crate::uds::nrc(code)
         ));
     }
@@ -827,7 +915,7 @@ impl Analyzer {
         self.pending_routines.retain(|(tx, r), w| {
             let keep = !gone(w.at);
             if !keep {
-                what.push(format!("{tx:03X}: routine {r:04X} started"));
+                what.push(format!("{tx}: routine {r:04X} started"));
             }
             keep
         });
@@ -835,7 +923,7 @@ impl Analyzer {
             let keep = !gone(w.at);
             if !keep {
                 what.push(format!(
-                    "{tx:03X}: output control {out:0n$X} (to {})",
+                    "{tx}: output control {out:0n$X} (to {})",
                     hex(&w.def.on),
                     n = if *kwp { 2 } else { 4 }
                 ));
@@ -857,7 +945,7 @@ impl Analyzer {
     /// becomes a service entry for that module (with its answer ID when it is not the usual + 8), checked again against the
     /// airbag modules and the fence on both IDs. A start the module refused (`7F 31`) is noted, not learned; one still
     /// pending (`7F 31 78`) waits.
-    fn routine_started(&mut self, answer: u16, routine: u16) {
+    fn routine_started(&mut self, answer: At, routine: u16) {
         let Some((sent, tx)) = self.waiting_request(answer, |c| {
             self.pending_routines.contains_key(&(c, routine))
         }) else {
@@ -869,30 +957,30 @@ impl Analyzer {
         if self
             .services
             .iter()
-            .any(|x| x.module == tx && x.routine == routine)
+            .any(|x| x.at() == tx && x.routine == routine)
         {
             return;
         }
         let mut s = w.def;
-        s.module = tx;
+        (s.module, s.ext) = (tx.id, tx.ext);
         s.rx = Self::rx_of(tx, answer);
         if let Some(name) = self.take_mark(w.mark) {
             s.name = name;
         } else if sent != tx {
-            s.name = format!("Learned: routine {routine:04X} on {tx:03X}");
+            s.name = format!("Learned: routine {routine:04X} on {tx}");
         }
         match s
             .refused()
-            .or_else(|| self.fence.refuses(tx.into(), s.rx().into()))
+            .or_else(|| self.fence.refuses_at(tx, s.rx().into()))
         {
             None => self.services.push(s),
-            Some(why) => self.note(format!("{tx:03X} routine {routine:04X}: {why}")),
+            Some(why) => self.note(format!("{tx} routine {routine:04X}: {why}")),
         }
     }
 
     /// What another tool sent or a module answered: an output test or a routine start waits for its answer, a setting for
     /// its write's (the most cautious conditions, unchecked).
-    fn learn(&mut self, tx: u16, msg: &[u8]) {
+    fn learn(&mut self, tx: At, msg: &[u8]) {
         if self.after_unlock(tx, msg) {
             return;
         }
@@ -903,20 +991,21 @@ impl Analyzer {
             let routine = u16::from_be_bytes([*hi, *lo]);
             if params.len() > 8 {
                 self.note(format!(
-                    "{tx:03X}: routine {routine:04X} started with {} bytes of parameters, too long to learn (a service \
+                    "{tx}: routine {routine:04X} started with {} bytes of parameters, too long to learn (a service \
                      entry takes at most 8)",
                     params.len()
                 ));
             } else if !self
                 .services
                 .iter()
-                .any(|s| s.module == tx && s.routine == routine)
+                .any(|s| s.at() == tx && s.routine == routine)
             {
-                let default = format!("Learned: routine {routine:04X} on {tx:03X}");
+                let default = format!("Learned: routine {routine:04X} on {tx}");
                 let mut s = crate::service::ServiceDef {
                     // the name it would get now, for the airbag check; it is named when the module answers
                     name: self.name_for(default.clone(), false),
-                    module: tx,
+                    module: tx.id,
+                    ext: tx.ext,
                     rx: None,
                     routine,
                     params: params.to_vec(),
@@ -934,10 +1023,10 @@ impl Analyzer {
                     source: String::new(),
                 };
                 // a request to every module (7DF) is checked once its answer says which module took it
-                let why = (tx != 0x7DF)
+                let why = (tx != EVERY)
                     .then(|| {
                         s.refused()
-                            .or_else(|| self.fence.refuses(tx.into(), s.rx().into()))
+                            .or_else(|| self.fence.refuses_at(tx, s.rx().into()))
                     })
                     .flatten();
                 match why {
@@ -950,7 +1039,7 @@ impl Analyzer {
                         };
                         self.pending_routines.insert((tx, routine), w);
                     }
-                    Some(why) => self.note(format!("{tx:03X} routine {routine:04X}: {why}")),
+                    Some(why) => self.note(format!("{tx} routine {routine:04X}: {why}")),
                 }
             }
             return;
@@ -980,7 +1069,8 @@ impl Analyzer {
         let mut t = TestDef {
             // the name it would get now, for the airbag check; it is named when the module answers
             name: self.name_for(default.clone(), false),
-            module: tx,
+            module: tx.id,
+            ext: tx.ext,
             rx: None,
             protocol,
             id: out,
@@ -995,10 +1085,10 @@ impl Analyzer {
             source: String::new(),
         };
         // a request to every module (7DF) is checked once its answer says which module took it
-        let why = (tx != 0x7DF)
+        let why = (tx != EVERY)
             .then(|| {
                 t.refused()
-                    .or_else(|| self.fence.refuses(tx.into(), t.rx().into()))
+                    .or_else(|| self.fence.refuses_at(tx, t.rx().into()))
             })
             .flatten();
         match why {
@@ -1012,13 +1102,13 @@ impl Analyzer {
                 self.pending_tests
                     .insert((tx, out, protocol == Protocol::Kwp), w);
             }
-            Some(why) => self.note(format!("{tx:03X} output {out:X}: {why}")),
+            Some(why) => self.note(format!("{tx} output {out:X}: {why}")),
         }
     }
 
-    fn test_name(out: u16, tx: u16, protocol: Protocol) -> String {
+    fn test_name(out: u16, tx: At, protocol: Protocol) -> String {
         format!(
-            "Learned: output {out:0w$X} on {tx:03X}",
+            "Learned: output {out:0w$X} on {tx}",
             w = if protocol == Protocol::Uds { 4 } else { 2 }
         )
     }
@@ -1026,7 +1116,7 @@ impl Analyzer {
     /// The module answering on `answer` took the tool's output control of `out` (`6F .. 03`, `70 .. 07`): the request
     /// waiting for it becomes a test for that module (with its answer ID when it is not the usual + 8), checked again
     /// against the airbag modules and the fence on both IDs, or, on a test learned before, another setting of it.
-    fn test_accepted(&mut self, answer: u16, out: u16, kwp: bool) {
+    fn test_accepted(&mut self, answer: At, out: u16, kwp: bool) {
         let Some((sent, tx)) =
             self.waiting_request(answer, |c| self.pending_tests.contains_key(&(c, out, kwp)))
         else {
@@ -1039,7 +1129,7 @@ impl Analyzer {
         if let Some(l) = self
             .learned
             .iter_mut()
-            .find(|l| l.module == tx && l.id == out && l.protocol == t.protocol)
+            .find(|l| l.at() == tx && l.id == out && l.protocol == t.protocol)
         {
             // several different one-byte settings: a setting with a range rather than on/off
             if t.on.len() == 1 && l.on.len() == 1 && l.on[0] != t.on[0] {
@@ -1052,7 +1142,7 @@ impl Analyzer {
             }
             return;
         }
-        t.module = tx;
+        (t.module, t.ext) = (tx.id, tx.ext);
         t.rx = Self::rx_of(tx, answer);
         if let Some(name) = self.take_mark(w.mark) {
             t.name = name;
@@ -1061,10 +1151,10 @@ impl Analyzer {
         }
         match t
             .refused()
-            .or_else(|| self.fence.refuses(tx.into(), t.rx().into()))
+            .or_else(|| self.fence.refuses_at(tx, t.rx().into()))
         {
             None => self.learned.push(t),
-            Some(why) => self.note(format!("{tx:03X} output {out:X}: {why}")),
+            Some(why) => self.note(format!("{tx} output {out:X}: {why}")),
         }
     }
 }
@@ -1079,6 +1169,9 @@ pub fn to_toml(t: &TestDef) -> String {
     );
     if let Some(rx) = t.rx {
         s += &format!("rx = 0x{rx:03X}\n");
+    }
+    if let Some(ext) = t.ext {
+        s += &format!("ext = 0x{ext:02X}\n");
     }
     s += &format!(
         "protocol = \"{}\"\nid = 0x{:X}\n",
@@ -1366,6 +1459,175 @@ mod tests {
             "{:?}",
             b.notes
         );
+    }
+
+    /// A fence as the files of a truck give it: behind the gateway at 750 the main body (40) and the tire module (2A) are
+    /// named, the smart key (B5) is a key module, and 41 is only an address.
+    fn behind_750() -> crate::fence::Fence {
+        let p = crate::vehicles::parse(
+            "test",
+            "a test",
+            "name = \"test\"\n\
+             [[module]]\ntx = 0x750\nrx = 0x758\next = 0x40\nname = \"main body\"\n\
+             [[module]]\ntx = 0x750\nrx = 0x758\next = 0x2A\nname = \"module (750.2A)\"\nkind = \"tire-pressure\"\n\
+             [[module]]\ntx = 0x750\nrx = 0x758\next = 0x41\nname = \"module (750.41)\"\n\
+             [[module]]\ntx = 0x750\nrx = 0x758\next = 0xB5\nname = \"module (750.B5)\"\nkind = \"smart-key\"\n",
+        )
+        .unwrap();
+        crate::fence::Fence::of(&[p])
+    }
+
+    /// A read, a write, a routine and an output test on the module at address byte `ext` behind 750, each taken.
+    fn body_session(ext: u8) -> Vec<(u32, Vec<u8>)> {
+        [
+            (0x750, vec![0x02, 0x10, 0x03]),
+            (0x758, vec![0x02, 0x50, 0x03]),
+            (0x750, vec![0x03, 0x22, 0x10, 0x01]),
+            (0x758, vec![0x04, 0x62, 0x10, 0x01, 0x00]),
+            (0x750, vec![0x04, 0x2E, 0x10, 0x01, 0x01]),
+            (0x758, vec![0x03, 0x6E, 0x10, 0x01]),
+            (0x750, vec![0x04, 0x31, 0x01, 0x12, 0x34]),
+            (0x758, vec![0x04, 0x71, 0x01, 0x12, 0x34]),
+            (0x750, vec![0x05, 0x2F, 0x20, 0x01, 0x03, 0x01]),
+            (0x758, vec![0x05, 0x6F, 0x20, 0x01, 0x03, 0x01]),
+        ]
+        .into_iter()
+        .map(|(id, d)| (id, [vec![ext], d].concat()))
+        .collect()
+    }
+
+    /// ICA-274: two modules behind one gateway, their messages mixed, are put in words and learned each for itself, every
+    /// entry with its address byte; and the entries read back as written.
+    #[test]
+    fn modules_behind_a_gateway_are_learned_each_with_its_address_byte() {
+        let mut a = Analyzer::watching(behind_750());
+        let (body, tires) = (body_session(0x40), body_session(0x2A));
+        for (i, (x, y)) in body.iter().zip(&tires).enumerate() {
+            let at = i as f64 * 0.1;
+            a.add(&f(x.0, &x.1, at));
+            a.add(&f(y.0, &y.1, at + 0.05));
+        }
+        assert!(a.notes.is_empty(), "{:?}", a.notes);
+        let at = |ext| At {
+            id: 0x750,
+            ext: Some(ext),
+        };
+        let both = [at(0x40), at(0x2A)];
+        let of = |v: Vec<At>| assert_eq!(v, both);
+        of(a.settings.iter().map(|s| s.at()).collect());
+        of(a.learned.iter().map(|t| t.at()).collect());
+        of(a.services.iter().map(|s| s.at()).collect());
+        let s = &a.settings[0];
+        assert_eq!(
+            (s.values["was"].clone(), s.values["set"].clone(), s.extended),
+            (vec![0], vec![1], true)
+        );
+        assert_eq!((s.rx, s.rx()), (None, 0x758));
+        assert!(s.name.contains("on 750.40"), "{}", s.name);
+        assert!(
+            a.log.iter().any(|l| l.contains("750.2A request")),
+            "{:?}",
+            a.log
+        );
+        let text = format!(
+            "name = \"x\"\n{}{}{}",
+            crate::settings::to_toml(s),
+            to_toml(&a.learned[0]),
+            crate::service::to_toml(&a.services[0])
+        );
+        assert_eq!(text.matches("ext = 0x40").count(), 3, "{text}");
+        let p = crate::vehicles::parse("x", "a test", &text).unwrap();
+        assert_eq!(p.settings, vec![s.clone()]);
+        assert_eq!(p.tests, vec![a.learned[0].clone()]);
+        assert_eq!(p.services, vec![a.services[0].clone()]);
+    }
+
+    /// The smart key behind the same gateway, and a module there that nothing names: nothing is learned or put in words,
+    /// one note says why, and the main body beside them is learned all the same.
+    #[test]
+    fn the_key_module_and_an_unnamed_one_behind_a_gateway_teach_nothing() {
+        for (ext, why) in [
+            (0xB5, "750.B5 (the smart-key module) is fenced"),
+            (0x41, "750.41: what it is, is not known"),
+            // no file has even its address
+            (0x67, "750.67: what it is, is not known"),
+        ] {
+            let mut a = Analyzer::watching(behind_750());
+            let mut frames = body_session(ext);
+            frames.extend(
+                key_registration(0x750)
+                    .into_iter()
+                    .map(|(id, d)| (id, [vec![ext], d].concat())),
+            );
+            watch(&mut a, &frames, 0.0);
+            a.finish();
+            assert!(a.settings.is_empty() && a.learned.is_empty() && a.services.is_empty());
+            assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
+            assert!(a.notes[0].contains(why), "{:?}", a.notes);
+            assert_eq!(a.log.len(), 1, "only the note: {:?}", a.log);
+            watch(&mut a, &body_session(0x40), 100.0);
+            assert_eq!(a.settings.len(), 1);
+            assert_eq!(a.settings[0].ext, Some(0x40));
+        }
+    }
+
+    /// Security access and the extended session are one module's, not the gateway's: with the tire module unlocked, the
+    /// main body is learned and the tire module is not.
+    #[test]
+    fn an_unlock_behind_a_gateway_is_that_modules_alone() {
+        let mut a = Analyzer::watching(behind_750());
+        watch(
+            &mut a,
+            &[
+                (0x750, vec![0x2A, 0x02, 0x27, 0x01]),
+                (0x758, vec![0x2A, 0x04, 0x67, 0x01, 0x12, 0x34]),
+            ],
+            0.0,
+        );
+        watch(&mut a, &body_session(0x40), 10.0);
+        watch(&mut a, &body_session(0x2A), 30.0);
+        assert_eq!(a.settings.len(), 1, "{:?}", a.settings);
+        assert_eq!(a.settings[0].ext, Some(0x40));
+        assert_eq!((a.learned.len(), a.services.len()), (1, 1));
+    }
+
+    /// A seven-byte answer behind the gateway comes in two frames (A1 of the 2026-12-23 study).
+    #[test]
+    fn a_seven_byte_answer_behind_a_gateway_is_put_in_words() {
+        let mut a = Analyzer::watching(behind_750());
+        watch(
+            &mut a,
+            &[
+                (0x750, vec![0x2A, 0x02, 0x21, 0x30]),
+                (0x758, vec![0x2A, 0x10, 0x07, 0x61, 0x30, 1, 2, 3]),
+                (0x750, vec![0x2A, 0x30, 0, 0]),
+                (0x758, vec![0x2A, 0x21, 4, 5]),
+            ],
+            0.0,
+        );
+        assert_eq!(a.log.len(), 2, "{:?}", a.log);
+        assert!(a.log[1].contains("758.2A answer"), "{:?}", a.log);
+    }
+
+    /// On a make that has an ordinary module at the gateway's ID, its frames read without an address byte: it is learned
+    /// as before, with no `ext`.
+    #[test]
+    fn an_ordinary_module_at_a_gateways_id_is_learned_without_an_address_byte() {
+        let fence = crate::fence::Fence::builtin();
+        assert_eq!(fence.gateway(0x758), Some((0x750, 0x758)));
+        let mut a = Analyzer::watching(fence);
+        let plain: Vec<(u32, Vec<u8>)> = body_session(0)
+            .into_iter()
+            .map(|(id, d)| (id, d[1..].to_vec()))
+            .collect();
+        watch(&mut a, &plain, 0.0);
+        assert_eq!(
+            (a.settings.len(), a.learned.len(), a.services.len()),
+            (1, 1, 1),
+            "{:?}",
+            a.notes
+        );
+        assert_eq!(a.settings[0].at(), At::from(0x750));
     }
 
     /// A key registration as a dealer tool might run it (ICA-101): the extended session, security access (27 01 seed,

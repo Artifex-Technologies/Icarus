@@ -1178,6 +1178,14 @@ Or the **Learning** page: Start learning, type what you are about to do and pres
   security access (`27`) is noted and never learned, since it may need access Icarus never uses, until the module says it
   is back in its default session; so is the module's answer to it, and a write sent before the unlock whose answer had not
   come yet is dropped at the unlock.
+- **Modules behind a gateway** (Toyota's body modules at 750). Each frame there starts with the address byte of the module
+  it is for or from; `learn`, the Learning page and `bus watch` read it, so each module is put in words and learned on its
+  own (`750.40` is the main body) and its entries carry the byte (`ext = 0x40`). The key modules' fence goes by that byte
+  too: the main body is learned while the smart key beside it is not. A module there that neither the make's profile nor a
+  module-data file names could be a key module, so one note says so and nothing else of it is kept; give its module-data
+  file a `kind` once you know what it is. Such entries stay in the saved session: Icarus sends no test, setting or routine
+  to a module behind a gateway yet, and adding one to the make's file is refused. On a make with an ordinary module at the
+  same ID, its frames read without the byte and it is learned as before.
 - **What is not learned, but noted.** Only these are noted, each in words: security access (the tool unlocking a module), a routine's stop (`31 02`) and its results (`31 03`), a
   routine start on an airbag module, a routine start with more than 8 bytes of parameters (too long to learn), writes of
   the VIN or a serial number, writes too long for a setting, memory writes and programming, output controls of another

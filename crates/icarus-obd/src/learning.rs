@@ -38,11 +38,12 @@ pub fn session_text(
     if !seen.is_empty() {
         t += "## Modules on the bus (as Icarus's profile names them)\n\n";
         for m in seen {
-            let key =
-                a.fence.on_id(m.tx).is_some() || crate::fence::Kind::of(&m.kind, &m.name).is_some();
+            let key = a.fence.at(m.tx, m.ext, m.rx()).is_some()
+                || crate::fence::Kind::of(&m.kind, &m.name).is_some();
             t += &format!(
-                "- {:03X} (answers {:03X}): {}{}{}\n",
+                "- {:03X}{} (answers {:03X}): {}{}{}\n",
                 m.tx,
+                m.ext.map(|e| format!(".{e:02X}")).unwrap_or_default(),
                 m.rx(),
                 m.name,
                 if m.checked {

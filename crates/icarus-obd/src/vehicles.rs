@@ -734,11 +734,11 @@ pub fn load(dir: Option<&Path>) -> (Vec<Profile>, Vec<String>) {
                 continue;
             }
             p.tests
-                .retain(|t| fence.refuses(t.module.into(), t.rx().into()).is_none());
+                .retain(|t| fence.refuses_at(t.at(), t.rx().into()).is_none());
             p.settings
-                .retain(|s| fence.refuses(s.module.into(), s.rx().into()).is_none());
+                .retain(|s| fence.refuses_at(s.at(), s.rx().into()).is_none());
             p.services
-                .retain(|s| fence.refuses(s.module.into(), s.rx().into()).is_none());
+                .retain(|s| fence.refuses_at(s.at(), s.rx().into()).is_none());
             problems.extend(
                 refused
                     .into_iter()
@@ -879,21 +879,21 @@ pub(crate) fn profiles_for_test(p: Option<Vec<Profile>>) {
 
 /// Each test, setting and service routine of `p` aimed at a key module of `fence`, with the reason.
 fn fenced_entries(p: &Profile, fence: &crate::fence::Fence) -> Vec<String> {
-    let tests = p.tests.iter().map(|t| ("test", &t.name, t.module, t.rx()));
+    let tests = p.tests.iter().map(|t| ("test", &t.name, t.at(), t.rx()));
     let settings = p
         .settings
         .iter()
-        .map(|s| ("setting", &s.name, s.module, s.rx()));
+        .map(|s| ("setting", &s.name, s.at(), s.rx()));
     let services = p
         .services
         .iter()
-        .map(|s| ("service", &s.name, s.module, s.rx()));
+        .map(|s| ("service", &s.name, s.at(), s.rx()));
     tests
         .chain(settings)
         .chain(services)
-        .filter_map(|(what, name, tx, rx)| {
+        .filter_map(|(what, name, at, rx)| {
             fence
-                .refuses(tx.into(), rx.into())
+                .refuses_at(at, rx.into())
                 .map(|why| format!("{what} \"{name}\" {why}"))
         })
         .collect()
@@ -1217,6 +1217,18 @@ fn add_entry_in(
         "the new entry",
         &format!("name = \"check\"\n{entry}"),
     )?;
+    // an entry for a module behind a gateway stays in its session (ICA-274): nothing is sent to it yet, and an older
+    // Icarus would refuse the whole file for its address byte
+    let behind = (new.tests.iter().map(|t| (&t.name, t.at())))
+        .chain(new.settings.iter().map(|s| (&s.name, s.at())))
+        .chain(new.services.iter().map(|s| (&s.name, s.at())))
+        .find(|(_, at)| at.ext.is_some());
+    if let Some((name, at)) = behind {
+        return Err(format!(
+            "the new entry: \"{name}\" is for {at}, a module behind a gateway: it stays in its learning session, since \
+             Icarus sends no test, setting or routine there yet"
+        ));
+    }
     // nothing an older Icarus would refuse goes into my file (ICA-177): a source, or a code with fits, goes in MAKE.more
     if let Some(what) = old_shape(entry) {
         return Err(format!(
@@ -1635,6 +1647,7 @@ mod tests {
             name: "  throttle RELEARN ".into(),
             module: 0x7E0,
             rx: None,
+            ext: None,
             routine: 0xFF00,
             params: vec![],
             extended: true,
@@ -1805,6 +1818,7 @@ mod tests {
             name: "  Throttle relearn ".into(),
             module: 0x7E0,
             rx: None,
+            ext: None,
             routine: 0xFF00,
             params: vec![0x01, 0x02],
             extended: true,
