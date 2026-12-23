@@ -140,7 +140,7 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
   icarus obd info  --adapter A               adapter, protocol, VIN, modules, calibration IDs, check-engine light, monitors
   icarus obd codes --adapter A               stored, pending and permanent trouble codes, per module
   icarus obd pids  --adapter A               the live values each module offers, and what they mean
-  icarus obd live  --adapter A [PID...] [--every MS] [--count N] [--csv FILE] [--gps SOURCE] [--all] [--derived]
+  icarus obd live  --adapter A [PID...] [--every MS] [--count N] [--csv FILE] [--gps SOURCE] [--all] [--derived] [--raw]
                                              watch live values (PIDs in hex, e.g. 0C 05 06 07); Ctrl+C stops. --derived
                                              adds what the values asked for give: manifold vacuum in inHg (33 and 0B),
                                              AFR as lambda x 14.7 (44, 24/34, 28/38), each bank's total fuel trim
@@ -148,6 +148,8 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              gears: named once the ratio has held for 3 readings). With --csv on a
                                              real vehicle it holds the recording lock while it writes (refused
                                              while another recording holds it)
+                                             --raw asks each value once and shows the answer's bytes, also of a value
+                                             Icarus has no formula for (e.g. 6D)
   icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules]
                 [--watch-list NAME] [--watch NAME]...
                                              record a drive (~/Documents/Icarus/logs, as the window's Record drive):
@@ -1019,6 +1021,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--by-calibration",
             "--derived",
             "--digit",
+            "--raw",
             "--clamp",
             "--discover",
             "--low-byte-first",
@@ -5812,6 +5815,31 @@ fn obd_pids(elm: &mut dyn Link) -> Result<(), String> {
     Ok(())
 }
 
+/// `icarus obd live PID... --raw` (ICA-268): each value asked once, and the bytes of each answer as they came, also of a
+/// value Icarus has no formula for. Service 01 only.
+fn obd_live_raw(elm: &mut dyn Link, pids: &[u8]) -> Result<(), String> {
+    if elm.obd_on_uds() {
+        return Err("--raw asks service 01, and this vehicle answers OBD over UDS instead".into());
+    }
+    for &p in pids {
+        let name = j1979::pid(p).map_or("a value Icarus cannot read yet", |d| d.name);
+        println!("01 {p:02X}  {name}");
+        let answers = j1979::raw(elm, p).map_err(|x| x.to_string())?;
+        if answers.is_empty() {
+            println!("   no answer");
+        }
+        for a in answers {
+            let bytes: Vec<String> = a.data.iter().map(|b| format!("{b:02X}")).collect();
+            let what = match (a.refusal(), a.data.len()) {
+                (Some(_), _) => "refused".to_string(),
+                (None, n) => format!("{} data bytes", n.saturating_sub(2)),
+            };
+            println!("   {} {}: {} ({what})", a.from, a.module(), bytes.join(" "));
+        }
+    }
+    Ok(())
+}
+
 fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let mut pids: Vec<u8> = args
         .pos
@@ -5824,10 +5852,13 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     if pids.is_empty() {
         pids = vec![0x0C, 0x05, 0x04, 0x06, 0x07, 0x0E, 0x44];
     }
+    if args.opt("raw").is_some() {
+        return obd_live_raw(elm, &pids);
+    }
     for p in &pids {
         if j1979::pid(*p).is_none() {
             return Err(format!(
-                "Icarus does not know PID {p:02X} yet (icarus obd pids lists what it knows)"
+                "Icarus does not know PID {p:02X} yet (icarus obd pids lists what it knows; --raw shows its bytes)"
             ));
         }
     }

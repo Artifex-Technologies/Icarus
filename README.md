@@ -1978,6 +1978,7 @@ icarus obd health --adapter A   # codes, monitors, misfires and fuel trims besid
 icarus obd bench --adapter A    # how fast this adapter logs: values and requests a second, answer times (below)
 icarus obd pids  --adapter A    # the live values each module offers, and what each one means
 icarus obd live  --adapter A 0C 06 07 14 44 --csv run.csv   # watch values (PIDs in hex), optionally into a CSV log
+icarus obd live  --adapter A 6D --raw   # the bytes of one answer, also of a value Icarus has no formula for
 icarus obd scan  --adapter A --make toyota   # every module (ABS, airbags, cluster...): identity and trouble codes
 icarus obd module 7B0 --adapter A            # one module, by its request ID (750.40: behind the gateway at 750)
 icarus obd discover 750.2A --adapter A    # find its identifiers (maps, then 22 by priority); resumable, read-only, --charger
