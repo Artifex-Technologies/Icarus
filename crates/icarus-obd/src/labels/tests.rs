@@ -151,15 +151,12 @@ fn scalings_are_checked_against_the_standard_values() {
     assert_eq!((g.scaling, g.pid, g.unit), ("x-40", 0x05, "°C"));
     // the same temperature kept in degrees F with the same offset
     let g = first(&d.field(|i| (d.coolant[i] * 1.8 + 32.0 + 40.0).round()), &d);
-    assert_eq!(
-        (g.scaling, g.pid, g.unit),
-        ("x-40, shown in °F", 0x05, "°F")
-    );
+    assert_eq!((g.scaling, g.pid, g.unit), ("x-40", 0x05, "°F"));
     // road speed in km/h and in mph
     let g = first(&d.field(|i| d.kmh[i].round()), &d);
     assert_eq!((g.scaling, g.pid), ("x", 0x0D));
     let g = first(&d.field(|i| (d.kmh[i] * 0.621_371).round()), &d);
-    assert_eq!((g.scaling, g.pid, g.unit), ("x, km/h to mph", 0x0D, "mph"));
+    assert_eq!((g.scaling, g.pid, g.unit), ("x", 0x0D, "mph"));
     // volts in millivolts and in tenths
     let g = first(&d.field(|i| (d.volts[i] * 1000.0).round()), &d);
     assert_eq!((g.scaling, g.pid), ("x/1000", 0x42));
@@ -170,10 +167,7 @@ fn scalings_are_checked_against_the_standard_values() {
     assert_eq!((g.scaling, g.pid, g.unit), ("x/2.55", 0x11, "%"));
     // kPa shown as psi, in tenths
     let g = first(&d.field(|i| (d.map[i] * 0.145_038 * 10.0).round()), &d);
-    assert_eq!(
-        (g.scaling, g.pid, g.unit),
-        ("x/10, kPa to psi", 0x0B, "psi")
-    );
+    assert_eq!((g.scaling, g.pid, g.unit), ("x/10", 0x0B, "psi"));
     // a counter fits none
     assert!(guess_scalings(&d.field(|i| (i % 16) as f64), &d.refs()).is_empty());
     // a standard value that never moves proves nothing
@@ -204,8 +198,9 @@ fn proposals_carry_their_evidence_and_are_stored_unverified_outside_the_reposito
     assert_eq!(props[1].what, "message counter");
     assert!(props.iter().all(|p| p.status == "unverified"));
     let dir = TestDir::new("proposals");
-    let path = store_in(dir.path(), "bench-drive", &props).unwrap();
-    assert!(path.starts_with(dir.path()));
+    let stored = store_in(dir.path(), "bench-drive", &props).unwrap();
+    assert!(stored.path.starts_with(dir.path()));
+    assert_eq!((stored.kept, stored.confirmed), (2, 0));
     let back = load_in(dir.path(), "bench-drive").unwrap();
     assert_eq!(back, props);
     // storing again replaces the same proposal and keeps the others
@@ -497,6 +492,7 @@ fn every_scaling_has_a_layout_that_gives_the_same_number() {
     assert_eq!(layout("x/4", "rpm"), Some((1.0, 4.0, 0.0)));
     assert_eq!(layout("x/2.55", "%"), Some((1.0, 2.55, 0.0)));
     assert_eq!(layout("x-40", "°C"), Some((1.0, 1.0, -40.0)));
+    assert_eq!(layout("x", "mph"), Some((1.0, 1.0, 0.0)));
     assert_eq!(layout("x/4", "°C"), None);
 }
 
@@ -504,7 +500,7 @@ fn every_scaling_has_a_layout_that_gives_the_same_number() {
 fn a_place_says_its_module_request_and_bytes() {
     let of = |place: &str| Proposal::new(place, "x", "y", vec![]).field();
     let field = |module: &str, request: &str, byte, bytes| {
-        Some(Field {
+        Ok(Field {
             module: module.into(),
             request: request.into(),
             byte,
@@ -513,16 +509,28 @@ fn a_place_says_its_module_request_and_bytes() {
     };
     assert_eq!(of("7E0 22 1F06 bytes 0-1"), field("7E0", "22 1F06", 0, 2));
     assert_eq!(of("750.2A 21 30 byte 12"), field("750.2A", "21 30", 12, 1));
-    for none in [
+    for frame in [
         "CAN 1A0 byte 3",
         "CAN 1A0 bytes 2-3",
         "CAN 1A0 signal byte_1",
+    ] {
+        assert!(
+            of(frame).unwrap_err().contains("nothing asks for"),
+            "{frame}"
+        );
+    }
+    for none in [
         "7E0 22 1F06",
         "7E0 22 1F06 bytes 3-1",
         "7E0 22 1F06 byte x",
+        "7E0 22 1F06 byte 18446744073709551615",
+        "7E0 22 1F06 bytes 0-4095",
         "",
     ] {
-        assert_eq!(of(none), None, "{none}");
+        assert!(
+            of(none).unwrap_err().contains("as Icarus writes one"),
+            "{none}"
+        );
     }
 }
 
@@ -531,36 +539,62 @@ fn a_place_says_its_module_request_and_bytes() {
 #[test]
 fn kept_proposals_keep_their_numbers_and_their_confirmation() {
     let dir = TestDir::new("proposal-numbers");
-    let p = |place: &str, r: &str| Proposal::new(place, "engine speed", "a drive", vec![r.into()]);
+    let p = |set: &str, place: &str, r: &str| Proposal {
+        set: set.into(),
+        ..Proposal::new(place, "engine speed", "a drive", vec![r.into()])
+    };
+    let truck = |place: &str, r: &str| p("truck", place, r);
+    assert!(no_such(dir.path(), "latest").contains("no proposals kept yet"));
     store_in(
         dir.path(),
         "latest",
-        &[p("a", "1"), p("b", "1"), p("c", "1")],
+        &[truck("a", "1"), truck("b", "1"), truck("c", "1")],
     )
     .unwrap();
-    assert!(open_in(dir.path(), "latest", 0).is_err() && open_in(dir.path(), "latest", 4).is_err());
+    for n in [0, 4] {
+        let e = get_in(dir.path(), "latest", n).unwrap_err();
+        assert!(e.contains("holds 1 to 3"), "{e}");
+    }
+    let e = get_in(dir.path(), "drive", 1).unwrap_err();
+    assert!(e.contains("--store takes latest"), "{e}");
     let done = confirm_in(dir.path(), "latest", 2, "2026-12-23 as RPM in truck").unwrap();
     assert_eq!(done.status, "confirmed 2026-12-23 as RPM in truck");
-    assert!(confirm_in(dir.path(), "latest", 2, "again").is_err());
-    store_in(
+    // the same request of another vehicle's set is another proposal
+    let stored = store_in(
         dir.path(),
         "latest",
-        &[p("d", "2"), p("b", "2"), p("a", "2")],
+        &[
+            truck("d", "2"),
+            truck("b", "2"),
+            truck("a", "2"),
+            p("camry", "b", "2"),
+        ],
     )
     .unwrap();
+    assert_eq!((stored.kept, stored.confirmed), (3, 1));
     let kept = load_in(dir.path(), "latest").unwrap();
-    let shown: Vec<(&str, &str)> = kept
+    let shown: Vec<(&str, &str, &str)> = kept
         .iter()
-        .map(|p| (p.place.as_str(), p.evidence[0].as_str()))
+        .map(|p| (p.set.as_str(), p.place.as_str(), p.evidence[0].as_str()))
         .collect();
-    assert_eq!(shown, [("a", "2"), ("b", "1"), ("c", "1"), ("d", "2")]);
+    assert_eq!(
+        shown,
+        [
+            ("truck", "a", "2"),
+            ("truck", "b", "1"),
+            ("truck", "c", "1"),
+            ("truck", "d", "2"),
+            ("camry", "b", "2")
+        ]
+    );
     assert_eq!(kept[1], done);
     assert_eq!(names_in(dir.path()), ["latest"]);
     assert_eq!(load_in(dir.path(), "none"), Ok(vec![]));
     assert!(load_in(dir.path(), "../latest").is_err());
     let file = dir.path().join("latest.toml");
     std::fs::write(&file, "[[proposal]]\nplace = ").unwrap();
-    assert!(store_in(dir.path(), "latest", &[p("a", "3")]).is_err());
+    let e = store_in(dir.path(), "latest", &[truck("a", "3")]).unwrap_err();
+    assert!(e.contains("move it away"), "{e}");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "[[proposal]]\nplace = "

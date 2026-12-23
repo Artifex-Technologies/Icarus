@@ -703,9 +703,26 @@ fn find_on_the_simulated_vehicle_finds_exactly_its_local_identifiers() {
         Some("toyota"),
         "2026-12-06",
         None,
-        vec![def],
+        vec![def.clone()],
     );
     assert!(icarus_core::moddata::set_files(imp.set.as_ref().unwrap(), &imp.modules).len() >= 2);
+    // every value of an earlier find named, a later one adds more: the set says how many are named, not that all are
+    let (set, mut earlier) = (imp.set.unwrap(), vec![def.clone()]);
+    earlier[0].requests.truncate(2);
+    for v in earlier[0].requests.iter_mut().flat_map(|r| &mut r.values) {
+        v.note = "named by hand on 2026-12-07; not checked".into();
+    }
+    let said = |existing, found| {
+        let imp = set_of("toyota-found", None, "2026-12-08", Some(existing), found);
+        imp.set.unwrap().source.attribution
+    };
+    let all = said((set.clone(), earlier.clone()), vec![]);
+    assert!(
+        all.ends_with(": values named by hand, not verified"),
+        "{all}"
+    );
+    let some = said((set, earlier), vec![def]);
+    assert!(some.contains(": 2 of 12 values named by hand"), "{some}");
 }
 
 #[test]

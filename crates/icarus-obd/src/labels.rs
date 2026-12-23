@@ -5,9 +5,9 @@
 //! `icarus obd dbc [FILE] --reads RUN --frames CAPTURE` runs `label_reads` (features, `guess_scalings`, `propose`) over the
 //! unnamed bytes of a run kept by `obd suggest` and `map_frames` over a capture, shows the proposals and keeps them with
 //! `store_in`. `icarus data proposals` lists them and `icarus data confirm SET N --name TEXT` writes one into the module-data
-//! set it belongs to, under the name I type (`Proposal::field`, `layout`, `confirm_in`). Confirming in the window (ICA-73)
-//! and Norn's ranking are not built. On top of what is already built (typed marks while reading, `icarus obd suggest` and `icarus learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7)
-//! this adds
+//! set its run was read with, under the name I type (`Proposal::field`, `layout`, `confirm_in`). Confirming in the window
+//! (ICA-73) and Norn's ranking are not built. On top of what is already built (typed marks while reading, `icarus obd
+//! suggest` and `icarus learn`, ICA-89; rules-first naming at r >= 0.98, `naming`, ICA-7) this adds
 //!
 //! - **per-field features** (`features`): how often a field changes, whether it only rises or only falls, whether it counts
 //!   by a fixed step and wraps (a message counter), whether it is zero while the engine is off, and the lag at which it
@@ -25,7 +25,7 @@
 //!
 //! Every result is a **proposal** (`Proposal`): kept with the evidence it rests on, marked "unverified", in Icarus's state
 //! folder (`proposals_dir`), never in the repository and never in a vehicle profile. It stays unverified until I confirm it
-//! by typing its name; a value named that way is still "not checked" until the vehicle's own reading is compared
+//! by typing its name; a value named that way is still "not checked" until I have seen it match the vehicle and mark it so
 //! (`icarus obd data --check`). Norn is to rank only the ambiguous ones (ICA-72, not built). Nothing in this file sends a
 //! request.
 
@@ -353,7 +353,7 @@ const SCALINGS: &[ScalingDef] = &[
         step: 1.0,
     },
     ScalingDef {
-        name: "x-40, shown in °F",
+        name: "x-40",
         unit: "°F",
         pid: 0x05,
         of: "coolant temperature",
@@ -362,7 +362,7 @@ const SCALINGS: &[ScalingDef] = &[
         step: 1.8,
     },
     ScalingDef {
-        name: "x-40, shown in °F",
+        name: "x-40",
         unit: "°F",
         pid: 0x0F,
         of: "intake air temperature",
@@ -389,7 +389,7 @@ const SCALINGS: &[ScalingDef] = &[
         step: 1.0,
     },
     ScalingDef {
-        name: "x, km/h to mph",
+        name: "x",
         unit: "mph",
         pid: 0x0D,
         of: "road speed",
@@ -452,7 +452,7 @@ const SCALINGS: &[ScalingDef] = &[
         step: 1.0,
     },
     ScalingDef {
-        name: "x, kPa to psi",
+        name: "x",
         unit: "psi",
         pid: 0x0B,
         of: "intake manifold pressure",
@@ -461,7 +461,7 @@ const SCALINGS: &[ScalingDef] = &[
         step: 0.15,
     },
     ScalingDef {
-        name: "x/10, kPa to psi",
+        name: "x/10",
         unit: "psi",
         pid: 0x0B,
         of: "intake manifold pressure",
@@ -481,8 +481,10 @@ const SCALINGS: &[ScalingDef] = &[
 ];
 
 /// The scaling a proposal names, as a module-data value holds it: (mul, div, add), the value being raw * mul / div + add in
-/// `unit`. None for a scaling Icarus does not have.
+/// `unit`. None for a scaling Icarus does not have. A file kept before 2026-12-23 may say it with more words ("x-40, shown in
+/// °F").
 pub fn layout(scaling: &str, unit: &str) -> Option<(f64, f64, f64)> {
+    let scaling = scaling.split(',').next().unwrap_or(scaling);
     let d = SCALINGS
         .iter()
         .find(|d| d.name == scaling && d.unit == unit)?;
@@ -500,7 +502,7 @@ pub fn layout(scaling: &str, unit: &str) -> Option<(f64, f64, f64)> {
 /// A scaling that fits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScalingGuess {
-    /// "x/4", "x-40, shown in °F".
+    /// "x/4", "x-40": what turns the raw number into `unit`.
     pub scaling: &'static str,
     pub unit: &'static str,
     pub pid: u8,
@@ -719,6 +721,9 @@ impl Checklist {
 pub struct Proposal {
     /// "7E0 221F06 byte 1", "CAN 1A0 bytes 2-3".
     pub place: String,
+    /// The module-data set the run was read with ("" for a capture's transcript, and for a broadcast frame's).
+    #[serde(default)]
+    pub set: String,
     /// What it is proposed to be: "engine speed", "message counter".
     pub what: String,
     /// Where the proposal comes from: "features and scalings from a drive", or the DBC file it was made from.
@@ -738,6 +743,9 @@ pub struct Proposal {
 
 pub const UNVERIFIED: &str = "unverified";
 
+/// The most bytes one answer holds (ISO 15765-2's 12-bit length).
+const ANSWER_BYTES: usize = 4095;
+
 /// Where a proposal made from a module's answers sits: `byte` and `bytes` count the answer's data, after the echo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -750,34 +758,48 @@ pub struct Field {
 }
 
 impl Proposal {
-    /// The module, request and bytes this proposal is about ("7E0 22 1F06 bytes 0-1"); None for a broadcast frame's ("CAN
-    /// 1A0 byte 3"), which no request reads.
-    pub fn field(&self) -> Option<Field> {
-        let (head, at) = self.place.rsplit_once(" byte")?;
-        let (module, request) = head.split_once(' ')?;
-        if module == "CAN" {
-            return None;
+    /// The module, request and bytes this proposal is about ("7E0 22 1F06 bytes 0-1"), or why it is about none: a broadcast
+    /// frame's ("CAN 1A0 byte 3") is read by no request.
+    pub fn field(&self) -> Result<Field, String> {
+        if self.place.starts_with("CAN ") {
+            return Err(
+                "it is about a frame on the bus, which nothing asks for: it is only to read, and goes in no module-data set"
+                    .into(),
+            );
         }
-        let (byte, bytes) = match at.strip_prefix("s ") {
-            Some(range) => {
-                let (a, b) = range.split_once('-')?;
-                let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
-                (a, b.checked_sub(a)? + 1)
-            }
-            None => (at.strip_prefix(' ')?.parse().ok()?, 1),
+        let read = || {
+            let (head, at) = self.place.rsplit_once(" byte")?;
+            let (module, request) = head.split_once(' ')?;
+            let (first, last) = match at.strip_prefix("s ") {
+                Some(range) => {
+                    let (a, b) = range.split_once('-')?;
+                    (a.parse().ok()?, b.parse().ok()?)
+                }
+                None => {
+                    let at: usize = at.strip_prefix(' ')?.parse().ok()?;
+                    (at, at)
+                }
+            };
+            (first <= last && last < ANSWER_BYTES).then(|| Field {
+                module: module.into(),
+                request: request.into(),
+                byte: first,
+                bytes: last - first + 1,
+            })
         };
-        Some(Field {
-            module: module.into(),
-            request: request.into(),
-            byte,
-            bytes,
+        read().ok_or_else(|| {
+            format!(
+                "its place {:?} is not a module, a request and bytes of its answer, as Icarus writes one",
+                self.place
+            )
         })
     }
 
-    /// What is proposed, in one line: "engine speed as x/4 rpm [unverified; source: ...] (ambiguous)".
+    /// What is proposed, in one line: "7E0 22 1F06 bytes 0-1: engine speed as x/4 rpm [unverified; read with the set truck;
+    /// source: ...] (ambiguous)".
     pub fn line(&self) -> String {
         format!(
-            "{}: {}{} [{}; source: {}]{}",
+            "{}: {}{} [{}; {}source: {}]{}",
             self.place,
             self.what,
             self.scaling
@@ -785,6 +807,11 @@ impl Proposal {
                 .map(|s| format!(" as {s} {}", self.unit))
                 .unwrap_or_default(),
             self.status,
+            if self.set.is_empty() {
+                String::new()
+            } else {
+                format!("read with the set {}; ", self.set)
+            },
             self.source,
             if self.ambiguous { " (ambiguous)" } else { "" }
         )
@@ -793,6 +820,7 @@ impl Proposal {
     fn new(place: &str, what: &str, source: &str, evidence: Vec<String>) -> Proposal {
         Proposal {
             place: place.into(),
+            set: String::new(),
             what: what.into(),
             source: source.into(),
             scaling: None,
@@ -909,11 +937,21 @@ fn write(path: &Path, proposals: Vec<Proposal>) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Keeps `proposals` in `dir` as `NAME.toml`, added to the ones kept there. The same place, what and source replace the old
-/// one where it stood, so a number read in the list stays that proposal's, and one I confirmed stays as it is. Refused
-/// inside a git working tree, for a name that is not plain, for a proposal not marked unverified, and over a file that
-/// cannot be read (it may hold confirmed ones).
-pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBuf, String> {
+/// What `store_in` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub path: PathBuf,
+    /// How many of the proposals given are kept there as given.
+    pub kept: usize,
+    /// How many were left out because the same one is confirmed there already.
+    pub confirmed: usize,
+}
+
+/// Keeps `proposals` in `dir` as `NAME.toml`, added to the ones kept there. One for the same set, place, what and source
+/// replaces the old one where it stood, so a number read in the list stays that proposal's; one I confirmed stays as it is.
+/// Refused inside a git working tree, for a name that is not plain, for a proposal not marked unverified, and over a file
+/// that cannot be read (it may hold confirmed ones).
+pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<Stored, String> {
     let path = file_of(dir, name)?;
     if let Some(p) = proposals.iter().find(|p| p.status != UNVERIFIED) {
         return Err(format!(
@@ -922,20 +960,29 @@ pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<PathBu
         ));
     }
     crate::backup::outside_repo(dir, "proposals")?;
-    let mut kept = load_in(dir, name)?;
+    let mut all = load_in(dir, name)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (mut kept, mut confirmed) = (0, 0);
+    let same = |a: &Proposal, b: &Proposal| {
+        (&a.set, &a.place, &a.what, &a.source) == (&b.set, &b.place, &b.what, &b.source)
+    };
     for p in proposals {
-        match kept
-            .iter_mut()
-            .find(|q| (&q.place, &q.what, &q.source) == (&p.place, &p.what, &p.source))
-        {
-            Some(q) if q.status == UNVERIFIED => *q = p.clone(),
-            Some(_) => {}
-            None => kept.push(p.clone()),
+        match all.iter_mut().find(|q| same(q, p)) {
+            Some(q) if q.status != UNVERIFIED => {
+                confirmed += 1;
+                continue;
+            }
+            Some(q) => *q = p.clone(),
+            None => all.push(p.clone()),
         }
+        kept += 1;
     }
-    write(&path, kept)?;
-    Ok(path)
+    write(&path, all)?;
+    Ok(Stored {
+        path,
+        kept,
+        confirmed,
+    })
 }
 
 /// The proposals kept as `NAME.toml` in `dir`, in the order they are numbered (from 1); none when there is no such file.
@@ -944,7 +991,14 @@ pub fn load_in(dir: &Path, name: &str) -> Result<Vec<Proposal>, String> {
     match std::fs::read_to_string(&path) {
         Ok(t) => toml::from_str::<File>(&t)
             .map(|f| f.proposals)
-            .map_err(|e| format!("{}: not a file of proposals ({e})", path.display())),
+            .map_err(|e| {
+                format!(
+                    "{}: not a file of proposals ({}). It is left as it is: move it away to begin a new one, or keep them \
+                     under another name (--store NAME)",
+                    path.display(),
+                    e.message()
+                )
+            }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -965,25 +1019,35 @@ pub fn names_in(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Proposal `n` (from 1) of `NAME.toml`, still to be confirmed.
-pub fn open_in(dir: &Path, name: &str, n: usize) -> Result<Proposal, String> {
+/// Proposal `n` (from 1) of `NAME.toml`.
+pub fn get_in(dir: &Path, name: &str, n: usize) -> Result<Proposal, String> {
     let all = load_in(dir, name)?;
-    let p = n
-        .checked_sub(1)
-        .and_then(|i| all.get(i))
-        .ok_or_else(|| format!("no proposal {n} in {name:?}, which holds {}", all.len()))?;
-    if p.status != UNVERIFIED {
-        return Err(format!(
-            "proposal {n} is not open: {} ({})",
-            p.place, p.status
-        ));
+    if all.is_empty() {
+        return Err(no_such(dir, name));
     }
-    Ok(p.clone())
+    n.checked_sub(1)
+        .and_then(|i| all.get(i))
+        .cloned()
+        .ok_or_else(|| format!("no proposal {n}: {name} holds 1 to {}", all.len()))
+}
+
+/// That nothing is kept as `name`, and what is.
+pub fn no_such(dir: &Path, name: &str) -> String {
+    let names = names_in(dir);
+    if names.is_empty() {
+        "no proposals kept yet (icarus obd dbc --reads RUN makes them, RUN being a file icarus obd suggest kept)".into()
+    } else {
+        format!(
+            "no proposals are kept as {name}: --store takes {}",
+            names.join(", ")
+        )
+    }
 }
 
 /// Marks proposal `n` of `NAME.toml` confirmed, `became` saying the day and the value it is now; gives it back so marked.
+/// Whether it may be is the caller's to know: the set says whether those bytes are named.
 pub fn confirm_in(dir: &Path, name: &str, n: usize, became: &str) -> Result<Proposal, String> {
-    let mut p = open_in(dir, name, n)?;
+    let mut p = get_in(dir, name, n)?;
     p.status = format!("confirmed {became}");
     let mut all = load_in(dir, name)?;
     all[n - 1] = p.clone();

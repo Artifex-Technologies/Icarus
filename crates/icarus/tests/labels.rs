@@ -225,7 +225,7 @@ fn a_proposal_is_listed_and_confirmed_into_the_set_its_reads_came_from() {
     };
     let reads = work.path().join("run.txt");
     std::fs::write(&reads, icarus_obd::naming::reads_text(&session, "truck")).unwrap();
-    assert!(done(&["data", "proposals"]).contains("No proposals kept"));
+    assert!(done(&["data", "proposals"]).contains("no proposals kept yet"));
     let propose = || done(&["obd", "dbc", "--reads", reads.to_str().unwrap()]);
     assert!(propose().contains("icarus data confirm"));
     let listed = done(&["data", "proposals"]);
@@ -252,10 +252,13 @@ fn a_proposal_is_listed_and_confirmed_into_the_set_its_reads_came_from() {
         said.contains("confirmed ") && said.contains("ENGINE_SPEED"),
         "{said}"
     );
-    assert!(
-        said.contains("Not checked yet") && said.contains("800"),
-        "{said}"
-    );
+    assert!(said.contains("800"), "{said}");
+    // the next step it prints works as typed
+    let next = said.split("mark it so: icarus ").nth(1).unwrap().trim();
+    let words: Vec<&str> = next.split_whitespace().collect();
+    assert_eq!(words[words.len() - 2..], ["--adapter", "A"], "{next}");
+    let checked = done(&[&words[..words.len() - 1], &["sim"]].concat());
+    assert!(checked.contains("marked as checked"), "{checked}");
     let shown = set();
     assert!(
         shown.contains("Engine speed") && shown.contains("800"),
@@ -268,7 +271,32 @@ fn a_proposal_is_listed_and_confirmed_into_the_set_its_reads_came_from() {
     assert_eq!(again.matches("[confirmed ").count(), 1, "{again}");
     let o = run(&["data", "confirm", "truck", &n, "--name", "Engine speed"]);
     assert!(
-        !o.status.success() && out(&o).contains("not open"),
+        !o.status.success() && out(&o).contains("named already in truck: Engine speed"),
+        "{}",
+        out(&o)
+    );
+    assert!(propose().contains("1 confirmed before, left as confirmed"));
+    // the capture imported again: what I confirmed stays
+    let import = [
+        "import",
+        "buslog",
+        log.to_str().unwrap(),
+        "--name",
+        "truck",
+        "--make",
+        "toyota",
+        "--replace",
+    ];
+    assert!(done(&import).contains("1 value(s) named by hand in the set before are kept"));
+    let shown = set();
+    assert!(
+        shown.contains("Engine speed") && shown.contains("1 of 2 values named by hand"),
+        "{shown}"
+    );
+    // a list that is not there is said, with the ones that are
+    let o = run(&["data", "proposals", "--store", "lates"]);
+    assert!(
+        !o.status.success() && out(&o).contains("--store takes latest"),
         "{}",
         out(&o)
     );
@@ -285,7 +313,7 @@ fn a_proposal_is_listed_and_confirmed_into_the_set_its_reads_came_from() {
             "{}",
             out(&o)
         );
-        assert!(!out(&o).contains("No proposals kept"), "{}", out(&o));
+        assert!(!out(&o).contains("no proposals kept yet"), "{}", out(&o));
     }
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),

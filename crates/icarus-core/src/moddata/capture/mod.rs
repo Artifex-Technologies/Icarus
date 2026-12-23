@@ -42,12 +42,25 @@ const MADE_HERE: [&str; 2] = [
 
 /// The attribution `now` of a set Icarus made from answers, brought up to date as its values get named by hand (`icarus
 /// data name`, ICA-61): `named` of the `total` values it was made with (its placeholders and the values named from them).
-/// Naming is not checking: the set still says its values are not verified. None for any other attribution: one written by
-/// hand is kept.
+/// Naming is not checking: the set still says its values are not verified. None for any other attribution, and for one with
+/// words of mine in it: those are kept.
 pub fn attribution_named(now: &str, named: usize, total: usize) -> Option<String> {
-    let head = MADE_HERE
+    let (head, said) = MADE_HERE
         .iter()
-        .find(|h| now.strip_prefix(**h).is_some_and(|r| r.starts_with(':')))?;
+        .find_map(|h| Some((h, now.strip_prefix(h)?.strip_prefix(": ")?)))?;
+    let counts = |s: &str| {
+        s.split_once(" of ")
+            .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok())
+    };
+    let icarus_said = matches!(
+        said,
+        "values unnamed and not verified" | "values named by hand, not verified"
+    ) || said
+        .strip_suffix(" values named by hand, the rest unnamed; not verified")
+        .is_some_and(counts);
+    if !icarus_said {
+        return None;
+    }
     Some(if named == 0 {
         format!("{head}: values unnamed and not verified")
     } else if named >= total {
@@ -64,11 +77,26 @@ pub fn made_here(s: &Source) -> bool {
     matches!(
         s.from.as_str(),
         "Bluetooth capture" | "bus capture" | "adapter transcript" | SWEEP
-    ) || attribution_named(&s.attribution, 0, 0).is_some()
+    ) || MADE_HERE.iter().any(|h| {
+        s.attribution
+            .strip_prefix(h)
+            .is_some_and(|r| r.starts_with(':'))
+    })
 }
 
 /// `source.from` of a set found by Icarus's identifier sweep ("hand" before 2026-12-23).
 pub const SWEEP: &str = "identifier sweep";
+
+/// Whether `v` is a placeholder still: an answer's raw bytes, as a capture or a sweep left them, that nobody has named. Its note
+/// says so in these words (a database's own note may say "not named" of something else).
+pub fn placeholder(v: &ValueDef) -> bool {
+    v.note.contains("not named, not checked")
+}
+
+/// Whether `v` was named by hand (`icarus data name`, `icarus data confirm`), as its note says.
+pub fn named_by_hand(v: &ValueDef) -> bool {
+    v.note.contains("named by hand")
+}
 
 /// A capture's values in these modules: (named by hand, all of them). A placeholder's note says "not named, not checked";
 /// a named one's "named by hand".
@@ -80,10 +108,10 @@ pub fn naming_counts(modules: &[ModuleDef]) -> (usize, usize) {
         .flat_map(|m| &m.requests)
         .flat_map(|r| &r.values)
     {
-        if v.note.contains("named by hand") {
+        if named_by_hand(v) {
             named += 1;
             total += 1;
-        } else if v.note.contains("not named, not checked") {
+        } else if placeholder(v) {
             total += 1;
         }
     }
@@ -1344,6 +1372,61 @@ pub fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A placeholder says so in its own words; a database's note about another thing does not make its value one.
+    #[test]
+    fn a_note_that_says_not_named_of_something_else_is_no_placeholder() {
+        let of = |note: &str| {
+            let mut v = ValueDef::new("X", "X", 0, 8);
+            v.note = note.into();
+            placeholder(&v)
+        };
+        assert!(of(
+            "found by Icarus's identifier sweep: not named, not checked; answered 4 byte(s)"
+        ));
+        assert!(!of("so it is not named like the standard value"));
+        assert!(!of("named by hand on 2026-12-23; not checked"));
+    }
+
+    /// Only what Icarus wrote is brought up to date: an attribution with words of mine in it stays as it is, and the set is
+    /// still one Icarus made.
+    #[test]
+    fn an_attribution_with_words_of_mine_is_kept() {
+        for head in MADE_HERE {
+            for said in [
+                "values unnamed and not verified",
+                "3 of 12 values named by hand, the rest unnamed; not verified",
+                "values named by hand, not verified",
+            ] {
+                let now = attribution_named(&format!("{head}: {said}"), 1, 2);
+                assert_eq!(
+                    now,
+                    Some(format!(
+                        "{head}: 1 of 2 values named by hand, the rest unnamed; not verified"
+                    ))
+                );
+            }
+            for said in [
+                "values unnamed and not verified. 22 1F06 byte 3 matched the gauge",
+                "mine",
+                "some of 12 values named by hand, the rest unnamed; not verified",
+            ] {
+                let attribution = format!("{head}: {said}");
+                assert_eq!(attribution_named(&attribution, 1, 2), None, "{said}");
+                let from = "hand".to_string();
+                assert!(made_here(&Source {
+                    from,
+                    attribution,
+                    ..Default::default()
+                }));
+            }
+        }
+        assert!(!made_here(&Source {
+            from: "hand".into(),
+            attribution: "learned from a book".into(),
+            ..Default::default()
+        }));
+    }
 
     /// A value that holds a VIN-shaped run (17 or more capitals and digits, without I, O and Q) has that run masked
     /// and the rest left; a shorter run, and one with a letter a VIN cannot hold, stay as they are.

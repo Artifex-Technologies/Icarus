@@ -252,6 +252,16 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              the same over runs kept so, or a capture's transcript CSV (icarus import
                                              btlog|buslog --transcript), pooled, with no adapter: short runs on several
                                              days add up. --set names the bytes the set already covers
+  icarus obd dbc [FILE] [--reads RUN] [--frames CAPTURE] [--store NAME]
+                                             labels proposed for the unnamed bytes of RUN (a file obd suggest kept, or a
+                                             capture's transcript CSV): a counter, a total, or a standard value under a
+                                             usual scaling, each with what it rests on. With CAPTURE (a bus log of the same
+                                             drive) also for the bus's own frames, by the names of FILE, a DBC file you
+                                             downloaded, where it has them. Kept as the list NAME (\"latest\") for icarus
+                                             data proposals and confirm; no adapter is opened
+  icarus obd checklist [--step N --speed MPH [--who driver|passenger|afterward] [--at SECONDS]]
+                                             the safe list of things to do and mark while reading; with --step, one mark
+                                             (locked while the vehicle moves)
 
 Module data (definition files; nothing is sent to a vehicle):
   icarus import obdb FILE.json [--name SET] [--make NAME] [--dry-run] [--replace]
@@ -298,11 +308,12 @@ Module data (definition files; nothing is sent to a vehicle):
                                              and adds the named value beside it (one answer, several values). The file
                                              is checked and written back; the samples show what it decodes to
   icarus data proposals [--store NAME]       the labels icarus obd dbc proposed for unnamed bytes, numbered, each with what
-                                             it rests on
+                                             it rests on (NAME: the list icarus obd dbc --store kept; all without it)
   icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME]
-                                             keep proposal N under the name you type: the value is added to SET with the
-                                             proposal's bytes and scaling, not checked until the vehicle's own reading is
-                                             compared (obd data --check). Only a set made from a capture or a sweep
+                                             keep proposal N of a list (\"latest\" without --store) under the name you type:
+                                             the value is added to SET with the proposal's bytes and scaling. SET is one
+                                             made from a capture or a sweep. It is not checked: compare it on the vehicle,
+                                             then mark it (icarus obd data --check)
 
 Bus (watching only: nothing is sent onto the bus):
   icarus bus watch (--adapter A | --can can0) [--seconds N] [--raw] [--diagnostic] [--dbc FILE]
@@ -3323,6 +3334,7 @@ fn obd_sweep(elm: &mut dyn Link, args: &Args, find: bool) -> Result<(), String> 
         None => icarus_obd::moddata::user_dir().ok_or("no place for a module-data set")?,
     };
     let name = sweep::set_name(g.make.as_deref());
+    // what of it cannot be read is kept beside it (`write_set`), not lost
     let existing = icarus_obd::moddata::read_dir(&root.join(&name))
         .ok()
         .map(|(set, mods, _)| (set, mods));
@@ -3333,7 +3345,8 @@ fn obd_sweep(elm: &mut dyn Link, args: &Args, find: bool) -> Result<(), String> 
         existing,
         defs,
     );
-    let dir = icarus_obd::moddata::write_set(&root, &imp, true)?;
+    let (dir, copies) = icarus_obd::moddata::write_set(&root, &imp, true)?;
+    data::say_copies(&copies);
     say!(
         "Found identifiers written as unnamed placeholders in {} (not verified; icarus data names them).",
         dir.display()
@@ -3499,6 +3512,9 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
             &refs,
         ));
     }
+    for p in &mut found {
+        p.set = run.set.clone();
+    }
     if let Some(cap) = args.opt("frames") {
         let frames: Vec<labels::Frame> = icarus_obd::canlog::read_file(cap)
             .map_err(|e| format!("--frames: {e}"))?
@@ -3526,12 +3542,28 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
     // a guest session saves nothing, proposals included
     icarus_obd::guest::writes("the proposals")?;
     let dir = labels::proposals_dir().ok_or("no state folder to keep proposals in")?;
-    let path = labels::store_in(&dir, args.opt("store").unwrap_or("latest"), &found)?;
+    let store = args.opt("store").unwrap_or("latest");
+    let kept = labels::store_in(&dir, store, &found)?;
     say!(
-        "{} proposal(s) kept, unverified, in {} (outside the repository). They stay unverified until you confirm each by typing its name (icarus data proposals, then icarus data confirm); nothing here changes a vehicle's profile.",
-        found.len(),
-        path.display()
+        "{} proposal(s) kept, unverified, in {} (outside the repository){}. Nothing here changes a vehicle's profile.",
+        kept.kept,
+        kept.path.display(),
+        match kept.confirmed {
+            0 => String::new(),
+            n => format!("; {n} confirmed before, left as confirmed"),
+        }
     );
+    if found.iter().any(|p| p.field().is_ok()) {
+        say!(
+            "Each stays unverified until you confirm it by typing its name: icarus data proposals{} numbers them, then \
+             icarus data confirm.",
+            if store == "latest" {
+                String::new()
+            } else {
+                format!(" --store {store}")
+            }
+        );
+    }
     Ok(())
 }
 

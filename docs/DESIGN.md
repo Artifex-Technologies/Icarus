@@ -1814,15 +1814,22 @@ scaling guesses, `propose`) and maps a candump or ASC capture's broadcast frames
 has them); every result is shown with its evidence and stored unverified (`store_in`). Nothing is written into a vehicle's
 profile, and nothing is sent to a vehicle.
 
-Confirming one is a step I type. `icarus data proposals` lists what is kept, numbered (a later run keeps the numbers: the same
-proposal is replaced where it stands), and `icarus data confirm SET N --name TEXT` writes number N into the module-data set
-its reads came from: the name typed is the confirmation, and there is no default. The value goes in beside the placeholder
-its bytes belong to, with the proposal's bytes and scaling (`labels::layout`), through the same function and checks as
-`icarus data name`; it stays "not checked" until the vehicle's own reading is compared (`icarus obd data --check`). Refused,
-with nothing written: a broadcast frame's proposal (nothing asks for it, so it belongs in no set), bytes a named value covers
-already, a proposal confirmed before, and a set whose files are not Icarus's own (`capture::made_here`: a capture's, an
-adapter transcript's or the identifier sweep's are; a database's or a hand-written one's are not). A proposals file that
-cannot be read is left as it is, since it may hold confirmed ones.
+Confirming one is a step I type. `icarus data proposals` lists what is kept, numbered, each with the module-data set its
+reads were made with (a later run keeps the numbers: the same proposal for the same set is replaced where it stands), and
+`icarus data confirm SET N --name TEXT` writes number N into that set: the name typed is the confirmation, and there is no
+default. The value is added to the request its bytes answer, with the proposal's bytes and scaling (`labels::layout`), and
+checked and written as every naming is (`write_module`). Nothing compares it with the vehicle: it stays "not checked" until
+I have seen it match a gauge or the app and mark it so (`icarus obd data --check`). Its ID is one that no other set has for
+the module, nor any vehicle's checks, since a check goes by the module and the ID alone. Refused, with nothing written: a
+broadcast frame's proposal (nothing asks for it, so it belongs in no set), one read with another set of mine (it may be
+another vehicle's), bytes a named value covers already (so confirming twice adds nothing, and one whose value is gone can be
+confirmed again), and a set whose files are not Icarus's own (`capture::made_here`: a capture's, an adapter transcript's or
+the identifier sweep's are; a database's or a hand-written one's are not). A proposals file that cannot be read is left as it
+is, since it may hold confirmed ones.
+
+What I name, lay out or confirm in a set Icarus made is mine, and stays: importing the capture again keeps those values
+(`moddata::keep_named`), a file I wrote comments in is kept beside the new one (`7E0.toml.before-1`), and so is one that
+cannot be read when a sweep or an import writes the set anew (`moddata::write_set`).
 
 The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
 (`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
