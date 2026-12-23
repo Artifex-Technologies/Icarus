@@ -319,7 +319,8 @@ impl Modules {
         let (mut items, mut left_out, mut gated) = (Vec::new(), Vec::new(), Vec::new());
         for (mi, m) in set.modules.iter().enumerate() {
             for (ri, r) in m.requests.iter().enumerate() {
-                if r.values.is_empty() {
+                // a request with nothing but hidden values has nothing to show (ICA-268)
+                if r.values.iter().all(|v| v.hidden) {
                     continue;
                 }
                 match moddata::may_send(&set.gates, m, r, &scope) {
@@ -2706,6 +2707,33 @@ mod tests {
             scope,
             Pacer::new(Instant::now, std::thread::sleep, never),
         )
+    }
+
+    /// ICA-268: a request with nothing but hidden values is not asked while recording; one with a value to show is.
+    #[test]
+    fn a_request_with_only_hidden_values_is_not_recorded() {
+        let all = sim_modules();
+        let (mut set, scope) = (all.set.clone(), all.scope.clone());
+        let (mi, ri) = *all
+            .items
+            .iter()
+            .find(|(m, r)| set.modules[*m].requests[*r].values.len() > 1)
+            .unwrap();
+        fn never() -> Option<String> {
+            None
+        }
+        let count = |set: &Loaded| {
+            let pacer = Pacer::new(Instant::now, std::thread::sleep, never);
+            Modules::new(set.clone(), scope.clone(), pacer).items
+        };
+        set.modules[mi].requests[ri].values[0].hidden = true;
+        assert_eq!(count(&set), all.items);
+        for v in &mut set.modules[mi].requests[ri].values {
+            v.hidden = true;
+        }
+        let left = count(&set);
+        assert_eq!(left.len(), all.items.len() - 1);
+        assert!(!left.contains(&(mi, ri)));
     }
 
     fn offered(link: &mut dyn Link) -> Vec<u8> {

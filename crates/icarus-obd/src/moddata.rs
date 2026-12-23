@@ -1018,9 +1018,9 @@ pub fn gate(modules: &mut [ModuleDef], gates: &Gates) -> Vec<(String, String)> {
         let label = m.module.label();
         let reqs = std::mem::take(&mut m.requests);
         // one of several files for this module (ICA-184): read only when it is the one picked
+        // (an import keeps them all: which one is read is decided for a vehicle, when the set is loaded)
         let whole = whole.or_else(|| {
-            variants
-                .contains(&variant_key(m))
+            (!gates.importing && variants.contains(&variant_key(m)))
                 .then(|| gates.variant_refused(m))
                 .flatten()
         });
@@ -4812,6 +4812,41 @@ mod tests {
             .flat_map(|m| m.requests.iter().map(|r| (m.file.clone(), r.ident)))
             .collect();
         assert_eq!(read, [("750.40_758.toml".to_string(), 0x2002)]);
+    }
+
+    /// ICA-268: an import keeps the requests of a module's alternative files (both were written empty, since nothing had
+    /// picked one yet); the set read back still reads neither until one is picked.
+    #[test]
+    fn an_import_keeps_a_modules_alternative_files() {
+        let command = |tester: &str, ident: &str| {
+            format!(
+                r#"{{"hdr": "750", "rax": "758", "eax": "40", "tst": "{tester}", "cmd": {{"22": "{ident}"}}, "freq": 1,
+                  "signals": [{{"id": "V{ident}", "name": "v{ident}", "fmt": {{"len": 8}}}}]}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"ecu": [], "commands": [{}, {}]}}"#,
+            command("40", "2001"),
+            command("F1", "2002")
+        );
+        let opts = icarus_core::moddata::obdb::Options {
+            name: Some("t".into()),
+            make: Some("toyota".into()),
+            ..Default::default()
+        };
+        let mut imp = icarus_core::moddata::obdb::parse(&text, &opts).unwrap();
+        let profiles = crate::vehicles::builtin();
+        gate_imported(&mut imp, &profiles);
+        assert_eq!(imp.modules.len(), 2);
+        assert!(
+            imp.modules.iter().all(|m| m.requests.len() == 1) && imp.left_out.is_empty(),
+            "{:?}",
+            imp.left_out
+        );
+        let gates = Gates::new(&profiles, &imp.modules, "toyota");
+        let refused = gate(&mut imp.modules, &gates);
+        assert_eq!(refused.len(), 2);
+        assert!(imp.modules.iter().all(|m| m.requests.is_empty()));
     }
 
     /// ICA-184: the files chosen for a vehicle's modules are kept in a file of their own beside its state
