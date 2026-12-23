@@ -27,7 +27,8 @@
 //! A signal found wrong on a vehicle is corrected as it is imported (`CORRECTIONS`: the repository, its header, id and
 //! OBDb's unit word, what is done and how it was checked): read in the unit checked on the vehicle, or, where only OBDb's
 //! unit word is known to be wrong, a plain number marked unchecked; the import lists the two apart. Once OBDb gives it
-//! another unit word, it is imported as OBDb has it.
+//! another unit word, it is imported as OBDb has it. A command whose answer is laid out differently from what OBDb says
+//! (`LAYOUTS`) has its values replaced or added to the same way, for as long as OBDb's signals for it are the ones checked.
 
 use super::{
     sha256_hex, validate, Ids, Imported, ModuleDef, ModuleHead, Order, RequestDef, SetInfo, Source,
@@ -249,6 +250,23 @@ pub const CORRECTIONS: &[Correction] = &[
         why: "a duty ratio is a share of the time the pump is driven, not a pressure (OBDb's kilopascal was shown as psi \
               on my truck, 2026-11-25); its unit and OBDb's scale are not checked against a reading",
     },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        id: "TACOMA_MISFIRE_LOAD",
+        given: "percent",
+        fix: Fix::Unchecked,
+        why: "Toyota's technician handbook gives the misfire load in grams of air per engine turn, not percent; its scale \
+              is not known",
+    },
+    Correction {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        id: "TACOMA_MISFIRE_MARGIN",
+        given: "rpm",
+        fix: Fix::Unchecked,
+        why: "Toyota's technician handbook gives the misfire margin in percent, not rpm; its scale is not known",
+    },
 ];
 
 /// The correction for signal `s` of a command sent on `hdr`, in a set from OBDb repository `repo`, from `table`.
@@ -265,6 +283,204 @@ fn correction<'a>(
         c.repo.eq_ignore_ascii_case(repo) && c.hdr == hdr && c.id == id && c.given == given
     })
 }
+
+/// A command whose answer OBDb lays out wrongly, as found on a vehicle: more than a unit is wrong (the bytes, the scale, or
+/// what the value is). It holds only while OBDb's signals for the command are the ones that were checked (`given`): once
+/// they change, the command is imported as OBDb has it and the import says so.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// As `Correction::repo`.
+    pub repo: &'static str,
+    pub hdr: u32,
+    /// The identifier read with service 22.
+    pub ident: u16,
+    /// The SHA-256 of OBDb's `signals` for the command (`fingerprint`): none of OBDb's data is kept here.
+    pub given: &'static str,
+    /// OBDb's own values stay, beside `values`; false: `values` stand in their place.
+    pub keep: bool,
+    /// Every value of the command is kept but not offered by default: it has nothing to show on the vehicle checked.
+    pub hide: bool,
+    pub values: fn() -> Vec<ValueDef>,
+    /// As `Correction::why`.
+    pub why: &'static str,
+}
+
+/// OBDb's signals for a command as one SHA-256: the same whatever the file's spacing or the order of its keys.
+fn fingerprint(signals: Option<&Value>) -> String {
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(o) => {
+                let keys: std::collections::BTreeSet<&String> = o.keys().collect();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::from(k.as_str()).to_string());
+                    out.push(':');
+                    write(&o[k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::new();
+    write(signals.unwrap_or(&Value::Null), &mut text);
+    sha256_hex(text.as_bytes())
+}
+
+/// The commands Icarus lays out itself (ICA-268), each from about 500 answers of my truck (2017, the 3.5 V6) over 13
+/// drives. A value whose meaning changed has a name of its own, so a recording made before is never pooled with one made
+/// after under one name.
+pub const LAYOUTS: &[Layout] = &[
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x1017,
+        given: "9502476f2baeb69c34730c8f8709f00f1faa6289ea1652ff39d0794986cf2220",
+        keep: false,
+        hide: false,
+        values: || {
+            let mut v = ValueDef::new("TACOMA_INJ_VOL", "Injection volume per injection", 0, 16);
+            v.path = "Engine".into();
+            v.div = 320.0;
+            v.unit = "µL".into();
+            v.decimals = Some(1);
+            v.about = "Fuel one cylinder gets at each injection, port and direct together; 0 while fuel is cut.".into();
+            vec![v]
+        },
+        why: "microliters, a tenth of OBDb's number: in 138 steady warm readings this scale gives 0.96 to 1.02 of the \
+              fuel the measured air needs, where OBDb's reads liters",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x1019,
+        given: "471577f114fca8c76507a4b3a2ec806fadb114d17433030810d4cb6500855ca8",
+        keep: false,
+        hide: false,
+        values: || {
+            let mut time = ValueDef::new("TACOMA_DIRECT_INJ_TIME", "Direct injector time", 0, 16);
+            time.path = "Engine".into();
+            time.div = 1000.0;
+            time.unit = "ms".into();
+            time.decimals = Some(2);
+            time.about = "Worked out even while the direct injectors rest: the timing beside it says whether they run.".into();
+            let mut at = ValueDef::new("TACOMA_DIRECT_INJ_TIMING", "Direct injection timing", 2, 16);
+            at.path = "Engine".into();
+            at.bias = -32768.0;
+            at.div = 10.0;
+            at.unit = "°".into();
+            at.decimals = Some(1);
+            at.about = "Degrees of crank angle, most likely before top dead center; 0 while the direct injectors rest \
+                        (port injection only, or fuel cut)."
+                .into();
+            vec![time, at]
+        },
+        why: "two 16-bit numbers, not a one-byte state: the direct injector time, which with the rail pressure gives the \
+              injection volume, and the timing, exactly 0 whenever only the port injectors run",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x1059,
+        given: "06cf55148d8423d9d6fd93c5a74004b65c98effe167c5319639810da10ad761b",
+        keep: false,
+        hide: false,
+        values: || {
+            let mut v = ValueDef::new(
+                "TACOMA_ACCEL_PEDAL",
+                "Accelerator pedal as the engine computer reads it",
+                4,
+                16,
+            );
+            v.path = "Control".into();
+            v.mul = 100.0;
+            v.div = 16384.0;
+            v.unit = "%".into();
+            v.decimals = Some(1);
+            v.about = "0 with the foot off, 100 at the floor. The standard pedal positions are the sensors' own readings, \
+                       which start above 0 and stop short of 100."
+                .into();
+            vec![v]
+        },
+        why: "the engine computer's own percent is in bytes 4 and 5: 0 in all 170 answers with the foot off and never \
+              above 100, where OBDb's formula on the sensor byte read 6 points low in the middle and 88 to 95 at 100",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x1084,
+        given: "5520340444cbaa5fe19b0833b6be8b91fb49fb5cfc94f413b0c965ea855fcf0a",
+        keep: false,
+        hide: true,
+        values: || {
+            let mut v = ValueDef::new("TACOMA_STATUS_1084", "Status bytes (not rough idle)", 0, 32);
+            v.path = "Engine".into();
+            v.kind = ValueKind::Hex;
+            vec![v]
+        },
+        why: "not the rough idle of four cylinders: the same four bytes in all 507 answers, idling, driving and with the \
+              engine off, on a six-cylinder engine",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x10A5,
+        given: "b3b93584271070aa2d5c3e8e1e2c6115764d15f515767bd656f6d0ea3933dbc6",
+        keep: true,
+        hide: false,
+        values: || {
+            let mut seen = ValueDef::new("TACOMA_IGNITIONS", "Ignitions in the detection window", 1, 16);
+            seen.path = "Engine".into();
+            seen.about = "Starts again at 600 (200 engine turns). When it runs is not known.".into();
+            let mut margin = ValueDef::new("TACOMA_MISFIRE_MARGIN_RAW", "Misfire margin, raw", 4, 8);
+            margin.path = "Engine".into();
+            margin.null_above = Some(255.0);
+            margin.about = "Higher is further from a misfire. A raw number: its scale is not known.".into();
+            vec![seen, margin]
+        },
+        why: "five bytes, not one: the misfire count OBDb names, a count of ignitions (0 to 601) and a margin byte \
+              (255: not worked out)",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x10AA,
+        given: "51a17b957d62924b33ab9308a277405f86896c3967736f9c653b1d3e562a7a9b",
+        keep: true,
+        hide: true,
+        values: Vec::new,
+        why: "one byte, always 00 in 505 answers, on the 3.5 V6, so OBDb's three values never fill there",
+    },
+    Layout {
+        repo: "Toyota-Tacoma",
+        hdr: 0x700,
+        ident: 0x1F6D,
+        given: "28fe03420dcb3620122291eae3fa4d59365ae02d87c7ce292fa6ff18c5453498",
+        keep: true,
+        hide: false,
+        values: || {
+            let mut v = ValueDef::new("TACOMA_LOW_FUEL_PRESSURE_TARGET", "Low fuel pressure, target", 6, 16);
+            v.path = "Fuel".into();
+            v.mul = 10.0;
+            v.unit = "kPa".into();
+            vec![v]
+        },
+        why: "the low-pressure target OBDb leaves out, bytes 6 and 7: 300, 400 or 530 kPa, with the pressure following it",
+    },
+];
 
 /// One signal as a value; Err(reason) when it cannot be imported.
 fn signal(s: &Value) -> Result<ValueDef, String> {
@@ -430,11 +646,16 @@ pub fn make_and_model(repo: &str) -> (String, String) {
 
 /// A signal set's JSON as a set of modules, with Icarus's corrections (`CORRECTIONS`).
 pub fn parse(text: &str, opts: &Options) -> Result<Imported, String> {
-    parse_with(text, opts, CORRECTIONS)
+    parse_with(text, opts, CORRECTIONS, LAYOUTS)
 }
 
-/// `parse` with the corrections in `table`.
-fn parse_with(text: &str, opts: &Options, table: &[Correction]) -> Result<Imported, String> {
+/// `parse` with the corrections in `table` and the layouts in `layouts`.
+fn parse_with(
+    text: &str,
+    opts: &Options,
+    table: &[Correction],
+    layouts: &[Layout],
+) -> Result<Imported, String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("not OBDb JSON: {e}"))?;
     let commands = root
         .get("commands")
@@ -594,11 +815,27 @@ fn parse_with(text: &str, opts: &Options, table: &[Correction]) -> Result<Import
         // tx is at most 1FFFFFFF here, so tx + 8 does not overflow
         let rx = rx_given.unwrap_or(tx + 8);
         let mut values: Vec<ValueDef> = Vec::new();
+        let layout = layouts.iter().find(|l| {
+            repo_name.is_some_and(|r| l.repo.eq_ignore_ascii_case(r))
+                && (l.hdr, 0x22, l.ident) == (tx, service, ident)
+                && ext.is_none()
+        });
+        let layout = layout.filter(|l| {
+            let same = fingerprint(c.get("signals")) == l.given;
+            if !same {
+                out.notes.push(format!(
+                    "{what}: OBDb changed this command since Icarus checked its answer on a vehicle; imported as OBDb \
+                     has it now"
+                ));
+            }
+            same
+        });
         for s in c
             .get("signals")
             .and_then(|s| s.as_array())
             .into_iter()
             .flatten()
+            .filter(|_| layout.is_none_or(|l| l.keep))
         {
             let sid = s
                 .get("id")
@@ -647,6 +884,16 @@ fn parse_with(text: &str, opts: &Options, table: &[Correction]) -> Result<Import
                 Err(e) => out.left_out.push((format!("{what}, signal {sid}"), e)),
             }
         }
+        if let Some(l) = layout {
+            for mut v in (l.values)() {
+                v.note = format!("laid out by Icarus, not as OBDb has it: {}", l.why);
+                values.push(v);
+            }
+            for v in &mut values {
+                v.hidden |= l.hide;
+            }
+            out.corrected.push(format!("{what}: {}", l.why));
+        }
         if values.is_empty() {
             out.left_out.push((what.clone(), "no values".into()));
             continue;
@@ -676,10 +923,20 @@ fn parse_with(text: &str, opts: &Options, table: &[Correction]) -> Result<Import
                 "{what}: asks for flow control from the request ID (fcm1), as Icarus always does"
             ));
         }
-        let idx = match modules.iter().position(|m| {
+        // OBDb leaves the tester's address off some commands of a module it gives it for on others: one module all the
+        // same, never two files for it (which would be alternatives, neither read until one is picked: ICA-268)
+        let same = |m: &ModuleDef| {
             let h = &m.module;
-            (h.ids, h.tx, h.rx(), h.ext, h.tester) == (ids, tx, rx, ext, tester)
-        }) {
+            (h.ids, h.tx, h.rx(), h.ext) == (ids, tx, rx, ext)
+        };
+        let idx = match modules
+            .iter()
+            .position(|m| same(m) && m.module.tester == tester)
+            .or_else(|| {
+                modules
+                    .iter()
+                    .position(|m| same(m) && (m.module.tester.is_none() || tester.is_none()))
+            }) {
             Some(i) => i,
             None => {
                 let kind = ecu_kind(&ecus, tx, rx, ext);
@@ -721,6 +978,9 @@ fn parse_with(text: &str, opts: &Options, table: &[Correction]) -> Result<Import
             }
         };
         let m = &mut modules[idx];
+        if m.module.tester.is_none() {
+            m.module.tester = tester;
+        }
         if m.module.kind == "airbag" {
             out.left_out
                 .push((what, "airbag module: identity only".into()));
@@ -1248,7 +1508,7 @@ mod tests {
                 name: Some("x".into()),
                 ..Default::default()
             };
-            parse_with(text, &opts, TABLE).unwrap()
+            parse_with(text, &opts, TABLE, &[]).unwrap()
         };
         let i = from("/somewhere/toy-truck/signalsets/v3/default.json");
         let value = |tx: u32, id: &str| {
@@ -1330,6 +1590,7 @@ mod tests {
                 ..Default::default()
             },
             &[],
+            &[],
         )
         .unwrap();
         assert!(plain.corrected.is_empty() && plain.unchecked.is_empty());
@@ -1373,5 +1634,185 @@ mod tests {
                 c.id
             );
         }
+    }
+
+    /// A command laid out by Icarus: OBDb's values replaced or added to, while OBDb's signals are the ones checked,
+    /// whatever the file's spacing and key order; imported as OBDb has it, and said, once they change (ICA-268).
+    #[test]
+    fn a_command_laid_out_wrongly_is_laid_out_again() {
+        let set = |signals: &str| {
+            format!(
+                r#"{{"commands": [{{"hdr": "7A0", "cmd": {{"22": "4A20"}}, "freq": 1, "signals": {signals}}}]}}"#
+            )
+        };
+        let checked =
+            r#"[{"id": "TOY_A", "name": "A", "fmt": {"len": 8, "div": 2, "unit": "percent"}}]"#;
+        let respaced = r#"[ {"name":"A","fmt":{"unit":"percent","len":8,"div":2},"id":"TOY_A"} ]"#;
+        let given: &'static str =
+            Box::leak(fingerprint(Some(&serde_json::from_str(checked).unwrap())).into_boxed_str());
+        let layout = |keep, hide| Layout {
+            repo: "Toy-Truck",
+            hdr: 0x7A0,
+            ident: 0x4A20,
+            given,
+            keep,
+            hide,
+            values: || vec![ValueDef::new("TOY_B", "B", 1, 16)],
+            why: "made up: two bytes",
+        };
+        let from = |signals: &str, path: &str, l: Layout| {
+            let opts = Options {
+                path: path.into(),
+                name: Some("x".into()),
+                ..Default::default()
+            };
+            parse_with(&set(signals), &opts, &[], &[l]).unwrap()
+        };
+        let ids = |i: &Imported| {
+            i.modules[0].requests[0]
+                .values
+                .iter()
+                .map(|v| (v.id.clone(), v.hidden))
+                .collect::<Vec<_>>()
+        };
+        let path = "toy-truck/signalsets/v3/default.json";
+        for signals in [checked, respaced] {
+            let i = from(signals, path, layout(false, false));
+            assert_eq!(ids(&i), [("TOY_B".to_string(), false)]);
+            assert_eq!(i.corrected, ["7A0 22 4A20: made up: two bytes"]);
+            assert_eq!(i.modules[0].requests[0].min_len, Some(3));
+        }
+        let both = from(checked, path, layout(true, true));
+        assert_eq!(
+            ids(&both),
+            [("TOY_A".to_string(), true), ("TOY_B".to_string(), true)]
+        );
+        // changed by OBDb since: as OBDb has it, and said
+        let changed = from(&checked.replace("2", "4"), path, layout(false, false));
+        assert_eq!(ids(&changed), [("TOY_A".to_string(), false)]);
+        assert!(changed.corrected.is_empty());
+        assert!(
+            changed
+                .notes
+                .iter()
+                .any(|n| n.contains("OBDb changed this command")),
+            "{:?}",
+            changed.notes
+        );
+        // another repository's set: left alone, with nothing said
+        let other = from(
+            checked,
+            "Toy-Van/signalsets/v3/default.json",
+            layout(false, false),
+        );
+        assert_eq!(ids(&other), [("TOY_A".to_string(), false)]);
+        assert!(!other.notes.iter().any(|n| n.contains("OBDb changed")));
+    }
+
+    /// Icarus's own layouts, on made-up answers: each value sound and named once, and reading what its bytes say.
+    #[test]
+    fn each_layout_reads_what_its_bytes_say() {
+        let of = |ident: u16| LAYOUTS.iter().find(|l| l.ident == ident).unwrap();
+        let read = |ident: u16, id: &str, data: &[u8]| {
+            let v = (of(ident).values)()
+                .into_iter()
+                .find(|v| v.id == id)
+                .unwrap();
+            decode(&v, data).map(|d| d.shown)
+        };
+        for l in LAYOUTS {
+            let values = (l.values)();
+            for v in &values {
+                super::super::check_value(v).unwrap();
+                assert_eq!(values.iter().filter(|q| q.id == v.id).count(), 1);
+            }
+            assert!(l.given.len() == 64 && !l.why.is_empty());
+            assert!(l.keep || !values.is_empty());
+        }
+        let number = |x: f64| Shown::Number(x);
+        assert_eq!(
+            read(0x1017, "TACOMA_INJ_VOL", &[0x0C, 0x80]).unwrap(),
+            number(10.0)
+        );
+        let direct = [0x07, 0xD0, 0x8B, 0x54];
+        assert_eq!(
+            read(0x1019, "TACOMA_DIRECT_INJ_TIME", &direct).unwrap(),
+            number(2.0)
+        );
+        assert_eq!(
+            read(0x1019, "TACOMA_DIRECT_INJ_TIMING", &direct).unwrap(),
+            number(290.0)
+        );
+        assert_eq!(
+            read(
+                0x1019,
+                "TACOMA_DIRECT_INJ_TIMING",
+                &[0x07, 0xD0, 0x80, 0x00]
+            )
+            .unwrap(),
+            number(0.0)
+        );
+        let pedal = |hi| read(0x1059, "TACOMA_ACCEL_PEDAL", &[60, 110, 40, 80, hi, 0, 0]).unwrap();
+        assert_eq!(
+            (pedal(0x00), pedal(0x20), pedal(0x40)),
+            (number(0.0), number(50.0), number(100.0))
+        );
+        let window = [2, 0x01, 0x2C, 0, 200];
+        assert_eq!(
+            read(0x10A5, "TACOMA_IGNITIONS", &window).unwrap(),
+            number(300.0)
+        );
+        assert_eq!(
+            read(0x10A5, "TACOMA_MISFIRE_MARGIN_RAW", &window).unwrap(),
+            number(200.0)
+        );
+        // 255: not worked out, so no reading
+        assert!(!matches!(
+            read(0x10A5, "TACOMA_MISFIRE_MARGIN_RAW", &[0, 0, 0, 0, 255]),
+            Ok(Shown::Number(_))
+        ));
+        assert_eq!(
+            read(
+                0x1F6D,
+                "TACOMA_LOW_FUEL_PRESSURE_TARGET",
+                &[0x1B, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0]
+            )
+            .unwrap(),
+            number(400.0)
+        );
+    }
+    /// A module's commands with and without the tester's address are one module's, in either order; two different
+    /// addresses stay two (ICA-268: my truck's tire module came in as two files, and neither was read).
+    #[test]
+    fn a_missing_tester_address_does_not_split_a_module() {
+        let set = |testers: [&str; 2]| {
+            let cmd = |id: &str, t: &str| {
+                let t = if t.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#""tst": "{t}", "#)
+                };
+                format!(
+                    r#"{{"hdr": "7A0", "eax": "2B", {t}"cmd": {{"21": "{id}"}}, "freq": 1,
+                      "signals": [{{"id": "TOY_{id}", "name": "T {id}", "fmt": {{"len": 8}}}}]}}"#
+                )
+            };
+            let text = format!(
+                r#"{{"commands": [{}, {}]}}"#,
+                cmd("01", testers[0]),
+                cmd("02", testers[1])
+            );
+            let opts = Options {
+                name: Some("x".into()),
+                ..Default::default()
+            };
+            parse(&text, &opts).unwrap().modules
+        };
+        for testers in [["2B", ""], ["", "2B"], ["2B", "2B"]] {
+            let m = set(testers);
+            assert_eq!(m.len(), 1, "{testers:?}");
+            assert_eq!((m[0].requests.len(), m[0].module.tester), (2, Some(0x2B)));
+        }
+        assert_eq!(set(["2B", "F1"]).len(), 2);
     }
 }

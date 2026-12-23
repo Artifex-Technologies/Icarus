@@ -274,6 +274,8 @@ pub const MAPS: &[Spec] = &[
 pub const PEDAL_SOURCES: &[Source] = &[
     Source::Pid(0x49),
     Source::Pid(0x4A),
+    Source::Named("Accelerator pedal as the engine computer reads it ("),
+    // the same request as recorded before ICA-268, on a scale that read low: never pooled with the one above
     Source::Named("Accelerator pedal (700 22 1059)"),
     Source::Named("Accelerator pedal ("),
 ];

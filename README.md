@@ -1412,6 +1412,10 @@ connection only (on the command line, for that run).
 
 OBDb's signal sets are CC BY-SA 4.0: Icarus reads your copy and shows "signal data: OBDb (github.com/OBDb), CC BY-SA 4.0"
 wherever those values appear; none of OBDb's data is in this repository.
+Where my truck showed OBDb wrong, the import puts it right and lists what it changed and why: a unit, or for some of the
+Tacoma's engine requests the layout itself (injection volume and timing, the misfire values, the engine computer's own
+pedal reading, the low fuel pressure target). A set imported before keeps its old values until it is imported again with
+`--replace`. If OBDb changes such a request, it is imported as OBDb has it, and the import says so.
 
 A Better Routeplanner's EV PID lists ([ev-obd-pids](https://github.com/Iternio-Planning-AB/ev-obd-pids), Apache-2.0)
 give electric and hybrid vehicles' battery values: charge, health, current, voltage, temperatures. Their equations are in
