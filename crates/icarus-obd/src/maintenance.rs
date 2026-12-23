@@ -1887,7 +1887,11 @@ mod tests {
             Some(5.0),
             "5 degrees more timing after"
         );
-        let air = c.trims.iter().find(|g| g.label == "15-30 g/s").unwrap();
+        let air = c
+            .trims
+            .iter()
+            .find(|g| g.label == "15-30 g/s, under 2300 rpm")
+            .unwrap();
         assert_eq!(
             c.difference(air, 1, 0),
             Some(-2.0),

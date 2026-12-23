@@ -5441,7 +5441,7 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs observed [A B... | --vin VIN] [--by-fuel] [--min-count N] [--csv DIR]   (observed maps: what the tune did, as logged)
        icarus logs speedo FILE  (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
        icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)
-       icarus logs events FILE   (each change of a lock, a door, the gear, 4WD...: its time and the other values then)";
+       icarus logs events FILE [--all]   (each change of a lock, a door, the gear, 4WD...: its time and the other values then)";
 
 /// `icarus replay --def DEF --stock IMG --edited IMG --log FILE --map TABLE` (ICA-150).
 fn cmd_replay(a: &[String]) -> Result<(), String> {
@@ -5525,7 +5525,11 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
         let path = fuel::resolve(file, &drivelog::folders())?;
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let said = drivelog::events::lines(&drivelog::events::find(&text));
+        let most = match args.opt("all") {
+            Some(_) => usize::MAX,
+            None => drivelog::events::MOST_LISTED,
+        };
+        let said = drivelog::events::lines(&drivelog::events::find(&text), most);
         if said.is_empty() {
             println!(
                 "No state-like values in this recording ({}).",

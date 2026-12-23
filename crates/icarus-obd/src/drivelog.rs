@@ -1001,7 +1001,7 @@ pub fn summarize_file(path: &Path) -> Result<String, String> {
     let basis = trip::basis_for(Some(path), &text);
     // the changes of its state-like values (ICA-179): also for a recording of module values alone (`obd data --csv`),
     // which has no trims or speed to summarize
-    let happened = events::lines(&events::find(&text));
+    let happened = events::lines(&events::find(&text), events::MOST_LISTED);
     let mut out = match summarize_with(&text, &basis) {
         Ok(s) => {
             let mut out = words(&name, &s);

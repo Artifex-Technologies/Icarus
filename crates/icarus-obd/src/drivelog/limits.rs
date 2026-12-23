@@ -78,6 +78,11 @@ pub const CUTS_MIN: usize = 3;
 pub const CUTS_A_SECOND: f64 = 0.5;
 pub const CUT_SHARE: f64 = 0.25;
 pub const REV_CUTS: usize = 2;
+/// Between two touches of one speed limiter the vehicle slows no further than this (km/h) under the recording's highest
+/// speed.
+pub const SPEED_AROUND_KMH: f64 = 15.0;
+/// The throttle easing shut into a limiter: points or more from one reading to the next.
+pub const EASING: f64 = 1.0;
 /// Rows further apart than this (seconds), or than `PACES` times the recording's usual pace when that is longer, are
 /// not one stretch (the adapter dropped, or the next part file began; the full-throttle summary's `wot::GAP_S`); and
 /// readings with the throttle held back that are closer than that are one stretch.
@@ -447,6 +452,14 @@ pub fn find(s: &Series) -> Result<Found, String> {
     })
     .collect();
 
+    // a limiter lets the vehicle slow a little and holds it again: spans of the throttle held back or of cuts, with the
+    // pedal kept open and the speed near its highest all the way between them, are one touch of it (ICA-270)
+    let one_touch = |a: usize, b: usize| {
+        rows[a..=b]
+            .iter()
+            .all(|r| r.open && r.kmh.is_none_or(|k| k >= top_kmh - SPEED_AROUND_KMH))
+            && rows[a..=b].windows(2).all(|w| w[1].t - w[0].t <= gap)
+    };
     // the speed limiter: the signs at the recording's highest road speed, from the first sign there to the last
     let speed: Vec<(usize, usize)> = runs(&rows, gap, |r| r.open && at_top_speed(r))
         .into_iter()
@@ -480,6 +493,44 @@ pub fn find(s: &Series) -> Result<Found, String> {
         })
         .filter(|t| !rev.iter().chain(&speed).any(|o| overlap(*t, *o)))
         .collect();
+    let mut spans: Vec<((usize, usize), bool)> = speed
+        .iter()
+        .map(|s| (*s, true))
+        .chain(throttle.iter().map(|t| (*t, false)))
+        .collect();
+    spans.sort_unstable();
+    let mut touches: Vec<((usize, usize), bool)> = Vec::new();
+    for (s, limiter) in spans {
+        match touches.last_mut() {
+            Some((last, is)) if (*is || limiter) && one_touch(last.0, s.1) => {
+                last.1 = last.1.max(s.1);
+                *is = true;
+            }
+            _ => touches.push((s, limiter)),
+        }
+    }
+    let part = |limiter: bool| -> Vec<(usize, usize)> {
+        touches
+            .iter()
+            .filter(|t| t.1 == limiter)
+            .map(|t| t.0)
+            .collect()
+    };
+    // a limiter eases the throttle shut: it began with the first reading lower than the one before it
+    let eased = |(mut a, b): (usize, usize)| {
+        let falls = |i: usize| {
+            rows[i - 1]
+                .throttle
+                .zip(rows[i].throttle)
+                .is_some_and(|(x, y)| x - y >= EASING)
+        };
+        while a >= 2 && falls(a) && falls(a - 1) && one_touch(a - 2, a) {
+            a -= 1;
+        }
+        (a, b)
+    };
+    let speed: Vec<(usize, usize)> = part(true).into_iter().map(eased).collect();
+    let throttle = part(false);
 
     let named = |spans: &[(usize, usize)], cause: Cause| -> Vec<Limit> {
         spans
@@ -579,7 +630,7 @@ pub fn line(l: &Limit) -> String {
     }
     if l.cuts > 0 {
         o.push_str(&format!(
-            "; {} reading{} with fuel or spark cut",
+            "; {} reading{} with the timing pulled or fuel cut",
             l.cuts,
             if l.cuts == 1 { "" } else { "s" }
         ));
@@ -864,7 +915,11 @@ mod tests {
                     assert!(l.held + 6 >= l.readings && l.cuts == 0, "{l:?}");
                 } else {
                     assert!(l.cuts >= REV_CUTS && l.bounces == 0 && l.held == 0, "{l:?}");
-                    assert!(line(l).contains(" with fuel or spark cut"), "{}", line(l));
+                    assert!(
+                        line(l).contains(" with the timing pulled or fuel cut"),
+                        "{}",
+                        line(l)
+                    );
                 }
             }
         }
@@ -1275,6 +1330,36 @@ mod tests {
         assert_eq!(clock(7.4), "0:07");
         assert_eq!(clock(725.0), "12:05");
         assert_eq!(clock(3729.0), "1:02:09");
+    }
+
+    /// ICA-270, as my truck's limiter shows: it eases the throttle shut over a second, holds, lets the vehicle slow a few
+    /// mph with the throttle still held back, and holds again. One touch of the speed limiter, from where the throttle
+    /// began to close, never "traction control" in the middle. With the pedal let go between them, two things.
+    #[test]
+    fn a_limiter_that_lets_go_and_holds_again_is_one_touch() {
+        let run = |lift: bool| {
+            drive(0.5, 40.0, |t| {
+                let (rpm, kmh, throttle) = match t {
+                    t if t < 6.0 => return IDLE,
+                    t if t < 16.0 => (4600.0, (t - 6.0) / 10.0 * 147.0, 60.0),
+                    // easing shut: 50, 40, 30
+                    t if t < 17.5 => (4900.0, 147.0, 50.0 - (t - 16.0) * 20.0),
+                    t if t < 21.0 => (4900.0, 147.0, 20.0),
+                    t if t < 26.0 => (4700.0, 137.0, 20.0),
+                    _ => (4900.0, 146.0, 20.0),
+                };
+                let pedal = if lift && (22.0..24.0).contains(&t) {
+                    15.0
+                } else {
+                    85.0
+                };
+                (rpm, kmh, pedal, throttle, 24.0, 0.88)
+            })
+        };
+        let found = find(&run(false)).unwrap();
+        assert_eq!(causes(&found), [Cause::SpeedLimiter], "{found:#?}");
+        assert_eq!(found.limits[0].at, 16.0, "{found:#?}");
+        assert!(find(&run(true)).unwrap().limits.len() > 1);
     }
 
     /// The summary of a recording's file (what the Logs page and `drive_logs` show) carries the verdict under the fuel

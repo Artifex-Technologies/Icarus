@@ -149,7 +149,8 @@ pub struct Stretch {
     /// The lowest and highest pedal position, and throttle position (what the engine computer gave), during it.
     pub pedal: Option<(f64, f64)>,
     pub throttle: Option<(f64, f64)>,
-    /// Commanded lambda over the rows judged: its mean and its richest (lowest).
+    /// Commanded lambda over the rows judged: its mean and the richest (lowest) it held for two readings in a row: an
+    /// automatic's upshift dips the command for one (ICA-270).
     pub commanded: Option<(f64, f64)>,
     pub banks: Vec<Bank>,
     /// Rows in fuel cut (commanded lambda under `FUEL_CUT_COMMANDED`, or a sensor at `FUEL_CUT_LAMBDA` or more), left
@@ -377,7 +378,7 @@ pub fn of_series(s: &Series, options: Options) -> Summary {
             commanded: (!aimed.is_empty()).then(|| {
                 (
                     aimed.iter().sum::<f64>() / aimed.len() as f64,
-                    aimed.iter().copied().fold(f64::MAX, f64::min),
+                    held_richest(&aimed),
                 )
             }),
             banks: vec![],
@@ -457,6 +458,17 @@ pub fn of_series(s: &Series, options: Options) -> Summary {
         out.stretches.push(stretch);
     }
     out
+}
+
+/// The richest (lowest) commanded lambda held for two readings in a row; of one reading, that one.
+fn held_richest(aimed: &[f64]) -> f64 {
+    if let [one] = aimed {
+        return *one;
+    }
+    aimed
+        .windows(2)
+        .map(|w| w[0].max(w[1]))
+        .fold(f64::MAX, f64::min)
 }
 
 /// Lambda with the air/fuel ratio it is on gasoline's scale: "0.85 (12.5:1)".
@@ -572,7 +584,7 @@ pub fn words(name: &str, w: &Summary) -> String {
             w.lacking.join(" and no ")
         ));
     }
-    o.push_str("| # | At | Lasted | Engine speed | Road speed | Pedal, throttle | Commanded (mean, richest) | Bank | Measured (mean) | Measured - commanded (mean) | Leanest against commanded | Verdict |\n|---:|---:|---:|---|---|---|---|---|---|---:|---|---|\n");
+    o.push_str("| # | At | Lasted | Engine speed | Road speed | Pedal, throttle | Commanded (mean, richest held) | Bank | Measured (mean) | Measured - commanded (mean) | Leanest against commanded | Verdict |\n|---:|---:|---:|---|---|---|---|---|---|---:|---|---|\n");
     for (k, s) in w.stretches.iter().enumerate() {
         let head = format!(
             "| {} | {:.1} s | {:.1} s ({}) | {} | {} | {} | {} |",
@@ -795,6 +807,14 @@ mod tests {
     fn only(w: &Summary) -> &Stretch {
         assert_eq!(w.stretches.len(), 1, "{w:?}");
         &w.stretches[0]
+    }
+
+    /// ICA-270: the command's one-reading dip at an upshift is not the richest it asked for.
+    #[test]
+    fn a_dip_of_one_reading_is_not_the_richest_command() {
+        assert_eq!(held_richest(&[0.85, 0.84, 0.67, 0.84, 0.85]), 0.84);
+        assert_eq!(held_richest(&[0.85, 0.80, 0.79, 0.85]), 0.80);
+        assert_eq!(held_richest(&[0.82]), 0.82);
     }
 
     /// ICA-114's done, at two rows a second: a full-throttle stretch is summarized with commanded and measured lambda,

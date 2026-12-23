@@ -1214,7 +1214,8 @@ software: read only, nothing is sent to a vehicle, only recordings are read. The
   pooled from those, so the window groups them by blend again without reading any file again, and a scan (`gather`)
   stops between files when a newer one has begun. A scan whose thread ends without a result says it failed.
 - *Shift points as read.* The gear is read in turn, so a shift falls between two readings (none further apart than 5 s):
-  its speed and pedal are the medians over those rows, a change of two gears may be two shifts, and the road speed is
+  its speed and pedal are the medians over those rows (the pedal as points above its rest: a band of the sensor's own
+  percent would hold coasting and light-foot shifts in one), a change of two gears may be two shifts, and the road speed is
   corrected by the vehicle's saved tires (`trip::basis_for`) or said to be as reported.
 - *Tables stay out of repositories, and nothing is overwritten.* `--csv DIR` is refused inside a git working tree (a
   relative DIR judged from the current folder: `backup::work_tree_of` makes it absolute first), asked before any file is
@@ -1231,11 +1232,14 @@ software: read only, nothing is sent to a vehicle, only recordings are read. The
   So a column is state-like when its name ends in no bracketed unit (the recorder writes every standard value with
   one, the empty `[]` included, and a module's raw answers end in `[hex]`) and its readings are all words, or all
   whole numbers that are not a counter, with at most 8 different ones. A counter is a value named for counting
-  ("count", "counter", "cycles") that only ever rises through three values or more; a gear that only upshifts in a
+  ("count", "counter", "cycles"), whether it only rises or starts again at every trip; a gear that only upshifts in a
   short drive stays a state.
 - **Flicker.** A state counts once it holds for two reads of that value in a row, the first state too, and a change is
   listed at the first of them; a state read once between two of another (a read glitch, on the first read as much as
-  later), or on the recording's last read, is no event and is counted as passed over, which is said.
+  later), or on the recording's last read, is no event and is counted as passed over, which is said. A state read once on
+  the way to a third (a gear read every second and a half: 3, 4, 5) is an event: a glitch goes back where it came from.
+- **Once each, and only what moved (ICA-270).** A value two modules answer to the same request is listed from the first;
+  beside a change stand only the values that changed in the recording, with their age when it is over 5 s.
 - **Bounded.** The file is read once, row by row; a column keeps only its few states and, for each reading, its row
   and which state, and is let go as soon as a reading rules it out. The Logs page works the events out beside the
   window, once each time the file is read and one at a time: a file read again meanwhile waits for the one in flight.

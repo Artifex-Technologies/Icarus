@@ -9,8 +9,8 @@
 //!   named states ("locked", "open", "4H");
 //! - a column whose readings are all whole numbers, with at most `MOST_STATES` different ones, that is not a counter: a
 //!   bit or a gear number written as a number. A counter is a value whose name says it counts ("count", "counter",
-//!   "cycles") and that only ever rises through three values or more (a misfire count); a gear that only upshifts in a
-//!   short drive is still a state.
+//!   "cycles"), rising or not (a misfire count starts again at every trip); a gear that only upshifts in a short drive
+//!   is still a state.
 //!
 //! A column whose name ends in a bracketed unit is never one, the empty unit `[]` included: the recorder writes every
 //! standard value that way ("Warm-ups since codes cleared []", engine speed, temperatures), a module value with a unit
@@ -19,7 +19,11 @@
 //! **Flicker.** A state counts only once it holds for `HOLD` reads of that value in a row; a change is listed at the
 //! first of them. The first state is taken the same way, so a glitch on the very first read is no event either. A
 //! state read once between two of another (a read glitch: "closed, open, closed") is no event, and the summary says
-//! how many such were passed over.
+//! how many such were passed over. A state read once on the way from one to a third (a gear read every second and a half:
+//! "3, 4, 5") is no glitch: both changes are listed (ICA-270).
+//!
+//! **Once each.** A value two modules answer to the same request (my truck's lock-up state, at the engine computer and the
+//! transmission's) is listed from the first of them.
 //!
 //! The file is read once, row by row, keeping for each column only what can still make it state-like: its few states
 //! and, for each reading, the row and which state (a column is let go as soon as a reading rules it out).
@@ -32,7 +36,9 @@ pub const MOST_STATES: usize = 8;
 pub const HOLD: usize = 2;
 /// The most events listed in words; the rest are counted.
 pub const MOST_LISTED: usize = 40;
-/// Words in a value's name that say it counts: with readings that only rise, such a value is a counter.
+/// A reading older than this (seconds) at an event's moment is shown with its age.
+const OLD_S: f64 = 5.0;
+/// Words in a value's name that say it counts.
 const COUNTS: &[&str] = &["count", "counter", "cycles"];
 
 /// One change of a state-like value.
@@ -44,8 +50,8 @@ pub struct Event {
     pub name: String,
     pub from: String,
     pub to: String,
-    /// The other values at that moment: the vehicle's speed and engine speed when recorded, then each other state-like
-    /// value's last reading, as (name, reading).
+    /// The other values at that moment: the vehicle's speed (as it reports it) and engine speed when recorded, then the
+    /// last reading of each other state-like value that changed in this recording, as (name, reading).
     pub with: Vec<(String, String)>,
 }
 
@@ -84,9 +90,6 @@ struct Col {
     cells: Vec<(u32, u8)>,
     words: bool,
     numbers: bool,
-    /// Every number so far at least the one before it, and the last.
-    rises: bool,
-    last: Option<f64>,
 }
 
 impl Col {
@@ -102,11 +105,7 @@ impl Col {
         };
         match cell.parse::<f64>() {
             Ok(x) if x.fract() != 0.0 => return false,
-            Ok(x) => {
-                self.numbers = true;
-                self.rises &= self.last.is_none_or(|l| x >= l);
-                self.last = Some(x);
-            }
+            Ok(_) => self.numbers = true,
             Err(_) => self.words = true,
         }
         if self.words && self.numbers {
@@ -116,22 +115,27 @@ impl Col {
         true
     }
 
-    /// Whether, read to the end, it is a counter: numbers only rising through three values or more, under a name that
-    /// says it counts.
+    /// Whether, read to the end, it is a counter: numbers under a name that says it counts.
     fn counter(&self, name: &str) -> bool {
         let name = name.to_lowercase();
-        self.numbers
-            && self.rises
-            && self.states.len() >= 3
-            && COUNTS.iter().any(|w| name.contains(w))
+        self.numbers && COUNTS.iter().any(|w| name.contains(w))
     }
 
-    /// Its reading at or before `row`.
-    fn at_row(&self, row: u32) -> Option<&str> {
+    /// Its reading at or before `row`, and the row it was read at.
+    fn at_row(&self, row: u32) -> Option<(&str, u32)> {
         let n = self.cells.partition_point(|(r, _)| *r <= row);
-        n.checked_sub(1)
-            .map(|k| self.states[self.cells[k].1 as usize].as_str())
+        n.checked_sub(1).map(|k| {
+            let (r, state) = self.cells[k];
+            (self.states[state as usize].as_str(), r)
+        })
     }
+}
+
+/// A module value's name and request, whichever module it was asked of: ("Lock up state", "22 1620") of
+/// "Lock up state (701 22 1620)".
+fn asked(name: &str) -> Option<(&str, &str)> {
+    let (value, at) = name.strip_suffix(')')?.rsplit_once(" (")?;
+    Some((value, at.split_once(' ')?.1))
 }
 
 /// A number column kept for the moment of each event (the speed, engine speed): (row, value) for each reading.
@@ -175,8 +179,6 @@ pub fn find(text: &str) -> Events {
             cells: Vec::new(),
             words: false,
             numbers: false,
-            rises: true,
-            last: None,
         })
         .collect();
     let mut t: Vec<f64> = Vec::new();
@@ -199,7 +201,16 @@ pub fn find(text: &str) -> Events {
         return Events::default();
     };
     cols.retain(|c| !c.cells.is_empty() && !c.counter(&names[c.at]));
-    let moment = |row: u32, except: usize| -> Vec<(String, String)> {
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    cols.retain(|c| match asked(&names[c.at]) {
+        Some(a) if seen.contains(&a) => false,
+        Some(a) => {
+            seen.push(a);
+            true
+        }
+        None => true,
+    });
+    let moment = |row: u32, except: usize, moved: &[usize]| -> Vec<(String, String)> {
         let mut with = Vec::new();
         if let Some(x) = number_at(&speeds, row) {
             with.push(("speed".to_string(), format!("{:.0} mph", x as f64 * to_mph)));
@@ -207,9 +218,18 @@ pub fn find(text: &str) -> Events {
         if let Some(x) = number_at(&rpms, row) {
             with.push(("engine".to_string(), format!("{x:.0} rpm")));
         }
-        for c in cols.iter().filter(|c| c.at != except) {
-            if let Some(v) = c.at_row(row) {
-                with.push((names[c.at].clone(), shown(v)));
+        for c in cols
+            .iter()
+            .filter(|c| c.at != except && moved.contains(&c.at))
+        {
+            if let Some((v, r)) = c.at_row(row) {
+                let age = t[row as usize] - t[r as usize];
+                let v = if age > OLD_S {
+                    format!("{} ({age:.0} s before)", shown(v))
+                } else {
+                    shown(v)
+                };
+                with.push((names[c.at].clone(), v));
             }
         }
         with
@@ -218,7 +238,9 @@ pub fn find(text: &str) -> Events {
         states: cols.iter().map(|c| names[c.at].clone()).collect(),
         ..Default::default()
     };
-    for c in &cols {
+    // each change: (the row, the column among `cols`, from, to)
+    let mut changes: Vec<(u32, usize, u8, u8)> = Vec::new();
+    for (k, c) in cols.iter().enumerate() {
         // the state held, and a new one being read: (which, the row it was first read at, reads so far)
         let mut held: Option<u8> = None;
         let mut new: Option<(u8, u32, usize)> = None;
@@ -230,9 +252,16 @@ pub fn find(text: &str) -> Events {
                 continue;
             }
             new = match new {
-                Some((n, at, k)) if n == v => Some((n, at, k + 1)),
-                Some(_) => {
-                    out.passed_over += 1;
+                Some((n, at, reads)) if n == v => Some((n, at, reads + 1)),
+                // read once on the way to a third state: passed through, not a glitch
+                Some((n, at, _)) => {
+                    match held {
+                        Some(h) => {
+                            changes.push((at, k, h, n));
+                            held = Some(n);
+                        }
+                        None => out.passed_over += 1,
+                    }
                     Some((v, row, 1))
                 }
                 None => Some((v, row, 1)),
@@ -242,13 +271,7 @@ pub fn find(text: &str) -> Events {
             };
             // the first state held is where the value starts, no event
             if let Some(h) = held {
-                out.list.push(Event {
-                    at: t[at as usize] - t0,
-                    name: names[c.at].clone(),
-                    from: shown(&c.states[h as usize]),
-                    to: shown(&c.states[n as usize]),
-                    with: moment(at, c.at),
-                });
+                changes.push((at, k, h, n));
             }
             held = Some(n);
             new = None;
@@ -257,7 +280,23 @@ pub fn find(text: &str) -> Events {
             out.passed_over += 1;
         }
     }
-    out.list.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let mut moved: Vec<usize> = changes.iter().map(|c| cols[c.1].at).collect();
+    moved.sort_unstable();
+    moved.dedup();
+    changes.sort_by_key(|c| c.0);
+    out.list = changes
+        .iter()
+        .map(|&(row, k, from, to)| {
+            let c = &cols[k];
+            Event {
+                at: t[row as usize] - t0,
+                name: names[c.at].clone(),
+                from: shown(&c.states[from as usize]),
+                to: shown(&c.states[to as usize]),
+                with: moment(row, c.at, &moved),
+            }
+        })
+        .collect();
     out
 }
 
@@ -265,14 +304,14 @@ pub fn find(text: &str) -> Events {
 pub fn rule() -> String {
     format!(
         "a state-like value is one whose column names no unit (not even an empty [ ]) and whose readings are words, \
-         or whole numbers that are not a counter (a value named for counting that only rises), with at most \
+         or whole numbers that are not a counter (a value named for counting), with at most \
          {MOST_STATES} different ones; a state counts once it holds for {HOLD} reads in a row, and a change is listed \
-         at the first"
+         at the first (a state read once on the way to a third is listed too); speeds are as the vehicle reports them"
     )
 }
 
-/// The events in words: nothing for a recording without state-like values.
-pub fn lines(e: &Events) -> Vec<String> {
+/// The events in words, `most` of them at most: nothing for a recording without state-like values.
+pub fn lines(e: &Events, most: usize) -> Vec<String> {
     if e.states.is_empty() {
         return Vec::new();
     }
@@ -284,14 +323,24 @@ pub fn lines(e: &Events) -> Vec<String> {
             rule()
         ));
     } else {
+        let (moved, held): (Vec<&String>, Vec<&String>) = e
+            .states
+            .iter()
+            .partition(|n| e.list.iter().any(|x| x.name == **n));
+        let moved: Vec<&str> = moved.iter().map(|n| n.as_str()).collect();
         v.push(format!(
-            "Events: {} change{} of {} ({}):",
+            "Events: {} change{} of {}{} ({}):",
             e.list.len(),
             if e.list.len() == 1 { "" } else { "s" },
-            e.states.join(", "),
+            moved.join(", "),
+            match held.len() {
+                0 => String::new(),
+                1 => "; 1 other held one state throughout".to_string(),
+                n => format!("; {n} others held one state throughout"),
+            },
             rule()
         ));
-        for ev in e.list.iter().take(MOST_LISTED) {
+        for ev in e.list.iter().take(most) {
             let with: Vec<String> = ev.with.iter().map(|(n, x)| format!("{n} {x}")).collect();
             v.push(format!(
                 "- {} {}: {} -> {}{}",
@@ -306,8 +355,11 @@ pub fn lines(e: &Events) -> Vec<String> {
                 }
             ));
         }
-        if e.list.len() > MOST_LISTED {
-            v.push(format!("- and {} more", e.list.len() - MOST_LISTED));
+        if e.list.len() > most {
+            v.push(format!(
+                "- and {} more (icarus logs events FILE --all lists every one)",
+                e.list.len() - most
+            ));
         }
     }
     if e.passed_over > 0 {
@@ -379,7 +431,7 @@ mod tests {
             ]
         );
         assert_eq!(e.passed_over, 0);
-        let said = lines(&e);
+        let said = lines(&e, MOST_LISTED);
         assert!(
             said[0].starts_with("Events: 4 changes of driver door"),
             "{said:?}"
@@ -404,7 +456,7 @@ mod tests {
             ("closed", "open")
         );
         assert_eq!(e.passed_over, 2, "the glitch and the last read");
-        assert!(lines(&e)
+        assert!(lines(&e, MOST_LISTED)
             .last()
             .unwrap()
             .contains("2 changes read only once"));
@@ -503,14 +555,55 @@ mod tests {
         assert_eq!(e.passed_over, 1);
     }
 
+    /// ICA-270, as my truck's drives have them: a gear read once on the way from one to a third is listed, one read once
+    /// between two of another is not; the lock-up state two modules give is listed once; a misfire count that starts
+    /// again is no state; a value that never moved is not repeated beside every change; and `most` caps the list.
+    #[test]
+    fn a_gear_passed_through_and_a_value_two_modules_give() {
+        let text = "time_s,\"Gear (700 22 1621)\",\"Lock up state (700 22 1620)\",\"Lock up state (701 22 1620)\",\
+                    \"Misfire count (700 22 10A5)\",\"Odometer unit (700 22 0103)\"\n\
+                    0,3,off,off,1,Miles\n1,3,off,off,2,Miles\n2,4,,,0,Miles\n3,5,,,1,Miles\n4,5,,,2,Miles\n\
+                    5,6,,,0,Miles\n6,5,,,0,Miles\n7,5,,,0,Miles\n8,5,on,on,0,Miles\n9,5,on,on,0,Miles\n";
+        let e = find(text);
+        assert_eq!(
+            e.states,
+            [
+                "Gear (700 22 1621)",
+                "Lock up state (700 22 1620)",
+                "Odometer unit (700 22 0103)"
+            ]
+        );
+        let got: Vec<(f64, &str, &str)> = e
+            .list
+            .iter()
+            .map(|x| (x.at, x.from.as_str(), x.to.as_str()))
+            .collect();
+        assert_eq!(got, [(2.0, "3", "4"), (3.0, "4", "5"), (8.0, "off", "on")]);
+        assert_eq!(e.passed_over, 1, "5, 6, 5");
+        let beside = |i: usize| e.list[i].with.clone();
+        let lock = |v: &str| vec![("Lock up state (700 22 1620)".to_string(), v.to_string())];
+        assert_eq!(beside(0), lock("off"));
+        assert_eq!(
+            beside(2),
+            [("Gear (700 22 1621)".to_string(), "5".to_string())]
+        );
+        let said = lines(&e, 2);
+        assert!(said[0].contains("; 1 other held one state"), "{said:?}");
+        assert!(said[3].starts_with("- and 1 more"), "{said:?}");
+        assert_eq!(lines(&e, usize::MAX).len(), 5);
+    }
+
     /// No state-like value: nothing said; state-like values that never changed: said once.
     #[test]
     fn nothing_to_say() {
-        assert!(lines(&find("time_s,\"Engine speed [rpm]\"\n0.0,700\n0.5,710\n")).is_empty());
+        assert!(lines(
+            &find("time_s,\"Engine speed [rpm]\"\n0.0,700\n0.5,710\n"),
+            9
+        )
+        .is_empty());
         let still = find(&drive(&["closed"; 6]));
         assert!(still.list.is_empty());
-        assert!(
-            lines(&still)[0].starts_with("Events: none (driver door (750 22 2001) held one state")
-        );
+        assert!(lines(&still, 9)[0]
+            .starts_with("Events: none (driver door (750 22 2001) held one state"));
     }
 }

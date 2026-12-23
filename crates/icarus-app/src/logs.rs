@@ -983,7 +983,10 @@ impl Logs {
 fn events_beside(text: String) -> std::sync::mpsc::Receiver<Vec<String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(drivelog::events::lines(&drivelog::events::find(&text)));
+        let _ = tx.send(drivelog::events::lines(
+            &drivelog::events::find(&text),
+            drivelog::events::MOST_LISTED,
+        ));
     });
     rx
 }

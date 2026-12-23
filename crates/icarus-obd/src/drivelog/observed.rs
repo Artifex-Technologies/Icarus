@@ -60,8 +60,19 @@ pub const LOAD: &[f64] = &[
 pub const PEDAL: &[f64] = &[
     0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 101.0,
 ];
-/// The pedal bands (%, as the same pedal column reads) shift points are grouped by.
-pub const SHIFT_PEDAL: &[f64] = &[0.0, 20.0, 30.0, 45.0, 60.0, 101.0];
+/// The pedal bands shift points are grouped by: points above the pedal's rest reading, the first of them the foot off it.
+/// A sensor does not rest at 0 (my truck's D reads 15.7 %), so a band of its own percent from 0 to 20 would be shifts
+/// while coasting and light-foot shifts in one (ICA-270).
+pub const SHIFT_PEDAL: &[f64] = &[0.0, 2.0, 10.0, 20.0, 35.0, 101.0];
+/// The pedal let up by this many points or more from one reading to the next is a lift, and the maps over engine load
+/// leave out the rows from it to this long (seconds) after: the load falls at once, the timing and the fuel follow, and
+/// a cell would show the change, not the map.
+pub const LIFT: f64 = 5.0;
+pub const LIFT_S: f64 = 1.0;
+/// A lambda sensor's stop: its lowest reading, when it was read this often and twice as often as the next step up. A
+/// value that really varied thins out toward its end; one held at the end of a sensor's range piles up there.
+const STOP_READINGS: usize = 10;
+const LAMBDA_STEP: f64 = 0.01;
 
 /// Where a value's column is found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -638,6 +649,8 @@ pub struct Map {
     pub axes: (String, String),
     pub not_pooled: Vec<String>,
     pub sides: Vec<BTreeMap<(usize, usize), Stat>>,
+    /// A lambda sensor's stop (`stop_of`): the reading, and how many there are.
+    pub stop: Option<(f64, usize)>,
 }
 
 /// Everything observed.
@@ -758,6 +771,32 @@ fn around(t: &[f64], marked: &[bool], within: f64) -> Vec<bool> {
     out
 }
 
+/// The rows from each lift of the pedal to `LIFT_S` after it.
+fn after_lifts(s: &Series, pedal: Option<usize>) -> Vec<bool> {
+    let mut out = vec![false; s.t.len()];
+    let mut last: Option<(f64, f64)> = None;
+    let mut lifted: Option<f64> = None;
+    for (i, &t) in s.t.iter().enumerate() {
+        if let Some(p) = at(s, pedal, i) {
+            if last.is_some_and(|(t0, p0)| t - t0 <= wot::GAP_S && p0 - p >= LIFT) {
+                lifted = Some(t);
+            }
+            last = Some((t, p));
+        }
+        out[i] = lifted.is_some_and(|l| t - l <= LIFT_S);
+    }
+    out
+}
+
+/// Where a lambda sensor's readings stop, when they pile up at their lowest (`STOP_READINGS`): that reading, and how many.
+fn stop_of<'a>(cells: impl Iterator<Item = &'a Samples> + Clone) -> Option<(f64, usize)> {
+    let all = || cells.clone().flat_map(|c| c.values().flatten().copied());
+    let lowest = all().reduce(f64::min).filter(|l| *l < 1.0)?;
+    let near = |x: f64| all().filter(|v| (v - x).abs() < LAMBDA_STEP / 2.0).count();
+    let n = near(lowest);
+    (n >= STOP_READINGS && n >= 2 * near(lowest + LAMBDA_STEP)).then_some((lowest, n))
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!(
         "{} {}",
@@ -826,6 +865,10 @@ pub fn reduce(input: &Input) -> Result<Reduced, String> {
             .collect()
     };
     let pedals = cols_of(PEDAL_SOURCES);
+    let lifted = after_lifts(
+        &s,
+        pedals.iter().max_by_key(|(_, c)| c.readings).map(|p| p.0),
+    );
     let maps = MAPS
         .iter()
         .map(|spec| {
@@ -844,7 +887,7 @@ pub fn reduce(input: &Input) -> Result<Reduced, String> {
                         (Some(y), Some(x)) => samples(
                             &s,
                             &[(y, Cut(spec.by.edges())), (x, Cut(RPM))],
-                            |i| keep[i] && (spec.by == By::Pedal || !near_cut[i]),
+                            |i| keep[i] && (spec.by == By::Pedal || !(near_cut[i] || lifted[i])),
                             &v,
                         )
                         .into_iter()
@@ -1110,6 +1153,18 @@ pub fn observe_sides(
         };
         let mut recordings = 0;
         let mut not_pooled = vec![];
+        let stop = spec
+            .title
+            .starts_with("Wide-band")
+            .then(|| {
+                stop_of(
+                    all()
+                        .flat_map(|f| f.maps[k].iter())
+                        .filter(|c| c.col.name == column)
+                        .map(|c| &c.cells),
+                )
+            })
+            .flatten();
         let per_side = sides
             .iter()
             .map(|(_, files)| {
@@ -1159,6 +1214,7 @@ pub fn observe_sides(
             axes: (rows, rpm_name.clone()),
             not_pooled,
             sides: per_side,
+            stop,
         });
     }
     // the gear and lock-up columns, once for the run
@@ -1278,6 +1334,14 @@ fn thousands(v: f64) -> String {
         out.push(c);
     }
     out
+}
+
+/// A shift points' pedal band: "foot off", or the points above rest, "10-20".
+fn shift_band(k: usize) -> String {
+    match k {
+        0 => "foot off".into(),
+        k => band(SHIFT_PEDAL, k),
+    }
 }
 
 /// A band's edges as text: "20-30"; the top band's upper edge capped (101 % is 100 %).
@@ -1435,6 +1499,18 @@ impl Observed {
         notes.extend(m.not_pooled.iter().map(|n| format!("{n}.")));
         if spec.by == By::Pedal {
             notes.extend(self.pedal_rest());
+        } else {
+            notes.push(format!(
+                "Left out: the {LIFT_S:.0} s after the pedal was let up by {LIFT:.0} points or more. Load is a share of \
+                 what the engine can draw at that altitude, so a cell holds less air, and often more timing, the higher \
+                 the drive."
+            ));
+        }
+        if let Some((l, n)) = m.stop {
+            notes.push(format!(
+                "{l:.2} is as low as this sensor reads ({n} readings at exactly that): where a cell shows it, the \
+                 mixture was that rich or richer."
+            ));
         }
         let title = format!(
             "{}, by engine speed (rpm) and {} (%)",
@@ -1599,17 +1675,27 @@ impl Observed {
         }
     }
 
-    /// Each side's shift points grouped: (change, pedal band) to the road speeds (mph) of its shifts, and how many shifts
+    /// Each side's shift points grouped: (change, band of the pedal above its rest) to the road speeds (mph) of its shifts, and how many shifts
     /// had no pedal reading.
     fn shift_groups(&self) -> (Vec<ShiftGroups>, usize) {
         let mut no_pedal = 0;
+        // one rest for the run: the pedal column's lowest reading in any recording
+        let rest = self
+            .sides
+            .iter()
+            .filter_map(|s| s.pedal_rest)
+            .reduce(f64::min)
+            .unwrap_or(0.0);
         let groups = self
             .shifts
             .iter()
             .map(|list| {
                 let mut g: BTreeMap<(Change, usize), Vec<f64>> = BTreeMap::new();
                 for s in list {
-                    match s.pedal.and_then(|p| Cut(SHIFT_PEDAL).band(p)) {
+                    match s
+                        .pedal
+                        .and_then(|p| Cut(SHIFT_PEDAL).band((p - rest).max(0.0)))
+                    {
                         Some(b) => g.entry((s.change, b)).or_default().push(mph(s.kmh)),
                         None => no_pedal += 1,
                     }
@@ -1632,7 +1718,7 @@ impl Observed {
         {
             return None;
         }
-        let title = "Shift points: road speed (mph) at each shift and lock-up change, by the pedal then (%)".to_string();
+        let title = "Shift points: road speed (mph) at each shift and lock-up change, by the pedal then (points above its rest)".to_string();
         let (groups, no_pedal) = self.shift_groups();
         let mut notes = vec![format!(
             "The gear is read in turn, so a shift falls between its last reading in the old gear and the first in the \
@@ -1684,19 +1770,17 @@ impl Observed {
             let label = |y: usize| changes[changes.len() - 1 - y].words();
             self.grids_with(
                 &cells,
-                "Shift \\ pedal %",
+                "Shift \\ pedal above rest",
                 min,
                 label,
-                |x| band(SHIFT_PEDAL, x),
+                shift_band,
                 |st| format!("{:.0}", st.median),
             )
         } else {
             vec![self.long(
                 &groups,
                 "Shift, pedal".into(),
-                |(c, b): &(Change, usize)| {
-                    format!("{}, pedal {} %", c.words(), band(SHIFT_PEDAL, *b))
-                },
+                |(c, b): &(Change, usize)| format!("{}, pedal {}", c.words(), shift_band(*b)),
                 min,
                 |v| format!("{v:.0} mph"),
                 |d| format!("{d:+.0} mph"),
@@ -1968,7 +2052,9 @@ pub fn write_csv(o: &Observed, dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), St
         }
         put("shifts.csv", each)?;
         let (groups, _) = o.shift_groups();
-        let mut g = String::from("side,change,pedal_from,pedal_to,median_mph,count,thin\n");
+        let mut g = String::from(
+            "side,change,pedal_above_rest_from,pedal_above_rest_to,median_mph,count,thin\n",
+        );
         for (k, cells) in groups.iter().enumerate() {
             for ((c, b), st) in cells {
                 g.push_str(&format!(
