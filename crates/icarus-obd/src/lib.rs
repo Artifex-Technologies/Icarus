@@ -46,6 +46,9 @@ pub mod fence;
 // default build turns on.
 #[cfg(any(test, feature = "flash-sim"))]
 pub mod flash;
+// The virtual bench's programming ECU (ICA-151), under the same rule.
+#[cfg(any(test, feature = "flash-sim"))]
+pub mod progecu;
 
 pub mod fuel;
 pub mod fuel_correction;

@@ -154,7 +154,7 @@ pub struct EcuState {
 }
 
 impl EcuState {
-    fn new(fault: Fault) -> EcuState {
+    pub(crate) fn new(fault: Fault) -> EcuState {
         let condition = match fault {
             Fault::None => Condition::Running,
             Fault::SupplySag => Condition::ProgrammingOnly,
