@@ -1739,6 +1739,7 @@ OK
                 at_transmission: false,
                 stock_ratio: None,
                 installed_ratio: None,
+                measured: None,
             }),
         ));
         refused(crate::lock::set(vin, true));

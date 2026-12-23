@@ -589,7 +589,14 @@ pub struct TireSetting {
     pub stock_ratio: Option<f64>,
     #[serde(default)]
     pub installed_ratio: Option<f64>,
+    /// The real speed over the vehicle's own reading, as measured on the road (GPS, or a measured mile): used in place of
+    /// the figure worked out from the sizes, which are nominal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<f64>,
 }
+
+/// How far a measured speed factor may be from the one the sizes give: more is another tire, or a slip of the hand.
+const MEASURED_WITHIN: f64 = 0.05;
 
 impl TireSetting {
     /// What the vehicle's speed reading is multiplied by for the real speed.
@@ -598,13 +605,29 @@ impl TireSetting {
             icarus_core::tires::Tire::parse(&self.stock)?,
             icarus_core::tires::Tire::parse(&self.installed)?,
         );
-        Ok(icarus_core::tires::speed_factor(
+        let sizes = icarus_core::tires::speed_factor(
             a,
             b,
             self.at_transmission,
             self.stock_ratio,
             self.installed_ratio,
-        ))
+        );
+        match self.measured {
+            None => Ok(sizes),
+            Some(m) if (m / sizes - 1.0).abs() <= MEASURED_WITHIN => Ok(m),
+            Some(m) => Err(format!(
+                "the measured speed factor {m} is more than 5 % from the {sizes:.3} these sizes give"
+            )),
+        }
+    }
+
+    /// The same tires and ratios, measured alike.
+    fn same_fit(&self, o: &TireSetting) -> bool {
+        let fit = |t: &TireSetting| TireSetting {
+            measured: None,
+            ..t.clone()
+        };
+        fit(self) == fit(o)
     }
 }
 
@@ -637,9 +660,17 @@ pub fn set_tires_in(file: &Path, vin: &str, t: Option<TireSetting>) -> Result<()
     }
     let mut all = tires_in(file);
     match t {
-        Some(t) => {
+        Some(mut t) => {
+            let vin = vin.trim().to_uppercase();
+            // saved again for the same fit (the window's form has no field for it), a measured factor stays
+            if t.measured.is_none() {
+                t.measured = all
+                    .get(&vin)
+                    .filter(|o| o.same_fit(&t))
+                    .and_then(|o| o.measured);
+            }
             t.factor()?;
-            all.insert(vin.trim().to_uppercase(), t);
+            all.insert(vin, t);
         }
         None => {
             all.remove(&vin.trim().to_uppercase());
@@ -752,6 +783,7 @@ mod tests {
             at_transmission: false,
             stock_ratio: Some(3.91),
             installed_ratio: Some(4.88),
+            measured: None,
         };
         set_tires_in(&f, "1abcdefgh12345678", Some(t.clone())).unwrap();
         assert_eq!(tires_in(&f)["1ABCDEFGH12345678"], t);
@@ -760,6 +792,26 @@ mod tests {
             "{}",
             t.factor().unwrap()
         );
+        // measured on the road: used in place of the sizes' figure, kept when the same fit is saved again, gone with it
+        let gps = TireSetting {
+            measured: Some(1.073),
+            ..t.clone()
+        };
+        let save = |s: &TireSetting| set_tires_in(&f, "1ABCDEFGH12345678", Some(s.clone()));
+        save(&gps).unwrap();
+        save(&t).unwrap();
+        assert_eq!(tires_in(&f)["1ABCDEFGH12345678"].factor(), Ok(1.073));
+        assert!(save(&TireSetting {
+            measured: Some(1.3),
+            ..t.clone()
+        })
+        .is_err());
+        save(&TireSetting {
+            installed: "LT275/70R17".into(),
+            ..t.clone()
+        })
+        .unwrap();
+        assert_eq!(tires_in(&f)["1ABCDEFGH12345678"].measured, None);
         let bad = TireSetting {
             installed: "huge".into(),
             ..t
@@ -929,6 +981,7 @@ mod tests {
                 at_transmission: false,
                 stock_ratio: None,
                 installed_ratio: None,
+                measured: None,
             };
             assert!(set_tires_in(&tires, vin, Some(t)).is_err(), "{vin:?}");
             assert!(set_tires_in(&tires, vin, None).is_ok());

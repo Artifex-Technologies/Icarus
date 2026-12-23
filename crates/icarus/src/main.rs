@@ -497,8 +497,9 @@ Vehicles:
   icarus garage [VIN \"2017 Toyota Tacoma 3.5L V6\"]
                                              name a vehicle (searches and parts links use it), or list the named ones
   icarus garage tires VIN STOCK INSTALLED [--at wheels|transmission] [--gear 3.91 --installed 4.88]
-                                             save a vehicle's tires (and regear) for its corrected speed in obd live
-                                             and Live data; VIN off forgets it
+                       [--measured 1.05]     save a vehicle's tires (and regear) for its corrected speed in obd live
+                                             and Live data; --measured: real speed over its reading, by GPS or a measured
+                                             mile, in place of the sizes' figure; VIN off forgets it
   icarus garage gears [VIN] FIRST SECOND... [--axle 3.91] [--tire 265/70R17] [--revs-per-mile 640]
                                              enter a vehicle's transmission ratios (first gear first) and axle ratio
                                              from its service manual, kept in gearing.toml in its folder: the gear
@@ -5688,9 +5689,9 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
                 println!("{}: tire setting forgotten.", i.vin);
                 return Ok(());
             }
-            let args = parse_args(rest, &["at", "gear", "installed"])?;
+            let args = parse_args(rest, &["at", "gear", "installed", "measured"])?;
             let [stock, installed] = args.pos.as_slice() else {
-                return Err("usage: icarus garage tires VIN STOCK INSTALLED [--at wheels|transmission] [--gear STOCK_RATIO --installed NEW_RATIO], or VIN off".into());
+                return Err("usage: icarus garage tires VIN STOCK INSTALLED [--at wheels|transmission] [--gear STOCK_RATIO --installed NEW_RATIO] [--measured FACTOR], or VIN off".into());
             };
             let ratio = |k: &str| {
                 args.opt(k)
@@ -5710,9 +5711,12 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
                 },
                 stock_ratio: ratio("gear")?,
                 installed_ratio: ratio("installed")?,
+                measured: ratio("measured")?,
             };
             let f = t.factor()?;
             garage::set_tires(&i.vin, Some(t))?;
+            // a factor measured before stays when the same tires are saved again
+            let f = garage::tires(&i.vin).map_or(Ok(f), |t| t.factor())?;
             println!(
                 "{}: saved. Its speed reading times {f:.3} is the real speed (icarus obd live shows it corrected).",
                 i.vin

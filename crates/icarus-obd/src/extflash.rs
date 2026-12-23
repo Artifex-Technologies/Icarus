@@ -457,6 +457,7 @@ pub fn reset_tire_setting(saved: &TireSetting) -> TireSetting {
         at_transmission: saved.at_transmission,
         stock_ratio: saved.installed_ratio,
         installed_ratio: saved.installed_ratio,
+        measured: None,
     }
 }
 
@@ -722,6 +723,7 @@ mod tests {
             at_transmission: false,
             stock_ratio: None,
             installed_ratio: None,
+            measured: None,
         };
         let vin = "ZZFEXTFLASH000001";
         crate::garage::set_tires_in(&file, vin, Some(t.clone())).unwrap();

@@ -2310,6 +2310,9 @@ mod tests {
         // the profile's names win over OBD-II's own
         assert_eq!(n[&0x7E0], "request to engine (ECM)");
         assert_eq!(n[&0x7EF], "OBD-II answer from module 8");
+        // what my truck's modules send unasked; the speed and the four wheels are two messages (ICA-268)
+        assert_eq!(n[&0x0AA], "wheel speeds (2017 Tacoma)");
+        assert!(n[&0x0B4].starts_with("vehicle speed"), "{}", n[&0x0B4]);
         // a gateway's ID carries several modules
         assert!(
             n[&0x750].starts_with("requests to the modules behind 750 ("),

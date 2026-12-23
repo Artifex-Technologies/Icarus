@@ -1001,7 +1001,9 @@ the stock feel back.
 
 Saved for a vehicle (the Tools page's Save for this vehicle, or `icarus garage tires VIN P265/65R17 LT285/70R17 --at
 transmission --gear 3.91 --installed 4.88`), its speed is shown corrected beside its own reading: on the Live data page,
-and as a column of its own in `icarus obd live`. The settings are in `~/.config/icarus/tires.toml`, by VIN.
+and as a column of its own in `icarus obd live`. Tire sizes are nominal: with the real speed over the vehicle's reading known
+from GPS or a measured mile, `--measured 1.05` uses that figure instead (it has to be within 5 % of the sizes' own, and goes
+when another size is saved). The settings are in `~/.config/icarus/tires.toml`, by VIN.
 
 ### Gear ratios
 
