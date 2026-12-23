@@ -19,7 +19,7 @@
 //!   its own, and `handle` alone turns a code into `7F`.
 //! - **Faults** (`Fault`) are one-shot switches: each fires once, at a place it names, and leaves the ECU as it says.
 
-use crate::flash::{Route, Verdict};
+use crate::flash::{Module, Route, Verdict};
 use crate::simecu::{Act, Condition, EcuState};
 use crate::simtime::{Backend, Reply, Whole};
 use crate::timing::SessionTimes;
@@ -44,6 +44,38 @@ const MAX_IMAGE: u64 = 16 * 1024 * 1024;
 /// What a wrong identity (`Fault::WrongIdentity`) reports.
 pub const WRONG_ID: &[u8; 16] = b"BENCH-WRONG-0001";
 
+/// The MCU marking and the second processor's calibration ID it reports: hardware, not in the image.
+pub const MCU: &[u8; 16] = b"SIMMCU-PROG-0001";
+pub const SUB_CAL_ID: &[u8; 16] = b"BENCH-SUB-PROG01";
+pub const SUB_CVN: [u8; 4] = [0xBE, 0x4C, 0x00, 0x51];
+
+/// What `flash.rs` has to know of it, in the default layout (ICA-267).
+pub static MODULE: Module = Module {
+    main_len: 0x4000,
+    boot: 0..0x1000,
+    cal: 0x1000..0x2000,
+    eeprom: 0x3000..0x3100,
+    programming_session: true,
+    key: |seed| {
+        seed.try_into()
+            .map(|s| InventedKey.key(s).to_vec())
+            .unwrap_or_default()
+    },
+    // 22: two bytes each of length and address
+    erase: &[0x31, 0x01, (ERASE >> 8) as u8, ERASE as u8, 0x22],
+    check: &[0x31, 0x01, (CHECK_MEMORY >> 8) as u8, CHECK_MEMORY as u8],
+    check_crc: true,
+    restarts: true,
+    part: 0..16,
+    cal_id: 16..32,
+    sound: |main| {
+        let l = Layout::default();
+        let s = made_up_checksum(&l);
+        main.len() >= l.cal.end && checksum::stored(&s, main) == checksum::compute(&s, main)
+    },
+    whole_restore: false,
+};
+
 /// Where things are in the image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -52,7 +84,7 @@ pub struct Layout {
     pub protected: Range<usize>,
     /// An erase starts and ends on a multiple of this.
     pub sector: usize,
-    /// 16 bytes each: the part number (22 F187) and the calibration ID (22 F188).
+    /// 16 bytes each: the part number (22 F187) and the calibration ID (22 F188, and F1A0 as `flash.rs` asks for it).
     pub part: usize,
     pub cal_id: usize,
     /// 17 bytes: the VIN (22 F190).
@@ -491,6 +523,11 @@ impl ProgEcu {
     pub fn blocks_written(&self) -> usize {
         self.blocks_written
     }
+
+    /// Blocks read out so far.
+    pub fn blocks_read(&self) -> usize {
+        self.blocks_read
+    }
     pub fn transferring(&self) -> bool {
         self.transfer.is_some()
     }
@@ -721,30 +758,36 @@ impl ProgEcu {
         if !dids.len().is_multiple_of(2) {
             return Err(0x13);
         }
-        let l = self.layout.clone();
-        let mut a = vec![0x62];
+        let l = &self.layout;
+        let kept = |at: usize, n: usize| self.image[at..at + n].to_vec();
+        let mut fields = Vec::new();
         for did in dids.chunks(2) {
-            let (at, n) = match did {
-                [0xF1, 0x87] => (l.part, 16),
-                [0xF1, 0x88] => (l.cal_id, 16),
-                [0xF1, 0x90] => (l.vin, 17),
+            let data = match did {
+                [0xF1, 0x87] => kept(l.part, 16),
+                [0xF1, 0x88 | 0xA0] => kept(l.cal_id, 16),
+                [0xF1, 0x90] => kept(l.vin, 17),
+                [0xF1, 0xA1] => crc32(&self.image[l.cal.clone()]).to_be_bytes().to_vec(),
+                [0xF1, 0xA2] => SUB_CAL_ID.to_vec(),
+                [0xF1, 0xA3] => SUB_CVN.to_vec(),
+                [0xF1, 0xA4] => MCU.to_vec(),
                 _ => return Err(0x31),
             };
-            a.extend(did);
-            a.extend(&self.image[at..at + n]);
+            fields.push((did[1], data));
         }
+        // the part number and the calibration ID are what can be wrong: a read of the VIN alone leaves the fault armed
+        let part_or_cal = |id: u8| matches!(id, 0x87 | 0x88 | 0xA0);
         let other = self.rung.condition == Condition::WrongIdentity;
-        let wrong = self.fires(|f| f == Fault::WrongIdentity);
-        if other || wrong {
-            // the identifiers and what they hold, walked again: the VIN is left as it is
-            let mut at = 1;
-            for did in dids.chunks(2) {
-                let n = if did[1] == 0x90 { 17 } else { 16 };
-                if did[1] == 0x88 || (did[1] == 0x87 && wrong) {
-                    a[at + 2..at + 18].copy_from_slice(WRONG_ID);
-                }
-                at += 2 + n;
+        let wrong =
+            fields.iter().any(|f| part_or_cal(f.0)) && self.fires(|f| f == Fault::WrongIdentity);
+        for (id, data) in &mut fields {
+            if part_or_cal(*id) && (wrong || (other && *id != 0x87)) {
+                *data = WRONG_ID.to_vec();
             }
+        }
+        let mut a = vec![0x62];
+        for (id, data) in fields {
+            a.extend([0xF1, id]);
+            a.extend(data);
         }
         Ok(Some(Reply::now(a)))
     }

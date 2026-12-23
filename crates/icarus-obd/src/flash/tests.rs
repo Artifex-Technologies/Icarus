@@ -8,6 +8,9 @@ use crate::TestDir;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// The same flow on the fuller simulated ECU (ICA-267).
+mod prog;
+
 const DONOR: &str = "5TFICARUSBENCH001";
 const OTHER_VIN: &str = "5TFICARUSBENCH002";
 const PART: &str = "89661-0SIM1";
@@ -79,6 +82,21 @@ fn vault_of(
     main: Vec<u8>,
     eeprom: Vec<u8>,
 ) -> Vault {
+    let identity = Identity {
+        part_number: Some(part.into()),
+        main_calibration_id: Some("BENCH-CAL-MAIN01".into()),
+        main_cvn: Some(hex([0xBE, 0x4C, 0, 1])),
+        sub_calibration_id: Some("BENCH-CAL-SUB01".into()),
+        sub_cvn: Some(hex([0xBE, 0x4C, 0, 2])),
+        vin: Some(vin.into()),
+        mcu_marking: Some(mcu.into()),
+        bench_label: bench.map(str::to_string),
+        ..Identity::default()
+    };
+    vault_with(label, identity, main, eeprom)
+}
+
+fn vault_with(label: &str, identity: Identity, main: Vec<u8>, eeprom: Vec<u8>) -> Vault {
     let dir = TestDir::new("flash");
     let mut parts = Vec::new();
     for (i, (p, bytes)) in [
@@ -102,17 +120,7 @@ fn vault_of(
             tool: "fixture-tool".into(),
             tool_version: None,
             parts,
-            identity: Identity {
-                part_number: Some(part.into()),
-                main_calibration_id: Some("BENCH-CAL-MAIN01".into()),
-                main_cvn: Some(hex([0xBE, 0x4C, 0, 1])),
-                sub_calibration_id: Some("BENCH-CAL-SUB01".into()),
-                sub_cvn: Some(hex([0xBE, 0x4C, 0, 2])),
-                vin: Some(vin.into()),
-                mcu_marking: Some(mcu.into()),
-                bench_label: bench.map(str::to_string),
-                ..Identity::default()
-            },
+            identity,
         },
     )
     .unwrap();
@@ -489,9 +497,9 @@ fn a_calibration_write_touches_the_calibration_area_and_nothing_else() {
     assert_eq!(f.link.sent.len(), n, "{before}");
     // not even a whole restore writes the boot loader
     assert!(
-        !Scope::Whole.allows(0, 16)
-            && !Scope::Whole.allows(SECTOR - 1, 2)
-            && Scope::Whole.allows(SECTOR, 16)
+        !Scope::Whole.allows(&SIM_MODULE, 0, 16)
+            && !Scope::Whole.allows(&SIM_MODULE, SECTOR - 1, 2)
+            && Scope::Whole.allows(&SIM_MODULE, SECTOR, 16)
     );
     // and the ECU refuses it too
     f.link
@@ -638,6 +646,7 @@ fn facts<'a>(
     label: Option<&'a str>,
 ) -> Facts<'a> {
     Facts {
+        module: &SIM_MODULE,
         backup: &v.backup,
         image,
         target,
@@ -1717,11 +1726,12 @@ fn no_type_outside_flash_implements_ecu_link() {
         bad.is_empty(),
         "EcuLink implemented outside flash.rs: {bad:?}"
     );
-    // and in flash.rs itself, SimLink alone
+    // and in flash.rs itself, the two simulators' links alone
     let own = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/flash.rs"),
     )
     .unwrap();
-    assert_eq!(own.matches(concat!("impl ", "EcuLink for")).count(), 1);
+    assert_eq!(own.matches(concat!("impl ", "EcuLink for")).count(), 2);
     assert!(own.contains(concat!("impl ", "EcuLink for SimLink")));
+    assert!(own.contains(concat!("impl ", "EcuLink for ProgLink")));
 }

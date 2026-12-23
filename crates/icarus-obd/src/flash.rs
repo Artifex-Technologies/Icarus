@@ -5,7 +5,7 @@
 //! What is here:
 //!
 //! - **Refusals first.** `allowed_target` takes only the simulator's own link types (`Target::Sim`, `sim:bench`,
-//!   `sim:j2534`), `allowed_family` only the family string `SIM`, and `EcuLink` is sealed (only `SimLink` implements it, a test scans the crate for any other impl; `kind` is checked too): a real
+//!   `sim:j2534`), `allowed_family` only the family string `SIM`, and `EcuLink` is sealed (only `SimLink` and `ProgLink`, both simulators, implement it, a test scans the crate for any other impl; `kind` is checked too): a real
 //!   adapter, a capture, a DoIP entity, a family string such as a real ECU's are refused before a frame is sent. A real
 //!   family is added only under ICA-22 (M9), after M8 and ICA-161.
 //! - **The flow** (DESIGN's "Never brick a module"): the session floor and the Read-Only switch asked first; the vault's
@@ -13,7 +13,7 @@
 //!   and compared with the backup before anything is erased; every gate of `preflight` (ICA-155) over what was read;
 //!   the battery read before each block (`preflight::run_blocks`); the calibration area written (never the boot loader, never
 //!   the EEPROM and immobilizer region), read back and compared; the backup written back on any doubt; a
-//!   dropped link or lost power leaves the ECU in boot mode, which `recover` brings back from the backup. Every step goes into
+//!   dropped link or lost power leaves the ECU unfinished, which `recover` brings back from the backup. Every step goes into
 //!   the action log (`audit::log`) and `Session::log`, with no VIN in a line.
 //! - **Timing** (ICA-152): the loop sends a request once, waits on "response pending" (7F xx 78) for P2* (from the module's
 //!   own `50 xx` record, else 5 s) and never sends it again (service.rs's re-send after a 78 or a 21 would break a 36's
@@ -25,11 +25,15 @@
 //!
 //! The ECU it writes to (`FlashEcu`, behind `SimLink`) is a made-up one: 4 KiB of main flash with a boot loader sector, a
 //! calibration area and a 64-byte EEPROM and immobilizer region (all of it invented), served by 22, 31, 34, 35, 36 and 37
-//! through `simtime::TimedEcu`, so the answers come on a clock.
+//! through `simtime::TimedEcu`, so the answers come on a clock. The same flow is rehearsed on the fuller made-up ECU
+//! (`progecu::ProgEcu` behind `ProgLink`, ICA-267): a programming session, a boot mode, twelve faults. What differs between
+//! the two is a `Module`. A block is never sent twice, whatever became of its answer: a write whose answer was lost ends,
+//! and `recover` erases and starts over, so how an ECU takes a repeated block counter (`progecu::Repeat`) does not matter.
 
 use crate::backup::{Backup, Part};
 use crate::port::Target;
 use crate::preflight::{self, Reading};
+use crate::progecu::ProgEcu;
 use crate::simtime::{key_for, Backend, Profile, Reply, TimedEcu};
 use crate::timing::{Policy, SessionTimes};
 use icarus_core::moddata::sha256_hex;
@@ -52,6 +56,59 @@ pub const EEPROM_LEN: usize = 64;
 pub const BLOCK: usize = 64;
 /// What the action log gets for a write step.
 pub const WRITE_LOG: &str = "flash-write";
+/// How long a module gets to start again after a reset (11 01).
+const RESTART_WAIT: Duration = Duration::from_secs(2);
+/// How the log's lines for an erase, a good end and a good rollback begin (`unfinished` reads them back).
+const ERASE_STEP: &str = "step=erase";
+const DONE_OK: &str = "result=ok";
+const ROLLED_BACK: &str = "step=rollback result=ok";
+
+/// What the flow has to know of the module it writes to: where things are, and how it wants to be asked. One description a
+/// kind of module, and only made-up ones: `SIM_MODULE` (`FlashEcu`) and `progecu::MODULE` (`ProgEcu`).
+#[derive(Debug)]
+pub struct Module {
+    pub main_len: usize,
+    pub boot: std::ops::Range<usize>,
+    pub cal: std::ops::Range<usize>,
+    /// The EEPROM and immobilizer region, in the address space.
+    pub eeprom: std::ops::Range<usize>,
+    /// Whether the programming session (10 02) is opened after the extended one.
+    pub programming_session: bool,
+    pub key: fn(&[u8]) -> Vec<u8>,
+    /// The erase routine's request up to the address.
+    pub erase: &'static [u8],
+    /// The check routine's request. With `check_crc` the calibration area's CRC-32 follows, and the answer ends in a result
+    /// (0: passed).
+    pub check: &'static [u8],
+    pub check_crc: bool,
+    /// Whether it is reset (11 01) after a write, and before a recovery: only a start shows what it holds.
+    pub restarts: bool,
+    /// Where in the calibration area the part number is, and the ID of the stock calibration it was made from.
+    pub part: std::ops::Range<usize>,
+    pub cal_id: std::ops::Range<usize>,
+    /// Whether a main flash image's own checksum is right.
+    pub sound: fn(&[u8]) -> bool,
+    /// Whether a whole restore (outside the calibration area) has been rehearsed on it.
+    pub whole_restore: bool,
+}
+
+/// The made-up ECU of this file (`FlashEcu`).
+pub static SIM_MODULE: Module = Module {
+    main_len: MAIN_LEN,
+    boot: BOOT,
+    cal: CAL,
+    eeprom: EEPROM_BASE..EEPROM_BASE + EEPROM_LEN,
+    programming_session: false,
+    key: key_for,
+    erase: &[0x31, 0x01, 0xFF, 0x00],
+    check: &[0x31, 0x01, 0xFF, 0x02],
+    check_crc: false,
+    restarts: false,
+    part: 0..11,
+    cal_id: 96..112,
+    sound: cal_ok,
+    whole_restore: true,
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // What may be written to.
@@ -670,6 +727,72 @@ impl EcuLink for SimLink {
     }
 }
 
+/// The link to the fuller simulated ECU (`progecu::ProgEcu`, ICA-267), on a virtual clock like `SimLink`'s. An ECU without
+/// power, or behind a cable that came out, is silence, as on a real adapter.
+pub struct ProgLink {
+    ecu: Arc<Mutex<ProgEcu>>,
+    timed: TimedEcu,
+    now: Duration,
+    /// Every request sent, in order.
+    pub sent: Vec<Vec<u8>>,
+    /// A fault to arm as the n-th request (from 0) goes out.
+    pub arm: Option<(usize, ArmFault)>,
+}
+
+/// Picks the fault from the ECU as it is then (its block counts).
+pub type ArmFault = fn(&ProgEcu) -> crate::progecu::Fault;
+
+impl ProgLink {
+    pub fn new(ecu: ProgEcu, profile: Profile) -> ProgLink {
+        let ecu = Arc::new(Mutex::new(ecu));
+        ProgLink {
+            timed: TimedEcu::with_backend(profile, Box::new(crate::progecu::Handle(ecu.clone()))),
+            ecu,
+            now: Duration::ZERO,
+            sent: Vec::new(),
+            arm: None,
+        }
+    }
+
+    /// The ECU, to look at or put right.
+    pub fn ecu(&self) -> MutexGuard<'_, ProgEcu> {
+        self.ecu.lock().unwrap()
+    }
+}
+
+impl sealed::Sealed for ProgLink {}
+
+impl EcuLink for ProgLink {
+    fn kind(&self) -> LinkKind {
+        LinkKind::Simulator
+    }
+    fn wired(&self) -> bool {
+        true
+    }
+    fn send(&mut self, req: &[u8]) -> Result<(), LinkError> {
+        if let Some((_, fault)) = self.arm.take_if(|(n, _)| *n == self.sent.len()) {
+            let mut e = self.ecu.lock().unwrap();
+            e.fault = Some(fault(&e));
+        }
+        self.sent.push(req.to_vec());
+        self.timed.handle(self.now, req);
+        Ok(())
+    }
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, LinkError> {
+        let until = self.now + timeout;
+        let r = self.timed.poll(until);
+        self.now = r.as_ref().map_or(until, |r| self.now.max(r.at));
+        Ok(r.map(|r| r.data))
+    }
+    fn now(&self) -> Duration {
+        self.now
+    }
+    fn reconnect(&mut self) -> Result<(), LinkError> {
+        self.timed.reset(self.now);
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Identity and the restore gate.
 
@@ -713,15 +836,16 @@ impl Image {
     }
 }
 
-/// Whether `image` has the ECU's geometry: the main flash exactly `MAIN_LEN` bytes and the EEPROM and immobilizer region
-/// exactly `EEPROM_LEN`. A backup of another size is refused before any frame is sent or anything erased.
-pub fn image_geometry(image: &Image) -> Result<(), String> {
-    if image.main.len() != MAIN_LEN || image.eeprom.len() != EEPROM_LEN {
+/// Whether `image` has the geometry of `m`: the main flash and the EEPROM and immobilizer region each exactly its size. A
+/// backup of another size is refused before any frame is sent or anything erased.
+pub fn image_geometry(image: &Image, m: &Module) -> Result<(), String> {
+    if image.main.len() != m.main_len || image.eeprom.len() != m.eeprom.len() {
         return Err(format!(
-            "the backup's parts are {} and {} bytes, the ECU's are {MAIN_LEN} and {EEPROM_LEN}: a backup of another size \
-             is not restored",
+            "the backup's parts are {} and {} bytes, the ECU's are {} and {}: a backup of another size is not restored",
             image.main.len(),
-            image.eeprom.len()
+            image.eeprom.len(),
+            m.main_len,
+            m.eeprom.len()
         ));
     }
     Ok(())
@@ -751,6 +875,8 @@ pub struct Answers {
 
 /// What the gate knows.
 pub struct Facts<'a> {
+    /// The kind of module the target is.
+    pub module: &'static Module,
     pub backup: &'a Backup,
     pub image: &'a Image,
     /// What the target reports; None in boot mode.
@@ -840,7 +966,7 @@ pub fn restore_gate(f: &Facts, a: &Answers) -> Verdict {
             st.why.unwrap_or_default()
         ));
     }
-    if let Err(w) = image_geometry(f.image) {
+    if let Err(w) = image_geometry(f.image, f.module) {
         return Refused(w);
     }
     for (part, bytes) in [(Part::Main, &f.image.main), (Part::Eeprom, &f.image.eeprom)] {
@@ -1204,15 +1330,16 @@ pub enum Scope {
 
 impl Scope {
     /// Whether a write or erase of `len` bytes at `addr` is inside the scope. The boot loader is never inside.
-    pub fn allows(self, addr: usize, len: usize) -> bool {
+    pub fn allows(self, m: &Module, addr: usize, len: usize) -> bool {
         let Some(end) = addr.checked_add(len) else {
             return false;
         };
         match self {
-            Scope::Calibration => addr >= CAL.start && end <= CAL.end,
+            Scope::Calibration => addr >= m.cal.start && end <= m.cal.end,
             Scope::Whole => {
-                (addr >= BOOT.end && end <= MAIN_LEN)
-                    || (addr >= EEPROM_BASE && end <= EEPROM_BASE + EEPROM_LEN)
+                m.whole_restore
+                    && ((addr >= m.boot.end && end <= m.main_len)
+                        || (addr >= m.eeprom.start && end <= m.eeprom.end))
             }
         }
     }
@@ -1242,6 +1369,8 @@ pub enum Outcome {
 
 /// One flash session: the evidence base, the clock's policy and what was recorded.
 pub struct Session {
+    /// The kind of module on the link.
+    pub module: &'static Module,
     pub base: EvidenceBase,
     pub volts: Box<dyn FnMut() -> Reading<f64>>,
     pub policy: Policy,
@@ -1263,6 +1392,7 @@ pub struct Session {
 impl Session {
     pub fn new(base: EvidenceBase, who: &str, volts: Box<dyn FnMut() -> Reading<f64>>) -> Session {
         Session {
+            module: &SIM_MODULE,
             base,
             volts,
             policy: Policy::default(),
@@ -1369,16 +1499,35 @@ fn open(link: &mut dyn EcuLink, s: &mut Session) -> Result<(), FlashError> {
     s.times = None;
     let a = ask(link, s, &[0x10, 0x03])?;
     s.times = SessionTimes::from_session_answer(&a);
+    if s.module.programming_session {
+        let a = ask(link, s, &[0x10, 0x02])?;
+        s.times = SessionTimes::from_session_answer(&a);
+    }
     let seed = ask(link, s, &[0x27, 0x01])?;
     if seed.len() < 3 {
         return Err(FlashError::Mismatch(
             "the seed answer (67 01) carries no seed".into(),
         ));
     }
-    let key = key_for(&seed[2..]);
+    let key = (s.module.key)(&seed[2..]);
     ask(link, s, &[&[0x27, 0x02][..], &key].concat())?;
     s.note("step=session result=ok");
     Ok(())
+}
+
+/// Resets the module where its kind takes it, and opens the session again. An ECU whose write was cut off can go on
+/// running, and reporting its identity, until it next starts: only a start shows whether it has a program to run.
+fn restart(link: &mut dyn EcuLink, s: &mut Session) -> Result<(), FlashError> {
+    if !s.module.restarts {
+        return Ok(());
+    }
+    ask(link, s, &[0x11, 0x01])?;
+    s.note("step=restart");
+    let until = link.now() + RESTART_WAIT;
+    while link.now() < until {
+        link.recv(until.saturating_sub(link.now()))?;
+    }
+    open(link, s)
 }
 
 /// The identity the ECU reports; None when it reports none (boot mode).
@@ -1389,7 +1538,10 @@ fn identity(link: &mut dyn EcuLink, s: &mut Session) -> Result<Option<EcuIdentit
             Ok(_) => Err(FlashError::Mismatch(
                 "a data identifier answer (62) is too short".into(),
             )),
-            Err(FlashError::Negative { code: 0x31, .. }) => Ok(None),
+            // not known (31), or a boot loader that has no such service at all (11)
+            Err(FlashError::Negative {
+                code: 0x31 | 0x11, ..
+            }) => Ok(None),
             Err(e) => Err(e),
         }
     };
@@ -1428,19 +1580,10 @@ fn read_region(
     addr: usize,
     len: usize,
 ) -> Result<Vec<u8>, FlashError> {
-    let (a, l) = (addr as u16, len as u16);
     ask(
         link,
         s,
-        &[
-            0x35,
-            0x00,
-            0x22,
-            (a >> 8) as u8,
-            a as u8,
-            (l >> 8) as u8,
-            l as u8,
-        ],
+        &[&[0x35, 0x00, 0x22][..], &addr_len(addr, len)].concat(),
     )?;
     let mut out = Vec::with_capacity(len);
     let mut seq = 1u8;
@@ -1470,6 +1613,26 @@ fn read_region(
     Ok(out)
 }
 
+/// An address and a length, two bytes each.
+fn addr_len(addr: usize, len: usize) -> [u8; 4] {
+    let (a, l) = ((addr as u16).to_be_bytes(), (len as u16).to_be_bytes());
+    [a[0], a[1], l[0], l[1]]
+}
+
+/// The data bytes one 36 may carry, from the answer to 34 (74, the length's width, the longest request).
+fn block_len(answer: &[u8]) -> Result<usize, FlashError> {
+    let n = usize::from(answer.get(1).copied().unwrap_or(0) >> 4);
+    answer
+        .get(2..2 + n)
+        .filter(|b| !b.is_empty())
+        .map(|b| b.iter().fold(0usize, |v, x| v << 8 | usize::from(*x)))
+        .filter(|max| *max > 2)
+        .map(|max| max - 2)
+        .ok_or_else(|| {
+            FlashError::Mismatch("the answer to a download (74) names no block length".into())
+        })
+}
+
 fn erase_region(
     link: &mut dyn EcuLink,
     s: &mut Session,
@@ -1477,7 +1640,7 @@ fn erase_region(
     addr: usize,
     len: usize,
 ) -> Result<(), FlashError> {
-    if !scope.allows(addr, len) {
+    if !scope.allows(s.module, addr, len) {
         s.note(&format!(
             "step=erase result=refused addr={addr:#X} len={len} (outside {scope:?})"
         ));
@@ -1485,22 +1648,9 @@ fn erase_region(
             "an erase of {len} bytes at {addr:#X} is outside what a {scope:?} write may touch"
         )));
     }
-    let (a, l) = (addr as u16, len as u16);
-    s.note(&format!("step=erase addr={addr:#X} len={len}"));
-    ask(
-        link,
-        s,
-        &[
-            0x31,
-            0x01,
-            0xFF,
-            0x00,
-            (a >> 8) as u8,
-            a as u8,
-            (l >> 8) as u8,
-            l as u8,
-        ],
-    )?;
+    s.note(&format!("{ERASE_STEP} addr={addr:#X} len={len}"));
+    let req = [s.module.erase, &addr_len(addr, len)].concat();
+    ask(link, s, &req)?;
     Ok(())
 }
 
@@ -1511,7 +1661,7 @@ fn write_region(
     addr: usize,
     data: &[u8],
 ) -> Result<(), FlashError> {
-    if !scope.allows(addr, data.len()) {
+    if !scope.allows(s.module, addr, data.len()) {
         s.note(&format!(
             "step=write result=refused addr={addr:#X} len={} (outside {scope:?})",
             data.len()
@@ -1521,31 +1671,22 @@ fn write_region(
             data.len()
         )));
     }
-    let (a, l) = (addr as u16, data.len() as u16);
     s.note(&format!(
         "step=write addr={addr:#X} len={} sha={}",
         data.len(),
         &sha256_hex(data)[..12]
     ));
-    ask(
+    let size = block_len(&ask(
         link,
         s,
-        &[
-            0x34,
-            0x00,
-            0x22,
-            (a >> 8) as u8,
-            a as u8,
-            (l >> 8) as u8,
-            l as u8,
-        ],
-    )?;
-    let blocks = data.len().div_ceil(BLOCK);
+        &[&[0x34, 0x00, 0x22][..], &addr_len(addr, data.len())].concat(),
+    )?)?;
+    let blocks = data.len().div_ceil(size);
     let mut volts = std::mem::replace(&mut s.volts, Box::new(|| Reading::unread("in use")));
     let mut failed: Option<FlashError> = None;
     let end = preflight::run_blocks(blocks, &mut *volts, &mut |n| {
         let seq = ((n + 1) & 0xFF) as u8;
-        let chunk = &data[n * BLOCK..((n + 1) * BLOCK).min(data.len())];
+        let chunk = &data[n * size..((n + 1) * size).min(data.len())];
         match ask(link, s, &[&[0x36, seq][..], chunk].concat()) {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -1573,8 +1714,21 @@ fn write_region(
     Ok(())
 }
 
-fn validate(link: &mut dyn EcuLink, s: &mut Session) -> Result<(), FlashError> {
-    ask(link, s, &[0x31, 0x01, 0xFF, 0x02])?;
+/// The module's own check of what was written; `cal` is what the calibration area should hold. A module that answers with a
+/// result says "failed" in a positive answer.
+fn validate(link: &mut dyn EcuLink, s: &mut Session, cal: &[u8]) -> Result<(), FlashError> {
+    let m = s.module;
+    let mut req = m.check.to_vec();
+    if m.check_crc {
+        req.extend(crate::progecu::crc32(cal).to_be_bytes());
+    }
+    let a = ask(link, s, &req)?;
+    if m.check_crc && a.get(m.check.len()) != Some(&0) {
+        s.note("step=validate result=FAILED (the module's own check)");
+        return Err(FlashError::Mismatch(
+            "the module's own check says the memory is not what was sent".into(),
+        ));
+    }
     s.note("step=validate result=ok");
     Ok(())
 }
@@ -1599,18 +1753,14 @@ fn run_gates(
     trusted: bool,
 ) -> Result<(), FlashError> {
     use preflight::*;
-    let areas = match scope {
-        Scope::Calibration => Areas {
-            write: vec![(CAL.start as u32, CAL.end as u32)],
-            calibration: vec![(CAL.start as u32, CAL.end as u32)],
+    let m = s.module;
+    let area = |r: &std::ops::Range<usize>| (r.start as u32, r.end as u32);
+    let areas = Areas {
+        write: match scope {
+            Scope::Calibration => vec![area(&m.cal)],
+            Scope::Whole => vec![area(&(m.boot.end..m.main_len)), area(&m.eeprom)],
         },
-        Scope::Whole => Areas {
-            write: vec![
-                (BOOT.end as u32, MAIN_LEN as u32),
-                (EEPROM_BASE as u32, (EEPROM_BASE + EEPROM_LEN) as u32),
-            ],
-            calibration: vec![(CAL.start as u32, CAL.end as u32)],
-        },
+        calibration: vec![area(&m.cal)],
     };
     let e = Evidence {
         subject: s.base.subject.clone(),
@@ -1693,12 +1843,13 @@ fn run_boot_gates(s: &mut Session) -> Result<(), FlashError> {
     }
 }
 
-fn cal_identity(cal: &[u8]) -> preflight::ModuleId {
-    let t = |a: usize, n: usize| String::from_utf8_lossy(&cal[a..a + n]).trim().to_string();
+fn cal_identity(m: &Module, cal: &[u8]) -> preflight::ModuleId {
+    let t =
+        |r: &std::ops::Range<usize>| String::from_utf8_lossy(&cal[r.clone()]).trim().to_string();
     preflight::ModuleId {
-        part_number: t(0, 11),
+        part_number: t(&m.part),
         software_number: "SIM-SW1".into(),
-        calibration_id: t(96, 16),
+        calibration_id: t(&m.cal_id),
         vin: None,
         serial: None,
     }
@@ -1709,8 +1860,9 @@ fn double_read(
     link: &mut dyn EcuLink,
     s: &mut Session,
 ) -> Result<(Vec<u8>, [String; 2]), FlashError> {
-    let a = read_region(link, s, 0, MAIN_LEN)?;
-    let b = read_region(link, s, 0, MAIN_LEN)?;
+    let len = s.module.main_len;
+    let a = read_region(link, s, 0, len)?;
+    let b = read_region(link, s, 0, len)?;
     let h = [sha256_hex(&a), sha256_hex(&b)];
     s.note(&format!(
         "step=double-read sha1={} sha2={}",
@@ -1744,20 +1896,23 @@ pub fn calibration_write(
             st.why.unwrap_or_default()
         )));
     }
+    let m = s.module;
     let stored = backup.stored_sha(Part::Main).unwrap_or_default();
-    if new_cal.len() != CAL.len() {
+    if new_cal.len() != m.cal.len() {
         return Err(FlashError::Refused(
             "the image is not a calibration area".into(),
         ));
     }
     let (before, hashes) = double_read(link, s)?;
+    let mut expected = before;
+    expected[m.cal.clone()].copy_from_slice(new_cal);
     run_gates(
         s,
         Scope::Calibration,
         hashes.clone(),
         &id,
-        cal_identity(new_cal),
-        cal_ok_area(new_cal),
+        cal_identity(m, new_cal),
+        (m.sound)(&expected),
     )?;
     if hashes[0] != stored {
         s.note("step=backup result=refused (the ECU's flash is not the backup's)");
@@ -1766,17 +1921,11 @@ pub fn calibration_write(
                 .into(),
         ));
     }
-    let eeprom_before = sha256_hex(&read_region(link, s, EEPROM_BASE, EEPROM_LEN)?);
-    let mut expected = before;
-    expected[CAL.clone()].copy_from_slice(new_cal);
+    let eeprom = sha256_hex(&read_region(link, s, m.eeprom.start, m.eeprom.len())?);
     let want = sha256_hex(&expected);
-    let go = (|| -> Result<(), FlashError> {
-        erase_region(link, s, Scope::Calibration, CAL.start, CAL.len())?;
-        write_region(link, s, Scope::Calibration, CAL.start, new_cal)?;
-        validate(link, s)
-    })();
-    match go {
-        Ok(()) => {}
+    let new_id = match write_calibration(link, s, new_cal, [&want, &eeprom]) {
+        Ok(new) if (&new.vin, &new.part, &new.mcu) == (&id.vin, &id.part, &id.mcu) => new,
+        Ok(_) => return rollback(link, s, backup, "the ECU reports another identity now"),
         Err(e @ (FlashError::Link(_) | FlashError::TimedOut { .. })) => {
             s.note(&format!(
                 "step=write result=lost ({e}): the ECU may be in boot mode"
@@ -1785,30 +1934,10 @@ pub fn calibration_write(
         }
         Err(e @ FlashError::Stopped(_)) => return Err(e),
         Err(e) => return rollback(link, s, backup, &format!("the write did not complete: {e}")),
-    }
-    let after = read_region(link, s, 0, MAIN_LEN)?;
-    let eeprom_after = sha256_hex(&read_region(link, s, EEPROM_BASE, EEPROM_LEN)?);
-    if sha256_hex(&after) != want || eeprom_after != eeprom_before {
-        return rollback(
-            link,
-            s,
-            backup,
-            "the read-back differs from what was written",
-        );
-    }
-    s.note(&format!("step=readback result=ok sha={}", &want[..12]));
-    let new_id = identity(link, s)?.unwrap_or_else(|| EcuIdentity {
-        vin: String::new(),
-        part: String::new(),
-        mcu: String::new(),
-        main_cal_id: String::new(),
-        main_cvn: String::new(),
-        sub_cal_id: String::new(),
-        sub_cvn: String::new(),
-    });
+    };
     let cvn = new_id.main_cvn.to_ascii_lowercase();
     s.note(&format!(
-        "result=ok cal={} cvn={cvn} sub={} sub_cvn={}",
+        "{DONE_OK} cal={} cvn={cvn} sub={} sub_cvn={}",
         log_text(&new_id.main_cal_id),
         log_text(&new_id.sub_cal_id),
         new_id.sub_cvn.to_ascii_lowercase()
@@ -1816,12 +1945,60 @@ pub fn calibration_write(
     Ok(Outcome::Written { main_sha: want })
 }
 
-fn cal_ok_area(cal: &[u8]) -> bool {
-    let (body, tail) = cal.split_at(cal.len() - 4);
-    tail == sum32(body).to_le_bytes()
+/// Erases and writes the calibration area, has the module check it and start on it, and reads both parts back against the
+/// hashes `want` (the main flash, the EEPROM and immobilizer region). Gives the identity the ECU then reports. The reading
+/// comes after the start, because a boot loader need not have a read service.
+fn write_calibration(
+    link: &mut dyn EcuLink,
+    s: &mut Session,
+    cal: &[u8],
+    want: [&str; 2],
+) -> Result<EcuIdentity, FlashError> {
+    let m = s.module;
+    erase_region(link, s, Scope::Calibration, m.cal.start, m.cal.len())?;
+    write_region(link, s, Scope::Calibration, m.cal.start, cal)?;
+    validate(link, s, cal)?;
+    restart(link, s)?;
+    let Some(id) = identity(link, s)? else {
+        return Err(FlashError::Mismatch(
+            "the ECU does not start on what was written".into(),
+        ));
+    };
+    for (what, addr, len, want) in [
+        ("main flash", 0, m.main_len, want[0]),
+        ("EEPROM", m.eeprom.start, m.eeprom.len(), want[1]),
+    ] {
+        if sha256_hex(&read_region(link, s, addr, len)?) != want {
+            s.note(&format!("step=readback result=FAILED ({what})"));
+            return Err(FlashError::Mismatch(format!(
+                "the read-back of the {what} differs from what it should hold"
+            )));
+        }
+    }
+    s.note(&format!("step=readback result=ok sha={}", &want[0][..12]));
+    Ok(id)
 }
 
-/// The backup's calibration area written back (any doubt), read back and compared.
+/// Whether the action log's last erase of this ECU has no good end after it: whatever the ECU says of itself, what it holds
+/// was never checked.
+fn unfinished<'a>(log: impl DoubleEndedIterator<Item = &'a String>, who: &str) -> bool {
+    let mine = format!("{WRITE_LOG} ecu={who} ");
+    log.rev()
+        .filter_map(|l| l.split_once(&mine).map(|(_, what)| what))
+        .find_map(|what| {
+            if what.starts_with(ERASE_STEP) && !what.contains("result=refused") {
+                Some(true)
+            } else if what.starts_with(DONE_OK) || what == ROLLED_BACK {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// The backup's calibration area written back (any doubt), read back and compared. The session is opened anew first: the
+/// failed write can have left its transfer open, and an ECU refuses an erase then.
 fn rollback(
     link: &mut dyn EcuLink,
     s: &mut Session,
@@ -1832,19 +2009,34 @@ fn rollback(
     let stock = backup
         .restore_bytes(Part::Main)
         .map_err(FlashError::Refused)?;
-    let cal = stock[CAL.clone()].to_vec();
-    erase_region(link, s, Scope::Calibration, CAL.start, CAL.len())?;
-    write_region(link, s, Scope::Calibration, CAL.start, &cal)?;
-    validate(link, s)?;
-    let now = read_region(link, s, 0, MAIN_LEN)?;
-    if sha256_hex(&now) != backup.stored_sha(Part::Main).unwrap_or_default() {
-        s.note("step=rollback result=failed");
-        return Err(FlashError::Mismatch(
-            "the backup written back does not read back equal: recover the ECU before anything else".into(),
-        ));
+    let sha = |p| backup.stored_sha(p).unwrap_or_default();
+    open(link, s)?;
+    let back = write_calibration(
+        link,
+        s,
+        &stock[s.module.cal.clone()],
+        [&sha(Part::Main), &sha(Part::Eeprom)],
+    );
+    match back {
+        Ok(id) if Some(&id) == s.pre_identity.as_ref() => {
+            s.note(ROLLED_BACK);
+            Ok(Outcome::RolledBack { why: why.into() })
+        }
+        Ok(_) => {
+            s.note("step=rollback result=failed (another identity)");
+            Err(FlashError::Mismatch(
+                "the backup is written back, but the ECU does not report its earlier identity: recover it before \
+                 anything else"
+                    .into(),
+            ))
+        }
+        Err(e) => {
+            s.note(&format!(
+                "step=rollback result=failed ({e}): recover the ECU before anything else"
+            ));
+            Err(e)
+        }
     }
-    s.note("step=rollback result=ok");
-    Ok(Outcome::RolledBack { why: why.into() })
 }
 
 /// The ECU's main flash and EEPROM through a whole restore: erase, write, validate, read back, compare. `image` is what the
@@ -1861,22 +2053,16 @@ fn whole_restore(
     route: Route,
 ) -> Result<Outcome, FlashError> {
     // every region the four steps touch is checked before the first erase: a refusal halfway would leave the ECU erased
-    image_geometry(image).map_err(FlashError::Refused)?;
+    image_geometry(image, s.module).map_err(FlashError::Refused)?;
+    let m = s.module;
+    let (boot, ee) = (m.boot.end, m.eeprom.start);
     for (what, addr, len) in [
-        ("erase of the main flash", BOOT.end, MAIN_LEN - BOOT.end),
-        (
-            "write of the main flash",
-            BOOT.end,
-            image.main.len() - BOOT.end,
-        ),
-        ("erase of the EEPROM region", EEPROM_BASE, EEPROM_LEN),
-        (
-            "write of the EEPROM region",
-            EEPROM_BASE,
-            image.eeprom.len(),
-        ),
+        ("erase of the main flash", boot, m.main_len - boot),
+        ("write of the main flash", boot, image.main.len() - boot),
+        ("erase of the EEPROM region", ee, m.eeprom.len()),
+        ("write of the EEPROM region", ee, image.eeprom.len()),
     ] {
-        if !Scope::Whole.allows(addr, len) {
+        if !Scope::Whole.allows(m, addr, len) {
             s.note(&format!(
                 "step=restore result=refused ({what} at {addr:#X}, {len} bytes, is outside a whole restore)"
             ));
@@ -1885,13 +2071,13 @@ fn whole_restore(
             )));
         }
     }
-    erase_region(link, s, Scope::Whole, BOOT.end, MAIN_LEN - BOOT.end)?;
-    write_region(link, s, Scope::Whole, BOOT.end, &image.main[BOOT.end..])?;
-    erase_region(link, s, Scope::Whole, EEPROM_BASE, EEPROM_LEN)?;
-    write_region(link, s, Scope::Whole, EEPROM_BASE, &image.eeprom)?;
-    validate(link, s)?;
-    let main = sha256_hex(&read_region(link, s, 0, MAIN_LEN)?);
-    let eeprom = sha256_hex(&read_region(link, s, EEPROM_BASE, EEPROM_LEN)?);
+    erase_region(link, s, Scope::Whole, boot, m.main_len - boot)?;
+    write_region(link, s, Scope::Whole, boot, &image.main[boot..])?;
+    erase_region(link, s, Scope::Whole, ee, m.eeprom.len())?;
+    write_region(link, s, Scope::Whole, ee, &image.eeprom)?;
+    validate(link, s, &image.main[m.cal.clone()])?;
+    let main = sha256_hex(&read_region(link, s, 0, m.main_len)?);
+    let eeprom = sha256_hex(&read_region(link, s, ee, m.eeprom.len())?);
     if Some(&main) != backup.stored_sha(Part::Main).as_ref()
         || Some(&eeprom) != backup.stored_sha(Part::Eeprom).as_ref()
     {
@@ -1923,7 +2109,7 @@ pub fn restore(
     answers: &Answers,
 ) -> Result<Outcome, FlashError> {
     guard(link, s, "restore")?;
-    if let Err(w) = image_geometry(image) {
+    if let Err(w) = image_geometry(image, s.module) {
         s.note("step=restore-gate result=refused (the image is not the ECU's size)");
         return Err(FlashError::Refused(w));
     }
@@ -1936,6 +2122,7 @@ pub fn restore(
         }
     }
     let facts = Facts {
+        module: s.module,
         backup,
         image,
         target: id.as_ref(),
@@ -1958,13 +2145,13 @@ pub fn restore(
     };
     s.note(&format!("step=restore-gate result=ok route={route:?}"));
     let (cur, hashes) = double_read(link, s)?;
-    if cur[BOOT.clone()] != image.main[BOOT.clone()] {
+    if cur[s.module.boot.clone()] != image.main[s.module.boot.clone()] {
         return Err(FlashError::Refused(
             "hardware mismatch: the boot loader differs from the backup's".into(),
         ));
     }
     let module = id.clone().or_else(|| s.pre_identity.clone()).unwrap();
-    let image_id = cal_identity(&image.main[CAL.clone()]);
+    let image_id = cal_identity(s.module, &image.main[s.module.cal.clone()]);
     run_gates(
         s,
         Scope::Whole,
@@ -1976,7 +2163,7 @@ pub fn restore(
             calibration_id: module.main_cal_id.clone(),
             ..image_id
         },
-        cal_ok(&image.main),
+        (s.module.sound)(&image.main),
     )?;
     whole_restore(link, s, backup, image, route)
 }
@@ -1993,9 +2180,12 @@ pub struct RestoreContext {
     pub log: Vec<String>,
 }
 
-/// Brings an ECU left in boot mode back: the stock image written from the verified backup (the calibration area, or the
-/// whole of it when the EEPROM and immobilizer region does not match the backup's), matched by the identity recorded before
-/// the interrupted write and my confirmation, until the ECU reports the backup's identity again.
+/// Brings an ECU back after a write that did not end well: the stock image written from the verified backup (the calibration
+/// area, or the whole of it when the EEPROM and immobilizer region does not match the backup's), matched by the identity
+/// recorded before the interrupted write and my confirmation, until the ECU reports the backup's identity again.
+///
+/// An ECU in boot mode needs it, and so does one that runs while the log's last erase of it has no good end
+/// (`unfinished`): what that one holds was never read back.
 pub fn recover(
     link: &mut dyn EcuLink,
     s: &mut Session,
@@ -2008,13 +2198,30 @@ pub fn recover(
     s.forget_other_target();
     link.reconnect()?;
     open(link, s)?;
-    if identity(link, s)?.is_some() {
-        s.note("step=recover result=nothing to do (the ECU is running)");
-        return Ok(Outcome::NothingToRecover);
+    let cut_off = unfinished(ctx.log.iter().chain(&s.log), &s.who);
+    if s.module.restarts {
+        // a reset is a change too: not with the engine running, on a weak battery or on a Read-Only vehicle
+        run_boot_gates(s)?;
+        restart(link, s)?;
+    }
+    if let Some(now) = identity(link, s)? {
+        if !cut_off {
+            s.note("step=recover result=nothing to do (the ECU is running)");
+            return Ok(Outcome::NothingToRecover);
+        }
+        s.note("step=recover the ECU is running, but its last write has no good end");
+        let same = |p: &EcuIdentity| (&p.vin, &p.part, &p.mcu) == (&now.vin, &now.part, &now.mcu);
+        if s.pre_identity.as_ref().is_some_and(|p| !same(p)) {
+            s.note("step=recover result=refused (another ECU)");
+            return Err(FlashError::Refused(
+                "the ECU on the link is not the one whose write was interrupted".into(),
+            ));
+        }
     }
     let image = Image::from_vault(backup).map_err(FlashError::Refused)?;
-    image_geometry(&image).map_err(FlashError::Refused)?;
+    image_geometry(&image, s.module).map_err(FlashError::Refused)?;
     let facts = Facts {
+        module: s.module,
         backup,
         image: &image,
         target: None,
@@ -2033,35 +2240,35 @@ pub fn recover(
         Verdict::Go { route, .. } => route,
     };
     run_boot_gates(s)?;
-    let eeprom_ok = sha256_hex(&read_region(link, s, EEPROM_BASE, EEPROM_LEN)?)
-        == backup.stored_sha(Part::Eeprom).unwrap_or_default();
+    let m = s.module;
+    let sha = |p| backup.stored_sha(p).unwrap_or_default();
+    // a boot loader may have no read service: the region is then compared once the ECU runs again
+    let eeprom_ok = match read_region(link, s, m.eeprom.start, m.eeprom.len()) {
+        Ok(b) => sha256_hex(&b) == sha(Part::Eeprom),
+        Err(FlashError::Negative { code: 0x11, .. }) => {
+            s.note("step=recover eeprom not readable in boot mode");
+            true
+        }
+        Err(e) => return Err(e),
+    };
     s.note(&format!("step=recover eeprom_intact={eeprom_ok}"));
-    if eeprom_ok {
-        erase_region(link, s, Scope::Calibration, CAL.start, CAL.len())?;
-        write_region(
+    let back = if eeprom_ok {
+        Some(write_calibration(
             link,
             s,
-            Scope::Calibration,
-            CAL.start,
-            &image.main[CAL.clone()],
-        )?;
-        validate(link, s)?;
-        let now = sha256_hex(&read_region(link, s, 0, MAIN_LEN)?);
-        if Some(&now) != backup.stored_sha(Part::Main).as_ref() {
-            return Err(FlashError::Mismatch(
-                "the stock calibration does not read back equal".into(),
-            ));
-        }
+            &image.main[m.cal.clone()],
+            [&sha(Part::Main), &sha(Part::Eeprom)],
+        )?)
     } else {
         whole_restore(link, s, backup, &image, route)?;
-    }
-    let back = identity(link, s)?;
+        identity(link, s)?
+    };
     if back.is_none() || back.as_ref() != s.pre_identity.as_ref() {
         return Err(FlashError::Mismatch(
             "the ECU does not report its earlier identity after recovery".into(),
         ));
     }
-    s.note("result=ok recovered");
+    s.note(&format!("{DONE_OK} recovered"));
     Ok(Outcome::Recovered)
 }
 

@@ -680,7 +680,7 @@ path; the entry that does (M9) must call it before the first frame, as the flow 
   simulator, and every test that does not ask for a clock, answers as before.
 - **Not done**: no real family, no CLI or window entry (nothing reaches a real `Target`); the bench ECU's own `sim:bench`
   answers are as they were (the flash simulator is its own made-up ECU, `FlashEcu`, not `SimCar`'s `BenchEcu`, whose services
-  stay refused); the write path runs against `FlashEcu` only, not yet against the fuller `ProgEcu` (ICA-151); `SimCar`'s answers stay instant (the timed module sits beside it on the link); the same-hardware family list
+  stay refused); a whole restore is rehearsed on `FlashEcu` only (`ProgEcu` refuses it before an erase); `SimCar`'s answers stay instant (the timed module sits beside it on the link); the same-hardware family list
   stays an inference until ICA-197 and ICA-193; the rehearsal question (one spare's whole backup onto another) waits for my
   answer.
 
@@ -1554,7 +1554,8 @@ none of it and no command, window or `icarus mcp` tool reaches it. The tests dri
    allocated. Three wrong keys lock it out for a time a reset does not shorten.
 4. **A repeated block counter** is answered again and written once (`Repeat::AnswerAgain`, ISO 14229-1's rule as I remember
    it: its text is not public, and AUTOSAR's public specification only points to it). `Repeat::Refuse` answers 73 instead.
-   A flash loop has to work with both until the standard's text or a real module says which.
+   `flash.rs` works with both because it never sends a block twice: a write whose answer was lost ends, and `recover`
+   erases and starts over.
 5. **Boot mode.** An erase sets "programming incomplete", cleared only by a passing check-memory. A reset or a power-up with
    it set, or with a wrong checksum in the image, comes up answering only 10, 11, 27, 31, 34, 36, 37 and 3E.
 6. **The protected area** stands for immobilizer data. A calibration write or a calibration-area restore cannot read, erase
@@ -1567,6 +1568,17 @@ none of it and no command, window or `icarus mcp` tool reaches it. The tests dri
    `simecu`'s own.
 8. **My own image** (`ProgEcu::load`): an image file and its checksum description (checksum.rs's TOML), both named by path,
    with the layout given beside them. The files are only read and stay outside the repository.
+9. **The write path rehearsed on it** (ICA-267, `flash/tests/prog.rs`): a calibration write, a rollback and a recovery
+   through `flash.rs`, each fault at the first, middle and last request it can act on, with both answers to a repeated
+   counter. Every one ends with the ECU running on an image read back whole, the new one or the stock one. What differs
+   between the made-up ECUs is a `flash::Module`. The rehearsal changed the flow in five places:
+   - A rollback opens a new session first: a refused block leaves its transfer open, and the ECU erases nothing then.
+   - The module's own check can say "failed" in a positive answer, so its result is read.
+   - After a write the module is reset and has to start before the write counts. Reading back comes after that, because
+     a boot loader need not have a read service.
+   - `recover` resets the module first, and does not call it fine while the action log's last erase of it has no good
+     end: after a pulled cable it goes on running, and reporting its identity, with half a calibration in it.
+   - A block is as long as the module's answer to 34 allows.
 
 ## Checking a bench ECM (ICA-193)
 
