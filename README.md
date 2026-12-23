@@ -1171,8 +1171,9 @@ Or the **Learning** page: Start learning, type what you are about to do and pres
   the most cautious conditions (a learned routine: engine off, parked, 30 s at most, over a cable); the airbag modules and immobilizer,
   key and odometer settings are never learned, nor is a write of the VIN or a module's serial number.
 - **What is never learned from: the key modules, and anything after security access.** Nothing to or from an
-  immobilizer, smart-key or certification module (a profile's `[[module]]` with `kind = "immobilizer"`, `"smart-key"` or
-  `"certification"`: fenced by address, whatever the tool or a mark calls it) is learned, and its messages are not written
+  immobilizer, smart-key, certification, power-source or steering-lock module (a profile's `[[module]]` with
+  `kind = "immobilizer"`, `"smart-key"`, `"certification"`, `"power-source"` or `"steering-lock"`: fenced by address,
+  whatever the tool or a mark calls it) is learned, and its messages are not written
   into the session. On any module, a write, routine or output test the tool sends after unlocking the module with
   security access (`27`) is noted and never learned, since it may need access Icarus never uses, until the module says it
   is back in its default session; so is the module's answer to it, and a write sent before the unlock whose answer had not
@@ -1413,10 +1414,11 @@ that writes are listed as left out. DBC bus files are read by `icarus bus watch 
 The fence is in code (`crates/icarus-obd/src/moddata.rs`), checked when a set is loaded and again before every request:
 services 21 and 22 only, built by Icarus from the identifier (files carry no raw bytes; a file may also name `1A`,
 identification, which is kept for a later build and never sent today); never on 7DF or any answer ID; airbag and occupant
-modules identity only, and so immobilizer, smart-key and certification modules (by their file's `kind` or name, or an
+modules identity only, and so immobilizer, smart-key, certification, power-source and steering-lock modules (by their file's `kind` or name, or an
 address a vehicle profile or another set's file gives that kind, 29-bit IDs included), and on a make whose profile names
 no airbag module (GM, Nissan, Stellantis, BMW... today; Honda's names only its 29-bit one), a module of unknown kind
-gets nothing either, and on 29-bit CAN or K-line a module of unknown kind gets nothing on any make;
+gets nothing either, and on 29-bit CAN or K-line a module of unknown kind gets nothing on any make; nor, on any make, does
+a module behind a gateway (Toyota's 750) that nothing names, which could be the smart key, until its file gives it a kind;
 a request that needs a diagnostic session is sent only inside the extended session (`10 03`), which Icarus opens only for
 these reads, only when I have switched session reads on for that vehicle (`icarus garage session-reads VIN on`, off by
 default), and never on a Read-Only vehicle or in a guest session; never the programming session (`10 02`) or any other.
