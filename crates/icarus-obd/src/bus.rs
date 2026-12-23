@@ -37,6 +37,19 @@ pub struct Frame {
     pub at: f64,
 }
 
+/// Whether a frame is a whole short message after an address byte (40 02 21 11 00...): the first byte cannot begin a
+/// message by itself (40-FF), and the second is the length of what follows, with nothing but filling after it.
+fn after_address(data: &[u8]) -> bool {
+    let [a, len @ 1..=6, rest @ ..] = data else {
+        return false;
+    };
+    let len = usize::from(*len);
+    *a >= 0x40
+        && data.len() == 8
+        && rest[len..].iter().all(|b| *b == rest[rest.len() - 1])
+        && (len == 6 || matches!(rest[rest.len() - 1], 0x00 | 0x55 | 0xAA | 0xCC | 0xFF))
+}
+
 /// One line of the adapter's monitor output (headers on): "2C4 03 1A F8" (11-bit) or "18 DA F1 10 03 41 0D 00" (29-bit).
 pub fn parse_line(line: &str, bus: Bus, at: f64) -> Option<Frame> {
     let toks: Vec<&str> = line.split_whitespace().collect();
@@ -87,13 +100,23 @@ pub struct IdStats {
 }
 
 impl IdStats {
-    pub fn hz(&self) -> f64 {
-        let span = self.last - self.first;
+    /// Frames a second from the first one to `now`, the end of the watch: from the first to the last, five frames in a
+    /// tenth of a second and then none looked like a message sent 40 times a second (ICA-271).
+    pub fn hz(&self, now: f64) -> f64 {
+        let span = now.max(self.last) - self.first;
         if self.count > 1 && span > 0.0 {
             (self.count - 1) as f64 / span
         } else {
             0.0
         }
+    }
+
+    /// When the frames came, for an ID that was quiet for most of the watch (`now`: its end): (from, to) in seconds. None
+    /// for one heard to the end, or once.
+    pub fn burst(&self, now: f64) -> Option<(f64, f64)> {
+        let span = self.last - self.first;
+        (self.count > 1 && now - self.last > 1.0 && span < now / 2.0)
+            .then_some((self.first, self.last))
     }
 }
 
@@ -109,6 +132,11 @@ fn hex(b: &[u8]) -> String {
         .join(" ")
 }
 
+/// Whether a message's first byte is an answer's: the service asked for with its bit 6 set, or a refusal (7F).
+fn is_answer(sid: u8) -> bool {
+    sid & 0x40 != 0
+}
+
 /// What a whole diagnostic message says, in words.
 pub fn describe(msg: &[u8]) -> String {
     let Some(&sid) = msg.first() else {
@@ -117,7 +145,7 @@ pub fn describe(msg: &[u8]) -> String {
     if sid == 0x7F && msg.len() >= 3 {
         return format!("refused {}: {}", service(msg[1]), crate::uds::nrc(msg[2]));
     }
-    if (0x40..0x80).contains(&sid) || sid >= 0xC0 {
+    if is_answer(sid) {
         let req = sid.wrapping_sub(0x40);
         return format!("answer to {}: {}", service(req), hex(&msg[1..]));
     }
@@ -482,6 +510,14 @@ impl Analyzer {
                 return;
             }
         }
+        if behind.is_none() && !f.ext && (0x700..=0x7FF).contains(&f.id) && after_address(&f.data) {
+            self.note(format!(
+                "{:03X}: its messages begin with an address byte, as behind a gateway, and no profile names it as one: \
+                 nothing to or from it is put in words or learned",
+                f.id
+            ));
+            return;
+        }
         if !f.ext && (0x700..=0x7FF).contains(&f.id) {
             let from = At {
                 id: f.id as u16,
@@ -526,7 +562,8 @@ impl Analyzer {
 
     fn diagnostic(&mut self, id: At, msg: &[u8], at: f64) {
         let Some(&sid) = msg.first() else { return };
-        let answer = sid >= 0x40;
+        // 40-7F and C0-FF answer; 80-BF ask, as 00-3F do (Toyota's own A8, asked of my truck's 7C6: ICA-271)
+        let answer = is_answer(sid);
         let arrow = if id == EVERY {
             "7DF to every module".to_string()
         } else if answer {
@@ -1227,6 +1264,58 @@ pub fn to_toml(t: &TestDef) -> String {
 mod tests {
     use super::*;
 
+    /// ICA-271, frames as my truck's own scan tool sent them: Toyota's service A8 is a request and E8 its answer; an ID whose
+    /// messages carry an address byte, with no profile to say what is there, is named and left alone.
+    #[test]
+    fn toyotas_own_service_and_an_unnamed_gateway() {
+        let mut a = Analyzer::default();
+        let mut at = 0.0;
+        let mut add = |a: &mut Analyzer, id: u32, data: &[u8]| {
+            at += 0.01;
+            a.add(&Frame {
+                id,
+                ext: false,
+                data: data.to_vec(),
+                at,
+            });
+        };
+        add(&mut a, 0x7C6, &[0x03, 0xA8, 0x13, 0x81, 0, 0, 0, 0]);
+        add(&mut a, 0x7CE, &[0x03, 0xE8, 0x13, 0x81, 0, 0, 0, 0]);
+        let log: Vec<&str> = a.log.iter().map(|l| &l[10..]).collect();
+        assert!(log[0].starts_with("7C6 request"), "{log:?}");
+        assert!(log[1].starts_with("7CE answer"), "{log:?}");
+        for _ in 0..3 {
+            add(&mut a, 0x770, &[0x40, 0x02, 0x21, 0x11, 0, 0, 0, 0]);
+            add(&mut a, 0x778, &[0x40, 0x04, 0x61, 0x11, 0x80, 0x0A, 0, 0]);
+        }
+        assert_eq!(a.log.len(), 4, "each said once: {:?}", a.log);
+        assert!(a.notes[0].starts_with("770: its messages begin with an address byte"));
+        assert!(!after_address(&[0x02, 0x21, 0x11, 0, 0, 0, 0, 0]));
+        assert!(!after_address(&[
+            0x41, 0x02, 0x17, 0x93, 0x22, 0x10, 0x01, 0x9C
+        ]));
+    }
+
+    /// ICA-271: a short burst does not read as a steady message, and is told as one.
+    #[test]
+    fn a_burst_is_not_a_rate() {
+        let mut a = Analyzer::default();
+        for i in 0..5 {
+            for id in [0x100, 0x200] {
+                a.add(&Frame {
+                    id,
+                    ext: false,
+                    data: vec![0; 8],
+                    at: 2.0 + i as f64 * if id == 0x100 { 0.02 } else { 2.0 },
+                });
+            }
+        }
+        let (short, steady) = (&a.ids[&(0x100, false)], &a.ids[&(0x200, false)]);
+        assert!((short.hz(10.0) - 0.5).abs() < 1e-9, "{}", short.hz(10.0));
+        assert!(short.burst(10.0).is_some_and(|b| b.0 == 2.0 && b.1 < 2.1));
+        assert!((steady.hz(10.0) - 0.5).abs() < 1e-9 && steady.burst(10.0).is_none());
+    }
+
     fn f(id: u32, data: &[u8], at: f64) -> Frame {
         Frame {
             id,
@@ -1262,7 +1351,7 @@ mod tests {
         a.add(&f(0x2C4, &[0x03, 0x14, 0x00], 0.5));
         a.add(&f(0x2C4, &[0x03, 0x14, 0x00], 1.0));
         let s = &a.ids[&(0x2C4, false)];
-        assert_eq!((s.count, s.hz()), (3, 2.0));
+        assert_eq!((s.count, s.hz(s.last)), (3, 2.0));
         assert_eq!(s.changed_at, vec![0.0, 0.5, 0.0], "byte 1 changed at 0.5 s");
     }
 
