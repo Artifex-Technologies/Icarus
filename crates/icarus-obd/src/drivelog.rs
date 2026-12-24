@@ -141,9 +141,23 @@ pub struct Series {
     pub t: Vec<f64>,
     pub names: Vec<String>,
     pub cols: Vec<Vec<Option<f64>>>,
+    /// The columns, by name, whose value was not known to be right on the vehicle (the file's `# unverified:` line).
+    pub unverified: Vec<String>,
 }
 
+/// What follows the name of a value not known to be right on the vehicle.
+pub const UNVERIFIED: &str = " (unverified)";
+
 impl Series {
+    /// `UNVERIFIED` for a column the recording marks so, else nothing: said wherever the column is named (ICA-277).
+    pub fn mark(&self, col: usize) -> &'static str {
+        if self.unverified.contains(&self.names[col]) {
+            UNVERIFIED
+        } else {
+            ""
+        }
+    }
+
     /// The column whose name holds every one of `words` (lowercase), e.g. ["short-term", "bank 1"].
     pub fn find(&self, words: &[&str]) -> Option<usize> {
         find(&self.names, words)
@@ -452,6 +466,23 @@ pub fn adapter_line(adapter: &str) -> String {
     format!("# adapter: {}", adapter.replace(['\r', '\n'], " "))
 }
 
+/// The `# unverified:` line (ICA-277): the columns, by name, whose module value was not known to be right on the vehicle as
+/// the recording was made (its set marks it unverified, and I had not marked it checked). None when there are none.
+pub fn unverified_line(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| format!("{UNVERIFIED_HEAD}{}", quoted(names)))
+}
+
+pub(crate) const UNVERIFIED_HEAD: &str = "# unverified: ";
+
+/// The columns a recording's `# unverified:` line names; none in a recording from before it was written.
+pub fn unverified_in(text: &str) -> Vec<String> {
+    hashes(text)
+        .iter()
+        .find_map(|l| l.strip_prefix(UNVERIFIED_HEAD))
+        .map(split)
+        .unwrap_or_default()
+}
+
 /// The adapter a recording names in its first lines, when it does.
 pub fn adapter_of(text: &str) -> Option<String> {
     text.lines()
@@ -487,6 +518,7 @@ pub fn series_keeping(
     let mut s = Series {
         names: names.clone(),
         cols: vec![vec![]; names.len()],
+        unverified: unverified_in(text),
         ..Default::default()
     };
     let mut written: Written = (0..names.len())
@@ -535,14 +567,16 @@ pub fn series_keeping(
 
 /// A CSV header for these column names, as `icarus obd live --csv` writes it.
 pub fn csv_header(names: &[String]) -> String {
-    format!(
-        "time_s,{}",
-        names
-            .iter()
-            .map(|n| format!("\"{n}\""))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+    format!("time_s,{}", quoted(names))
+}
+
+/// Column names as a header has them: each in quotes, commas between (`split` reads them back).
+fn quoted(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A CSV row: the time, then each value (empty where there is none).

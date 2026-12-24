@@ -741,6 +741,7 @@ pub fn best_stretch(pull: &Pull) -> Option<Pull> {
             pull.samples.iter().map(|x| Some(x.rpm)).collect(),
             pull.samples.iter().map(|x| Some(x.kmh)).collect(),
         ],
+        ..Default::default()
     };
     climbs(&s, false, None)
         .into_iter()
@@ -834,6 +835,7 @@ mod tests {
             t: vec![0.0, 100.0, 1000.0, 1010.0, 2000.0],
             names: vec!["Barometric pressure [kPa]".into()],
             cols: vec![vec![Some(90.0), Some(88.0), Some(80.0), None, Some(70.0)]],
+            ..Default::default()
         };
         assert_eq!(air_at(&s, Some(0), 1005.0, 1012.0), Some(80.0));
         assert_eq!(air_at(&s, Some(0), 50.0, 60.0), Some(89.0), "both near it");
@@ -1169,6 +1171,7 @@ mod tests {
                 vec![None; pull.samples.len()],
                 vec![Some(70.0); pull.samples.len()],
             ],
+            ..Default::default()
         };
         let general = wot::Options::default();
         assert!(pulls_in_series(&s, false, &general).is_empty());

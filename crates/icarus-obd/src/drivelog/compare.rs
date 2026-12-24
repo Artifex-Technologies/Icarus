@@ -961,6 +961,7 @@ mod tests {
             t: vec![0.0],
             names: names.iter().map(|n| n.to_string()).collect(),
             cols: vec![vec![Some(1.0)]; names.len()],
+            ..Default::default()
         };
         let at_ignition = "Engine coolant temperature, at ignition (700 22 1041) [°C]";
         assert_eq!(

@@ -1062,10 +1062,10 @@ fn grid_ui(ui: &mut egui::Ui, pal: &theme::Palette, s: &Series, choice: &mut Opt
     };
     ui.label(RichText::new("Over engine speed and load").strong());
     egui::ComboBox::from_id_salt("grid-value")
-        .selected_text(&s.names[col])
+        .selected_text(format!("{}{}", s.names[col], s.mark(col)))
         .show_ui(ui, |ui| {
             for i in &options {
-                ui.selectable_value(&mut col, *i, &s.names[*i]);
+                ui.selectable_value(&mut col, *i, format!("{}{}", s.names[*i], s.mark(*i)));
             }
         });
     *choice = Some(col);
@@ -1404,6 +1404,13 @@ fn chart_unit(u: crate::levels::Units, s: &Series, idx: &[usize]) -> String {
     icarus_obd::units::unit_label(shown_in(u, unit, 0.0).1, absolute)
 }
 
+/// A column's name beside its line: without its unit, a fuel trim's shortened, and marked when the recording says its
+/// value was not known to be right on the vehicle (ICA-277).
+fn line_name(s: &Series, i: usize) -> String {
+    let name = s.names[i].split(" [").next().unwrap_or("");
+    name.replace("fuel trim, ", "") + s.mark(i)
+}
+
 fn charts(ui: &mut egui::Ui, pal: &theme::Palette, s: &Series, hover: &mut Option<f64>) {
     let (t0, t1) = (s.t[0], *s.t.last().unwrap_or(&s.t[0]));
     let mut new_hover = None;
@@ -1418,11 +1425,7 @@ fn charts(ui: &mut egui::Ui, pal: &theme::Palette, s: &Series, hover: &mut Optio
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{title} ({})", chart_unit(units(), s, &idx))).strong());
             for (k, &i) in idx.iter().enumerate() {
-                let short = s.names[i]
-                    .split(" [")
-                    .next()
-                    .unwrap_or("")
-                    .replace("fuel trim, ", "");
+                let short = line_name(s, i);
                 let at = hover
                     .and_then(|h| value_at(s, i, h))
                     .map(|v| format!(" {:.2}", conv(v)))
@@ -1696,10 +1699,29 @@ mod tests {
             t: vec![0.0, 1.0, 2.0],
             names: vec!["a".into()],
             cols: vec![vec![Some(1.0), None, Some(3.0)]],
+            ..Default::default()
         };
         assert_eq!(value_at(&s, 0, 1.9), Some(3.0));
         assert_eq!(value_at(&s, 0, 0.4), None);
         assert_eq!(unit_of("Vehicle speed [km/h]"), "km/h");
+    }
+
+    /// ICA-277: a chart's line says when its value was not known to be right on the vehicle.
+    #[test]
+    fn a_line_says_when_its_value_is_unverified() {
+        let s = Series {
+            names: vec![
+                "Short-term fuel trim, bank 1 [%]".into(),
+                "Engine oil temperature (700 22 1F01) [°C]".into(),
+            ],
+            unverified: vec!["Engine oil temperature (700 22 1F01) [°C]".into()],
+            ..Default::default()
+        };
+        assert_eq!(line_name(&s, 0), "Short-term bank 1");
+        assert_eq!(
+            line_name(&s, 1),
+            "Engine oil temperature (700 22 1F01) (unverified)"
+        );
     }
 
     /// ICA-113's done: the Logs page lists the drives under the calibration each ran, newest calibration first, the

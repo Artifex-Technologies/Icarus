@@ -599,7 +599,8 @@ fn module_value(column: &str) -> Option<&str> {
 /// The recording's column holding the gear as the transmission itself reports it, when it has one: a module value
 /// whose name has "gear" as a word of its own, and is not a ratio, the shift lever, a selector, a position or a range,
 /// whose readings are all whole numbers from 0 to the number of gears (`gears`: those entered; 10 when none are), at
-/// least one of them a gear. A value named just "gear" is taken before any other, then the one read most often.
+/// least one of them a gear. One known to be right on the vehicle is taken before one the recording marks unverified
+/// (ICA-277), then a value named just "gear" before any other, then the one read most often.
 pub fn reported_gear_column(s: &Series, gears: Option<usize>) -> Option<usize> {
     let top = gears.unwrap_or(10) as f64;
     let readings = |c: usize| s.cols[c].iter().flatten().count();
@@ -619,6 +620,7 @@ pub fn reported_gear_column(s: &Series, gears: Option<usize>) -> Option<usize> {
         })
         .max_by_key(|&c| {
             (
+                s.mark(c).is_empty(),
                 module_value(&s.names[c]).is_some_and(|n| n.eq_ignore_ascii_case("gear")),
                 readings(c),
             )
@@ -704,8 +706,12 @@ pub fn columns(s: &Series, d: Option<&Drivetrain>) -> Vec<(String, Vec<Option<f6
     out
 }
 
-/// A recording with its derived values added as columns of its own (`columns`), for the charts.
+/// A recording with its derived values added as columns of its own (`columns`), for the charts. The gear as the
+/// transmission reports it is as unverified as the value it comes from (ICA-277).
 pub fn extended(mut s: Series, d: Option<&Drivetrain>) -> Series {
+    if reported_gear_column(&s, d.map(|d| d.ratios.len())).is_some_and(|c| !s.mark(c).is_empty()) {
+        s.unverified.push(REPORTED_GEAR.to_string());
+    }
     for (name, col) in columns(&s, d) {
         s.names.push(name);
         s.cols.push(col);
@@ -718,6 +724,8 @@ pub fn extended(mut s: Series, d: Option<&Drivetrain>) -> Series {
 pub struct GearTime {
     /// The column the gear comes from when the transmission reports it (its own name); None: by ratio.
     pub reported: Option<String>,
+    /// The recording marks that column unverified, so it may not be the gear at all (ICA-277).
+    pub unverified: bool,
     /// Seconds in each gear, first gear first.
     pub seconds: Vec<f64>,
     /// Seconds moving with no gear: the transmission reporting none, or no gear's ratio held.
@@ -749,6 +757,7 @@ pub fn time_in_gears(s: &Series, d: Option<&Drivetrain>) -> Option<GearTime> {
     let (rpm, speed) = (column(s, 0x0C), column(s, 0x0D));
     let mut out = GearTime {
         reported: reported.map(|c| s.names[c].clone()),
+        unverified: reported.is_some_and(|c| !s.mark(c).is_empty()),
         seconds: vec![0.0; top],
         none: 0.0,
         ratio_none: None,
@@ -949,8 +958,13 @@ pub fn words(name: &str, s: &Series, drivetrain: Option<&Result<Drivetrain, Stri
     match time_in_gears(s, d) {
         Some(g) if g.reported.is_some() => {
             o.push_str(&format!(
-                "Gear in use, as the transmission reports it (the recording's \"{}\"):\n\n",
-                g.reported.as_deref().unwrap_or_default()
+                "Gear in use, as the transmission reports it (the recording's \"{}\"{}):\n\n",
+                g.reported.as_deref().unwrap_or_default(),
+                if g.unverified {
+                    ", UNVERIFIED: not checked on the vehicle, so it may not be the gear"
+                } else {
+                    ""
+                }
             ));
             table(&mut o, &g, "none reported, moving");
             match d {
@@ -963,7 +977,10 @@ pub fn words(name: &str, s: &Series, drivetrain: Option<&Result<Drivetrain, Stri
                         if g.agree + g.disagree == 1 { "" } else { "s" },
                         g.agree,
                         g.disagree,
-                        if g.disagree > 0 {
+                        if g.disagree > 0 && g.unverified {
+                            " (the unverified value may not be the gear; or the converter was slipping steadily by the \
+                             step between two gears, or the ratios, the axle ratio or the tire entered are off)."
+                        } else if g.disagree > 0 {
                             " (the converter slipping steadily by the step between two gears, or the ratios, the axle \
                              ratio or the tire entered are off: the transmission's own value is the gear in use)."
                         } else {
@@ -1317,6 +1334,41 @@ mod tests {
         assert!(
             w.contains("It named a gear in 12 rows: the transmission's in 6, ANOTHER in 6 (the converter slipping steadily by the step between two gears"),
             "{w}"
+        );
+        // ICA-277: a recording that marks the value unverified: said with it, in the cross-check and beside its line
+        let marked = format!("# unverified: \"gear (701 22 1F11)\"\n{text}");
+        let u = series(&marked).unwrap();
+        let w = words("slip.csv", &u, Some(&Ok(d.clone())));
+        assert!(
+            w.contains(
+                "(the recording's \"gear (701 22 1F11)\", UNVERIFIED: not checked on the vehicle"
+            ) && w.contains("ANOTHER in 6 (the unverified value may not be the gear;")
+                && !w.contains("the transmission's own value is the gear in use"),
+            "{w}"
+        );
+        let shown = |s: Series| {
+            let s = extended(s, Some(&d));
+            let c = s.names.iter().position(|n| n == REPORTED_GEAR).unwrap();
+            s.mark(c)
+        };
+        assert_eq!(shown(u), crate::drivelog::UNVERIFIED);
+        assert_eq!(shown(s.clone()), "");
+        // and a value known to be right is the gear before a guess, whatever the guess is named
+        let two = log(
+            &rows,
+            &[
+                ("Gear (700 22 1F30)", vec![Some(2.0); 12]),
+                ("Current gear (701 22 1F11)", vec![Some(6.0); 12]),
+            ],
+        );
+        let of = |t: &str| {
+            let s = series(t).unwrap();
+            s.names[reported_gear_column(&s, Some(6)).unwrap()].clone()
+        };
+        assert_eq!(of(&two), "Gear (700 22 1F30)");
+        assert_eq!(
+            of(&format!("# unverified: \"Gear (700 22 1F30)\"\n{two}")),
+            "Current gear (701 22 1F11)"
         );
         // without ratios entered the transmission's value still gives the gear; the cross-check says why it is not made
         let none = Drivetrain::resolve(&Gearing::default(), None);

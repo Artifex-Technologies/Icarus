@@ -7,7 +7,7 @@
 use super::{open_link, parse_args, Args};
 use icarus_obd::drive::{self, Config, Driver, Modules, Plan};
 use icarus_obd::link::Link;
-use icarus_obd::moddata::{self, Pacer};
+use icarus_obd::moddata::{self, Pacer, State};
 use icarus_obd::notify::{self, Notifier};
 use icarus_obd::port::Target;
 use icarus_obd::recsettings::{self, RecSettings, WatchList, WatchSettings};
@@ -343,6 +343,7 @@ impl Driver for Cli {
                     }
                     Some(
                         Modules::new(c.set, c.scope, pacer())
+                            .checked_on(&c.state)
                             .watching(&self.watch.values)
                             .watching_slow(&self.watch.slow),
                     )
@@ -422,7 +423,12 @@ fn redecode(args: &Args) -> Result<(), String> {
     };
     let profiles = vehicles::load(vehicles::user_dir().as_deref()).0;
     let loaded = moddata::load_set(&set, moddata::user_dir().as_deref(), &profiles)?;
-    let out_text = drive::redecode(&text, &loaded.modules, year)?;
+    // what I marked as checked on the vehicle the recording is from, when its folder is known (ICA-277)
+    let checked = match drivelog::trip::vehicle_dir_of(Some(path), &text) {
+        Some(d) => State::load(&d.join("Definitions/module-data.toml"))?.checked_values(),
+        None => Default::default(),
+    };
+    let out_text = drive::redecode(&text, &loaded.modules, year, &checked)?;
     let out = match args.opt("out") {
         Some(o) => PathBuf::from(o),
         None => path.with_file_name(format!(
