@@ -123,6 +123,9 @@ fn counters_totals_constants_and_engine_linked_fields_get_their_kind() {
     let f = kind(&linked);
     assert_eq!(f.zero_when_off, Some(true));
     assert_eq!(f.kind(), Kind::EngineLinked);
+    // the road speed is zero with the engine off too, and at every stop: not that
+    let speed = d.field(|i| d.kmh[i]);
+    assert_eq!(kind(&speed).zero_when_off, Some(false));
     // a field the engine off leaves alone is not that
     let steady = d.field(|i| 40.0 + (i as f64 / 9.0).sin() * 5.0);
     assert_eq!(kind(&steady).zero_when_off, Some(false));
@@ -471,6 +474,87 @@ fn the_bytes_of_an_unnamed_request_get_their_kind_and_scaling() {
     assert!(props.iter().all(|p| !p.place.ends_with("byte 3")));
     let again = refs_of(&[(0x0C, vec![(0.0, 1.0)])]);
     assert_eq!(again[0].1.len(), 1);
+}
+
+/// ICA-278: a value that changed only a few times has moved one way by chance, and is no total or level.
+#[test]
+fn a_value_that_changed_a_few_times_is_no_total() {
+    let d = drive();
+    // `n` changes, all upward, by uneven steps
+    let steps =
+        |n: usize| d.field(|i| [0, 3, 5, 9, 10, 16, 18, 25][(i * (n + 1) / N).min(n)] as f64);
+    let few = features(&steps(MIN_CHANGES - 1), None, None).unwrap();
+    assert_eq!((few.changes, few.monotone), (MIN_CHANGES - 1, None));
+    assert_eq!(few.kind(), Kind::Analog);
+    assert!(propose("7E0 22 1F06 byte 0", &few, &[]).is_empty());
+    let enough = features(&steps(MIN_CHANGES), None, None).unwrap();
+    assert_eq!(enough.kind(), Kind::Total(Way::Rising));
+}
+
+/// ICA-278: bytes that overlap are proposed once, as what says it all: a two-byte number wherever it begins, else the one
+/// byte that moves. The numbers are made up; the layout is like the ones my truck answered with.
+#[test]
+fn overlapping_bytes_are_proposed_once() {
+    let d = drive();
+    let read = |i: usize| -> Vec<u8> {
+        let seconds = (100 + i * 7 + i % 3) as u16;
+        let rpm = (d.rpm[i] * 4.0) as u16;
+        let k = i * 30 / N;
+        let level = (20 + k + k / 3) as u8;
+        vec![
+            9,                    // 0: never moves
+            (seconds >> 8) as u8, // 1-2: a count of seconds, on an odd byte
+            seconds as u8,
+            0,                                  // 3: never moves
+            (d.coolant[i] + 40.0) as u8,        // 4: coolant temperature
+            (i % 16) as u8,                     // 5: a message counter
+            ((i * i * 7 + i * 13) % 251) as u8, // 6: noise
+            (rpm >> 8) as u8,                   // 7-8: engine speed
+            rpm as u8,
+            level,                  // 9: a level
+            level.wrapping_mul(91), // 10: moves only when the level does
+            u8::from(i > N / 2),    // 11: changed once
+        ]
+    };
+    let reads: Vec<(f64, Vec<u8>)> = (0..N).map(|i| (d.t[i], read(i))).collect();
+    let props = label_reads("700 22 107B", &[], &reads, &d.refs());
+    let got: Vec<(&str, &str)> = props
+        .iter()
+        .map(|p| {
+            (
+                p.place.strip_prefix("700 22 107B ").unwrap(),
+                p.what.as_str(),
+            )
+        })
+        .collect();
+    let one_way = "a total or a level that only moves one way";
+    assert_eq!(
+        got,
+        [
+            ("bytes 1-2", one_way),
+            ("byte 4", "coolant temperature"),
+            ("byte 5", "message counter"),
+            ("bytes 7-8", "engine speed"),
+            ("byte 9", one_way),
+        ]
+    );
+    // the same bytes in a broadcast frame, the first eight of them
+    let frames: Vec<Frame> = reads
+        .iter()
+        .map(|(t, b)| Frame {
+            t: *t,
+            id: 0x1A0,
+            data: b[..8].to_vec(),
+        })
+        .collect();
+    let places: Vec<String> = map_frames(&frames, &d.refs(), None)
+        .into_iter()
+        .map(|p| p.place)
+        .collect();
+    assert_eq!(
+        places[..3],
+        ["CAN 1A0 bytes 1-2", "CAN 1A0 byte 4", "CAN 1A0 byte 5"]
+    );
 }
 
 /// Every scaling a proposal can name has a layout that gives the same number for every raw value of two bytes.
