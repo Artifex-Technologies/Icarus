@@ -1439,30 +1439,28 @@ fn confirm_proposal(
         let values = m.requests.iter().flat_map(|r| &r.values);
         values.map(|v| v.id.clone()).collect()
     };
-    let mut elsewhere = checked(moddata::place(&m));
+    let mut taken = ids(&m);
+    taken.extend(checked(moddata::place(&m)));
     for d in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let d = d.path();
         if d != folder && d.join("set.toml").is_file() {
             for (_, o) in module_files(&d)?.0 {
                 if moddata::place(&o) == moddata::place(&m) {
-                    elsewhere.extend(ids(&o));
+                    taken.extend(ids(&o));
                 }
             }
         }
     }
     let id = match args.opt("id") {
-        Some(id) if elsewhere.iter().any(|t| t.eq_ignore_ascii_case(id)) => {
+        Some(id) if taken.iter().any(|t| t.eq_ignore_ascii_case(id)) => {
             return Err(format!(
-                "a value of {} is called {id} already, in another set or in the values checked on a vehicle, and a check \
-                 goes by the ID alone: give another --id",
+                "a value of {} is called {id} already, in a set or in the values checked on a vehicle, and a check goes by \
+                 the ID alone: give another --id",
                 f.module
             ))
         }
         Some(id) => id.to_string(),
-        None => {
-            elsewhere.extend(ids(&m));
-            id_from(name, &elsewhere)
-        }
+        None => id_from(name, &taken),
     };
     let bits = u16::try_from(f.bytes * 8).map_err(|_| format!("{}: too many bytes", p.place))?;
     let mut v = ValueDef::new(&id, name, f.byte, bits);
@@ -3829,8 +3827,8 @@ mod tests {
                 "knows 2 byte(s) of that answer",
             ),
             (
-                &["truck", "1", "--name", "x", "--id", "RAW_22_1234"],
-                "used twice",
+                &["truck", "1", "--name", "x", "--id", "raw_22_1234"],
+                "is called raw_22_1234 already",
             ),
         ] {
             let e = confirm(words)

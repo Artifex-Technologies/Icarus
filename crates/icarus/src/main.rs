@@ -3292,6 +3292,22 @@ fn obd_sweep(elm: &mut dyn Link, args: &Args, find: bool) -> Result<(), String> 
         .and_then(|v| icarus_obd::record::path(v).ok())
         .map(|p| icarus_obd::record::load_in(&p))
         .unwrap_or_default();
+    // where what answers goes, as placeholders in a set: a bench session's folder, else my library. One that cannot be read
+    // whole is said now: the record would not ask for what this finds again
+    let root = match icarus_obd::bench::session_folder() {
+        Some(r) => r?,
+        None => icarus_obd::moddata::user_dir().ok_or("no place for a module-data set")?,
+    };
+    let name = sweep::set_name(g.make.as_deref());
+    if root.join(&name).exists() {
+        let mend = |why: String| {
+            format!("{why}\nmend it, or move it away, first: what answers is written in its set (nothing was asked)")
+        };
+        let (_, _, unread) = icarus_obd::moddata::read_dir(&root.join(&name)).map_err(mend)?;
+        if let Some((file, why)) = unread.first() {
+            return Err(mend(format!("{file}: {why}")));
+        }
+    }
     icarus_obd::actuator::catch_interrupt_once();
     let stand_in = icarus_obd::link::Link::stand_in(elm).is_some();
     let mut pacer = icarus_obd::moddata::Pacer::real(stand_in);
@@ -3319,7 +3335,6 @@ fn obd_sweep(elm: &mut dyn Link, args: &Args, find: bool) -> Result<(), String> 
         report.modules.iter().map(|m| m.found.len()).sum::<usize>(),
         report.ended.as_deref().unwrap_or("modules done")
     ));
-    // what answered, as placeholders in a set: a bench session's folder, else my library
     let defs: Vec<_> = report
         .modules
         .iter()
@@ -3329,12 +3344,7 @@ fn obd_sweep(elm: &mut dyn Link, args: &Args, find: bool) -> Result<(), String> 
     if defs.is_empty() {
         return Ok(());
     }
-    let root = match icarus_obd::bench::session_folder() {
-        Some(r) => r?,
-        None => icarus_obd::moddata::user_dir().ok_or("no place for a module-data set")?,
-    };
-    let name = sweep::set_name(g.make.as_deref());
-    // what of it cannot be read is kept beside it (`write_set`), not lost
+    // read anew, since a value may have been named meanwhile; what of it cannot be read now is kept beside it (`write_set`)
     let existing = icarus_obd::moddata::read_dir(&root.join(&name))
         .ok()
         .map(|(set, mods, _)| (set, mods));

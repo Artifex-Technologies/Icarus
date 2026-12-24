@@ -908,7 +908,9 @@ pub fn proposals_dir() -> Option<PathBuf> {
         .map(|d| d.join("icarus/proposals"))
 }
 
+/// A file with anything else in it is not one Icarus wrote, and is left as it is.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct File {
     #[serde(default, rename = "proposal")]
     proposals: Vec<Proposal>,

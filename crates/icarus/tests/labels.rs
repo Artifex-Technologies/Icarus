@@ -320,3 +320,31 @@ fn a_proposal_is_listed_and_confirmed_into_the_set_its_reads_came_from() {
         "[[proposal]]\nplace = "
     );
 }
+
+/// A sweep whose set cannot be read whole asks nothing and leaves the file as it is: what it finds would go in that set, and
+/// the vehicle's record would not ask for it again.
+#[test]
+fn a_sweep_says_first_that_its_set_cannot_be_read() {
+    let home = icarus_obd::TestDir::new("labels-sweep-set");
+    let set = home.path().join("config/icarus/data/found-toyota");
+    std::fs::create_dir_all(&set).unwrap();
+    let whole = "format = 1\nname = \"found-toyota\"\nmake = \"toyota\"\n[source]\nfrom = \"identifier sweep\"\n";
+    for (file, text) in [
+        ("7E0.toml", "[module]\nkind = engine\n"),
+        ("set.toml", "name = found"),
+    ] {
+        std::fs::write(set.join("set.toml"), whole).unwrap();
+        std::fs::write(set.join(file), text).unwrap();
+        let o = icarus(
+            home.path(),
+            &["obd", "find", "7E0", "--make", "toyota", "--adapter", "sim"],
+        );
+        let said = out(&o);
+        assert!(!o.status.success() && said.contains("mend it"), "{said}");
+        assert!(
+            said.contains("nothing was asked") && !said.contains("7E0:"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read_to_string(set.join(file)).unwrap(), text);
+    }
+}

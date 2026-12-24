@@ -592,13 +592,15 @@ fn kept_proposals_keep_their_numbers_and_their_confirmation() {
     assert_eq!(load_in(dir.path(), "none"), Ok(vec![]));
     assert!(load_in(dir.path(), "../latest").is_err());
     let file = dir.path().join("latest.toml");
-    std::fs::write(&file, "[[proposal]]\nplace = ").unwrap();
-    let e = store_in(dir.path(), "latest", &[truck("a", "3")]).unwrap_err();
-    assert!(e.contains("move it away"), "{e}");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "[[proposal]]\nplace = "
-    );
+    let named_wrong = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("[[proposal]]", "[[proposals]]");
+    for text in ["[[proposal]]\nplace = ", &named_wrong] {
+        std::fs::write(&file, text).unwrap();
+        let e = store_in(dir.path(), "latest", &[truck("a", "3")]).unwrap_err();
+        assert!(e.contains("move it away"), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
 }
 
 /// ICA-129: the checklist's lock holds for what a command passes: no speed, or a speed above 0, locks the driver's screen.

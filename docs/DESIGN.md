@@ -1829,7 +1829,9 @@ is, since it may hold confirmed ones.
 
 What I name, lay out or confirm in a set Icarus made is mine, and stays: importing the capture again keeps those values
 (`moddata::keep_named`), a file I wrote comments in is kept beside the new one (`7E0.toml.before-1`), and so is one that
-cannot be read when a sweep or an import writes the set anew (`moddata::write_set`).
+cannot be read when an import writes the set anew (`moddata::write_set`). A sweep whose set cannot be read whole says so
+before it asks anything. A sweep's set is one per make (`found-toyota`), so for two vehicles of a make its name does not tell
+whose reads they were.
 
 The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
 (`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
