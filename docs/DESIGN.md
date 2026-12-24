@@ -1822,7 +1822,8 @@ reads were made with (a later run keeps the numbers: the same proposal for the s
 default. The value is added to the request its bytes answer, with the proposal's bytes and scaling (`labels::layout`), and
 checked and written as every naming is (`write_module`). Nothing compares it with the vehicle: it stays "not checked" until
 I have seen it match a gauge or the app and mark it so (`icarus obd data --check`). Its ID is one that no other set has for
-the module, nor any vehicle's checks, since a check goes by the module and the ID alone. Refused, with nothing written: a
+the module, nor any vehicle's checks: a check made before `module-data-checks.toml` was kept goes by the module and the ID
+alone (one made since stands only for the value's name, request, bytes and scaling then: `moddata::made_on`). Refused, with nothing written: a
 broadcast frame's proposal (nothing asks for it, so it belongs in no set), one read with another set of mine (it may be
 another vehicle's), bytes a named value covers already (so confirming twice adds nothing, and one whose value is gone can be
 confirmed again), and a set whose files are not Icarus's own (`capture::made_here`: a capture's, an adapter transcript's or

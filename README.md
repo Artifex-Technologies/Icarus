@@ -1392,6 +1392,10 @@ byte, so the modules behind one gateway (Toyota's 750) each keep their own; a mo
 beside the main file, which keeps the form an older Icarus reads: a fallback build still reads the vehicle's module
 data, without the modules behind a gateway. A main file from before reads as it did, every entry a module without one.
 
+A check stands for the value as it was when I made it: named as something else, or with its bytes or scaling laid out anew,
+it is not checked until I check it again. What it was is kept beside the state, in `Definitions/module-data-checks.toml`; a
+check from before that file stands.
+
 A set can hold several files for one module (the same request ID, address byte and answer ID: `700.toml`,
 `700_708.toml`), its variants, each for another version of the module. Only one of them is read: the one whose identity
 fingerprint matches what the module itself says. A file's `[module]` lists its fingerprints, any of which may match:

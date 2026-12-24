@@ -425,8 +425,8 @@ fn redecode(args: &Args) -> Result<(), String> {
     let loaded = moddata::load_set(&set, moddata::user_dir().as_deref(), &profiles)?;
     // what I marked as checked on the vehicle the recording is from, when its folder is known (ICA-277)
     let checked = match drivelog::trip::vehicle_dir_of(Some(path), &text) {
-        Some(d) => State::load(&d.join("Definitions/module-data.toml"))?.checked_values(),
-        None => Default::default(),
+        Some(d) => State::load(&d.join("Definitions/module-data.toml"))?,
+        None => State::default(),
     };
     let out_text = drive::redecode(&text, &loaded.modules, year, &checked)?;
     let out = match args.opt("out") {
