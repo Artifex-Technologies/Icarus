@@ -1760,6 +1760,9 @@ pub fn place(m: &ModuleDef) -> Place {
 /// (module, service, identifier): a request as the pacer and a vehicle's state (`State`, `module-data.toml`) key it.
 pub type Key = (Place, u8, u16);
 
+/// The values marked as checked on a vehicle (`State::checked_values`): each one's module and ID.
+pub type Checked = BTreeSet<(Place, String)>;
+
 /// The key of request `r` of module `m`.
 pub fn key(m: &ModuleDef, r: &RequestDef) -> Key {
     (place(m), r.service, r.ident)
@@ -1779,7 +1782,7 @@ fn place_label(p: Place) -> String {
 }
 
 /// Whether the source marks `r` unverified for this year (with the year unknown: when it marks any year).
-fn unverified(r: &RequestDef, year: Option<u16>) -> bool {
+pub(crate) fn unverified(r: &RequestDef, year: Option<u16>) -> bool {
     match year {
         Some(y) => !r.unverified.is_empty() && md::year_in(&r.unverified, y),
         None => !r.unverified.is_empty(),
@@ -2626,6 +2629,14 @@ impl State {
         self.values
             .iter()
             .find(|v| (v.module, v.ext) == at && v.id == id)
+    }
+
+    /// Every value `checked` finds.
+    pub fn checked_values(&self) -> Checked {
+        self.values
+            .iter()
+            .map(|v| ((v.module, v.ext), v.id.clone()))
+            .collect()
     }
 }
 

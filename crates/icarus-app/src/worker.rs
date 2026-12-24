@@ -2371,6 +2371,7 @@ fn start_recording(
                     c.scope,
                     Pacer::new(Instant::now, std::thread::sleep, never).with_gap(moddata::MIN_GAP),
                 )
+                .checked_on(&c.state)
                 .watching(&how.watch)
                 .watching_slow(&how.watch_slow),
             )

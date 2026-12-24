@@ -41,7 +41,7 @@
 use crate::derived::BARO_HOLD_S;
 use crate::elm::ObdError;
 use crate::link::Link;
-use crate::moddata::{self, Loaded, Outcome, Pacer, Place, Scope};
+use crate::moddata::{self, Loaded, Outcome, Pacer, Place, Scope, State};
 use crate::notify::Notifier;
 use crate::{drivelog, gps, j1979, prune};
 use icarus_core::moddata::{ModuleDef, RequestDef, Shown};
@@ -336,6 +336,8 @@ pub struct Modules {
     empty: Vec<bool>,
     /// What the gates kept out, in words (said once when the recording starts).
     pub left_out: Vec<String>,
+    /// The values marked as checked on this vehicle (`checked_on`).
+    checked: moddata::Checked,
 }
 
 impl Modules {
@@ -400,8 +402,16 @@ impl Modules {
             turn_last: false,
             gated,
             left_out,
+            checked: Default::default(),
         }
         .watching(WATCH_DEFAULT)
+    }
+
+    /// Takes the values marked as checked on this vehicle from its state: the file's `# unverified:` line does not name
+    /// them (ICA-277).
+    pub fn checked_on(mut self, state: &State) -> Modules {
+        self.checked = state.checked_values();
+        self
     }
 
     /// Reads requests carrying a value named by one of `watch` (`watched`) every sweep (ICA-218), the others in turn; an
@@ -1492,14 +1502,19 @@ impl Recorder {
         }
         let mut value_cols = Vec::new();
         if let Some(md) = &plan.modules {
+            let mut unsure = Vec::new();
             for i in 0..md.items.len() {
                 let (m, r) = md.item(i);
                 for v in r.values.iter().filter(|v| !v.hidden) {
                     value_cols.push((i, v.id.clone()));
                     names.push(value_name(m, r, &v.name, &v.unit));
+                    if not_known_right(m, r, &v.id, md.scope.year, &md.checked) {
+                        unsure.extend(names.last().cloned());
+                    }
                 }
             }
             head.push(module_line(md.set_name(), md.scope.year));
+            head.extend(drivelog::unverified_line(&unsure));
         }
         // the tune this drive ran on (ICA-113): the calibration IDs and verification numbers, never the VIN
         head.extend(
@@ -2062,6 +2077,18 @@ impl Recorder {
     }
 }
 
+/// Whether the value `id` of request `r` is not known to be right on the vehicle (ICA-277): its set marks it unverified for
+/// the model year, and it is not among those `checked` there.
+fn not_known_right(
+    m: &ModuleDef,
+    r: &RequestDef,
+    id: &str,
+    year: Option<u16>,
+    checked: &moddata::Checked,
+) -> bool {
+    moddata::unverified(r, year) && !checked.contains(&(moddata::place(m), id.to_string()))
+}
+
 /// The `# module data:` line: the set and the model year its answers were decoded for.
 fn module_line(set: &str, year: Option<u16>) -> String {
     format!(
@@ -2101,8 +2128,15 @@ fn split(line: &str) -> Vec<String> {
 
 /// A recording decoded again with `modules` (an improved set) for model year `year` (None: the year its `# module data:`
 /// line names): each module request's columns rebuilt from its raw answers, everything else kept as it was. A request
-/// the new set no longer has keeps its old columns. The new file's text; the old file is not touched.
-pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<String, String> {
+/// the new set no longer has keeps its old columns. The `# unverified:` line is made anew: a rebuilt column is in it when
+/// the new set marks its value so and it is not among those `checked` on the vehicle, a kept one when it was before
+/// (ICA-277). The new file's text; the old file is not touched.
+pub fn redecode(
+    text: &str,
+    modules: &[ModuleDef],
+    year: Option<u16>,
+    checked: &moddata::Checked,
+) -> Result<String, String> {
     let year = year.or_else(|| module_data_of(text).and_then(|m| m.1));
     let mut lines = text.lines();
     let mut head: Vec<String> = Vec::new();
@@ -2121,7 +2155,7 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
     struct Raw<'a> {
         col: usize,
         key: String,
-        req: Option<&'a RequestDef>,
+        req: Option<(&'a ModuleDef, &'a RequestDef)>,
     }
     let mut raws: Vec<Raw> = Vec::new();
     for (i, h) in header.iter().enumerate() {
@@ -2131,15 +2165,18 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
         let req = modules.iter().find_map(|m| {
             let label = m.module.label();
             let rest = key.strip_prefix(&label)?.strip_prefix(' ')?;
-            m.requests.iter().find(|r| {
-                r.label() == rest
-                    && match year {
-                        Some(y) if !r.years.is_empty() => {
-                            icarus_core::moddata::year_in(&r.years, y)
+            m.requests
+                .iter()
+                .find(|r| {
+                    r.label() == rest
+                        && match year {
+                            Some(y) if !r.years.is_empty() => {
+                                icarus_core::moddata::year_in(&r.years, y)
+                            }
+                            _ => true,
                         }
-                        _ => true,
-                    }
-            })
+                })
+                .map(|r| (m, r))
         });
         raws.push(Raw {
             col: i,
@@ -2165,9 +2202,11 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
         keep.push(i);
     }
     let mut names: Vec<String> = keep.iter().map(|i| header[*i].trim().to_string()).collect();
+    let mut unsure = drivelog::unverified_in(text);
+    unsure.retain(|n| names.contains(n));
     for r in &decoded {
         let (label, _) = label_of(&r.key).unwrap_or_default();
-        let req = r.req.unwrap();
+        let (m, req) = r.req.unwrap();
         for v in req.values.iter().filter(|v| !v.hidden) {
             let base = format!("{} ({label} {})", v.name, req.label());
             names.push(if v.unit.is_empty() {
@@ -2175,10 +2214,19 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
             } else {
                 format!("{base} [{}]", v.unit)
             });
+            if not_known_right(m, req, &v.id, year, checked) {
+                unsure.extend(names.last().cloned());
+            }
         }
     }
     names.extend(raws.iter().map(|r| header[r.col].trim().to_string()));
     let mut out = head;
+    out.retain(|l| !l.starts_with(drivelog::UNVERIFIED_HEAD));
+    let at = out
+        .iter()
+        .position(|l| l.starts_with("# module data:"))
+        .map_or(out.len(), |i| i + 1);
+    out.splice(at..at, drivelog::unverified_line(&unsure));
     out.push("# decoded again from its answers with an updated module-data set".into());
     out.push(drivelog::csv_header(&names));
     for l in lines {
@@ -2190,7 +2238,7 @@ pub fn redecode(text: &str, modules: &[ModuleDef], year: Option<u16>) -> Result<
         let mut cells: Vec<String> = vec![get(0).to_string()];
         cells.extend(keep.iter().map(|i| cell_text(&Cell::Text(get(*i).into()))));
         for r in &decoded {
-            let req = r.req.unwrap();
+            let (_, req) = r.req.unwrap();
             let data = icarus_core::moddata::parse_hex(get(r.col))
                 .ok()
                 .filter(|d| !d.is_empty());
@@ -2806,6 +2854,11 @@ mod tests {
         crate::TestDir::new(&format!("drive-{tag}"))
     }
 
+    /// Nothing marked as checked on the vehicle.
+    fn none() -> moddata::Checked {
+        Default::default()
+    }
+
     /// The simulated vehicle's built-in set, as used on it (no user folder, no home).
     fn sim_modules() -> Modules {
         let profiles = crate::vehicles::builtin();
@@ -3225,8 +3278,9 @@ mod tests {
                 hashes[0].starts_with("# adapter: ") && hashes[1] == "# vehicle: Made-up Truck"
             );
             assert!(hashes[2].starts_with("# module data: set "), "{hashes:?}");
-            assert_eq!(hashes[3], line);
-            assert!(hashes[4].starts_with("# began: "), "{hashes:?}");
+            assert!(hashes[3].starts_with("# unverified: "), "{hashes:?}");
+            assert_eq!(hashes[4], line);
+            assert!(hashes[5].starts_with("# began: "), "{hashes:?}");
             assert!(!text.contains(crate::sim::VIN), "never the VIN");
             let tag = crate::calibration::of_recording(&text).unwrap();
             assert_eq!(tag.short(), SIM);
@@ -3244,9 +3298,116 @@ mod tests {
         .unwrap();
         assert_eq!(c.recordings[0].tag, Some(format!("calibration {SIM}")));
         assert!(c.recording_line(1).contains(&format!("calibration {SIM}")));
-        let again = redecode(&text, &sim_modules().set.modules, None).unwrap();
+        let again = redecode(&text, &sim_modules().set.modules, None, &none()).unwrap();
         assert!(again.contains(&line), "decoded again, it still names it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-277: every part of a recording names the columns whose value is not known to be right on the vehicle, one I marked
+    /// as checked left out; a recording decoded again says it by the set it is decoded with; and one without the line (made
+    /// before it was written, or with nothing to name) marks nothing.
+    #[test]
+    fn a_recording_names_its_unverified_columns() {
+        let dir = scratch("unverified");
+        let engine = Arc::new(AtomicBool::new(true));
+        let e = engine.clone();
+        let car = SimCar::new().with_engine(Arc::new(move || e.load(Ordering::SeqCst)));
+        let mut elm = Elm::connect(Box::new(car)).unwrap();
+        let record = |elm: &mut Elm, sub: &str, checked: &State| {
+            let mut p = plan(elm, &dir.join(sub), true);
+            p.modules = Some(sim_modules().checked_on(checked));
+            let mut r = Recorder::start(p).unwrap();
+            // the engine off and on again starts the second part
+            for (t, on) in [
+                (0.0, true),
+                (0.5, true),
+                (1.0, false),
+                (1.5, true),
+                (2.0, true),
+            ] {
+                engine.store(on, Ordering::SeqCst);
+                r.sweep(elm, &[], t).unwrap();
+            }
+            let texts: Vec<String> = r
+                .close()
+                .unwrap()
+                .iter()
+                .map(|p| std::fs::read_to_string(p).unwrap())
+                .collect();
+            assert_eq!(texts.len(), 2);
+            texts
+        };
+        let all = sim_modules();
+        let year = all.scope.year;
+        // by the set's own marks: some of its columns, never all of them
+        let (mut unsure, mut sure) = (Vec::new(), Vec::new());
+        for i in 0..all.items.len() {
+            let (m, r) = all.item(i);
+            for v in r.values.iter().filter(|v| !v.hidden) {
+                let to = if moddata::unverified(r, year) {
+                    &mut unsure
+                } else {
+                    &mut sure
+                };
+                to.push((
+                    moddata::place(m),
+                    v.id.clone(),
+                    value_name(m, r, &v.name, &v.unit),
+                ));
+            }
+        }
+        assert!(unsure.len() > 1 && !sure.is_empty());
+        let texts = record(&mut elm, "none", &State::default());
+        for text in &texts {
+            let s = drivelog::series(text).unwrap();
+            assert_eq!(s.unverified.len(), unsure.len());
+            for (list, mark) in [(&unsure, drivelog::UNVERIFIED), (&sure, "")] {
+                for (_, _, name) in list {
+                    let c = s.names.iter().position(|n| n == name).unwrap();
+                    assert_eq!(s.mark(c), mark, "{name}");
+                }
+            }
+        }
+        // one checked on the vehicle is not named, the others still are
+        let mut state = State::default();
+        state.check(unsure[0].0, &unsure[0].1, None, "2026-12-23");
+        let texts = record(&mut elm, "one", &state);
+        let left = drivelog::unverified_in(&texts[0]);
+        assert_eq!(left.len(), unsure.len() - 1);
+        assert!(!left.contains(&unsure[0].2), "{left:?}");
+        // decoded again: by the new set's marks and the checks given, once, whatever the file said before
+        let modules = &all.set.modules;
+        let lines = |t: &str| {
+            t.lines()
+                .filter(|l| l.starts_with(drivelog::UNVERIFIED_HEAD))
+                .count()
+        };
+        let again = redecode(&texts[0], modules, None, &none()).unwrap();
+        assert_eq!(lines(&again), 1);
+        assert_eq!(drivelog::unverified_in(&again).len(), unsure.len());
+        let again = redecode(&texts[0], modules, None, &state.checked_values()).unwrap();
+        assert!(!drivelog::unverified_in(&again).contains(&unsure[0].2));
+        // a recording from before the line: nothing is marked, and decoded again it is
+        let old: String = texts[0]
+            .lines()
+            .filter(|l| !l.starts_with(drivelog::UNVERIFIED_HEAD))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(drivelog::series(&old).unwrap().unverified.is_empty());
+        let again = redecode(&old, modules, None, &none()).unwrap();
+        assert_eq!(drivelog::unverified_in(&again).len(), unsure.len());
+        // a request the new set lost keeps its columns, and what was said about them
+        let again = redecode(&texts[0], &modules[..1], None, &none()).unwrap();
+        for n in &left {
+            assert!(drivelog::unverified_in(&again).contains(n), "{n}");
+        }
+        // a set that marks nothing: no line at all
+        let mut plain = modules.clone();
+        for r in plain.iter_mut().flat_map(|m| &mut m.requests) {
+            r.unverified.clear();
+        }
+        let again = redecode(&texts[0], &plain, None, &none()).unwrap();
+        assert_eq!(lines(&again), 0);
     }
 
     /// ICA-44: standard and module columns side by side, the raw answers kept, and the file decoded again with a changed
@@ -3353,7 +3514,7 @@ mod tests {
         }
         let (_, modules, problems) = moddata::read_files(&files, "test").unwrap();
         assert!(problems.is_empty(), "{problems:?}");
-        let again = redecode(&text, &modules, None).unwrap();
+        let again = redecode(&text, &modules, None, &none()).unwrap();
         let s2 = drivelog::series(&again).unwrap();
         assert_eq!(s2.t, s.t, "the same rows");
         let k2 = s2.find(&["knock correction (700 22 1f01)"]).unwrap();
@@ -3376,7 +3537,13 @@ mod tests {
             1,
             "the old column replaced, not kept beside the new"
         );
-        assert!(redecode("time_s,\"Engine speed [rpm]\"\n0,700\n", &modules, None).is_err());
+        assert!(redecode(
+            "time_s,\"Engine speed [rpm]\"\n0,700\n",
+            &modules,
+            None,
+            &none()
+        )
+        .is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

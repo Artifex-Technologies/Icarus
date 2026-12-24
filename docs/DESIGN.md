@@ -993,7 +993,9 @@ needs. The rules it keeps:
   `drive::GPS_FIX_WAIT` (2 s) for a fix and no longer: a GPS missing or without a fix never holds a drive up, and the
   drive is recorded without positions.
 - **The header lines, in the order written:** `# adapter:`, `# stand-in:` (a stand-in only), `# vehicle:` (a named
-  vehicle), `# module data:` (with module data), `# calibration:` (when read), `# began:`, `# fuel:` (a vehicle with a
+  vehicle), `# module data:` (with module data), `# unverified:` (the columns, by name, whose module value its set marks unverified
+  and I had not marked as checked on the vehicle; `icarus logs derived` and the charts say it), `# calibration:` (when
+  read), `# began:`, `# fuel:` (a vehicle with a
   fuel log), `# gps:`, and in a second part and later `# part N of the drive that began in ...`. A `# fuel:` line worked
   out when a file is read (`fuel::with_line_at_read`) goes where the recorder writes it: before `# gps:`.
 - **Elevation** is recorded with latitude, longitude and GPS speed (`gps::COLUMNS`, GGA's height above mean sea level,
