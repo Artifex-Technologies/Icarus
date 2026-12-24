@@ -103,6 +103,18 @@ pub fn unrecorded(asks: &[VariantAsk]) -> Vec<String> {
         .collect()
 }
 
+/// A value that read as a number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumberRead {
+    pub name: String,
+    /// In the definition's own unit.
+    pub value: f64,
+    pub unit: String,
+    /// Not known to be right on this vehicle: its set marks it unverified (as it does a guess named by hand), and I have not
+    /// marked it checked.
+    pub unverified: bool,
+}
+
 /// One module's values as read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleValues {
@@ -111,9 +123,9 @@ pub struct ModuleValues {
     pub name: String,
     /// (value name, its reading with its unit, checked on this vehicle).
     pub values: Vec<(String, String, bool)>,
-    /// The values that read as a number: (value name, the number in the definition's own unit, that unit), for what needs
-    /// the number rather than its text (an odometer offered for the maintenance log).
-    pub numbers: Vec<(String, f64, String)>,
+    /// The values that read as a number, for what needs the number rather than its text (an odometer offered for the
+    /// maintenance log, the health check's misfire counts).
+    pub numbers: Vec<NumberRead>,
     /// What else happened: a request refused or unanswered, the module not reachable yet.
     pub notes: Vec<String>,
 }
@@ -401,7 +413,12 @@ fn read_with(
                         let checked = state.checked(moddata::place(m), &v.id).is_some();
                         mv.values.push((v.name.clone(), v.text(us), checked));
                         if let icarus_core::moddata::Shown::Number(x) = v.shown {
-                            mv.numbers.push((v.name.clone(), x, v.unit.clone()));
+                            mv.numbers.push(NumberRead {
+                                name: v.name.clone(),
+                                value: x,
+                                unit: v.unit.clone(),
+                                unverified: v.unverified && !checked,
+                            });
                         }
                     }
                 }
@@ -480,8 +497,23 @@ mod tests {
             all.modules.iter().any(|m| !m.numbers.is_empty()
                 && m.numbers
                     .iter()
-                    .all(|(n, _, _)| m.values.iter().any(|v| v.0 == *n))),
+                    .all(|n| m.values.iter().any(|v| v.0 == n.name))),
             "{all:?}"
+        );
+        // ICA-277: and whether it is not known to be right on this vehicle, as its text says it (unless I marked it checked)
+        let marks: Vec<(bool, bool)> = all
+            .modules
+            .iter()
+            .flat_map(|m| m.numbers.iter().map(move |n| (m, n)))
+            .map(|(m, n)| {
+                let v = m.values.iter().find(|v| v.0 == n.name).unwrap();
+                (n.unverified, v.1.contains("unverified") && !v.2)
+            })
+            .collect();
+        assert!(marks.iter().all(|(mark, said)| mark == said), "{all:?}");
+        assert!(
+            marks.contains(&(true, true)) && marks.contains(&(false, false)),
+            "{marks:?}"
         );
         let one = read(&mut elm, &profiles, Some("701"), false).unwrap();
         assert_eq!(one.modules.len(), 1);
