@@ -336,8 +336,8 @@ pub struct Modules {
     empty: Vec<bool>,
     /// What the gates kept out, in words (said once when the recording starts).
     pub left_out: Vec<String>,
-    /// The values marked as checked on this vehicle (`checked_on`).
-    checked: moddata::Checked,
+    /// This vehicle's state, for the values marked as checked on it (`checked_on`).
+    checked: State,
 }
 
 impl Modules {
@@ -410,7 +410,7 @@ impl Modules {
     /// Takes the values marked as checked on this vehicle from its state: the file's `# unverified:` line does not name
     /// them (ICA-277).
     pub fn checked_on(mut self, state: &State) -> Modules {
-        self.checked = state.checked_values();
+        self.checked = state.clone();
         self
     }
 
@@ -2084,9 +2084,9 @@ fn not_known_right(
     r: &RequestDef,
     id: &str,
     year: Option<u16>,
-    checked: &moddata::Checked,
+    checked: &State,
 ) -> bool {
-    moddata::unverified(r, year) && !checked.contains(&(moddata::place(m), id.to_string()))
+    moddata::unverified(r, year) && checked.checked(moddata::place(m), r, id).is_none()
 }
 
 /// The `# module data:` line: the set and the model year its answers were decoded for.
@@ -2135,7 +2135,7 @@ pub fn redecode(
     text: &str,
     modules: &[ModuleDef],
     year: Option<u16>,
-    checked: &moddata::Checked,
+    checked: &State,
 ) -> Result<String, String> {
     let year = year.or_else(|| module_data_of(text).and_then(|m| m.1));
     let mut lines = text.lines();
@@ -2855,8 +2855,8 @@ mod tests {
     }
 
     /// Nothing marked as checked on the vehicle.
-    fn none() -> moddata::Checked {
-        Default::default()
+    fn none() -> State {
+        State::default()
     }
 
     /// The simulated vehicle's built-in set, as used on it (no user folder, no home).
@@ -3349,11 +3349,7 @@ mod tests {
                 } else {
                     &mut sure
                 };
-                to.push((
-                    moddata::place(m),
-                    v.id.clone(),
-                    value_name(m, r, &v.name, &v.unit),
-                ));
+                to.push((i, v.id.clone(), value_name(m, r, &v.name, &v.unit)));
             }
         }
         assert!(unsure.len() > 1 && !sure.is_empty());
@@ -3370,7 +3366,8 @@ mod tests {
         }
         // one checked on the vehicle is not named, the others still are
         let mut state = State::default();
-        state.check(unsure[0].0, &unsure[0].1, None, "2026-12-23");
+        let (m, r) = all.item(unsure[0].0);
+        state.check(moddata::place(m), r, &unsure[0].1, None, "2026-12-23");
         let texts = record(&mut elm, "one", &state);
         let left = drivelog::unverified_in(&texts[0]);
         assert_eq!(left.len(), unsure.len() - 1);
@@ -3385,7 +3382,7 @@ mod tests {
         let again = redecode(&texts[0], modules, None, &none()).unwrap();
         assert_eq!(lines(&again), 1);
         assert_eq!(drivelog::unverified_in(&again).len(), unsure.len());
-        let again = redecode(&texts[0], modules, None, &state.checked_values()).unwrap();
+        let again = redecode(&texts[0], modules, None, &state).unwrap();
         assert!(!drivelog::unverified_in(&again).contains(&unsure[0].2));
         // a recording from before the line: nothing is marked, and decoded again it is
         let old: String = texts[0]

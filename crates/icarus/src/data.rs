@@ -1853,11 +1853,12 @@ impl Watch<'_> {
                     match o {
                         Outcome::Values(vs) if first => {
                             for v in vs {
-                                let checked = if state.checked(moddata::place(m), &v.id).is_some() {
-                                    "  (checked)"
-                                } else {
-                                    ""
-                                };
+                                let checked =
+                                    if state.checked(moddata::place(m), r, &v.id).is_some() {
+                                        "  (checked)"
+                                    } else {
+                                        ""
+                                    };
                                 println!("   {:<44} {}{checked}", v.name, v.text(us));
                             }
                         }
@@ -2432,16 +2433,16 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         // behind a gateway the module is named with its address byte ("750.2A"): its checks are its own
         let m = named_module(set, module)?;
         let label = m.module.label();
-        let v = m
+        let (r, v) = m
             .requests
             .iter()
-            .flat_map(|r| &r.values)
-            .find(|v| v.id.eq_ignore_ascii_case(id))
+            .flat_map(|r| r.values.iter().map(move |v| (r, v)))
+            .find(|(_, v)| v.id.eq_ignore_ascii_case(id))
             .ok_or(format!(
                 "{label} has no value {id} (icarus data {} --module {:X})",
                 set.set.name, m.module.tx
             ))?;
-        state.check(moddata::place(m), &v.id, args.opt("note"), &today());
+        state.check(moddata::place(m), r, &v.id, args.opt("note"), &today());
         state.save(path)?;
         println!(
             "{label} {} ({}) marked as checked on this vehicle ({})",

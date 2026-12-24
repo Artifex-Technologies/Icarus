@@ -1760,9 +1760,6 @@ pub fn place(m: &ModuleDef) -> Place {
 /// (module, service, identifier): a request as the pacer and a vehicle's state (`State`, `module-data.toml`) key it.
 pub type Key = (Place, u8, u16);
 
-/// The values marked as checked on a vehicle (`State::checked_values`): each one's module and ID.
-pub type Checked = BTreeSet<(Place, String)>;
-
 /// The key of request `r` of module `m`.
 pub fn key(m: &ModuleDef, r: &RequestDef) -> Key {
     (place(m), r.service, r.ident)
@@ -2278,8 +2275,9 @@ impl Pacer {
 // Per-vehicle state
 
 /// `module-data.toml` in a vehicle's `Definitions` folder: the set it uses, what each request did, the values checked;
-/// those of the modules behind a gateway in `module-data-gateway.toml` beside it (`GATEWAY_FILE`), and the files chosen
-/// for modules with several in `module-data-variants.toml` (`VARIANTS_FILE`).
+/// those of the modules behind a gateway in `module-data-gateway.toml` beside it (`GATEWAY_FILE`), the files chosen
+/// for modules with several in `module-data-variants.toml` (`VARIANTS_FILE`), and what each checked value was then in
+/// `module-data-checks.toml` (`CHECKS_FILE`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -2292,6 +2290,52 @@ pub struct State {
     /// The file I chose for each module with several in the set (variants, ICA-184), where its identity picked none.
     #[serde(default, rename = "variant")]
     pub variants: Vec<VariantChoice>,
+    /// What each value was when it was marked as checked (ICA-276); a mark from before this was kept has none.
+    #[serde(default, rename = "check")]
+    pub checks: Vec<CheckedAs>,
+}
+
+/// A value as it was when it was marked as checked (`[[check]]`, ICA-276).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedAs {
+    pub module: u32,
+    /// The module's address byte behind a gateway, as in `RequestState`.
+    #[serde(default)]
+    pub ext: Option<u8>,
+    pub id: String,
+    /// The value then, in the words of `made_on`.
+    pub value: String,
+}
+
+/// What a check stands for (ICA-276): the value's name, the request it is in, and how its bytes are read. Named as
+/// something else, laid out anew or in another request it is another value, and these words differ. Its ID, its place in
+/// the tree, its notes, its decimals and its limits are not part of it.
+fn made_on(r: &RequestDef, v: &ValueDef) -> String {
+    let mut o = format!(
+        "{}: {} byte {} bit {}, {} bits {}{}, (raw * {} + {}) / {} + {}",
+        v.name.trim(),
+        r.label(),
+        v.byte,
+        v.bit,
+        v.bits,
+        v.order.word(),
+        if v.signed { " signed" } else { "" },
+        v.mul,
+        v.bias,
+        v.div,
+        v.add
+    );
+    if !v.unit.is_empty() {
+        o += &format!(" {}", v.unit);
+    }
+    if v.kind != md::ValueKind::Number {
+        o += &format!(", {}", format!("{:?}", v.kind).to_lowercase());
+    }
+    for (raw, label) in &v.states {
+        o += &format!(", {raw} = {label}");
+    }
+    o
 }
 
 /// The file chosen for a module that has several in the vehicle's set (`[[variant]]`, ICA-184).
@@ -2373,7 +2417,8 @@ pub fn state_path(vin: Option<&str>) -> Result<Option<PathBuf>, String> {
 }
 
 /// The value IDs marked as checked (`State::check`) for the module at `at` on any of my vehicles or the simulated one. A
-/// mark names its value by the ID alone, so another value given one of these would be shown as checked too.
+/// mark from before ICA-276 names its value by the ID alone, so another value given one of these would be shown as
+/// checked too.
 pub fn checked_ids(at: Place) -> Vec<String> {
     crate::garage::vehicles()
         .into_iter()
@@ -2406,6 +2451,17 @@ pub fn variants_path(path: &Path) -> PathBuf {
     path.with_file_name(VARIANTS_FILE)
 }
 
+/// Beside a vehicle's `module-data.toml`, what each value marked as checked was then (ICA-276), those behind a gateway
+/// with their address byte. A file of its own for the reason `VARIANTS_FILE` is one.
+pub const CHECKS_FILE: &str = "module-data-checks.toml";
+
+/// The file beside the state at `path` that holds what its checks were made on (`CHECKS_FILE`).
+pub fn checks_path(path: &Path) -> PathBuf {
+    path.with_file_name(CHECKS_FILE)
+}
+
+const CHECKS_HEAD: &str = "# Icarus: what each value marked as checked on this vehicle was then: its name, its request, its bytes and scaling. A mark \
+     stands only for that.\n";
 const STATE_HEAD: &str =
     "# Icarus: what each module-data request did on this vehicle, and the values checked on it.\n";
 const VARIANTS_HEAD: &str =
@@ -2423,6 +2479,7 @@ impl State {
         s.variants.extend(g.variants);
         s.variants
             .extend(State::read(&variants_path(path))?.variants);
+        s.checks.extend(State::read(&checks_path(path))?.checks);
         Ok(s)
     }
 
@@ -2444,7 +2501,7 @@ impl State {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let (main, gateway, variants) = self.split();
+        let (main, gateway, variants, checks) = self.split();
         crate::vehicles::write_replacing(path, &main.to_toml())?;
         // a file beside it with nothing to keep is removed, so an emptied one leaves no stale entry
         let beside = |file: PathBuf, part: State, head: &str| {
@@ -2460,12 +2517,13 @@ impl State {
             }
         };
         beside(gateway_path(path), gateway, GATEWAY_HEAD)?;
-        beside(variants_path(path), variants, VARIANTS_HEAD)
+        beside(variants_path(path), variants, VARIANTS_HEAD)?;
+        beside(checks_path(path), checks, CHECKS_HEAD)
     }
 
     /// (the set and the entries of modules without an address byte, the entries of those behind a gateway, the variant
-    /// choices).
-    fn split(&self) -> (State, State, State) {
+    /// choices, what the checks were made on).
+    fn split(&self) -> (State, State, State, State) {
         let (gr, mr): (Vec<RequestState>, Vec<RequestState>) =
             self.requests.iter().cloned().partition(|r| r.ext.is_some());
         let (gv, mv): (Vec<ValueState>, Vec<ValueState>) =
@@ -2475,16 +2533,19 @@ impl State {
                 set: self.set.clone(),
                 requests: mr,
                 values: mv,
-                variants: Vec::new(),
+                ..State::default()
             },
             State {
-                set: None,
                 requests: gr,
                 values: gv,
-                variants: Vec::new(),
+                ..State::default()
             },
             State {
                 variants: self.variants.clone(),
+                ..State::default()
+            },
+            State {
+                checks: self.checks.clone(),
                 ..State::default()
             },
         )
@@ -2545,6 +2606,15 @@ impl State {
             if c.over_identity {
                 o += "over_identity = true\n";
             }
+        }
+        for c in &self.checks {
+            o += &format!(
+                "\n[[check]]\nmodule = 0x{:03X}\n{}id = {}\nvalue = {}\n",
+                c.module,
+                ext(c.ext),
+                q(&c.id),
+                q(&c.value)
+            );
         }
         o
     }
@@ -2612,8 +2682,17 @@ impl State {
             .collect()
     }
 
-    /// Marks a value of the module at `at` as checked by the owner.
-    pub fn check(&mut self, at: Place, id: &str, note: Option<&str>, today: &str) {
+    /// Marks the value `id` of request `r`, of the module at `at`, as checked by the owner: as it is read now (`made_on`).
+    pub fn check(&mut self, at: Place, r: &RequestDef, id: &str, note: Option<&str>, today: &str) {
+        self.checks
+            .retain(|c| !((c.module, c.ext) == at && c.id == id));
+        let v = r.values.iter().find(|v| v.id == id);
+        self.checks.extend(v.map(|v| CheckedAs {
+            module: at.0,
+            ext: at.1,
+            id: id.to_string(),
+            value: made_on(r, v),
+        }));
         self.values
             .retain(|v| !((v.module, v.ext) == at && v.id == id));
         self.values.push(ValueState {
@@ -2625,18 +2704,20 @@ impl State {
         });
     }
 
-    pub fn checked(&self, at: Place, id: &str) -> Option<&ValueState> {
+    /// The mark on the value `id` of request `r`, of the module at `at`: none when it was not checked, or was another value
+    /// when it was (`made_on`, ICA-276). A mark from before that was kept does not say, and stands.
+    pub fn checked(&self, at: Place, r: &RequestDef, id: &str) -> Option<&ValueState> {
+        let v = r.values.iter().find(|v| v.id == id)?;
+        let then = self
+            .checks
+            .iter()
+            .find(|c| (c.module, c.ext) == at && c.id == id);
+        if then.is_some_and(|c| c.value != made_on(r, v)) {
+            return None;
+        }
         self.values
             .iter()
             .find(|v| (v.module, v.ext) == at && v.id == id)
-    }
-
-    /// Every value `checked` finds.
-    pub fn checked_values(&self) -> Checked {
-        self.values
-            .iter()
-            .map(|v| ((v.module, v.ext), v.id.clone()))
-            .collect()
     }
 }
 
@@ -2674,6 +2755,14 @@ mod tests {
 
     fn sim_set() -> Loaded {
         load_set("sim", None, &crate::vehicles::builtin()).unwrap()
+    }
+
+    /// The simulated transmission's request that holds its fluid temperature (`SIM_ATF`).
+    fn atf_request() -> RequestDef {
+        let set = sim_set();
+        let holds = |r: &&RequestDef| r.values.iter().any(|v| v.id == "SIM_ATF");
+        let m = set.module(0x701).unwrap();
+        m.requests.iter().find(holds).unwrap().clone()
     }
 
     fn sim_scope() -> Scope {
@@ -4494,7 +4583,10 @@ mod tests {
             s.refused_keys(),
             BTreeSet::from([((0x700, None), 0x22, 0x1F03)])
         );
-        assert!(s.checked((0x701, None), "SIM_ATF").is_some());
+        // a mark from before ICA-276 does not say what the value was then: it stands
+        assert!(s
+            .checked((0x701, None), &atf_request(), "SIM_ATF")
+            .is_some());
         s.save(&path).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -4562,8 +4654,10 @@ mod tests {
             &Outcome::Values(vec![]),
             today,
         );
-        s.check((0x701, None), "SIM_ATF", None, today);
-        s.check((0x750, Some(0x2A)), "TID_1", Some("matched"), today);
+        s.check((0x701, None), &atf_request(), "SIM_ATF", None, today);
+        let mut tire = atf_request();
+        tire.values[0].id = "TID_1".into();
+        s.check((0x750, Some(0x2A)), &tire, "TID_1", Some("matched"), today);
         let path = crate::test_home().join("ica228-split/Definitions/module-data.toml");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         s.save(&path).unwrap();
@@ -4638,6 +4732,7 @@ mod tests {
         assert!(s.record((engine, 0x21, 0x04), &Outcome::Short(2), "2026-11-14"));
         s.check(
             (0x701, None),
+            &atf_request(),
             "SIM_ATF",
             Some("matched the gauge"),
             "2026-11-14",
@@ -4651,7 +4746,7 @@ mod tests {
         let back: State = toml::from_str(&text).unwrap();
         assert_eq!(back, s);
         assert_eq!(
-            back.checked((0x701, None), "SIM_ATF")
+            back.checked((0x701, None), &atf_request(), "SIM_ATF")
                 .unwrap()
                 .note
                 .as_deref(),
@@ -5153,6 +5248,82 @@ mod tests {
         let refused = gate(&mut imp.modules, &gates);
         assert_eq!(refused.len(), 2);
         assert!(imp.modules.iter().all(|m| m.requests.is_empty()));
+    }
+
+    /// ICA-276: a check stands for the value as it was then: its name, its request, its bytes and scaling. Laid out anew, or
+    /// named as something else under the same ID, it is not checked until it is checked again; its notes, limits and
+    /// decimals change nothing. What it was is kept in a file of its own (`CHECKS_FILE`), so an older Icarus reads the
+    /// others as before; a mark from before that file stands.
+    #[test]
+    fn a_check_stands_only_for_the_value_it_was_made_on() {
+        fn atf(r: &mut RequestDef) -> &mut ValueDef {
+            r.values.iter_mut().find(|v| v.id == "SIM_ATF").unwrap()
+        }
+        let path = crate::test_home().join("ica276/Definitions/module-data.toml");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let (at, behind) = ((0x701, None), (0x750, Some(0x2A)));
+        let r = atf_request();
+        let mut s = State::default();
+        s.check(at, &r, "SIM_ATF", Some("matched the gauge"), "2026-12-23");
+        s.check(behind, &r, "SIM_ATF", None, "2026-12-23");
+        s.save(&path).unwrap();
+        for f in [path.clone(), gateway_path(&path)] {
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert!(
+                text.contains("SIM_ATF") && !text.contains("[[check]]"),
+                "{text}"
+            );
+        }
+        let mut s = State::load(&path).unwrap();
+        assert_eq!(s.checks.len(), 2);
+        assert!(s.checked(at, &r, "SIM_ATF").is_some());
+        assert!(s.checked(behind, &r, "SIM_ATF").is_some());
+        assert!(s.checked(at, &r, "SIM_OUT").is_none(), "never checked");
+        assert!(s.checked((0x700, None), &r, "SIM_ATF").is_none());
+        let mut same = r.clone();
+        let v = atf(&mut same);
+        (v.note, v.about, v.path) = ("a note".into(), "about".into(), "Oil".into());
+        (v.decimals, v.min, v.max) = (Some(1), Some(-40.0), Some(200.0));
+        assert!(s.checked(at, &same, "SIM_ATF").is_some());
+        type Change = (&'static str, fn(&mut RequestDef));
+        let others: [Change; 14] = [
+            ("name", |r| atf(r).name = "engine oil temperature".into()),
+            ("request", |r| r.ident += 1),
+            ("byte", |r| atf(r).byte += 1),
+            ("bit", |r| atf(r).bit = 1),
+            ("bits", |r| atf(r).bits = 16),
+            ("order", |r| atf(r).order = md::Order::LsbBytes),
+            ("sign", |r| atf(r).signed = true),
+            ("mul", |r| atf(r).mul = 0.5),
+            ("bias", |r| atf(r).bias = 1.0),
+            ("div", |r| atf(r).div = 2.0),
+            ("add", |r| atf(r).add = -50.0),
+            ("unit", |r| atf(r).unit = "°F".into()),
+            ("kind", |r| atf(r).kind = md::ValueKind::Hex),
+            ("states", |r| {
+                atf(r).states.insert("0".into(), "cold".into());
+            }),
+        ];
+        for (what, change) in others {
+            let mut r = r.clone();
+            change(&mut r);
+            assert!(s.checked(at, &r, "SIM_ATF").is_none(), "{what}");
+            // checked again as it is now: that one is, and the one before it no longer
+            let mut again = s.clone();
+            again.check(at, &r, "SIM_ATF", None, "2026-12-24");
+            assert_eq!(again.checks.len(), 2, "{what}");
+            assert!(again.checked(at, &r, "SIM_ATF").is_some(), "{what}");
+            assert!(again.checked(at, &same, "SIM_ATF").is_none(), "{what}");
+            assert!(again.checked(behind, &same, "SIM_ATF").is_some(), "{what}");
+        }
+        // with nothing kept of what they were, the file is gone and the marks stand for any layout, as before
+        s.checks.clear();
+        s.save(&path).unwrap();
+        assert!(!checks_path(&path).exists());
+        let s = State::load(&path).unwrap();
+        atf(&mut same).add = -50.0;
+        assert!(s.checked(at, &same, "SIM_ATF").is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     /// ICA-184: the files chosen for a vehicle's modules are kept in a file of their own beside its state
