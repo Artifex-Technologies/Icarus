@@ -517,6 +517,12 @@ mod tests {
         let o = live_offer(Some(135_603.3), None).unwrap();
         assert_eq!(o.miles, 84_260);
         assert!(o.from.contains("A6"));
+        let read = |name: &str, value: f64, unit: &str| icarus_obd::vehicledata::NumberRead {
+            name: name.into(),
+            value,
+            unit: unit.into(),
+            unverified: true,
+        };
         // from the reading's number and unit, whatever marks its text carries
         let vv = icarus_obd::vehicledata::VehicleValues {
             set: "made-up".into(),
@@ -531,8 +537,8 @@ mod tests {
                     ("Odometer".into(), "84213 mi (unverified)".into(), false),
                 ],
                 numbers: vec![
-                    ("Coolant".into(), 88.0, "°C".into()),
-                    ("Odometer".into(), 84_213.0, "mi".into()),
+                    read("Coolant", 88.0, "°C"),
+                    read("Odometer", 84_213.0, "mi"),
                 ],
                 notes: vec![],
             }],
@@ -540,7 +546,7 @@ mod tests {
         let o = live_offer(None, Some(&vv)).unwrap();
         assert_eq!((o.miles, o.from.contains("7E0")), (84_213, true));
         let mut unchecked = vv.clone();
-        unchecked.modules[0].numbers[1].2 = String::new();
+        unchecked.modules[0].numbers[1].unit = String::new();
         assert_eq!(
             live_offer(None, Some(&unchecked)),
             None,

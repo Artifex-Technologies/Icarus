@@ -97,8 +97,20 @@ impl Trim {
 /// One misfire count.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Misfire {
+    /// What it counts; a module value not known to be right on this vehicle says so at its end (`UNVERIFIED`).
     pub name: String,
     pub count: f64,
+}
+
+/// What ends the name of a count that is not known to be right on this vehicle: a guess named by hand, or a value its set
+/// marks unverified, that I have not marked checked.
+const UNVERIFIED: &str = " (unverified)";
+
+impl Misfire {
+    /// Its name without the mark: the same count before and after it was checked.
+    fn counts(&self) -> &str {
+        self.name.strip_suffix(UNVERIFIED).unwrap_or(&self.name)
+    }
 }
 
 /// One health check, as the history keeps it.
@@ -385,11 +397,12 @@ pub fn check(
     if let Some(v) = module_values {
         for m in &v.modules {
             // the number in the definition's own unit, so a count is told by its unit, not by its text
-            for (name, count, unit) in &m.numbers {
-                if is_misfire_count(name, unit) {
+            for n in &m.numbers {
+                if is_misfire_count(&n.name, &n.unit) {
+                    let mark = if n.unverified { UNVERIFIED } else { "" };
                     c.entry.misfires.push(Misfire {
-                        name: format!("{} {name}", m.label),
-                        count: *count,
+                        name: format!("{} {}{mark}", m.label, n.name),
+                        count: n.value,
                     });
                 }
             }
@@ -640,7 +653,7 @@ pub fn compare(now: &Entry, history: &[Entry]) -> Vec<Said> {
         let before = baseline(history, |e| {
             e.misfires
                 .iter()
-                .find(|x| x.name == m.name)
+                .find(|x| x.counts() == m.counts())
                 .map(|x| x.count)
         });
         let text = match before {
@@ -1102,6 +1115,13 @@ mod tests {
         ] {
             assert!(!is_misfire_count(name, unit), "{name} ({unit})");
         }
+        let read =
+            |name: &str, value: f64, unit: &str, unverified| crate::vehicledata::NumberRead {
+                name: name.into(),
+                value,
+                unit: unit.into(),
+                unverified,
+            };
         let values = crate::vehicledata::VehicleValues {
             set: "t".into(),
             attribution: String::new(),
@@ -1112,9 +1132,10 @@ mod tests {
                 name: "engine".into(),
                 values: vec![],
                 numbers: vec![
-                    ("Misfire RPM".into(), 850.0, "rpm".into()),
-                    ("Misfire Load".into(), 31.0, "%".into()),
-                    ("Cylinder 2 misfire count".into(), 4.0, String::new()),
+                    read("Misfire RPM", 850.0, "rpm", false),
+                    read("Misfire Load", 31.0, "%", false),
+                    read("Cylinder 2 misfire count", 4.0, "", false),
+                    read("Misfire count", 60.0, "", true),
                 ],
                 notes: vec![],
             }],
@@ -1128,10 +1149,39 @@ mod tests {
             .collect();
         assert_eq!(
             from_data,
-            [&Misfire {
-                name: "7E0 Cylinder 2 misfire count".into(),
-                count: 4.0
-            }]
+            [
+                &Misfire {
+                    name: "7E0 Cylinder 2 misfire count".into(),
+                    count: 4.0
+                },
+                // ICA-277: a guess, or a value its set marks unverified, says so, here and in the history
+                &Misfire {
+                    name: "7E0 Misfire count (unverified)".into(),
+                    count: 60.0
+                }
+            ]
+        );
+        // the same count before and after it was checked (and as an older Icarus kept it, without the mark)
+        let kept = |name: &str| Misfire {
+            name: name.into(),
+            count: 1.0,
+        };
+        assert_eq!(
+            kept("7E0 Misfire count (unverified)").counts(),
+            kept("7E0 Misfire count").counts()
+        );
+        let mut before = c.entry.clone();
+        before.when = "2026-12-01 08:00".into();
+        for m in &mut before.misfires {
+            m.name = m.counts().to_string();
+        }
+        before.misfires.last_mut().unwrap().count = 2.0;
+        let said = compare(&c.entry, &[before]);
+        assert!(
+            said.iter().any(|s| s
+                .text
+                .contains("7E0 Misfire count (unverified): rose from 2 to 60")),
+            "{said:?}"
         );
     }
 

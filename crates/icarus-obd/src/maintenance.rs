@@ -835,11 +835,12 @@ pub fn offers_in(
 ) -> (Vec<Offer>, Vec<String>) {
     let (mut offers, mut notes) = (vec![], vec![]);
     for mv in &vv.modules {
-        for (name, v, unit) in &mv.numbers {
+        for n in &mv.numbers {
+            let (name, v, unit) = (&n.name, n.value, &n.unit);
             if !name.to_lowercase().contains("odometer") {
                 continue;
             }
-            match miles_of(*v, unit) {
+            match miles_of(v, unit) {
                 Some(miles) => offers.push(Offer {
                     miles,
                     from: format!("{name} ({}, the set {}{read_where})", mv.label, vv.set),
