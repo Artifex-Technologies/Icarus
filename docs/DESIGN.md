@@ -1812,7 +1812,28 @@ while the speed is above 0 or not given, a passenger may mark a drive step, and 
 a DBC file and counts what it names, labels each unnamed byte of a run kept by `obd suggest` (`label_reads`: features,
 scaling guesses, `propose`) and maps a candump or ASC capture's broadcast frames (`map_frames`, by the DBC's names where it
 has them); every result is shown with its evidence and stored unverified (`store_in`). Nothing is written into a vehicle's
-profile, nothing is sent to a vehicle, and confirming a proposal stays a step I type (ICA-73, not built). The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
+profile, and nothing is sent to a vehicle.
+
+Confirming one is a step I type. `icarus data proposals` lists what is kept, numbered, each with the module-data set its
+reads were made with (a later run keeps the numbers: the same proposal for the same set is replaced where it stands), and
+`icarus data confirm SET N --name TEXT` writes number N into that set: the name typed is the confirmation, and there is no
+default. The value is added to the request its bytes answer, with the proposal's bytes and scaling (`labels::layout`), and
+checked and written as every naming is (`write_module`). Nothing compares it with the vehicle: it stays "not checked" until
+I have seen it match a gauge or the app and mark it so (`icarus obd data --check`). Its ID is one that no other set has for
+the module, nor any vehicle's checks, since a check goes by the module and the ID alone. Refused, with nothing written: a
+broadcast frame's proposal (nothing asks for it, so it belongs in no set), one read with another set of mine (it may be
+another vehicle's), bytes a named value covers already (so confirming twice adds nothing, and one whose value is gone can be
+confirmed again), and a set whose files are not Icarus's own (`capture::made_here`: a capture's, an adapter transcript's or
+the identifier sweep's are; a database's or a hand-written one's are not). A proposals file that cannot be read is left as it
+is, since it may hold confirmed ones.
+
+What I name, lay out or confirm in a set Icarus made is mine, and stays: importing the capture again keeps those values
+(`moddata::keep_named`), a file I wrote comments in is kept beside the new one (`7E0.toml.before-1`), and so is one that
+cannot be read when an import writes the set anew (`moddata::write_set`). A sweep whose set cannot be read whole says so
+before it asks anything. A sweep's set is one per make (`found-toyota`), so for two vehicles of a make its name does not tell
+whose reads they were.
+
+The design is: an identifier the sweep found needs a label without another tool. On top of typed marks
 (`obd suggest`, ICA-89) and rules-first naming at r >= 0.98 (`naming.rs`, ICA-7) it adds per-field features (how often a
 field changes, only rising or falling, a counter by a fixed step that wraps, zero while the engine is off, the lag at which it
 follows a standard value), scaling guesses checked against the standard values (x-40 as degrees C or F, rpm as x/4, km/h or
@@ -1823,8 +1844,8 @@ passive mapping of broadcast frames, with a DBC file I downloaded myself (`icaru
 at runtime from my own copy only, outside any repository, after its license is checked (whole SPDX identifiers; a license
 file counts only in its own folder or up to the project's root and only when it names opendbc), never bundled. Every result is a
 proposal with its evidence, marked "unverified", kept in the state folder (`~/.local/state/icarus/proposals`), never in the
-repository or a vehicle profile; one made from a DBC names the file's name and SHA-256, never its folder, as its source. It stays unverified until I confirm it
-(ICA-73), and Norn ranks only the ambiguous ones (ICA-72); neither is built yet. Nothing there sends a request.
+repository or a vehicle profile; one made from a DBC names the file's name and SHA-256, never its folder, as its source. It stays unverified until I confirm it; confirming in the window (ICA-73) and Norn's ranking of the
+ambiguous ones (ICA-72) are not built yet. Nothing there sends a request.
 
 The simulated vehicle answers all four reads with made-up content: each module's info types, the codes each UDS
 module can set, more identification values at the cluster (one holding the VIN, one behind security access), and at

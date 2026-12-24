@@ -18,12 +18,11 @@ icarus data obdlink --sample                                             # the i
 ```
 
 `btlog` and `buslog` read any kind of capture (the format is told by its first bytes), an adapter transcript in text
-included. `--name SET` names the set (else
-it is named after the file), `--dry-run` writes no set (the transcript is still written when asked for), `--replace`
-replaces a set of that name, `--transcript -` prints the CSV on stdout (and everything else on stderr, so the CSV can be
-redirected on its own). Captures up to 256 MiB are read. Without `--make`, the make comes from a VIN in the capture
-when there is one (and the set takes its model year); with neither, the set names no make, and the gates refuse every
-module of unknown kind (it could be the airbag module).
+included. `--name SET` names the set (else it is named after the file), `--dry-run` writes no set (the transcript is still
+written when asked for), `--replace` replaces a set of that name (the values I named in it stay), `--transcript -` prints
+the CSV on stdout (and everything else on stderr, so the CSV can be redirected on its own). Captures up to 256 MiB are read.
+Without `--make`, the make comes from a VIN in the capture when there is one (and the set takes its model year); with
+neither, the set names no make, and the gates refuse every module of unknown kind (it could be the airbag module).
 
 ## Capturing an iPhone's Bluetooth on Linux
 

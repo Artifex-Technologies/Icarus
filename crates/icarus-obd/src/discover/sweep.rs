@@ -877,7 +877,7 @@ pub fn placeholders(m: &ModuleAddr, found: &[Found]) -> Option<ModuleDef> {
 }
 
 /// The set for what was found: `existing` (the set's earlier files, read back) with the new placeholders added to their
-/// modules, requests already there kept as they are.
+/// modules, requests already there kept as they are, and its attribution saying how many are named by hand now.
 pub fn set_of(
     name: &str,
     make: Option<&str>,
@@ -885,7 +885,7 @@ pub fn set_of(
     existing: Option<(SetInfo, Vec<ModuleDef>)>,
     found: Vec<ModuleDef>,
 ) -> icarus_core::moddata::Imported {
-    let (set, mut modules) = existing.unwrap_or_else(|| {
+    let (mut set, mut modules) = existing.unwrap_or_else(|| {
         (
             SetInfo {
                 format: icarus_core::moddata::FORMAT,
@@ -894,7 +894,7 @@ pub fn set_of(
                 models: vec![],
                 years: vec![],
                 source: Source {
-                    from: "hand".into(),
+                    from: icarus_core::moddata::capture::SWEEP.into(),
                     file: String::new(),
                     sha256: String::new(),
                     imported: today.into(),
@@ -923,6 +923,12 @@ pub fn set_of(
             }
             None => modules.push(new),
         }
+    }
+    let (named, total) = icarus_core::moddata::capture::naming_counts(&modules);
+    if let Some(now) =
+        icarus_core::moddata::capture::attribution_named(&set.source.attribution, named, total)
+    {
+        set.source.attribution = now;
     }
     icarus_core::moddata::Imported {
         set: Some(set),

@@ -78,7 +78,7 @@ pub struct SetInfo {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
-    /// "OBDb", "ABRP", "DDT2000", "opendbc", "Icarus" (built in) or "hand".
+    /// "OBDb", "ABRP", "DDT2000", "opendbc", "Icarus" (built in), "hand", or what Icarus made it from (`capture::made_here`).
     pub from: String,
     #[serde(default)]
     pub file: String,

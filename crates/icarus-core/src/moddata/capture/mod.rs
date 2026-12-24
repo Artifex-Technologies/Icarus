@@ -33,24 +33,66 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const ATTRIBUTION: &str =
     "learned from a capture of another tool: values unnamed and not verified";
 
-/// The attribution of a set learned from a capture as its values get named by hand (`icarus data name`, ICA-61): `named`
-/// of the `total` values a capture made (its placeholders and the values named from them). Naming is not checking: the set
-/// still says its values are not verified.
-pub fn attribution_named(named: usize, total: usize) -> String {
-    if named == 0 {
-        ATTRIBUTION.into()
-    } else if named >= total {
-        "learned from a capture of another tool: values named by hand, not verified".into()
-    } else {
-        format!(
-            "learned from a capture of another tool: {named} of {total} values named by hand, the rest unnamed; not verified"
-        )
+/// How the attribution of a set learned from a capture begins, and of one its own identifier sweep found (`icarus obd
+/// discover`, `find`).
+const CAPTURED: &str = "learned from a capture of another tool";
+const SWEPT: &str = "found by Icarus's identifier sweep (ICA-126)";
+
+/// The attribution `now` of a set Icarus made from answers, brought up to date as its values get named by hand (`icarus
+/// data name`, ICA-61): `named` of the `total` values it was made with (its placeholders and the values named from them).
+/// Naming is not checking: the set still says its values are not verified. None for any other attribution, and for one with
+/// words of mine in it: those are kept.
+pub fn attribution_named(now: &str, named: usize, total: usize) -> Option<String> {
+    let (head, said) = [CAPTURED, SWEPT]
+        .into_iter()
+        .find_map(|h| Some((h, now.strip_prefix(h)?.strip_prefix(": ")?)))?;
+    let counts = |s: &str| {
+        s.split_once(" of ")
+            .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok())
+    };
+    let icarus_said = matches!(
+        said,
+        "values unnamed and not verified" | "values named by hand, not verified"
+    ) || said
+        .strip_suffix(" values named by hand, the rest unnamed; not verified")
+        .is_some_and(counts);
+    if !icarus_said {
+        return None;
     }
+    Some(if named == 0 {
+        format!("{head}: values unnamed and not verified")
+    } else if named >= total {
+        format!("{head}: values named by hand, not verified")
+    } else {
+        format!("{head}: {named} of {total} values named by hand, the rest unnamed; not verified")
+    })
 }
 
-/// Whether a set's attribution is one a capture wrote (and so may be brought up to date): a hand-written one is kept.
-pub fn is_capture_attribution(a: &str) -> bool {
-    a.starts_with("learned from a capture of another tool:")
+/// Whether Icarus made this set's files itself, from the answers in a capture, an adapter's transcript or its own identifier
+/// sweep ("hand", with the sweep's own words, before 2026-12-23): only such a set's values are laid out by `icarus data
+/// name`. The files of one imported from a database are its source's, and those of one written by hand are the writer's.
+pub fn made_here(s: &Source) -> bool {
+    matches!(
+        s.from.as_str(),
+        "Bluetooth capture" | "bus capture" | "adapter transcript" | SWEEP
+    ) || s.from == "hand"
+        && s.attribution
+            .strip_prefix(SWEPT)
+            .is_some_and(|r| r.starts_with(':'))
+}
+
+/// `source.from` of a set found by Icarus's identifier sweep.
+pub const SWEEP: &str = "identifier sweep";
+
+/// Whether `v` is a placeholder still: an answer's raw bytes, as a capture or a sweep left them, that nobody has named, here or
+/// in the names kept beside the set. Its note says so in these words (a database's may say "not named" of something else).
+pub fn placeholder(v: &ValueDef) -> bool {
+    v.note.contains("not named, not checked") && !named_by_hand(v)
+}
+
+/// Whether `v` was named by hand (`icarus data name`, `icarus data confirm`), as its note says.
+pub fn named_by_hand(v: &ValueDef) -> bool {
+    v.note.contains("named by hand")
 }
 
 /// A capture's values in these modules: (named by hand, all of them). A placeholder's note says "not named, not checked";
@@ -63,10 +105,10 @@ pub fn naming_counts(modules: &[ModuleDef]) -> (usize, usize) {
         .flat_map(|m| &m.requests)
         .flat_map(|r| &r.values)
     {
-        if v.note.contains("named by hand") {
+        if named_by_hand(v) {
             named += 1;
             total += 1;
-        } else if v.note.contains("not named, not checked") {
+        } else if placeholder(v) {
             total += 1;
         }
     }
@@ -1327,6 +1369,66 @@ pub fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A placeholder says so in its own words; a database's note about another thing does not make its value one.
+    #[test]
+    fn a_note_that_says_not_named_of_something_else_is_no_placeholder() {
+        let of = |note: &str| {
+            let mut v = ValueDef::new("X", "X", 0, 8);
+            v.note = note.into();
+            placeholder(&v)
+        };
+        assert!(of(
+            "found by Icarus's identifier sweep: not named, not checked; answered 4 byte(s)"
+        ));
+        assert!(!of("so it is not named like the standard value"));
+        assert!(!of("named by hand on 2026-12-23; not checked"));
+        // a name kept beside the set's files is put on after what the note said
+        assert!(!of(
+            "not named, not checked; named by hand on 2026-12-20 (was \"22 1234\")"
+        ));
+    }
+
+    /// Only what Icarus wrote is brought up to date: an attribution with words of mine in it stays as it is, and the set is
+    /// still one Icarus made.
+    #[test]
+    fn an_attribution_with_words_of_mine_is_kept() {
+        let here = |from: &str, attribution: &str| {
+            made_here(&Source {
+                from: from.into(),
+                attribution: attribution.into(),
+                ..Default::default()
+            })
+        };
+        for head in [CAPTURED, SWEPT] {
+            for said in [
+                "values unnamed and not verified",
+                "3 of 12 values named by hand, the rest unnamed; not verified",
+                "values named by hand, not verified",
+            ] {
+                let now = attribution_named(&format!("{head}: {said}"), 1, 2);
+                assert_eq!(
+                    now,
+                    Some(format!(
+                        "{head}: 1 of 2 values named by hand, the rest unnamed; not verified"
+                    ))
+                );
+            }
+            for said in [
+                "values unnamed and not verified. 22 1F06 byte 3 matched the gauge",
+                "mine",
+                "some of 12 values named by hand, the rest unnamed; not verified",
+            ] {
+                let attribution = format!("{head}: {said}");
+                assert_eq!(attribution_named(&attribution, 1, 2), None, "{said}");
+                assert!(here("bus capture", &attribution));
+                // a sweep's set said "hand" once; a capture's never did, so one that does is mine
+                assert_eq!(here("hand", &attribution), head == SWEPT);
+                assert!(!here("OBDb", &attribution));
+            }
+        }
+        assert!(here(SWEEP, "my own notes") && !here("hand", "my own notes"));
+    }
 
     /// A value that holds a VIN-shaped run (17 or more capitals and digits, without I, O and Q) has that run masked
     /// and the rest left; a shorter run, and one with a letter a VIN cannot hold, stay as they are.

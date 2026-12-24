@@ -1523,12 +1523,12 @@ fn read_standard(
     }
 }
 
-/// The bytes a request's named values cover: (first byte, count). A capture's placeholder (its note says "not named") names
+/// The bytes a request's named values cover: (first byte, count). A capture's placeholder (`capture::placeholder`) names
 /// nothing.
 pub fn named_bytes(r: &RequestDef) -> Vec<(usize, usize)> {
     r.values
         .iter()
-        .filter(|v| !v.note.contains("not named"))
+        .filter(|v| !icarus_core::moddata::capture::placeholder(v))
         .map(|v| {
             let bits = v.bit as usize + v.bits as usize;
             (v.byte, bits.div_ceil(8).max(1))
@@ -1692,6 +1692,8 @@ pub fn reads_text(s: &Session, set: &str) -> String {
 /// A session read back from a file, and how many of its lines were not read (not a row, or a row of nothing compared).
 #[derive(Debug, Default)]
 pub struct ReadBack {
+    /// The module-data set the run was read with, as its first line says ("" for a capture's transcript).
+    pub set: String,
     pub session: Session,
     pub skipped: usize,
 }
@@ -1711,7 +1713,14 @@ pub fn read_reads(text: &str) -> Result<ReadBack, String> {
         let line = line.trim_end_matches('\r');
         if let Some(c) = line.strip_prefix('#') {
             let c = c.trim();
-            if let Some(n) = c.strip_prefix("named:") {
+            if let Some(set) = line
+                .strip_prefix(READS_HEAD)
+                .and_then(|r| r.strip_prefix(" (set ")?.split_once(')'))
+                .map(|r| r.0)
+                .filter(|n| icarus_core::moddata::check_set_name(n).is_ok())
+            {
+                out.set = set.to_string();
+            } else if let Some(n) = c.strip_prefix("named:") {
                 if let Some((who, list)) = n.trim().rsplit_once(": ") {
                     if let Some((m, r)) = who.split_once(' ') {
                         let spans: Vec<(usize, usize)> = list

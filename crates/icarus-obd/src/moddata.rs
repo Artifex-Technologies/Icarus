@@ -1185,13 +1185,7 @@ pub fn name_own(
     today: &str,
 ) -> Result<PathBuf, String> {
     crate::guest::writes("a module-data set")?;
-    let path = dir.join(OWN_NAMES);
-    let e = |x: &dyn std::fmt::Display| format!("{}: {x}", path.display());
-    let mut own: OwnNames = match std::fs::read_to_string(&path) {
-        Ok(t) => toml::from_str(&t).map_err(|x| e(&x))?,
-        Err(x) if x.kind() == std::io::ErrorKind::NotFound => OwnNames::default(),
-        Err(x) => return Err(e(&x)),
-    };
+    let mut own = OwnNames::read(dir)?;
     own.values
         .retain(|o| !(o.module.eq_ignore_ascii_case(module) && o.value.eq_ignore_ascii_case(id)));
     own.values.push(OwnName {
@@ -1200,14 +1194,46 @@ pub fn name_own(
         name: name.into(),
         on: today.into(),
     });
-    let text = format!(
+    own.write(dir)
+}
+
+/// Takes the name kept in `OWN_NAMES` for the value `id` of `module` away, if there is one: the value's own file has its
+/// name now, and one left beside it would be put over it at every reading.
+pub fn forget_own(dir: &Path, module: &str, id: &str) -> Result<(), String> {
+    let mut own = OwnNames::read(dir)?;
+    let had = own.values.len();
+    own.values
+        .retain(|o| !(o.module.eq_ignore_ascii_case(module) && o.value.eq_ignore_ascii_case(id)));
+    if own.values.len() == had {
+        return Ok(());
+    }
+    crate::guest::writes("a module-data set")?;
+    own.write(dir).map(|_| ())
+}
+
+impl OwnNames {
+    /// The names kept in the set's folder `dir`: none without the file.
+    fn read(dir: &Path) -> Result<OwnNames, String> {
+        let path = dir.join(OWN_NAMES);
+        match std::fs::read_to_string(&path) {
+            Ok(t) => toml::from_str(&t).map_err(|x| format!("{}: {x}", path.display())),
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(OwnNames::default()),
+            Err(x) => Err(format!("{}: {x}", path.display())),
+        }
+    }
+
+    fn write(&self, dir: &Path) -> Result<PathBuf, String> {
+        let path = dir.join(OWN_NAMES);
+        let e = |x: &dyn std::fmt::Display| format!("{}: {x}", path.display());
+        let text = format!(
         "# Icarus: the names I gave this set's values (icarus data name). Importing the set again keeps them.\n\n{}",
-        toml::to_string(&own).map_err(|x| e(&x))?
-    );
-    let tmp = dir.join(format!("{OWN_NAMES}.new"));
-    std::fs::write(&tmp, text).map_err(|x| e(&x))?;
-    std::fs::rename(&tmp, &path).map_err(|x| e(&x))?;
-    Ok(path)
+        toml::to_string(self).map_err(|x| e(&x))?
+        );
+        let tmp = dir.join(format!("{OWN_NAMES}.new"));
+        std::fs::write(&tmp, text).map_err(|x| e(&x))?;
+        std::fs::rename(&tmp, &path).map_err(|x| e(&x))?;
+        Ok(path)
+    }
 }
 
 /// A set's folder read from disk.
@@ -1480,8 +1506,59 @@ pub fn model_fits(phrase: &str, model: &str) -> bool {
     m.windows(p.len()).any(|w| w == p.as_slice()) || m.contains(&joined)
 }
 
-/// Writes an import as a set in `root` (the user's library): refuses to replace a set that is there unless `replace`.
-pub fn write_set(root: &Path, imp: &Imported, replace: bool) -> Result<PathBuf, String> {
+/// Puts the values I named in the module files `old` of a set (as they are written) into `new`, the capture that replaces
+/// them: their names and layouts are mine, not the capture's, so they stay, as the names beside an imported set's files do.
+/// A request with such values keeps all its values, and one the capture does not have stays with its samples. Returns how
+/// many stay; an error when they do not fit what the capture shows.
+pub fn keep_named(old: &[ModuleDef], new: &mut Vec<ModuleDef>) -> Result<usize, String> {
+    let mut kept = 0;
+    for m in old {
+        for r in &m.requests {
+            let named = r.values.iter().filter(|v| md::capture::named_by_hand(v));
+            let named = named.count();
+            if named == 0 {
+                continue;
+            }
+            kept += named;
+            let i = new
+                .iter()
+                .position(|n| place(n) == place(m))
+                .unwrap_or_else(|| {
+                    let mut head = m.clone();
+                    head.requests.clear();
+                    new.push(head);
+                    new.len() - 1
+                });
+            let same = |n: &&mut md::RequestDef| (n.service, n.ident) == (r.service, r.ident);
+            match new[i].requests.iter_mut().find(same) {
+                Some(n) => {
+                    n.values.clone_from(&r.values);
+                    n.min_len = n.min_len.max(r.min_len);
+                }
+                None => new[i].requests.push(r.clone()),
+            }
+        }
+    }
+    for m in new {
+        md::validate(m).map_err(|e| {
+            format!(
+                "{}: the values named by hand in the set there do not fit this capture ({e}): give it another --name",
+                m.module.label()
+            )
+        })?;
+    }
+    Ok(kept)
+}
+
+/// Writes an import as a set in `root` (the user's library): refuses to replace a set that is there unless `replace`. What
+/// is mine in the set it replaces stays: the names I gave its values, and the copies kept of files I had written in. A file
+/// there that cannot be read (a slip made in it by hand) is kept as such a copy ("7E0.toml.before-1"), and so is every file
+/// of a set whose set.toml cannot be. Returns the set's folder and the copies made now.
+pub fn write_set(
+    root: &Path,
+    imp: &Imported,
+    replace: bool,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
     crate::guest::writes("a module-data set")?;
     let set = imp
         .set
@@ -1489,8 +1566,9 @@ pub fn write_set(root: &Path, imp: &Imported, replace: bool) -> Result<PathBuf, 
         .ok_or("the import has no set information")?;
     md::check_set(set)?;
     let dir = root.join(&set.name);
-    // the names I gave its values are mine, not the source's: they stay
-    let own = std::fs::read(dir.join(OWN_NAMES)).ok();
+    let e = |p: &Path, x: std::io::Error| format!("{}: {x}", p.display());
+    // (its name, what is in it, whether it is a copy made now)
+    let mut mine: Vec<(String, Vec<u8>, bool)> = Vec::new();
     if dir.exists() {
         if !replace {
             return Err(format!(
@@ -1498,18 +1576,56 @@ pub fn write_set(root: &Path, imp: &Imported, replace: bool) -> Result<PathBuf, 
                 dir.display()
             ));
         }
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let whole = read_dir(&dir).is_ok();
+        for f in std::fs::read_dir(&dir).map_err(|x| e(&dir, x))?.flatten() {
+            let (p, name) = (f.path(), f.file_name().to_string_lossy().into_owned());
+            let kept = name == OWN_NAMES || name.contains(BEFORE);
+            if !kept && !name.ends_with(".toml") {
+                continue;
+            }
+            let bytes = std::fs::read(&p).map_err(|x| e(&p, x))?;
+            let reads = || {
+                std::str::from_utf8(&bytes)
+                    .is_ok_and(|t| name == "set.toml" || md::parse_module(t, &name).is_ok())
+            };
+            if kept || !whole || !reads() {
+                mine.push((name, bytes, !kept));
+            }
+        }
+        std::fs::remove_dir_all(&dir).map_err(|x| e(&dir, x))?;
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|x| e(&dir, x))?;
     for (name, text) in md::set_files(set, &imp.modules) {
         let p = dir.join(&name);
-        std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::write(&p, text).map_err(|x| e(&p, x))?;
     }
-    if let Some(own) = own {
-        let p = dir.join(OWN_NAMES);
-        std::fs::write(&p, own).map_err(|e| format!("{}: {e}", p.display()))?;
+    // the copies there already first, so that one made now takes a number of its own
+    mine.sort_by_key(|m| m.2);
+    let mut copies = Vec::new();
+    for (name, bytes, now) in mine {
+        let p = if now {
+            before_path(&dir.join(&name))
+        } else {
+            dir.join(&name)
+        };
+        std::fs::write(&p, bytes).map_err(|x| e(&p, x))?;
+        if now {
+            copies.push(p);
+        }
     }
-    Ok(dir)
+    copies.sort();
+    Ok((dir, copies))
+}
+
+/// What the name of a copy kept of a set's file has after the file's own ("7E0.toml.before-1").
+const BEFORE: &str = ".toml.before-";
+
+/// Where the file at `path`, a set's, is kept as it was: beside it, under the first number that is free.
+pub fn before_path(path: &Path) -> PathBuf {
+    (1..)
+        .map(|n| path.with_extension(format!("toml.before-{n}")))
+        .find(|p| !p.exists())
+        .expect("some number is free")
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2251,6 +2367,20 @@ pub fn state_path(vin: Option<&str>) -> Result<Option<PathBuf>, String> {
                 .join("Definitions/module-data.toml"),
         )),
     }
+}
+
+/// The value IDs marked as checked (`State::check`) for the module at `at` on any of my vehicles or the simulated one. A
+/// mark names its value by the ID alone, so another value given one of these would be shown as checked too.
+pub fn checked_ids(at: Place) -> Vec<String> {
+    crate::garage::vehicles()
+        .into_iter()
+        .map(|(_, _, dir)| dir.join("Definitions/module-data.toml"))
+        .chain(state_path(Some(crate::sim::VIN)).ok().flatten())
+        .filter_map(|f| State::load(&f).ok())
+        .flat_map(|s| s.values)
+        .filter(|v| (v.module, v.ext) == at)
+        .map(|v| v.id)
+        .collect()
 }
 
 /// Beside a vehicle's `module-data.toml`, the entries of the modules behind a gateway (those with an address byte,
@@ -3463,6 +3593,73 @@ mod tests {
         let set = sim_set();
         let r = &set.module(0x700).unwrap().requests[0];
         assert_eq!(decode_all(r, &[1, 2, 3], None), Outcome::Short(3));
+    }
+
+    /// Replacing a set loses nothing of mine: a module file with a slip in it, the copies kept before, and all of a set whose
+    /// set.toml has one, stay beside what is written; a whole set is replaced as it always was.
+    #[test]
+    fn a_replaced_set_keeps_what_cannot_be_read() {
+        let root = crate::TestDir::new("set-replaced");
+        let set = |modules: &[&str]| {
+            Imported {
+            set: Some(
+                md::parse_set("format = 1\nname = \"found\"\n[source]\nfrom = \"hand\"\n").unwrap(),
+            ),
+            modules: modules
+                .iter()
+                .map(|tx| {
+                    let t = format!(
+                        "format = 1\n[module]\nname = \"M\"\ntx = 0x{tx}\n[[request]]\nservice = 0x22\nident = 1\n\
+                         [[request.value]]\nid = \"X\"\nname = \"X\"\nbyte = 0\nbits = 8\n"
+                    );
+                    md::parse_module(&t, tx).unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        }
+        };
+        let names = |dir: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let (dir, copies) = write_set(&root, &set(&["7E0", "7C0"]), false).unwrap();
+        assert!(copies.is_empty());
+        let (_, copies) = write_set(&root, &set(&["7E0"]), true).unwrap();
+        assert!(copies.is_empty());
+        assert_eq!(names(&dir), ["7E0.toml", "set.toml"]);
+        // a slip in the module's file, twice
+        for n in ["7E0.toml.before-1", "7E0.toml.before-2"] {
+            std::fs::write(dir.join("7E0.toml"), format!("[module # {n}")).unwrap();
+            let (_, copies) = write_set(&root, &set(&["7E0"]), true).unwrap();
+            assert_eq!(copies, [dir.join(n)]);
+        }
+        for n in ["7E0.toml.before-1", "7E0.toml.before-2"] {
+            let kept = std::fs::read_to_string(dir.join(n)).unwrap();
+            assert_eq!(kept, format!("[module # {n}"));
+        }
+        assert_eq!(read_dir(&dir).unwrap().1.len(), 1);
+        // one in set.toml: Icarus knows none of its files as the set's, so all of them stay
+        std::fs::write(dir.join("set.toml"), "name = found").unwrap();
+        let (_, copies) = write_set(&root, &set(&["7C0"]), true).unwrap();
+        assert_eq!(
+            copies,
+            [dir.join("7E0.toml.before-3"), dir.join("set.toml.before-1")]
+        );
+        assert_eq!(
+            names(&dir),
+            [
+                "7C0.toml",
+                "7E0.toml.before-1",
+                "7E0.toml.before-2",
+                "7E0.toml.before-3",
+                "set.toml",
+                "set.toml.before-1"
+            ]
+        );
     }
 
     #[test]
