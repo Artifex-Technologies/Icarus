@@ -78,6 +78,17 @@ fn after_support(b: &[u8]) -> &[u8] {
     b.get(1..).unwrap_or(&[])
 }
 
+/// The pressure in the high-pressure rail from PID 6D's 11 bytes: which of its values there are (bit 1: this one), then the
+/// rail's target, its pressure and its temperature, and the same three for the low side; pressures in steps of 10 kPa.
+/// The layout is from memory of J1979, checked against my truck's own answer and the same bytes in its maker's `22 1F6D`
+/// (ICA-268, A26).
+fn high_rail(b: &[u8]) -> Option<f64> {
+    if b.len() < 11 || b[0] & 0x02 == 0 {
+        return None;
+    }
+    ab(&b[3..]).map(|v| v * 10.0)
+}
+
 macro_rules! pid {
     ($pid:expr, $name:expr, $unit:expr, $f:expr, $about:expr) => {
         Pid {
@@ -179,6 +190,7 @@ pub static PIDS: &[Pid] = &[
     pid!(0x67, "Coolant temperature, sensor 1", "°C", |b| temp(after_support(b)), "The first of two coolant temperature sensors."),
     pid!(0x69, "Commanded EGR A (diesel)", "%", |b| crate::egr::parse_69(b).iter().find(|v| v.name == "EGR valve A").and_then(|v| v.commanded), "How far the ECU opens EGR valve A. The answer also holds the actual opening and the error of valves A and B: icarus obd egr and the EGR card read them all."),
     pid!(0x6B, "EGR temperature, bank 1 sensor 1", "°C", |b| crate::egr::parse_6b(b).first().filter(|t| t.0 == "bank 1 sensor 1").map(|t| t.1), "EGR gas temperature (the sensor may sit before or after the cooler): before the cooler it should rise well above coolant when the valve is open."),
+    pid!(0x6D, "Fuel rail pressure, high side", "kPa", high_rail, "Pressure in the rail that feeds the direct injectors, on engines that report it this way (the answer also holds its target and the low-pressure side)."),
     pid!(0x78, "Exhaust gas temperature, bank 1 sensor 1", "°C", |b| cat_temp(after_support(b)), "Exhaust temperature at bank 1's first sensor (turbo and diesel engines): watch it under load."),
     pid!(0x79, "Exhaust gas temperature, bank 2 sensor 1", "°C", |b| cat_temp(after_support(b)), "As bank 1."),
     pid!(0x84, "Manifold surface temperature", "°C", temp, "The intake manifold's surface temperature."),
@@ -270,6 +282,7 @@ pub fn data_len(pid: u8) -> Option<usize> {
         0x24..=0x2B | 0x34..=0x3B | 0x4F | 0x50 | 0x9D | 0xA6 => 4,
         0x64 | 0x66 => 5,
         0x78 | 0x79 => 9,
+        0x6D => 11,
         _ => return None,
     })
 }
@@ -1183,9 +1196,24 @@ mod tests {
                 .unwrap();
         let a = raw(&mut elm, 0x1C).unwrap();
         assert!(a.iter().any(|a| a.data == [0x41, 0x1C, 0x2A]), "{a:?}");
-        assert!(super::pid(0x6D).is_none(), "6D has a formula: pick another");
-        let a = raw(&mut elm, 0x6D).unwrap();
+        assert!(super::pid(0x6E).is_none(), "6E has a formula: pick another");
+        let a = raw(&mut elm, 0x6E).unwrap();
         assert!(a.iter().all(|a| a.refusal().is_some()), "{a:?}");
+    }
+
+    /// ICA-268 (A26): PID 6D gives the high-pressure rail's pressure, not its target, and nothing when the vehicle says it
+    /// has none or the answer is cut short (made-up numbers).
+    #[test]
+    fn the_high_side_rail_pressure_from_its_eleven_bytes() {
+        let p = super::pid(0x6D).unwrap();
+        let mut b = [
+            0x1B, 0x03, 0xE8, 0x04, 0x4C, 0x00, 0x00, 0x32, 0x00, 0x31, 0x00,
+        ];
+        assert_eq!(super::data_len(0x6D), Some(b.len()));
+        assert_eq!(p.decode(&b), Some(11_000.0));
+        assert_eq!(p.decode(&b[..10]), None);
+        b[0] = 0x19;
+        assert_eq!(p.decode(&b), None);
     }
 
     /// ICA-127: `Pid::encode` gives the bytes that read back as the value, for every live value with a one- or
