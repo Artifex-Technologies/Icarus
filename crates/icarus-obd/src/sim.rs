@@ -358,6 +358,12 @@ pub struct SimCar {
     /// The extended address byte the adapter puts first in each frame (ATCEA hh), for the modules behind the gateway at
     /// 750 (Toyota's body module 40, the tire pressure module 2A), which answer from 758 with the same byte first.
     cea: Option<u8>,
+    /// The tester address (ATTA hh): with ATCEA on, only the frames with this byte first are passed on.
+    tester: u8,
+    /// How long the adapter waits for an answer, in steps of 4 ms (ATST hh).
+    wait: u8,
+    /// The flow control it sends for a long answer, as given (ATFCSD, once ATFCSM1 says to use it).
+    flow: (String, bool),
     /// While watching: the shared bus's next line this adapter has not shown yet.
     bus_seen: u64,
     /// A second adapter on the same bus (`sim:listen`): its watch also shows the shared bus.
@@ -456,6 +462,12 @@ pub struct SimCar {
 
 /// What the simulated adapter answers ATI (and ATZ).
 const ELM_ID: &str = "ELM327 v1.5";
+/// The tester address an adapter starts with (ELM327 data sheet, PP 06), and its wait for an answer (PP 03: 0.2 s, in
+/// steps of 4 ms).
+const TESTER: u8 = 0xF1;
+const ADAPTER_WAIT: u8 = 0x32;
+/// How long the modules behind the gateway take to answer, in ms: the longest my truck's tire module took (2026-12-23).
+const GATEWAY_ANSWER_MS: u32 = 240;
 /// What the simulated STN chip answers STI.
 const STI: &str = "STN2255 v5.10.3";
 /// What the simulated STN chip answers STDI (its device line).
@@ -827,6 +839,9 @@ impl SimCar {
             vin: VIN.to_string(),
             vins: Vec::new(),
             cea: None,
+            tester: TESTER,
+            wait: ADAPTER_WAIT,
+            flow: (String::new(), false),
             bus_seen: 0,
             listener: false,
             odd: Vec::new(),
@@ -2008,7 +2023,17 @@ impl SimCar {
             if self.filter.is_some_and(|f| f != 0x758) || !self.headers {
                 return vec!["NO DATA".into()];
             }
-            return self.ext_frames("758", a, &p);
+            // as an OBDLink EX on my truck (2026-12-23): only frames with the tester address first come through, and the module
+            // answers after up to 0.24 s, later than the adapter waits by itself
+            if self.tester != a || u32::from(self.wait) * 4 < GATEWAY_ANSWER_MS {
+                return vec!["NO DATA".into()];
+            }
+            let mut frames = self.ext_frames("758", a, &p);
+            // a flow control without the module's address byte never reaches it: the rest of a long answer does not come
+            if self.flow.1 && self.flow.0 != format!("{a:02X}300000") {
+                frames.truncate(1);
+            }
+            return frames;
         }
         let mut msgs: Vec<(u32, Vec<u8>)> = if self.header == self.functional() {
             self.broadcast(req)
@@ -2881,6 +2906,8 @@ impl SimCar {
                 (self.echo, self.headers, self.spaces) = (true, false, true);
                 (self.caf, self.csm, self.cmm) = (true, !self.loud, u8::from(self.loud));
                 (self.header, self.filter, self.priority) = (self.functional(), None, 0x18);
+                (self.cea, self.tester, self.wait) = (None, TESTER, ADAPTER_WAIT);
+                self.flow = (String::new(), false);
                 self.ms = false;
                 // memory on again (pin 5 high), and the protocol kept as the default taken up
                 self.memory = true;
@@ -3029,6 +3056,20 @@ impl SimCar {
                 self.cea = None;
                 ok
             }
+            _ if c.starts_with("ATTA") && c.len() == 6 => match u8::from_str_radix(&c[4..], 16) {
+                Ok(a) => {
+                    self.tester = a;
+                    ok
+                }
+                Err(_) => vec!["?".into()],
+            },
+            _ if c.starts_with("ATST") && c.len() == 6 => match u8::from_str_radix(&c[4..], 16) {
+                Ok(w) => {
+                    self.wait = if w == 0 { ADAPTER_WAIT } else { w };
+                    ok
+                }
+                Err(_) => vec!["?".into()],
+            },
             _ if c.starts_with("ATCEA") && c.len() == 7 => match u8::from_str_radix(&c[5..], 16) {
                 Ok(a) => {
                     self.cea = Some(a);
@@ -3071,7 +3112,13 @@ impl SimCar {
                 }
                 _ => vec!["?".into()],
             },
-            _ if c.starts_with("ATFCSH") || c.starts_with("ATFCSD") || c.starts_with("ATFCSM") => {
+            _ if c.starts_with("ATFCSH") => ok,
+            _ if c.starts_with("ATFCSD") => {
+                self.flow.0 = c[6..].to_string();
+                ok
+            }
+            _ if c.starts_with("ATFCSM") => {
+                self.flow.1 = c == "ATFCSM1";
                 ok
             }
             "ATRV" => vec![match self.battery_volts() {

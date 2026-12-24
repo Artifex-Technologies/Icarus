@@ -757,6 +757,10 @@ pub struct Elm {
     bench: Option<String>,
     /// The response-count digit (ICA-118, `count_responses`): off unless turned on.
     count: Count,
+    /// The CAN frames each data read of a module behind a gateway was last answered with (`request_behind`), and how many
+    /// reads in a row failed with that count.
+    behind: std::collections::HashMap<crate::record::Asked, u8>,
+    behind_misses: u8,
     /// The vehicle is on OBD over UDS (SAE J1979-2, ICA-188): found when it connected (`find_obd_on_uds`).
     pub(crate) obd_on_uds: bool,
 }
@@ -1150,6 +1154,8 @@ impl Elm {
             answered: 0,
             bench: None,
             count: Count::default(),
+            behind: Default::default(),
+            behind_misses: 0,
             obd_on_uds: false,
         };
         let named = |r: &[String]| r.iter().any(|l| l.to_uppercase().contains("ELM"));
@@ -1456,7 +1462,7 @@ impl Elm {
     /// Points the adapter back at every module (OBD's broadcast) when a request to one module moved it.
     fn point_at_everyone(&mut self) -> Result<(), ObdError> {
         if self.target.is_some() {
-            let cmds = header_commands(None, self.reach().can29);
+            let cmds = header_commands(None, self.reach().can29, None);
             // not known until every command is taken: one refused halfway leaves the adapter between two targets
             self.target = Some(UNKNOWN_TARGET);
             self.ok_commands(&cmds.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -1735,7 +1741,7 @@ impl Elm {
         self.ext_to(None)?;
         // whatever happens from here, the next request says its header and answer ID again
         self.target = Some(UNKNOWN_TARGET);
-        let header: Vec<String> = header_commands(Some((tx, rx)), can29)
+        let header: Vec<String> = header_commands(Some((tx, rx)), can29, None)
             .into_iter()
             .map(|c| {
                 if c.starts_with("ATCRA") {
@@ -1832,7 +1838,7 @@ impl Elm {
         self.format_frames()?;
         self.ext_to(self.want_ext)?;
         if self.target != Some((tx, rx)) {
-            let cmds = header_commands(Some((tx, rx)), wide);
+            let cmds = header_commands(Some((tx, rx)), wide, self.want_ext);
             // unknown until all are taken: a header switch refused halfway (ATSH701 taken, ATCRA709 not) must not leave the
             // old target named, or the next request to it would skip its header and go to the new module
             self.target = Some(UNKNOWN_TARGET);
@@ -1847,11 +1853,52 @@ impl Elm {
         }
         match self.want_ext {
             None => self.send_request(data),
-            Some(a) => {
-                let lines = self.request_lines(data)?;
-                parse_lines_ext(&strip_ext(&lines, a, self.protocol), self.protocol)
-            }
+            Some(a) => self.request_behind(tx, a, data),
         }
+    }
+
+    /// A request to the module with the address byte `a` behind a gateway. It answers late, so the adapter waits long
+    /// (`ext_commands`), and after an answer as long again for more of it: 0.75 s a read on my truck, in which a recording
+    /// reads nothing else. So a data read (21, 22) that was answered on this connection goes out the next time with the
+    /// number of frames that answer took as its response count (as `Count`'s), and the adapter is done once they are in.
+    /// An answer that no longer adds up, or is not to this request, takes the count back, so the next read goes without
+    /// one; `COUNT_MISSES` in a row that failed with it (an adapter that does not know it) end it for the connection.
+    fn request_behind(&mut self, tx: u32, a: u8, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
+        let key = (tx, Some(a), data.to_vec());
+        let count = self
+            .behind
+            .remove(&key)
+            .filter(|_| self.behind_misses < COUNT_MISSES);
+        let r = self
+            .request_lines_counted(data, count)
+            .and_then(|l| parse_lines_ext(&strip_ext(&l, a, self.protocol), self.protocol));
+        match &r {
+            Ok(answers) => {
+                if count.is_some() {
+                    self.behind_misses = 0;
+                }
+                let read = matches!(data.first(), Some(0x21 | 0x22));
+                if let ([one], [service, ident @ ..]) = (answers.as_slice(), data) {
+                    let echoed = one
+                        .data
+                        .strip_prefix(&[service.wrapping_add(0x40)])
+                        .is_some_and(|d| d.starts_with(ident));
+                    let frames = frames_behind(one.data.len());
+                    if read && echoed && frames <= 15 {
+                        self.behind.insert(key, frames as u8);
+                    }
+                }
+            }
+            // silence is the module's doing, not the count's
+            Err(ObdError::NoData) => {
+                if let Some(n) = count {
+                    self.behind.insert(key, n);
+                }
+            }
+            Err(_) if count.is_some() => self.behind_misses += 1,
+            Err(_) => {}
+        }
+        r
     }
 
     /// Sets the extended address byte for the requests `request_to` sends from now on (None: normal addressing). Kept
@@ -1860,16 +1907,19 @@ impl Elm {
         self.want_ext = ext;
     }
 
-    /// Puts the adapter's extended addressing (`ATCEA hh`, or `ATCEA` alone for off) where a request needs it.
+    /// Puts the adapter's extended addressing where a request needs it (`ext_commands`).
     fn ext_to(&mut self, want: Option<u8>) -> Result<(), ObdError> {
         if self.ext != Some(want) {
-            let cmd = match want {
-                Some(a) => format!("ATCEA{a:02X}"),
-                None => "ATCEA".to_string(),
-            };
             // unknown until it is taken (as the header)
             self.ext = None;
-            self.ok_commands(&[&cmd])?;
+            let cmds = ext_commands(want);
+            self.ok_commands(&[&cmds[0]])?;
+            // an adapter that takes the address byte but not the rest is asked all the same: it may need none of it
+            for c in &cmds[1..] {
+                self.command(c, Duration::from_secs(2))?;
+            }
+            // flow control carries the address byte too: said again with the header
+            self.target = Some(UNKNOWN_TARGET);
             self.ext = Some(want);
         }
         Ok(())
@@ -2360,9 +2410,14 @@ pub fn stn_long_request(tx: u32, data: &[u8]) -> String {
 /// 11-bit or 29-bit (`can29`) CAN. One module: the header requests go out under (`ATSH`), the only answer ID shown
 /// (`ATCRA`), and flow control for long answers sent to `tx` (`ATFCSH`, `ATFCSD300000`: go on, no pause; `ATFCSM1`: these
 /// settings, not the adapter's own guess). On 29-bit CAN, `ATSH` takes the header's lower three bytes and `ATCP` its top
-/// one, the priority (18 in 18DAxxF1); the broadcast is 18DB33F1.
-pub fn header_commands(target: Option<(u32, u32)>, can29: bool) -> Vec<String> {
+/// one, the priority (18 in 18DAxxF1); the broadcast is 18DB33F1. For a module behind a gateway (`ext`) the flow control's
+/// data begins with its address byte, as every frame to it does.
+pub fn header_commands(target: Option<(u32, u32)>, can29: bool, ext: Option<u8>) -> Vec<String> {
     let v = |s: &[&str]| s.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    let flow = format!(
+        "ATFCSD{}300000",
+        ext.map(|a| format!("{a:02X}")).unwrap_or_default()
+    );
     match (target, can29) {
         (None, false) => v(&["ATSH7DF", "ATCRA", "ATFCSM0"]),
         (None, true) => v(&["ATCP18", "ATSHDB33F1", "ATCRA", "ATFCSM0"]),
@@ -2370,7 +2425,7 @@ pub fn header_commands(target: Option<(u32, u32)>, can29: bool) -> Vec<String> {
             format!("ATSH{tx:03X}"),
             format!("ATCRA{rx:03X}"),
             format!("ATFCSH{tx:03X}"),
-            "ATFCSD300000".into(),
+            flow,
             "ATFCSM1".into(),
         ],
         (Some((tx, rx)), true) => vec![
@@ -2378,9 +2433,44 @@ pub fn header_commands(target: Option<(u32, u32)>, can29: bool) -> Vec<String> {
             format!("ATSH{:06X}", tx & 0xFF_FFFF),
             format!("ATCRA{rx:08X}"),
             format!("ATFCSH{tx:08X}"),
-            "ATFCSD300000".into(),
+            flow,
             "ATFCSM1".into(),
         ],
+    }
+}
+
+/// The commands that set the adapter for a module behind a gateway (`want`: its address byte), or back:
+/// - `ATCEA hh`, extended addressing: the byte goes first in each frame the adapter sends;
+/// - `ATTA hh`, the tester address: with extended addressing on, the adapter passes on only the frames that have this byte
+///   first (the ELM327 data sheet, under CEA), F1 unless said. Toyota's modules put their own address there, so without
+///   this every answer they gave was dropped (seen on my truck with an OBDLink EX, 2026-12-23: ICA-268, A2);
+/// - `ATST96` with `ATAT0`, a wait of up to 0.6 s: my truck's tire module takes 0.11 to 0.24 s to answer, the adapter gives
+///   up after 0.2 s at most by itself, and sooner once the engine has answered in 0.05 s.
+fn ext_commands(want: Option<u8>) -> Vec<String> {
+    match want {
+        Some(a) => vec![
+            format!("ATCEA{a:02X}"),
+            format!("ATTA{a:02X}"),
+            "ATST96".into(),
+            "ATAT0".into(),
+        ],
+        // ATST00: the adapter's own wait again
+        None => vec![
+            "ATCEA".into(),
+            "ATTAF1".into(),
+            "ATST00".into(),
+            "ATAT1".into(),
+        ],
+    }
+}
+
+/// How many CAN frames an answer of `len` bytes takes behind a gateway, where every frame begins with the module's address
+/// byte: up to 6 bytes fit one frame, a longer answer is a first frame of 5 and frames of 6 after it.
+fn frames_behind(len: usize) -> usize {
+    if len <= 6 {
+        1
+    } else {
+        1 + (len - 5).div_ceil(6)
     }
 }
 
@@ -2895,6 +2985,97 @@ pub(crate) mod tests {
         );
         assert_eq!(speeds, Some((500_000, 500_000)));
         assert!(elm.measure_voltage().is_some());
+    }
+
+    /// ICA-268 (A2): with extended addressing on, an adapter drops every answer that does not begin with its tester address
+    /// (F1 unless said), and it gives up after 0.2 s; the modules behind my truck's gateway put their own address first
+    /// and took up to 0.24 s. Both are set for such a module, its address goes in the flow control too, so a long answer
+    /// comes whole, and all of it is put back for a module with a request ID of its own.
+    #[test]
+    fn a_module_behind_a_gateway_is_heard() {
+        use crate::sim::recording::Recorder;
+        let (port, sent) = Recorder::new(SimCar::new());
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        let mut ask = |ext: Option<u8>, tx: u32| {
+            sent.lock().unwrap().clear();
+            elm.set_ext(ext);
+            let a = elm.request_to(tx, tx + 8, &[0x22, 0xF1, 0x87]);
+            let log = sent.lock().unwrap().join(" ").replace('\r', "");
+            (a.unwrap()[0].data.clone(), log)
+        };
+        let (data, log) = ask(Some(0x40), 0x750);
+        assert!(data.ends_with(b"89221-ICARUS"), "whole: {data:02X?}");
+        assert_eq!(
+            log,
+            "ATCEA40 ATTA40 ATST96 ATAT0 ATSH750 ATCRA758 ATFCSH750 ATFCSD40300000 ATFCSM1 22F187"
+        );
+        // said once; and read again, it goes with the three frames that answer took, so the adapter does not wait for more
+        assert_eq!(ask(Some(0x40), 0x750), (data, "22F1873".into()));
+        let (_, log) = ask(Some(0x2A), 0x750);
+        assert!(
+            log.starts_with("ATCEA2A ATTA2A ") && log.contains(" ATFCSD2A300000 "),
+            "{log}"
+        );
+        let (_, log) = ask(None, 0x701);
+        assert_eq!(
+            log,
+            "ATCEA ATTAF1 ATST00 ATAT1 ATSH701 ATCRA709 ATFCSH701 ATFCSD300000 ATFCSM1 22F187"
+        );
+    }
+
+    /// ICA-268 (A2): a data read of a module behind a gateway goes out the second time with the frames its answer took, and
+    /// without them again after an answer they cut short; a refusal gives none; and an adapter that does not know the count
+    /// loses three readings at most.
+    #[test]
+    fn a_read_behind_a_gateway_goes_out_with_its_frames() {
+        assert_eq!([1, 6, 7, 11, 12, 15].map(frames_behind), [1, 1, 2, 2, 3, 3]);
+        use crate::sim::recording::Recorder;
+        let read = vec![0x22, 0xF1, 0x87];
+        let key = (0x750, Some(0x2A), read.clone());
+        let begin = |car: SimCar| {
+            let (port, sent) = Recorder::new(car);
+            let mut elm = Elm::connect(Box::new(port)).unwrap();
+            elm.set_ext(Some(0x2A));
+            (elm, sent)
+        };
+        let last = |sent: &Log| {
+            let sent = sent.lock().unwrap();
+            sent.last().unwrap().trim_end().to_string()
+        };
+        let (mut elm, sent) = begin(SimCar::new());
+        let whole = elm.request_to(0x750, 0x758, &read).unwrap();
+        assert_eq!(last(&sent), "22F187");
+        assert_eq!(elm.request_to(0x750, 0x758, &read).unwrap(), whole);
+        assert_eq!(last(&sent), "22F1873");
+        // the answer is longer than it was: that reading is lost, and the next goes without a count
+        elm.behind.insert(key.clone(), 1);
+        assert!(elm.request_to(0x750, 0x758, &read).is_err());
+        assert_eq!((last(&sent).as_str(), elm.behind_misses), ("22F1871", 1));
+        assert_eq!(elm.request_to(0x750, 0x758, &read).unwrap(), whole);
+        assert_eq!(last(&sent), "22F187");
+        assert_eq!(elm.request_to(0x750, 0x758, &read).unwrap(), whole);
+        assert_eq!((last(&sent).as_str(), elm.behind_misses), ("22F1873", 0));
+        // a refusal, twice: no count
+        for _ in 0..2 {
+            let a = elm.request_to(0x750, 0x758, &[0x22, 0xF1, 0x89]).unwrap();
+            assert!(a[0].refusal().is_some(), "{a:?}");
+            assert_eq!(last(&sent), "22F189");
+        }
+        // a module that is silent keeps its count, and its silence is no failure of the count
+        elm.set_ext(Some(0x99));
+        let gone = (0x750, Some(0x99), read.clone());
+        elm.behind.insert(gone.clone(), 2);
+        let silent = elm.request_to(0x750, 0x758, &read);
+        assert!(matches!(silent, Err(ObdError::NoData)), "{silent:?}");
+        assert_eq!((elm.behind.get(&gone), elm.behind_misses), (Some(&2), 0));
+        // a clone that answers a count with "?"
+        let (mut elm, sent) = begin(SimCar::new().not_counting());
+        let got: Vec<bool> = (0..9)
+            .map(|_| elm.request_to(0x750, 0x758, &read).is_ok())
+            .collect();
+        let (y, n) = (true, false);
+        assert_eq!(got, [y, n, y, n, y, n, y, y, y]);
+        assert_eq!(last(&sent), "22F187");
     }
 
     #[test]

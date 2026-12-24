@@ -2142,7 +2142,12 @@ the older KWP2000 that many Toyota modules still use, not only to the engine's s
 only reading services out: clearing codes, writing, actuator tests and programming are refused until the safety steps exist.
 Modules behind a gateway (Toyota's body modules at 750, each with its address byte: main body 40, tire pressure 2A) are
 reached with the adapter's extended addressing (`ATCEA`): their identity and codes, read only, with no Clear button. An
-adapter that shows the address byte in answers and one that strips it are both read.
+adapter that shows the address byte in answers and one that strips it are both read. Such a module's answers start with its
+own address byte, and an ELM327 drops an answer that does not start with the address it is set to, so it is told that byte
+too (`ATTA`); and since they come up to a quarter of a second after the request, it is told to wait up to 0.6 s (`ATST96`,
+`ATAT0`). Both go back to the adapter's defaults before the next ordinary module is asked. A value read again goes with the
+number of CAN frames its last answer took, so the adapter does not wait that long after each answer too. The addressing and
+the wait are proven on my truck with an OBDLink EX (2026-12-23); the count is not measured on it yet.
 `asbuilt` reads a module's whole as-built configuration block (FORScan's name for Ford's identifiers DE00 on: `22` reads
 only, until the first one the module does not have) and saves it in the vehicle's `Definitions` folder, never over an
 earlier one: the way back before any configuration change. It never sweeps an airbag or occupant module, nor an
