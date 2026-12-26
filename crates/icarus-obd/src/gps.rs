@@ -797,7 +797,7 @@ impl SimGps {
 /// GPS has it moving (`speed_sensor_dead`): that is a fault, not a percentage.
 pub fn speed_error(vehicle_kmh: f64, gps_kmh: f64) -> Option<f64> {
     (gps_kmh > 5.0 && !speed_sensor_dead(vehicle_kmh, gps_kmh))
-        .then(|| (vehicle_kmh - gps_kmh) / gps_kmh * 100.0)
+        .then_some((vehicle_kmh - gps_kmh) / gps_kmh * 100.0)
 }
 
 /// The vehicle reports standing still while GPS has it moving at a walking pace or more: its speed signal is missing.

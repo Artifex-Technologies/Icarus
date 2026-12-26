@@ -7507,7 +7507,7 @@ mod tests {
                         "the adapter was unplugged",
                     ));
                 }
-                self.out.extend(self.stream.drain(..));
+                self.out.append(&mut self.stream);
             }
             let n = buf.len().min(self.out.len());
             for (i, b) in self.out.drain(..n).enumerate() {

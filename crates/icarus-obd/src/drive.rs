@@ -3462,11 +3462,7 @@ mod tests {
             .find(&["transmission fluid temperature (701 22 1f11)"])
             .unwrap();
         let raw = s.find(&["700 22 1f01 answer [hex]"]).unwrap();
-        assert!(
-            s.cols[knock].iter().any(|v| *v == Some(-2.0)),
-            "{:?}",
-            s.cols[knock]
-        );
+        assert!(s.cols[knock].contains(&Some(-2.0)), "{:?}", s.cols[knock]);
         assert!(s.cols[atf].iter().any(|v| v.is_some()));
         assert!(
             s.cols[raw].iter().all(Option::is_none),

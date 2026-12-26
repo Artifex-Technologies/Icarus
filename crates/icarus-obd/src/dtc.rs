@@ -75,7 +75,7 @@ pub fn explain_for(
         b'4' => "auxiliary emission controls (EGR, secondary air, catalyst, evaporative system)",
         b'5' => "vehicle speed, idle control and auxiliary inputs",
         b'6' => "computer and output circuits",
-        b'7' | b'8' | b'9' => "transmission",
+        b'7'..=b'9' => "transmission",
         _ => "hybrid propulsion",
     });
     // several that fit are each said, with "or" between them

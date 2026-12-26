@@ -241,7 +241,7 @@ pub struct Idle {
 impl Idle {
     /// Idle's share of the engine's running time, percent.
     pub fn percent(&self) -> Option<f64> {
-        (self.running_s > 0.0).then(|| self.seconds / self.running_s * 100.0)
+        (self.running_s > 0.0).then_some(self.seconds / self.running_s * 100.0)
     }
 }
 
@@ -316,7 +316,7 @@ impl Trip {
     /// Miles per gallon, by the corrected fuel.
     pub fn mpg(&self) -> Option<f64> {
         let g = self.fuel.as_ref()?.gallons();
-        (g > 0.0 && self.miles > 0.0).then(|| self.miles / g)
+        (g > 0.0 && self.miles > 0.0).then_some(self.miles / g)
     }
 }
 
@@ -587,7 +587,7 @@ pub fn of_series(s: &Series, basis: &Basis) -> Option<Trip> {
         .iter()
         .map(|p| p.1)
         .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
-    let average_mph = (seconds > 0.0).then(|| miles / (seconds / 3600.0));
+    let average_mph = (seconds > 0.0).then_some(miles / (seconds / 3600.0));
     let (stops, longest_stop_s) = stops(&pts);
     let (hardest_accel, hardest_brake) = steepest(&pts);
 

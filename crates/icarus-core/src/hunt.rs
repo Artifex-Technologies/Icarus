@@ -235,7 +235,7 @@ fn roughness(
     // a step far beyond the usual one is an edge (an axis's last breakpoint, then cells; cells, then something else),
     // not a smooth neighbor
     let biggest = steps.last().copied()?;
-    (biggest <= 10.0 * median.max(1.0)).then(|| mean / (hi - lo))
+    (biggest <= 10.0 * median.max(1.0)).then_some(mean / (hi - lo))
 }
 
 /// The most cell reads a search spends in all (shared among the three readings), and at one start offset. Data full of

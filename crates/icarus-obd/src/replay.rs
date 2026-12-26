@@ -498,9 +498,11 @@ impl ReplayCar {
                     _ => unknown,
                 }
             }
-            _ if ["ATSP", "ATTP", "ATST", "ATAT", "ATFCSH", "ATFCSD", "ATFCSM"]
-                .iter()
-                .any(|p| c.starts_with(p)) =>
+            _ if [
+                "ATSP", "ATTP", "ATST", "ATAT", "ATTA", "ATFCSH", "ATFCSD", "ATFCSM",
+            ]
+            .iter()
+            .any(|p| c.starts_with(p)) =>
             {
                 ok
             }

@@ -183,7 +183,7 @@ pub struct ModuleHead {
     /// The ID answers come from: tx + 8 when not given.
     #[serde(default)]
     pub rx: Option<u32>,
-    /// An extended address byte (Toyota behind 750, BMW): not reachable yet.
+    /// An extended address byte: a module behind a gateway (Toyota's 750, read live; BMW's 6F1, not reachable yet).
     #[serde(default)]
     pub ext: Option<u8>,
     /// The tester address byte that goes with `ext`.

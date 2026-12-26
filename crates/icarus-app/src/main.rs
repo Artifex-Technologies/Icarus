@@ -6642,7 +6642,7 @@ fn readings_a_second(history: &HashMap<u8, VecDeque<(f64, f64)>>) -> Option<f64>
     let first = within().fold(f64::MAX, f64::min);
     // the first round of values marks the beginning: what came after it is counted
     let n = within().filter(|t| *t > first).count();
-    (last - first >= 1.0).then(|| n as f64 / (last - first))
+    (last - first >= 1.0).then_some(n as f64 / (last - first))
 }
 
 #[cfg(test)]
