@@ -4276,6 +4276,10 @@ pub(crate) mod tests {
         until(&erx, "the results", &|e| matches!(e, Event::SelfTests(_)));
         parks(&erx, true);
         let slept = nap.slept.lock().unwrap().expect("the tests read");
+        let since = |(t, _): &(f64, String)| *t >= slept;
+        let from = nap.sent.lock().unwrap().iter().position(since).unwrap();
+        // the file is said closed just before the first look is sent: wait for it
+        nap.looks(from, "ATRV", 1);
         let sent = nap.sent.lock().unwrap();
         let look = sent
             .iter()
