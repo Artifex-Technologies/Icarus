@@ -3226,7 +3226,7 @@ impl Port for SimCar {
         if let Some(line) = self.serial.as_mut() {
             if !data.is_empty() && watching {
                 // what the adapter had waiting goes out before it stops
-                self.output.extend(line.buffer.drain(..));
+                self.output.append(&mut line.buffer);
             }
             if let Some((from, to, phase)) = line.switch {
                 if !data.is_empty() {

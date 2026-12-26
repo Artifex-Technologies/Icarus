@@ -835,7 +835,7 @@ impl InUseMonitor {
     /// Completions over the counted driving conditions: the in-use ratio the emissions rules watch (a low one is a
     /// monitor that seldom gets to run). It can be above 1. None while no driving conditions have been counted.
     pub fn ratio(&self) -> Option<f64> {
-        (self.conditions > 0).then(|| self.completions as f64 / self.conditions as f64)
+        (self.conditions > 0).then_some(self.completions as f64 / self.conditions as f64)
     }
 }
 
