@@ -96,6 +96,8 @@ enum Bg {
     /// Boxed: a decode is far larger than the other answers.
     Vin(Result<Box<icarus_obd::nhtsa::VinDecode>, String>),
     Recalls(Result<Vec<icarus_obd::nhtsa::Recall>, String>),
+    /// The repository whose set was kept from OBDb (ICA-298).
+    Obdb(Result<String, String>),
     /// Sarina's answer about a learning session.
     Sarina(Result<String, String>),
     /// What a GPS receiver said over some seconds, and for a listening source where it was at the end (ICA-242).
@@ -107,6 +109,15 @@ enum Bg {
     ),
     /// Check my setup's report (ICA-216).
     Setup(Box<icarus_obd::doctor::Report>),
+}
+
+/// Gets the set for a make and model from OBDb and keeps its file (`obdb_get`): the repository it came from.
+fn get_obdb(make: &str, model: Option<&str>) -> Result<String, String> {
+    use icarus_obd::obdb_get;
+    let dir = obdb_get::dir().ok_or("no home folder")?;
+    let found = obdb_get::find(make, model, true, &obdb_get::fetch)?;
+    obdb_get::keep(&dir, &found)?;
+    Ok(found.repo)
 }
 
 /// What a clear removes the codes from: None = every OBD-II module, Some = one module (tx, rx, dialect).
@@ -1175,7 +1186,13 @@ impl App {
                     self.status = format!("{} recall(s) on record.", r.len());
                     self.recalls = Some(r);
                 }
-                Bg::Vin(Err(e)) | Bg::Recalls(Err(e)) => self.error = Some(e),
+                Bg::Vin(Err(e)) | Bg::Recalls(Err(e)) | Bg::Obdb(Err(e)) => self.error = Some(e),
+                Bg::Obdb(Ok(repo)) => {
+                    self.status = format!("OBDb's {repo} set is here: reading the module data.");
+                    self.reading_data = true;
+                    self.live_on = false;
+                    let _ = self.tx.send(Cmd::ModuleData);
+                }
                 Bg::Gps(r, secs, status) => {
                     self.gps_busy = false;
                     self.gps_status = status;
@@ -1211,6 +1228,38 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Under a module data read that found no set: the offer to get the vehicle's from OBDb, which sends the make and model
+    /// and never the VIN. Returns them when it is taken.
+    fn offer_obdb(&self, ui: &mut egui::Ui, why: &str) -> Option<(String, Option<String>)> {
+        use icarus_obd::{garage, obdb_get, sim};
+        if !why.starts_with(icarus_obd::vehicledata::NO_SET) {
+            return None;
+        }
+        let vin = self.info.as_ref().and_then(|i| i.vin.clone())?;
+        if vin == sim::VIN {
+            return None;
+        }
+        let make = obdb_get::make_of(&vin)?;
+        let model = garage::model(Some(&vin));
+        if self.guest {
+            ui.label(RichText::new("A guest session keeps nothing, a download included. With every set of OBDb's kept beforehand (icarus data get --all), a guest's vehicle uses them.").small().weak());
+            return None;
+        }
+        let name = format!("{make} {}", model.as_deref().unwrap_or(""));
+        let mut taken = false;
+        ui.horizontal(|ui| {
+            let label = format!("Get {} data from OBDb", name.trim());
+            taken = ui
+                .add_enabled(!self.asking, egui::Button::new(label))
+                .clicked();
+            if self.asking {
+                ui.spinner();
+            }
+        });
+        ui.label(RichText::new("From github.com/OBDb, made by volunteers (CC BY-SA 4.0). Only the make and model are sent, never the VIN.").small().weak());
+        taken.then(|| (make.to_string(), model))
     }
 
     fn ask_nhtsa(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Bg + Send + 'static) {
@@ -3394,10 +3443,12 @@ impl App {
                 }
             });
             let mut chose = None;
+            let mut get_from_obdb = None;
             match &self.module_data {
                 None => {}
                 Some(Err(why)) => {
                     ui.colored_label(pal.amber, why);
+                    get_from_obdb = self.offer_obdb(ui, why);
                 }
                 Some(Ok(v)) => {
                     for n in &v.notes {
@@ -3432,6 +3483,11 @@ impl App {
                         ui.label(RichText::new(&v.attribution).small().color(pal.dim));
                     }
                 }
+            }
+            if let Some((make, model)) = get_from_obdb {
+                self.ask_nhtsa(ui.ctx(), move || {
+                    Bg::Obdb(get_obdb(&make, model.as_deref()))
+                });
             }
             if let Some(cmd) = chose {
                 self.reading_data = true;

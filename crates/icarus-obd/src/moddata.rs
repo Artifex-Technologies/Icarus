@@ -1429,18 +1429,39 @@ pub fn load_all(user: Option<&Path>, profiles: &[Profile]) -> (Vec<Loaded>, Vec<
             Err(e) => problems.push(e),
         }
     }
+    share_key_fence(&mut sets);
+    (sets, problems)
+}
+
+/// The key modules any of `sets` names are key modules in all of them.
+pub fn share_key_fence(sets: &mut [Loaded]) {
     let mut keys = crate::fence::Fence::default();
-    for s in &sets {
+    for s in sets.iter() {
         keys.add_modules(s.modules.iter().map(|m| &m.module));
     }
     if !keys.is_empty() {
-        for s in &mut sets {
+        for s in sets.iter_mut() {
             s.gates.fence_also(&keys);
             let refused = gate(&mut s.modules, &s.gates);
             s.refused.extend(refused);
         }
     }
-    (sets, problems)
+}
+
+/// An importer's result as a set in memory, with the same gates as one written and read back: nothing is kept.
+pub fn from_import(
+    mut imp: Imported,
+    source: String,
+    profiles: &[Profile],
+) -> Result<Loaded, String> {
+    gate_imported(&mut imp, profiles);
+    let set = imp
+        .set
+        .as_ref()
+        .ok_or("the import has no set information")?;
+    md::check_set(set)?;
+    let files: Vec<(String, String)> = md::set_files(set, &imp.modules).into_iter().collect();
+    Ok(loaded(read_files(&files, &source)?, source, profiles))
 }
 
 /// The sets that fit a vehicle: its profile's make, its model year and its model. Nothing is guessed: a set that names a
