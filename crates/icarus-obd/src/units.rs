@@ -25,9 +25,9 @@ pub fn both(unit: &str, v: f64, dec: usize) -> String {
 }
 
 /// The standard values (SAE J1979 PIDs) that are absolute pressures, above a vacuum rather than above the outside air:
-/// intake manifold (0B), barometric (33), evaporative system vapor (53) and fuel rail (59) pressure. Fuel pressure (0A)
+/// intake manifold (0B, 87), barometric (33), evaporative system vapor (53) and fuel rail (59) pressure. Fuel pressure (0A)
 /// and the gauge rail pressure (23) are above the outside air.
-pub const ABSOLUTE_PIDS: &[u8] = &[0x0B, 0x33, 0x53, 0x59];
+pub const ABSOLUTE_PIDS: &[u8] = &[0x0B, 0x33, 0x53, 0x59, 0x87];
 
 /// Whether standard value `pid` is an absolute pressure (`ABSOLUTE_PIDS`).
 pub fn absolute(pid: u8) -> bool {
