@@ -51,6 +51,8 @@ enum Page {
     Learn,
     Bus,
     Maps,
+    /// Live cards beside the map in use (ICA-279).
+    Tuning,
     /// The common jobs, one at a time (ICA-144).
     Tasks,
     Garage,
@@ -73,11 +75,11 @@ fn need(p: Page) -> levels::Need {
         | Page::Tools
         | Page::App => Need::Basic,
         Page::Tests | Page::Settings | Page::Learn | Page::Bus => Need::Advanced,
-        Page::Maps | Page::Tasks => Need::Tuning,
+        Page::Maps | Page::Tuning | Page::Tasks => Need::Tuning,
     }
 }
 
-const PAGES: [(Page, &str); 13] = [
+const PAGES: [(Page, &str); 14] = [
     (Page::Vehicle, "Vehicle"),
     (Page::Modules, "Modules"),
     (Page::Live, "Live data"),
@@ -88,6 +90,7 @@ const PAGES: [(Page, &str); 13] = [
     (Page::Learn, "Learning"),
     (Page::Bus, "Bus"),
     (Page::Tasks, "Tasks"),
+    (Page::Tuning, "Tuning"),
     (Page::Maps, "Maps"),
     (Page::Garage, "Garage"),
     (Page::Tools, "Tools"),
@@ -668,6 +671,10 @@ struct App {
     chosen: Vec<u8>,
     /// The list of values to choose from is open on Live data.
     choosing: bool,
+    /// What the open map's axes follow, read besides the values chosen while a map is on screen (ICA-279).
+    map_needs: Vec<u8>,
+    /// Tuning was opened: the live trace was switched on for it, once.
+    tuning_seen: bool,
     history: HashMap<u8, VecDeque<(f64, f64)>>,
     /// The lowest and highest of each value since the gauges were started, or the connection made (the history is only
     /// the last minutes).
@@ -955,6 +962,8 @@ impl App {
             gauges_on: false,
             chosen: vec![0x0C, 0x05, 0x06, 0x07, 0x44],
             choosing: false,
+            map_needs: vec![],
+            tuning_seen: false,
             history: HashMap::new(),
             extremes: HashMap::new(),
             reading_seen: HashMap::new(),
@@ -1017,7 +1026,9 @@ impl App {
         let wanted: Vec<u8> = if self.gauges_on {
             gauges::gauge_pids(self.info.as_ref().map_or(&[][..], |i| &i.live))
         } else {
-            self.chosen.clone()
+            let mut all = self.chosen.clone();
+            all.extend(self.map_needs.iter().filter(|p| !self.chosen.contains(p)));
+            all
         };
         let _ = self.tx.send(Cmd::Live(wanted));
     }
@@ -3951,6 +3962,179 @@ impl App {
         }
     }
 
+    /// What the Maps page's map is given before it is drawn, on that page and on Tuning.
+    fn feed_maps(&mut self) {
+        // whose an image opened is, when it is not in a vehicle's folder (ICA-143)
+        self.maps.vin = self.info.as_ref().and_then(|i| i.vin.clone());
+        // the level for maps is the window's, changed on the page (ICA-138)
+        self.maps.expert = self.levels.expert;
+        // ICA-145: the live trace's readings: the latest of each, only while they are being read
+        self.maps.look.live = maps::trace_readings(
+            self.live_on && self.link == Link::On,
+            &self.history,
+            &self.reading_seen,
+            std::time::Instant::now(),
+        );
+    }
+
+    /// Reads what the open map's axes follow besides the values chosen, while a map is on screen and live values are read:
+    /// asked again only when that changes.
+    fn follow_map(&mut self) {
+        let shown =
+            matches!(self.page, Page::Maps | Page::Tuning) && self.live_on && !self.gauges_on;
+        let offered = self.info.as_ref().map_or(&[][..], |i| &i.live);
+        let needs: Vec<u8> = self
+            .maps
+            .trace_needs()
+            .iter()
+            .copied()
+            .filter(|p| shown && offered.contains(p))
+            .collect();
+        if needs != self.map_needs {
+            self.map_needs = needs;
+            if self.live_on && !self.gauges_on {
+                self.send_live();
+            }
+        }
+    }
+
+    /// Tuning (ICA-279): the live values as cards and in charts on the left, the map in use on the right with the cell the
+    /// engine is in, a divider I can move between them, and a line of values at the bottom. It shows: nothing is sent to
+    /// the vehicle beyond the live reads, and an edit is to the image in memory, saved on the Maps page.
+    fn page_tuning(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        if !std::mem::replace(&mut self.tuning_seen, true) {
+            self.maps.look.trace_on = true;
+        }
+        egui::Panel::bottom("tuning-line")
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for p in self.chosen.iter().take(5) {
+                        if let Some(c) = self.live_card(*p, CardSize::Small) {
+                            let name = j1979::pid(*p).map_or("", |d| d.name);
+                            ui.label(
+                                RichText::new(format!("{name} {} {}", c.value, c.unit)).small(),
+                            );
+                            ui.add_space(8.0);
+                        }
+                    }
+                    if let Some(r) = readings_a_second(&self.history).filter(|_| self.live_on) {
+                        ui.label(
+                            RichText::new(format!("{r:.0} readings a second"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+            });
+        egui::Panel::left("tuning-cards")
+            .resizable(true)
+            .default_size(360.0)
+            .size_range(220.0..=900.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("tuning-cards")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.tuning_cards(ui, pal));
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(Margin {
+                left: 12,
+                ..Margin::ZERO
+            }))
+            .show(ui, |ui| self.maps.map_only(ui, pal));
+    }
+
+    fn tuning_cards(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let Some(offered) = self.info.as_ref().map(|i| i.live.clone()) else {
+            ui.label("Not connected: connect on the Vehicle page for live values. The map can be worked on without.");
+            return;
+        };
+        let on = self.live_on && !self.gauges_on;
+        ui.horizontal(|ui| {
+            if on {
+                if ui.button("Stop").clicked() {
+                    self.live_on = false;
+                    self.stop_recording();
+                    let _ = self.tx.send(Cmd::Live(vec![]));
+                }
+                ui.spinner();
+            } else if ui
+                .add_enabled(!self.scanning, egui::Button::new("Start"))
+                .on_hover_text(
+                    "Reads the values chosen on Live data, and those the map's axes follow",
+                )
+                .clicked()
+            {
+                self.live_on = true;
+                self.gauges_on = false;
+                self.send_live();
+            }
+            if ui
+                .button("Choose values")
+                .on_hover_text("On Live data: the same cards, in the same order")
+                .clicked()
+            {
+                self.page = Page::Live;
+                self.choosing = true;
+            }
+        });
+        ui.add_space(4.0);
+        let shown = self.chosen.clone();
+        if let Some((pid, act)) = self.card_grid(ui, pal, &shown, CardSize::Narrow) {
+            cards::apply(&mut self.chosen, pid, act);
+            self.keep_cards();
+            if act == cards::Act::Hide && on {
+                self.send_live();
+            }
+        }
+        let mut add = Vec::new();
+        for (title, pids) in cards::GROUPS {
+            let (read, not): (Vec<u8>, Vec<u8>) = pids
+                .iter()
+                .copied()
+                .filter(|p| offered.contains(p))
+                .partition(|p| self.chosen.contains(p) || self.map_needs.contains(p));
+            let series: Vec<cards::Series> = read
+                .iter()
+                .filter_map(|p| {
+                    let c = self.live_card(*p, CardSize::Small)?;
+                    Some(cards::Series {
+                        pid: *p,
+                        raw_unit: c.raw_unit,
+                        name: j1979::pid(*p)?.name.to_string(),
+                        now: format!("{} {}", c.value, c.unit),
+                        history: c.history?,
+                    })
+                })
+                .collect();
+            if !series.is_empty() {
+                cards::group(ui, pal, title, &series);
+            }
+            if !series.is_empty() && !not.is_empty() {
+                let names: Vec<&str> = not
+                    .iter()
+                    .filter_map(|p| Some(j1979::pid(*p)?.name))
+                    .collect();
+                if ui
+                    .small_button(format!("Add {} more", not.len()))
+                    .on_hover_text(format!("Reads these too: {}", names.join(", ")))
+                    .clicked()
+                {
+                    add = not;
+                }
+            }
+            ui.add_space(8.0);
+        }
+        if !add.is_empty() {
+            self.chosen.extend(add);
+            self.keep_cards();
+            if on {
+                self.send_live();
+            }
+        }
+    }
+
     /// Keeps the values chosen and their order for the vehicle connected (none in a guest session, which keeps nothing).
     fn keep_cards(&mut self) {
         let Some(vin) = self.info.as_ref().and_then(|i| i.vin.clone()) else {
@@ -3973,6 +4157,7 @@ impl App {
         size: CardSize,
     ) -> Option<(u8, cards::Act)> {
         let (least, text) = match size {
+            CardSize::Narrow => (150.0, 20.0),
             CardSize::Small => (230.0, 26.0),
             CardSize::Large => (250.0, 44.0),
         };
@@ -3986,7 +4171,7 @@ impl App {
                     };
                     let act = c
                         .push_id(("card", *p), |ui| {
-                            cards::show(ui, pal, &card, text, size == CardSize::Small)
+                            cards::show(ui, pal, &card, text, size != CardSize::Large)
                         })
                         .inner;
                     asked = asked.or(act.map(|a| (*p, a)));
@@ -4058,7 +4243,7 @@ impl App {
             name: if large {
                 d.name.to_string()
             } else {
-                pid_label(pid, d.name, self.levels.advanced)
+                pid_label(pid, d.name, self.levels.advanced && size == CardSize::Small)
             },
             value: last.map_or("-".to_string(), text),
             // "psi absolute" for manifold and barometric pressure (ICA-224)
@@ -6767,6 +6952,8 @@ fn switch(ui: &mut egui::Ui, pal: &theme::Palette, on: &mut bool) -> egui::Respo
 /// How large a live value's card is: Live data's, or the trail gauges' to be read while driving.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardSize {
+    /// Tuning's, two beside each other in its narrow column.
+    Narrow,
     Small,
     Large,
 }
@@ -7086,24 +7273,19 @@ impl eframe::App for App {
                     ui.colored_label(pal.red, e);
                 }
                 ui.add_space(6.0);
+                self.follow_map();
                 match self.page {
                     Page::Maps => {
-                        // whose an image opened is, when it is not in a vehicle's folder (ICA-143)
-                        self.maps.vin = self.info.as_ref().and_then(|i| i.vin.clone());
-                        // the level for maps is the window's, changed on the page (ICA-138)
-                        self.maps.expert = self.levels.expert;
-                        // ICA-145: the live trace's readings: the latest of each, only while they are being read
-                        self.maps.look.live = maps::trace_readings(
-                            self.live_on && self.link == Link::On,
-                            &self.history,
-                            &self.reading_seen,
-                            std::time::Instant::now(),
-                        );
+                        self.feed_maps();
                         self.maps.page(ui, &pal);
                         if self.maps.expert != self.levels.expert {
                             self.levels.expert = self.maps.expert;
                             self.save_levels();
                         }
+                    }
+                    Page::Tuning => {
+                        self.feed_maps();
+                        self.page_tuning(ui, &pal);
                     }
                     page => {
                         egui::ScrollArea::vertical()
@@ -7480,7 +7662,7 @@ fn main() -> eframe::Result {
     ) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("icarus-app: {e}\nusage: icarus-app [--read-only] [--guest] [--connect] [--adapter A] [--page vehicle|modules|live|logs|tests|settings|learning|bus|maps|garage|tools] [--scan] [--live] [--record] [--learn [--mark TEXT] [--learn-seconds N]] [--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]] [--map NAME [--cell R,C]] [--view cells|2d|3d]");
+            eprintln!("icarus-app: {e}\nusage: icarus-app [--read-only] [--guest] [--connect] [--adapter A] [--page vehicle|modules|live|trail|logs|tests|settings|learning|bus|tasks|tuning|maps|garage|tools] [--scan] [--live] [--record] [--learn [--mark TEXT] [--learn-seconds N]] [--maps DEF.xdf|.a2l IMAGE.bin [SECOND.bin|VERSION.version.toml]] [--map NAME [--cell R,C]] [--view cells|2d|3d]");
             std::process::exit(2);
         }
     };
@@ -8157,6 +8339,82 @@ mod window_writes {
             assert!(Instant::now() < end, "no {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// ICA-279: Tuning on the simulated vehicle. Start reads the values chosen and, of itself, those the open map's axes
+    /// follow; the cell in use is marked on the map beside the cards, both charts draw, and leaving the page reads only
+    /// the values chosen again.
+    #[test]
+    fn tuning_shows_live_cards_beside_the_map_with_its_cell_in_use() {
+        use egui_kittest::{kittest::Queryable, Harness};
+        const DEF: &str = r#"<XDFFORMAT version="1.70">
+  <XDFHEADER><deftitle>Fictional ECU</deftitle><CATEGORY index="0x0" name="Ignition" />
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="0" float="0" /></XDFHEADER>
+  <XDFTABLE uniqueid="0x7"><title>Spark by load</title><CATEGORYMEM index="0" category="1" />
+    <XDFAXIS id="x"><EMBEDDEDDATA mmedaddress="0x00" mmedelementsizebits="8" mmedcolcount="3" /><indexcount>3</indexcount>
+      <units>rpm</units><decimalpl>0</decimalpl><MATH equation="X*100"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="y"><EMBEDDEDDATA mmedaddress="0x03" mmedelementsizebits="8" mmedrowcount="2" /><indexcount>2</indexcount>
+      <units>%</units><decimalpl>0</decimalpl><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
+    <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x05" mmedelementsizebits="8" mmedrowcount="2" mmedcolcount="3" />
+      <decimalpl>0</decimalpl></XDFAXIS></XDFTABLE>
+</XDFFORMAT>"#;
+        let home = TestHome::new("app-ica279-tuning");
+        let (def, image) = (home.dir.join("t.xdf"), home.dir.join("t.bin"));
+        std::fs::write(&def, DEF).unwrap();
+        std::fs::write(&image, [8, 30, 60, 20, 80, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0]).unwrap();
+        let (mut app, worker) = window(|| Ok(()));
+        until(&mut app, "connection", |a| a.info.is_some());
+        app.maps
+            .open_paths(&def.display().to_string(), &image.display().to_string());
+        app.page = Page::Tuning;
+        let mut h = Harness::builder()
+            .with_size(vec2(1400.0, 900.0))
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    let pal = theme::palette_for(true, None);
+                    app.events();
+                    app.follow_map();
+                    app.feed_maps();
+                    app.page_tuning(ui, &pal);
+                },
+                app,
+            );
+        h.step();
+        // the one map of the list
+        h.get_by_label("Map").click();
+        h.run_steps(3);
+        h.get_by_label("Spark by load").click();
+        h.run_steps(3);
+        assert!(!h.state().chosen.contains(&0x04), "load is not one I chose");
+        h.get_by_label("Start").click();
+        let end = Instant::now() + Duration::from_secs(30);
+        while h
+            .query_by_label_contains("Following engine speed across, engine load down")
+            .is_none()
+        {
+            assert!(
+                Instant::now() < end,
+                "no cell in use: {:?}",
+                h.state().map_needs
+            );
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(h.state().map_needs, [0x0C, 0x04]);
+        // idling: the first column and row
+        assert_eq!(h.query_all_by_label_contains("\u{2022} live").count(), 1);
+        for chart in ["Engine", "Fuel"] {
+            assert!(h.query_by_label(chart).is_some(), "{chart}");
+        }
+        // files and saving stay on the Maps page
+        assert!(h.query_by_label("Save as").is_none());
+        let app = h.state_mut();
+        app.page = Page::Live;
+        app.follow_map();
+        assert!(app.map_needs.is_empty());
+        drop(h);
+        worker.join().unwrap();
+        drop(home);
     }
 
     /// ICA-279: the cards on Live data keep what I picked and their order for the vehicle, after a restart too; a guest's

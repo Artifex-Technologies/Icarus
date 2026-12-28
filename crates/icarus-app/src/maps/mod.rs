@@ -218,6 +218,7 @@ impl Maps {
                 raw: false,
                 drive: None,
                 trace_on: false,
+                trace_needs: vec![],
                 live: Default::default(),
                 trace: Default::default(),
                 def_gen: 0,
@@ -465,6 +466,8 @@ pub(crate) struct Look {
     /// ICA-145: the live trace on the table shown, when it is on; the window's latest live readings, by PID, and the
     /// cursor and trail kept from them.
     pub(crate) trace_on: bool,
+    /// The standard values the axes of the table shown follow, while the trace is on (ICA-279: the window reads them).
+    pub(crate) trace_needs: Vec<u8>,
     pub(crate) live: trace::Readings,
     pub(crate) trace: trace::Trace,
     /// Counts the definitions loaded: a trail belongs to one table of one definition.
@@ -513,6 +516,28 @@ fn choose_map(
 impl Maps {
     /// The page: what to open, the edits and saving them, the versions, the list of maps and the chosen one.
     pub(crate) fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        self.files(ui, pal);
+        self.maps(ui, pal, false);
+    }
+
+    /// The map in use alone, for the Tuning page (ICA-279): the maps in one list to choose from, the edit buttons, the
+    /// warnings and the map. Files, saving and versions stay on the Maps page.
+    pub(crate) fn map_only(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        if self.def.is_none() || self.rom.is_none() {
+            ui.label("No map is open: open a definition and an image on the Maps page.");
+            return;
+        }
+        self.refresh_edited();
+        self.maps(ui, pal, true);
+    }
+
+    /// The standard values the live trace needs for the table shown (none while it is off).
+    pub(crate) fn trace_needs(&self) -> &[u8] {
+        &self.look.trace_needs
+    }
+
+    /// What to open, and what the image is.
+    fn files(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         let browse = &mut self.browse;
         let mut toggle = |ui: &mut egui::Ui, label: &str, pick: Pick| {
             let open = browse.as_ref().is_some_and(|b| b.0 == pick);
@@ -594,6 +619,9 @@ impl Maps {
                 });
         }
         ui.add_space(6.0);
+    }
+
+    fn maps(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, compact: bool) {
         self.sync_axis();
         let mut edit: Option<MapEdit> = None;
         let mut vact: Option<VersionAct> = None;
@@ -657,19 +685,32 @@ impl Maps {
         }
         // what has been edited, and saving it
         let edits = &edited.changes;
-        ui.horizontal(|ui| {
+        if compact {
             let bytes: usize = edits.iter().map(|r| r.len()).sum();
-            if edits.is_empty() {
-                ui.label(RichText::new("No edits yet: click a cell to change it.").weak());
-            } else {
+            if bytes > 0 {
                 ui.label(
                     RichText::new(format!(
-                        "Edited: {bytes} byte(s) in {} place(s)",
+                        "Edited: {bytes} byte(s) in {} place(s), not saved: Maps page, Save",
                         edits.len()
                     ))
+                    .small()
                     .color(pal.amber),
                 );
-                if ui
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let bytes: usize = edits.iter().map(|r| r.len()).sum();
+                if edits.is_empty() {
+                    ui.label(RichText::new("No edits yet: click a cell to change it.").weak());
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Edited: {bytes} byte(s) in {} place(s)",
+                            edits.len()
+                        ))
+                        .color(pal.amber),
+                    );
+                    if ui
                     .button("Undo all")
                     .on_hover_text(
                         "Every byte back as it was read, as one edit: Ctrl+Z brings the edits back",
@@ -678,15 +719,16 @@ impl Maps {
                 {
                     edit = Some(MapEdit::AllToStock);
                 }
-                if ui
-                    .button("Review")
-                    .on_hover_text("Every changed map, old to new, before a save for a module")
-                    .clicked()
-                {
-                    guard.review_open = !guard.review_open;
+                    if ui
+                        .button("Review")
+                        .on_hover_text("Every changed map, old to new, before a save for a module")
+                        .clicked()
+                    {
+                        guard.review_open = !guard.review_open;
+                    }
                 }
-            }
-        });
+            });
+        }
         // ICA-135: an edit that touches emissions-classified tables is warned about before it is saved
         if !edited.emissions_titles.is_empty() {
             ui.label(
@@ -698,13 +740,14 @@ impl Maps {
         if let Some(n) = &guard.sidecar_note {
             ui.label(RichText::new(n.as_str()).small().color(pal.amber));
         }
-        if guard.review_open {
+        if guard.review_open && !compact {
             guard::review_ui(ui, pal, def, rom, edited, guard, history.revision());
         }
-        let review_missing = guard.review_missing(history.revision(), !specs.is_empty());
-        history_rows(ui, def, history, &mut edit, us);
-        ui.label(RichText::new(specs_note.as_str()).small().weak());
-        ui.horizontal(|ui| {
+        if !compact {
+            let review_missing = guard.review_missing(history.revision(), !specs.is_empty());
+            history_rows(ui, def, history, &mut edit, us);
+            ui.label(RichText::new(specs_note.as_str()).small().weak());
+            ui.horizontal(|ui| {
             let name = ui.label("Save as");
             ui.add(egui::TextEdit::singleline(save_path).desired_width(440.0))
                 .labelled_by(name.id);
@@ -731,19 +774,21 @@ impl Maps {
                 };
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Reason for crossing a soft limit");
-            ui.add(
-                egui::TextEdit::singleline(&mut guard.reason)
-                    .hint_text("typed here before an edit that crosses a map's warning band")
-                    .desired_width(360.0),
-            );
-        });
+            ui.horizontal(|ui| {
+                ui.label("Reason for crossing a soft limit");
+                ui.add(
+                    egui::TextEdit::singleline(&mut guard.reason)
+                        .hint_text("typed here before an edit that crosses a map's warning band")
+                        .desired_width(360.0),
+                );
+            });
+        }
         if !save_note.is_empty() {
             ui.label(RichText::new(save_note.as_str()).small());
         }
-        // versions: stock (the image as read, never changed) and named sets of changes against it, kept beside it
-        ui.horizontal_wrapped(|ui| {
+        if !compact {
+            // versions: stock (the image as read, never changed) and named sets of changes against it, kept beside it
+            ui.horizontal_wrapped(|ui| {
             ui.label("Versions:");
             if ui
                 .selectable_label(cmp.is_none(), "Stock")
@@ -803,12 +848,12 @@ impl Maps {
                 }
             }
         });
-        // deleting a version, once confirmed
-        if let Some(k) = *version_delete {
-            match versions.get(k).filter(|_| *version_shown == Some(k)) {
-                Some((_, v)) => {
-                    let name = v.name.clone();
-                    ui.horizontal(|ui| {
+            // deleting a version, once confirmed
+            if let Some(k) = *version_delete {
+                match versions.get(k).filter(|_| *version_shown == Some(k)) {
+                    Some((_, v)) => {
+                        let name = v.name.clone();
+                        ui.horizontal(|ui| {
                         ui.label(format!("Delete version \"{name}\"? Its file goes; stock and the other versions stay."));
                         if ui.button("Delete it").clicked() {
                             vact = Some(VersionAct::Delete(k));
@@ -817,11 +862,11 @@ impl Maps {
                             *version_delete = None;
                         }
                     });
+                    }
+                    None => *version_delete = None,
                 }
-                None => *version_delete = None,
             }
-        }
-        ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
             ui.label("Keep the edits as a version");
             ui.add(egui::TextEdit::singleline(version_name).hint_text("name").desired_width(160.0));
             ui.add(egui::TextEdit::singleline(version_note).hint_text("note (optional)").desired_width(240.0));
@@ -836,8 +881,9 @@ impl Maps {
                 vact = Some(VersionAct::Save);
             }
         });
-        if !version_msg.is_empty() {
-            ui.label(RichText::new(version_msg.as_str()).small());
+            if !version_msg.is_empty() {
+                ui.label(RichText::new(version_msg.as_str()).small());
+            }
         }
         ui.add_space(4.0);
         let q = search.to_lowercase();
@@ -866,7 +912,32 @@ impl Maps {
         let open_all = narrowed || groups.len() == 1;
         let mut fav_act: Option<(usize, bool)> = None;
         let avail = ui.available_height();
+        if compact {
+            ui.horizontal(|ui| {
+                let title = selected.map_or("Choose a map", |i| def.elements[i].title.as_str());
+                let name = ui.label("Map");
+                egui::ComboBox::from_id_salt("tuning-map")
+                    .selected_text(title)
+                    .width(320.0)
+                    .height(420.0)
+                    .show_ui(ui, |ui| {
+                        for (name, maps) in &groups {
+                            ui.label(RichText::new(name.as_str()).small().weak());
+                            for &i in maps {
+                                let on = *selected == Some(i);
+                                if ui.selectable_label(on, &def.elements[i].title).clicked() && !on
+                                {
+                                    choose_map(selected, cell, sel_end, value_text, value_exact, i);
+                                }
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(name.id);
+            });
+        }
         ui.horizontal_top(|ui| {
+            if !compact {
             ui.vertical(|ui| {
                 ui.set_width(300.0);
                 ui.add(
@@ -949,9 +1020,12 @@ impl Maps {
                     });
             });
             ui.separator();
+            }
             ui.vertical(|ui| {
                 let Some(i) = *selected else {
-                    ui.label("Choose a map on the left.");
+                    if !compact {
+                        ui.label("Choose a map on the left.");
+                    }
                     return;
                 };
                 let e = &def.elements[i];

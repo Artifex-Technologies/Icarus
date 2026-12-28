@@ -529,6 +529,7 @@ fn live_trace(
              Read only; nothing is sent to a vehicle.",
         );
     });
+    look.trace_needs.clear();
     if !look.trace_on {
         look.trace.clear();
         return;
@@ -586,6 +587,10 @@ fn live_trace(
         def.ends,
     );
     look.trace.follow(key, now);
+    look.trace_needs = [(wide_x, xs), (wide_y, ys)]
+        .into_iter()
+        .filter_map(|(w, s)| Some(s.filter(|_| w)?.pid))
+        .collect();
     let names: Vec<String> = [(wide_x, xs, "across"), (wide_y, ys, "down")]
         .into_iter()
         .filter_map(|(w, s, side)| Some(format!("{} {side}", s.filter(|_| w)?.name)))
@@ -598,7 +603,7 @@ fn live_trace(
     } else {
         ui.label(
             RichText::new(
-                "Waiting for live values: connect, then start Live data (the readings are the Live data page's).",
+                "Waiting for live values: connect, then press Start on Live data or Tuning.",
             )
             .weak(),
         );

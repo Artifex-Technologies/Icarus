@@ -174,6 +174,84 @@ pub fn line(
     p.circle_filled(end, 3.0, pal.accent);
 }
 
+/// Values drawn together in one chart (ICA-279): a title, and their standard value numbers.
+pub const GROUPS: [(&str, &[u8]); 2] = [
+    ("Engine", &[0x0C, 0x04, 0x11, 0x0E]),
+    ("Fuel", &[0x06, 0x07, 0x08, 0x09, 0x44, 0x0A, 0x23]),
+];
+
+/// A value in a group's chart.
+pub struct Series<'a> {
+    pub pid: u8,
+    pub raw_unit: &'static str,
+    pub name: String,
+    /// The value now, with its unit.
+    pub now: String,
+    pub history: &'a History,
+}
+
+/// The colors of a group's lines, told apart by brightness as well as hue; each line's name is in its color.
+const LINES: [Color32; 7] = [
+    Color32::from_rgb(0x9b, 0x7b, 0xf0),
+    Color32::from_rgb(0xe8, 0x9a, 0x3c),
+    Color32::from_rgb(0x3f, 0xb8, 0xa6),
+    Color32::from_rgb(0xe0, 0x6a, 0x8c),
+    Color32::from_rgb(0x5a, 0x9b, 0xe6),
+    Color32::from_rgb(0xa8, 0xb8, 0x4a),
+    Color32::from_rgb(0xb0, 0xb0, 0xb8),
+];
+
+/// One chart of several values over the same minutes, each line in its own value's usual range, with its color, name and
+/// value now above it.
+pub fn group(ui: &mut egui::Ui, pal: &theme::Palette, title: &str, all: &[Series]) {
+    egui::Frame::new()
+        .fill(pal.field)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong());
+            ui.horizontal_wrapped(|ui| {
+                for (s, color) in all.iter().zip(LINES) {
+                    ui.label(
+                        RichText::new(format!("{} {}", s.name, s.now))
+                            .small()
+                            .color(color),
+                    );
+                    ui.add_space(6.0);
+                }
+            });
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 90.0), Sense::hover());
+            let p = ui.painter_at(rect);
+            p.rect_filled(rect, CornerRadius::same(4), pal.bg);
+            // the same minutes for all of them
+            let ends = |f: fn(&History) -> Option<&(f64, f64)>| {
+                all.iter().filter_map(move |s| f(s.history)).map(|x| x.0)
+            };
+            let t0 = ends(|h| h.front()).fold(f64::INFINITY, f64::min);
+            let t1 = ends(|h| h.back()).fold(f64::NEG_INFINITY, f64::max);
+            for (s, color) in all.iter().zip(LINES) {
+                let (lo, hi) = scale(s.pid, s.raw_unit, Some(s.history));
+                let pts: Vec<Pos2> = thin(s.history, (rect.width() / 2.0) as usize)
+                    .into_iter()
+                    .map(|(t, v)| {
+                        Pos2::new(
+                            rect.left() + ((t - t0) / (t1 - t0).max(1e-9)) as f32 * rect.width(),
+                            rect.bottom()
+                                - 4.0
+                                - ((v - lo) / (hi - lo).max(1e-12)) as f32 * (rect.height() - 8.0),
+                        )
+                    })
+                    .collect();
+                if pts.len() > 1 {
+                    p.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+                }
+            }
+        });
+}
+
 fn level_color(pal: &theme::Palette, l: Level) -> Color32 {
     match l {
         Level::Fine => pal.text,
