@@ -750,9 +750,16 @@ pub struct Proposal {
     /// More than one proposal fits the place: for Norn to rank (ICA-72).
     #[serde(default)]
     pub ambiguous: bool,
+    /// The file of reads it was made from (its sha256; "" for one kept before ICA-303): read again, it judges its own
+    /// proposals anew (`drop_old_in`).
+    #[serde(default)]
+    pub run: String,
 }
 
 pub const UNVERIFIED: &str = "unverified";
+/// An unconfirmed proposal that its own drive, read again, no longer makes. It keeps its place in the file, so the others'
+/// numbers stay, and is not listed; made again, it is unverified again.
+pub const DROPPED: &str = "not made again";
 
 /// Where a proposal made from a module's answers sits: `byte` and `bytes` count the answer's data, after the echo.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -836,6 +843,7 @@ impl Proposal {
             evidence,
             status: UNVERIFIED.into(),
             ambiguous: false,
+            run: String::new(),
         }
     }
 }
@@ -948,6 +956,11 @@ fn write(path: &Path, proposals: Vec<Proposal>) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Whether two proposals say the same of the same place.
+fn same_proposal(a: &Proposal, b: &Proposal) -> bool {
+    (&a.set, &a.place, &a.what, &a.source) == (&b.set, &b.place, &b.what, &b.source)
+}
+
 /// What `store_in` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -974,12 +987,9 @@ pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<Stored
     let mut all = load_in(dir, name)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (mut kept, mut confirmed) = (0, 0);
-    let same = |a: &Proposal, b: &Proposal| {
-        (&a.set, &a.place, &a.what, &a.source) == (&b.set, &b.place, &b.what, &b.source)
-    };
     for p in proposals {
-        match all.iter_mut().find(|q| same(q, p)) {
-            Some(q) if q.status != UNVERIFIED => {
+        match all.iter_mut().find(|q| same_proposal(q, p)) {
+            Some(q) if q.status != UNVERIFIED && q.status != DROPPED => {
                 confirmed += 1;
                 continue;
             }
@@ -994,6 +1004,35 @@ pub fn store_in(dir: &Path, name: &str, proposals: &[Proposal]) -> Result<Stored
         kept,
         confirmed,
     })
+}
+
+/// Marks the unconfirmed proposals of `NAME.toml` made from the drive `run` that reading it again (`found`) no longer makes
+/// (`DROPPED`), and says how many (ICA-303). Those about frames on the bus are judged only when `frames` were read too.
+pub fn drop_old_in(
+    dir: &Path,
+    name: &str,
+    run: &str,
+    frames: bool,
+    found: &[Proposal],
+) -> Result<usize, String> {
+    let path = file_of(dir, name)?;
+    crate::backup::outside_repo(dir, "proposals")?;
+    let mut all = load_in(dir, name)?;
+    let mut dropped = 0;
+    for q in &mut all {
+        let judged = !run.is_empty()
+            && q.run == run
+            && q.status == UNVERIFIED
+            && (frames || !q.place.starts_with("CAN "));
+        if judged && !found.iter().any(|p| same_proposal(q, p)) {
+            q.status = DROPPED.into();
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        write(&path, all)?;
+    }
+    Ok(dropped)
 }
 
 /// The proposals kept as `NAME.toml` in `dir`, in the order they are numbered (from 1); none when there is no such file.

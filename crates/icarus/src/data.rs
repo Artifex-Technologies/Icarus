@@ -1290,10 +1290,12 @@ fn data_proposals(args: &Args) -> Result<(), String> {
                 continue;
             }
         };
-        if !all.is_empty() {
+        // one its drive no longer makes keeps its number, unlisted (ICA-303)
+        let listed = |p: &&labels::Proposal| p.status != labels::DROPPED;
+        if all.iter().any(|p| listed(&p)) {
             println!("{name}:");
         }
-        for (i, p) in all.iter().enumerate() {
+        for (i, p) in all.iter().enumerate().filter(|(_, p)| listed(p)) {
             shown += 1;
             println!("  {:>3}  {}", i + 1, p.line());
             for e in &p.evidence {
@@ -1384,6 +1386,11 @@ fn confirm_proposal(
         .parse()
         .map_err(|_| format!("{n:?} is not a proposal's number\n{CONFIRM_USAGE}"))?;
     let p = labels::get_in(dir, store, n)?;
+    if p.status == labels::DROPPED {
+        return Err(format!(
+            "proposal {n} is no longer made: its drive, read again, did not show it (icarus data proposals lists the rest)"
+        ));
+    }
     let f = p
         .field()
         .map_err(|why| format!("proposal {n} is {}\n{why}", p.line()))?;
@@ -3814,6 +3821,7 @@ mod tests {
             scaling: scaling.map(String::from),
             unit: unit.into(),
             evidence: vec!["seen".into()],
+            run: String::new(),
             status: labels::UNVERIFIED.into(),
             ambiguous: false,
         };
