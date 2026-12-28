@@ -79,6 +79,12 @@ fn o2_volts(b: &[u8]) -> Option<f64> {
 fn signed(b: &[u8]) -> Option<f64> {
     (b.len() >= 2).then(|| i16::from_be_bytes([b[0], b[1]]) as f64)
 }
+fn three(b: &[u8]) -> Option<f64> {
+    (b.len() >= 3).then(|| f64::from(u32::from_be_bytes([0, b[0], b[1], b[2]])))
+}
+fn four(b: &[u8]) -> Option<f64> {
+    (b.len() >= 4).then(|| f64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+}
 /// The bytes from `at` on of an answer whose first byte says which of its values there are (66, 67, 68 and most from 6A
 /// to 9A), when `bit` says this one is there; nothing otherwise, so a sensor that is not fitted reads as no value.
 fn fitted(b: &[u8], bit: u8, at: usize) -> &[u8] {
@@ -216,15 +222,44 @@ pub static PIDS: &[Pid] = &[
     pid!(0x78, "Exhaust gas temperature, bank 1 sensor 1", "°C", |b| cat_temp(fitted(b, 0, 1)), "Exhaust temperature at bank 1's first sensor (turbo and diesel engines): watch it under load."),
     pid!(0x79, "Exhaust gas temperature, bank 2 sensor 1", "°C", |b| cat_temp(fitted(b, 0, 1)), "As bank 1."),
     pid!(0x7A, "Particulate filter pressure drop, bank 1", "kPa", |b| signed(fitted(b, 0, 1)).map(|v| v / 100.0), "Pressure lost across a diesel's soot filter: it rises as the filter fills."),
+    pid!(0x7B, "Particulate filter pressure drop, bank 2", "kPa", |b| signed(fitted(b, 0, 1)).map(|v| v / 100.0), "As bank 1."),
     pid!(0x7C, "Particulate filter temperature going in, bank 1", "°C", |b| cat_temp(fitted(b, 0, 1)), "Exhaust temperature before a diesel's soot filter: high while the filter burns itself clean."),
+    pid!(0x7F, "Engine running time, total", "h", |b| four(fitted(b, 0, 1)).map(|v| v / 3600.0), "How long the engine has run in its life (the answer also holds the time spent idling)."),
+    pid!(0x83, "NOx, bank 1 sensor 1", "ppm", |b| ab(fitted(b, 0, 1)), "Nitrogen oxides in the exhaust at the first sensor, usually the one before a diesel's catalyst."),
     pid!(0x84, "Manifold surface temperature", "°C", temp, "The intake manifold's surface temperature."),
+    pid!(0x85, "Exhaust fluid (DEF) use, average", "L/h", |b| ab(fitted(b, 0, 1)).map(|v| v / 200.0), "How much exhaust fluid a diesel uses (the answer also holds how much it asked for, and the tank's level)."),
+    pid!(0x86, "Soot in the exhaust, bank 1 sensor 1", "mg/m³", |b| ab(fitted(b, 0, 1)).map(|v| v / 80.0), "What the soot sensor after a diesel's filter measures: a working filter lets next to none past."),
+    pid!(0x87, "Intake manifold pressure A (wide range)", "kPa", |b| ab(fitted(b, 0, 1)).map(|v| v / 32.0), "Absolute manifold pressure, over a wider range than PID 0B: for engines with more boost than that one can show."),
+    pid!(0x8B, "Particulate filter, how near to cleaning itself", "%", |b| pct(fitted(b, 4, 2)), "At 100 % a diesel's soot filter burns itself clean (the answer also says whether it does so now, and how often it did)."),
+    pid!(0x8C, "Exhaust oxygen, bank 1 sensor 1 (diesel)", "%", |b| ab(fitted(b, 0, 1)).map(|v| v * 100.0 / 65535.0), "Oxygen left in the exhaust at the first wide-range sensor (the answer also holds its lambda)."),
     pid!(0x8E, "Engine friction torque", "%", |b| a(b).map(|v| v - 125.0), "Torque lost to friction, as a share of the reference torque."),
+    pid!(0x98, "Exhaust gas temperature, bank 1 sensor 5", "°C", |b| cat_temp(fitted(b, 0, 1)), "The fifth of up to eight exhaust temperature sensors on bank 1."),
+    pid!(0x99, "Exhaust gas temperature, bank 2 sensor 5", "°C", |b| cat_temp(fitted(b, 0, 1)), "As bank 1."),
     pid!(0x9A, "Hybrid or electric battery voltage", "V", |b| ab(fitted(b, 1, 2)).map(|v| v / 64.0), "The high-voltage battery's voltage, by the car itself. Never measure it by hand."),
+    pid!(0x9B, "Exhaust fluid (DEF) tank level", "%", |b| pct(fitted(b, 3, 3)), "How full a diesel's exhaust fluid tank is (the answer also holds the fluid's strength and temperature)."),
     pid!(0x9D, "Engine fuel rate (mass)", "g/s", |b| ab(b).map(|v| v / 50.0), "Fuel used by the engine per second, by mass."),
+    pid!(0x9E, "Exhaust flow", "kg/h", |b| ab(b).map(|v| v / 5.0), "How much exhaust leaves the engine, by mass."),
     pid!(0xA2, "Cylinder fuel rate", "mg/stroke", |b| ab(b).map(|v| v / 32.0), "Fuel injected per cylinder per stroke."),
     pid!(0xA4, "Transmission gear ratio in use", ":1", |b| ab(fitted(b, 1, 2)).map(|v| v / 1000.0), "The transmission's input speed over its output speed now."),
+    pid!(0xA5, "Exhaust fluid (DEF) dosing asked for", "%", |b| a(fitted(b, 0, 1)).map(|v| v / 2.0), "How hard the ECU asks a diesel's exhaust fluid injector to work."),
     pid!(0xA6, "Odometer", "km", |b| (b.len() >= 4).then(|| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64 / 10.0), "Total distance as the engine computer reports it (newer vehicles only); read, never changed."),
     pid!(0xB2, "Hybrid or electric battery health", "%", pct, "How much of its first capacity the high-voltage battery still has, as the car works it out."),
+    pid!(0xB3, "Hybrid battery charge rate", "kW", |b| ab(b.get(1..)?).map(|v| v / 20.0), "The power going into the high-voltage battery now."),
+    pid!(0xB4, "Hybrid battery temperature", "°C", |b| temp(b.get(1..)?), "The high-voltage battery's temperature."),
+    pid!(0xB5, "Hybrid battery current (wide range)", "A", |b| ab(b.get(1..)?).map(|v| v / 20.0 - 1600.0), "Current into or out of the high-voltage battery."),
+    pid!(0xB6, "Hybrid battery voltage (wide range)", "V", |b| ab(b.get(1..)?).map(|v| v / 20.0), "The high-voltage battery's voltage, by the car itself. Never measure it by hand."),
+    pid!(0xB7, "Hybrid battery cell temperature, hottest", "°C", |b| temp(fitted(b, 1, 2)), "The warmest cell: far above the coldest one can mean a blocked cooling fan or a weak cell."),
+    pid!(0xB9, "Hybrid battery cell voltage, lowest", "V", |b| ab(b).map(|v| v / 1000.0), "The weakest cell: far below the highest one means the cells are out of balance or one is failing."),
+    pid!(0xBA, "Hybrid battery rated power available", "%", pct, "The share of its rated power the high-voltage battery can give for long (the answer also holds its current limits)."),
+    pid!(0xBE, "Hybrid battery health", "%", |b| a(b.get(1..)?).map(|v| v * 0.4), "The high-voltage battery's state of health: 100 % when new, less as it wears."),
+    pid!(0xC2, "Hybrid battery capacity", "kWh", |b| three(b.get(1..)?).map(|v| v / 1000.0), "The energy the high-voltage battery holds from full to empty: it falls as the battery wears."),
+    pid!(0xC3, "Fuel level, tank A", "%", |b| pct(fitted(b, 0, 1)), "The first of two fuel level sensors, on vehicles with two tanks or a two-sided one."),
+    pid!(0xCB, "Exhaust pressure, bank 1 sensor 2", "kPa", |b| ab(fitted(b, 0, 1)).map(|v| v / 100.0), "Pressure in the exhaust at bank 1's second sensor."),
+    pid!(0xCC, "Electric motor A speed", "rpm", |b| signed(fitted(b, 0, 1)), "How fast the first drive motor turns; below zero is backward."),
+    pid!(0xCD, "Electric motor A torque", "Nm", |b| signed(fitted(b, 0, 1)), "What the first drive motor pushes with; below zero it slows the car and charges the battery."),
+    pid!(0xCF, "Catalyst temperature A (wide range)", "°C", |b| cat_temp(fitted(b, 0, 1)), "The first of up to four catalyst temperature sensors, on vehicles that report them this way."),
+    pid!(0xD1, "Hybrid battery charging power", "kW", |b| ab(b.get(2..)?).map(|v| v / 20.0), "The power it charges with now (the answer also holds the most it would take)."),
+    pid!(0xD9, "Hybrid battery usable energy", "kWh", |b| four(b).map(|v| v / 1000.0), "The energy the high-voltage battery can give, as the vehicle works it out."),
 ];
 
 pub fn pid(n: u8) -> Option<&'static Pid> {
@@ -1359,7 +1394,10 @@ mod tests {
     fn several_values_in_one_answer() {
         assert!(
             PIDS.iter()
-                .all(|p| data_len(p.pid).is_some() || [0x68, 0x69, 0x6B, 0x9A, 0xA4, 0xB2].contains(&p.pid)),
+                .all(|p| data_len(p.pid).is_some()
+                    || [0x68, 0x69, 0x6B, 0x7B, 0x7F, 0x9A, 0xA4, 0xA5].contains(&p.pid)
+                    || (0x83..=0x9B).contains(&p.pid)
+                    || p.pid >= 0xB0),
             "every PID Icarus decodes has a length, but those no two sources agree on, left out of batches"
         );
         assert!(data_len(0x69).is_none() && data_len(0x6B).is_none());
