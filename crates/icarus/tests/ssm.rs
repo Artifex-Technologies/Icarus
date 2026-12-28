@@ -44,7 +44,7 @@ fn a_subarus_own_values_are_shown_beside_the_standard_ones() {
         "{t}{}",
         String::from_utf8_lossy(&o.stderr)
     );
-    assert!(t.contains("ROM ID 123456789A, 20 of"), "{t}");
+    assert!(t.contains("ROM ID 123456789A, over CAN, 20 of"), "{t}");
     let line = |name: &str| t.lines().find(|l| l.contains(name)).unwrap_or_default();
     assert!(line("Knock correction").ends_with("0.0 °"), "{t}");
     assert!(line("Coolant temperature").contains("(OBD-II: "), "{t}");

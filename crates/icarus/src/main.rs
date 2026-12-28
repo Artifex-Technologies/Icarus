@@ -607,7 +607,7 @@ Trouble codes:
                                              a Subaru's own values over its SSM protocol: knock correction, learned
                                              timing, boost, wastegate... those its engine computer says it has, beside
                                              OBD-II's where it gives the same one. Reads only, on a Subaru's VIN only,
-                                             over CAN. --csv records them until Ctrl+C or for --secs seconds
+                                             over CAN or the K-line. --csv records them until Ctrl+C or for --secs seconds
   icarus obd bench --adapter A [--secs 30] [--digit]
                                              how fast this adapter logs: for N seconds it reads what a recording reads
                                              every sweep, then says the values and requests a second, the mean, the
@@ -2663,7 +2663,12 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("egr") => with(&obd_egr),
-        Some("ssm") => with(&|e| obd_ssm(e, &args)),
+        // the adapter goes back from the K-line however it ended
+        Some("ssm") => with(&|e| {
+            let r = obd_ssm(e, &args);
+            e.leave_ssm_line().map_err(|x| x.to_string())?;
+            r
+        }),
         Some("bench") => obd_bench(&args),
         Some("tests") => with(&obd_tests),
         Some("services") => with(&obd_services),
@@ -4841,8 +4846,9 @@ fn obd_ssm(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         .transpose()?;
     let c = ssm::computer(elm, &profiles())?;
     println!(
-        "Engine computer: ROM ID {}, {} of the {} values Icarus knows.",
+        "Engine computer: ROM ID {}, over {}, {} of the {} values Icarus knows.",
         c.rom_id,
+        if c.kline { "the K-line" } else { "CAN" },
         c.values.len(),
         ssm::VALUES.len()
     );
@@ -4851,7 +4857,7 @@ fn obd_ssm(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     }
     let Some(path) = args.opt("csv") else {
         for v in &c.values {
-            match ssm::read(elm, v) {
+            match ssm::read(elm, &c, v) {
                 Ok(n) => {
                     let beside = v
                         .standard(elm)
@@ -4890,7 +4896,8 @@ fn obd_ssm(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let mut rows = 0u64;
     while !actuator::interrupted() && secs.is_none_or(|s| start.elapsed().as_secs_f64() < s) {
         let at = start.elapsed().as_secs_f64();
-        let got: Vec<Result<f64, String>> = c.values.iter().map(|v| ssm::read(elm, v)).collect();
+        let got: Vec<Result<f64, String>> =
+            c.values.iter().map(|v| ssm::read(elm, &c, v)).collect();
         if let Some(Err(why)) = got.first().filter(|_| got.iter().all(Result::is_err)) {
             return Err(format!(
                 "stopped after {rows} rows, nothing is answered any more: {why}"

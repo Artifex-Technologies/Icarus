@@ -100,6 +100,17 @@ pub trait Link {
         crate::uds::check_probe(data)?;
         self.request_to(tx, rx, data)
     }
+    /// A read of a Subaru's own values over the K-line (`ssm`, ICA-284), and its answer's data. Only an ELM327 or STN adapter
+    /// can: every other link refuses it, sending nothing.
+    fn ssm_kline(&mut self, _data: &[u8]) -> Result<Vec<u8>, ObdError> {
+        Err(ObdError::Adapter(
+            "this adapter cannot read a Subaru over the K-line".into(),
+        ))
+    }
+    /// Sets the adapter back after `ssm_kline` (any other request does it too).
+    fn leave_ssm_line(&mut self) -> Result<(), ObdError> {
+        Ok(())
+    }
     /// The vehicle's signalling.
     fn protocol(&self) -> Protocol;
     /// What carries the link: the adapter's or device's name and firmware.
@@ -210,6 +221,12 @@ impl<L: Link + ?Sized> Link for Box<L> {
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         (**self).request_to(tx, rx, data)
     }
+    fn ssm_kline(&mut self, data: &[u8]) -> Result<Vec<u8>, ObdError> {
+        (**self).ssm_kline(data)
+    }
+    fn leave_ssm_line(&mut self) -> Result<(), ObdError> {
+        (**self).leave_ssm_line()
+    }
     fn probe(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         (**self).probe(tx, rx, data)
     }
@@ -281,6 +298,12 @@ impl Link for Elm {
     }
     fn request_to(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         Elm::request_to(self, tx, rx, data)
+    }
+    fn ssm_kline(&mut self, data: &[u8]) -> Result<Vec<u8>, ObdError> {
+        Elm::ssm_kline(self, data)
+    }
+    fn leave_ssm_line(&mut self) -> Result<(), ObdError> {
+        Elm::leave_ssm_line(self)
     }
     fn probe(&mut self, tx: u32, rx: u32, data: &[u8]) -> Result<Vec<Answer>, ObdError> {
         Elm::probe(self, tx, rx, data)
