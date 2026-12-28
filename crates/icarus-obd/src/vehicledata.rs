@@ -46,8 +46,8 @@ pub fn choose<'a>(
                 unknown.push("model (name the vehicle: icarus garage VIN \"2017 Toyota Tacoma\")");
             }
             Err(format!(
-                "no module-data set fits this vehicle ({} {}{}){}: import one with icarus import obdb FILE.json (the \
-                 vehicle's signal set from github.com/OBDb, downloaded), or name one with --set",
+                "no module-data set fits this vehicle ({} {}{}){}: get one with icarus data get MAKE MODEL (from \
+                 github.com/OBDb), import a file with icarus import obdb FILE.json, or name one with --set",
                 year.map(|y| y.to_string()).unwrap_or_default(),
                 make.unwrap_or("unknown make"),
                 model.map(|m| format!(" {m}")).unwrap_or_default(),

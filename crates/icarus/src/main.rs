@@ -296,6 +296,8 @@ Module data (definition files; nothing is sent to a vehicle):
                                              the sets, or one set's modules, requests and values (--sample decodes the
                                              sample answers a file carries, and with three or more puts each byte in a
                                              class: constant, counter, a few bits, analog)
+  icarus data get MAKE [MODEL] | --adapter A   gets a vehicle's set from OBDb (github.com/OBDb, CC BY-SA 4.0) and
+                                             imports it; only the make and model are sent, never the VIN
   icarus data check FILE.toml [--make NAME]  whether a hand-written module file is right, and what Icarus would send
                                              (with the make's profile, as on the vehicle)
   icarus data name SET MODULE VALUE_ID --name TEXT [--id NEW_ID] [--keep] [--byte N] [--bit N] [--bits N]

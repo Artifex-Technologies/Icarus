@@ -567,6 +567,53 @@ const DATA_OPTIONS: [&str; 14] = [
     "kind", "store",
 ];
 
+const GET_USAGE: &str =
+    "usage: icarus data get MAKE [MODEL] | --adapter A [--dry-run] [--replace] (Subaru Forester; the make alone gets a set for the whole make)";
+
+/// `icarus data get MAKE [MODEL]` or `icarus data get --adapter A`: OBDb's set for a make and model, or for the vehicle
+/// connected, from the internet (ICA-298, `obdb_get`), then imported as `icarus import obdb` does. Only the make and model
+/// are sent. A guest's vehicle leaves nothing here, so for one it says the command to run instead.
+fn data_get(a: &[String]) -> Result<(), String> {
+    use icarus_obd::obdb_get;
+    let args = super::parse_args(a.get(1..).unwrap_or(&[]), &["adapter"])?;
+    let connected = args.opt("adapter").is_some();
+    let (make, model) = if connected {
+        let mut elm = connect(&args)?;
+        let vin = j1979::vin(&mut elm).map_err(e)?.ok_or(
+            "the VIN could not be read: name the make and model (icarus data get Subaru Forester)",
+        )?;
+        if vin == icarus_obd::sim::VIN {
+            return Err("the simulated vehicle has its own set".into());
+        }
+        let make = obdb_get::make_of(&vin).ok_or(
+            "this VIN's make is not one Icarus can look up yet: name it (icarus data get Subaru Forester)",
+        )?;
+        (make.to_string(), garage::model(Some(&vin)))
+    } else {
+        let make = args.pos.first().ok_or(GET_USAGE)?;
+        let model = args.pos[1..].join(" ");
+        (make.clone(), (!model.is_empty()).then_some(model))
+    };
+    if icarus_obd::guest::on() {
+        return Err(format!(
+            "a guest session keeps nothing, a data set included. To get this vehicle's: icarus data get {make} {}",
+            model.unwrap_or_default()
+        ));
+    }
+    let found = obdb_get::find(&make, model.as_deref(), connected, &obdb_get::fetch)?;
+    let whole_make = found.repo == obdb_get::repo(&make, None)?;
+    let imp = obdb::parse(
+        &found.text,
+        &obdb::Options {
+            path: obdb_get::path(&found.repo),
+            name: whole_make.then(|| format!("{}-all", found.repo.to_lowercase())),
+            make: whole_make.then(|| make.clone()),
+            today: today(),
+        },
+    )?;
+    finish_import("OBDb signal set", &found.repo, imp, &args)
+}
+
 /// `icarus data [SET] [--module ID] [--find TEXT] [--sample] [--refused]`, `icarus data check FILE.toml [--make NAME]`,
 /// `icarus data name SET MODULE VALUE_ID --name TEXT ...`, `icarus data proposals [--store NAME]`,
 /// `icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME]`
@@ -575,6 +622,7 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
     let all = profiles();
     let user = moddata::user_dir();
     match args.pos.first().map(String::as_str) {
+        Some("get") => return data_get(a),
         Some("check") => return data_check(&args, &all),
         Some("name") => return data_name(&args),
         Some("proposals") => return data_proposals(&args),
@@ -613,7 +661,7 @@ pub fn cmd_data(a: &[String]) -> Result<(), String> {
             return Ok(());
         }
         if sets.is_empty() {
-            println!("No module-data sets yet: icarus import obdb FILE.json (a vehicle's signal set from github.com/OBDb).");
+            println!("No module-data sets yet: icarus data get MAKE MODEL gets one from OBDb (github.com/OBDb), icarus import obdb FILE.json reads one I have.");
         }
         for s in &sets {
             let values: usize = s

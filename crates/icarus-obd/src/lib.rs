@@ -77,6 +77,7 @@ pub mod mongoose;
 pub mod naming;
 pub mod nhtsa;
 pub mod notify;
+pub mod obdb_get;
 pub mod obdex;
 pub mod openport;
 pub mod passthru;
