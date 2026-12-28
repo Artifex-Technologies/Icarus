@@ -206,8 +206,8 @@ pub fn set(vin: &str, on: bool) -> Result<(), String> {
 }
 
 /// Whether a request would change the vehicle: anything but a read (OBD-II services 01 02 03 05 06 07 09 0A; KWP2000
-/// and UDS 13 18 19 1A 21 22; GMLAN's A9 81 with its one status byte, ICA-65), tester present (3E), and the requests
-/// that hand things back: the default session (10 01) and returning an output to the module (UDS 2F .. .. 00, KWP2000 30 .. 00). Unknown requests count as changes.
+/// and UDS 13 18 19 1A 21 22; GMLAN's A9 81 with its one status byte, ICA-65), tester present (3E), the two requests
+/// `ssm::is_read` names (Subaru's own values, ICA-284), and those that hand things back: the default session (10 01) and returning an output to the module (UDS 2F .. .. 00, KWP2000 30 .. 00). Unknown requests count as changes.
 pub fn changes_vehicle(data: &[u8]) -> bool {
     !matches!(
         data,
@@ -217,7 +217,7 @@ pub fn changes_vehicle(data: &[u8]) -> bool {
             | [0x10, 0x01]
             | [0x2F, _, _, 0x00]
             | [0x30, _, 0x00]
-    )
+    ) && !crate::ssm::is_read(data)
 }
 
 /// The end of a VIN, enough to tell vehicles apart in a message without writing the whole number out.

@@ -230,6 +230,19 @@ Reads only: Icarus builds no EGR delete, bypass or monitor suppression, and no E
 factory engine computer on an engine stand: the power, immobilizer, other modules' CAN messages, sensors, signals, EGR
 wiring and plumbing it expects, so the EGR works there instead of being held closed.
 
+### A Subaru's own values (SSM)
+
+```
+icarus obd ssm                      # what the engine computer gives now, beside OBD-II's reading where it has the same one
+icarus obd ssm --csv ssm.csv        # recorded until Ctrl+C (or --secs 60)
+```
+
+A Subaru's engine computer gives more over Subaru's own protocol, SSM, than over OBD-II: knock correction, learned ignition
+timing, boost, wastegate duty, each cam's advance, fuel learning. It says itself which of them it has, and Icarus asks only
+those. It asks only when the VIN is a Subaru's, only reads one listed value at a time (SSM can also write and read memory;
+Icarus has neither, and the read-only floor refuses them), and works in a guest session. Over CAN only so far, not yet over
+the K-line of older cars. Tested on the simulated Subaru (`--adapter sim:subaru`), not yet on a real one.
+
 ## Health check
 
 `icarus obd health --adapter A` (or the Health check card on the Vehicle page) answers "how does everything look?" in one
@@ -2321,6 +2334,7 @@ The adapter `A` is one of:
 | `sim:replay=FILE` | the simulated vehicle answering its live values from a drive recording |
 | `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
 | `sim:j1979-2` | the simulated vehicle on OBD over UDS (SAE J1979-2): no answer to `01 00`, `22 F400` instead (see Trouble codes) |
+| `sim:subaru` | the simulated vehicle as a turbo Subaru whose engine computer answers SSM, for `icarus obd ssm` |
 | `sim:diesel` | the simulated vehicle as a diesel with EGR: PIDs 2C, 2D, 69, 6B, Mode 06 MID 31 and P0401/P0404 (see EGR diagnosis) |
 | `doip:HOST[:PORT][#TARGET]` | a vehicle over Ethernet (DoIP, ISO 13400-2: newer VW and Audi, Volvo), read-only (see Vehicles over Ethernet) |
 

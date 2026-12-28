@@ -603,6 +603,11 @@ Trouble codes:
                                              in plain words with what it checks. Reads only
   icarus obd egr --stand                     what a factory engine computer expects outside its vehicle, so its EGR
                                              works on an engine stand (no adapter needed; docs/EGR-STAND.md)
+  icarus obd ssm --adapter A [--csv FILE] [--secs N]
+                                             a Subaru's own values over its SSM protocol: knock correction, learned
+                                             timing, boost, wastegate... those its engine computer says it has, beside
+                                             OBD-II's where it gives the same one. Reads only, on a Subaru's VIN only,
+                                             over CAN. --csv records them until Ctrl+C or for --secs seconds
   icarus obd bench --adapter A [--secs 30] [--digit]
                                              how fast this adapter logs: for N seconds it reads what a recording reads
                                              every sweep, then says the values and requests a second, the mean, the
@@ -2609,7 +2614,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
     );
     // `obd live --csv` records a real vehicle: refused before the adapter is opened while another recording holds the
     // lock, so its adapter never goes onto the vehicle in the middle of that recording
-    if a.first().map(String::as_str) == Some("live") && args.opt("csv").is_some() {
+    if matches!(a.first().map(String::as_str), Some("live" | "ssm")) && args.opt("csv").is_some() {
         if let Ok((spec, _)) = adapter_target(&args) {
             free_to_record(&spec, icarus_obd::reclock::path().as_deref())?;
         }
@@ -2658,6 +2663,7 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("egr") => with(&obd_egr),
+        Some("ssm") => with(&|e| obd_ssm(e, &args)),
         Some("bench") => obd_bench(&args),
         Some("tests") => with(&obd_tests),
         Some("services") => with(&obd_services),
@@ -4820,6 +4826,84 @@ fn obd_egr(elm: &mut dyn Link) -> Result<(), String> {
          On an engine stand: icarus obd egr --stand.",
         c.problems()
     );
+    Ok(())
+}
+
+/// `icarus obd ssm` (ICA-284): a Subaru's own values, once beside OBD-II's, or recorded to a CSV with `--csv`.
+fn obd_ssm(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
+    use icarus_obd::ssm;
+    let secs = args
+        .opt("secs")
+        .map(|v| match v.parse::<f64>() {
+            Ok(s) if s > 0.0 => Ok(s),
+            _ => Err("--secs needs a number of seconds"),
+        })
+        .transpose()?;
+    let c = ssm::computer(elm, &profiles())?;
+    println!(
+        "Engine computer: ROM ID {}, {} of the {} values Icarus knows.",
+        c.rom_id,
+        c.values.len(),
+        ssm::VALUES.len()
+    );
+    if c.values.is_empty() {
+        return Ok(());
+    }
+    let Some(path) = args.opt("csv") else {
+        for v in &c.values {
+            match ssm::read(elm, v) {
+                Ok(n) => {
+                    let beside = v
+                        .standard(elm)
+                        .map(|s| format!("   (OBD-II: {})", v.text(s)))
+                        .unwrap_or_default();
+                    println!("  {:<46} {}{beside}", v.name, v.text(n));
+                }
+                Err(why) => println!("  {:<46} not read: {why}", v.name),
+            }
+        }
+        return Ok(());
+    };
+    // a recording of a real vehicle holds the recording lock, as `obd live --csv` does
+    let _recording = if elm.stand_in().is_none() {
+        Some(icarus_obd::reclock::take().map_err(|e| {
+            format!("{e} (a drive is being recorded: icarus record, or the window's Record drive): not recording here")
+        })?)
+    } else {
+        None
+    };
+    let mut f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let names: Vec<String> = c
+        .values
+        .iter()
+        .map(|v| format!("\"{}\"", v.column()))
+        .collect();
+    writeln!(
+        f,
+        "{}\ntime_s,{}",
+        icarus_obd::drivelog::adapter_line(&Link::adapter(&*elm)),
+        names.join(",")
+    )
+    .map_err(|e| e.to_string())?;
+    println!("Recording to {path}; Ctrl+C stops it.");
+    let start = Instant::now();
+    let mut rows = 0u64;
+    while !actuator::interrupted() && secs.is_none_or(|s| start.elapsed().as_secs_f64() < s) {
+        let at = start.elapsed().as_secs_f64();
+        let got: Vec<Result<f64, String>> = c.values.iter().map(|v| ssm::read(elm, v)).collect();
+        if let Some(Err(why)) = got.first().filter(|_| got.iter().all(Result::is_err)) {
+            return Err(format!(
+                "stopped after {rows} rows, nothing is answered any more: {why}"
+            ));
+        }
+        let cells: Vec<String> = got
+            .iter()
+            .map(|r| r.as_ref().map(|v| format!("{v:.2}")).unwrap_or_default())
+            .collect();
+        writeln!(f, "{at:.2},{}", cells.join(",")).map_err(|e| e.to_string())?;
+        rows += 1;
+    }
+    println!("{rows} rows recorded.");
     Ok(())
 }
 
