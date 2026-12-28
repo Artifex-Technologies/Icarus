@@ -37,8 +37,12 @@ pub fn path(repo: &str) -> String {
     format!("{repo}/signalsets/v3/default.json")
 }
 
-/// The make as OBDb names it for a VIN, by its first characters; None for one not listed here.
+/// The make as OBDb names it for a VIN: by NHTSA's rules (`vinmodel`), else by its first characters, which also covers makes
+/// not sold in the US; None for one neither knows.
 pub fn make_of(vin: &str) -> Option<&'static str> {
+    if let Some(m) = crate::vinmodel::make(vin) {
+        return Some(m);
+    }
     const MAKES: &[(&str, &str)] = &[
         ("JTH", "Lexus"),
         ("JTJ", "Lexus"),
@@ -67,6 +71,13 @@ pub fn make_of(vin: &str) -> Option<&'static str> {
         ("WA1", "Audi"),
         ("WP0", "Porsche"),
         ("WP1", "Porsche"),
+        ("VF1", "Renault"),
+        ("VF3", "Peugeot"),
+        ("VF7", "Citroen"),
+        ("TMB", "Skoda"),
+        ("VSS", "Seat"),
+        ("UU1", "Dacia"),
+        ("W0L", "VauxhallOpel"),
         ("WVW", "Volkswagen"),
         ("3VW", "Volkswagen"),
     ];
@@ -85,10 +96,12 @@ pub fn find(
     or_make: bool,
     fetch: &dyn Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<Found, String> {
-    let mut tries = vec![repo(make, model)?];
-    if or_make && model.is_some() {
-        tries.push(repo(make, None)?);
-    }
+    let tries = if or_make {
+        repo(make, None)?;
+        names(make, model)
+    } else {
+        vec![repo(make, model)?]
+    };
     for r in &tries {
         if let Some(text) = fetch(r)? {
             return Ok(Found {
@@ -106,10 +119,10 @@ pub fn find(
 /// Where OBDb's files are kept as they were downloaded, for reading without the internet: `~/.local/share/icarus/obdb`
 /// (`XDG_DATA_HOME`). They stay OBDb's files under their own license; nothing in them is of a vehicle I read.
 pub fn dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
+    crate::env("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+        .or_else(|| Some(PathBuf::from(crate::env("HOME")?).join(".local/share")))
         .map(|p| p.join("icarus").join("obdb"))
 }
 
@@ -142,13 +155,16 @@ pub fn keep(dir: &Path, found: &Found) -> Result<(), String> {
     std::fs::rename(&part, dir.join(format!("{}.json", found.repo))).map_err(e)
 }
 
-/// The repositories that may have a vehicle's set, best first: make and model, the model with fewer of its last words
-/// ("Tacoma TRD Sport" is OBDb's Tacoma), the whole make.
+/// The repositories that may have a vehicle's set, best first: make and OBDb's name for the model where it has another
+/// (`vinmodel::other_name`), the model, the model with fewer of its last words ("Tacoma TRD Sport" is OBDb's Tacoma), the
+/// whole make.
 fn names(make: &str, model: Option<&str>) -> Vec<String> {
-    let words: Vec<&str> = model.unwrap_or("").split_whitespace().collect();
-    (0..=words.len())
-        .rev()
-        .filter_map(|n| repo(make, Some(&words[..n].join(" "))).ok())
+    let model = model.unwrap_or("");
+    let words: Vec<&str> = model.split_whitespace().collect();
+    crate::vinmodel::other_name(model)
+        .into_iter()
+        .chain((0..=words.len()).rev().map(|n| words[..n].join(" ")))
+        .filter_map(|m| repo(make, Some(&m)).ok())
         .collect()
 }
 
@@ -367,12 +383,22 @@ mod tests {
     }
 
     #[test]
+    fn a_test_never_looks_in_the_real_home() {
+        assert!(dir().unwrap().starts_with(crate::test_home()));
+    }
+
+    #[test]
     fn the_make_comes_from_the_vins_first_characters() {
         assert_eq!(make_of("JF2SH00000X000000"), Some("Subaru"));
         assert_eq!(make_of("JTH00000000000000"), Some("Lexus"));
         assert_eq!(make_of("5TF00000000000000"), Some("Toyota"));
         assert_eq!(make_of("5XY00000000000000"), Some("Kia"));
         assert_eq!(make_of("ZZZ00000000000000"), None);
+        // NHTSA's rules first; a VIN from another market has the maker's code alone
+        assert_eq!(make_of("KMHGN4JE0JU000000"), Some("Genesis"));
+        assert_eq!(make_of("KMHZZZZZ0ZU000000"), Some("Hyundai"));
+        assert_eq!(make_of("TMBZZZ000Z0000000"), Some("Skoda"));
+        assert_eq!(make_of(crate::sim::GM_VIN), None, "a simulated car");
     }
 
     #[test]
@@ -393,6 +419,16 @@ mod tests {
         );
         let e = find("Toy", Some("Truck"), false, &wide).unwrap_err();
         assert!(e.contains("no set named Toy-Truck"), "{e}");
+        let other = has(&["Toy-3-Series", "Toy"]);
+        assert_eq!(
+            find("Toy", Some("328i"), true, &other).map(repo_of),
+            Ok("Toy-3-Series".into())
+        );
+        assert_eq!(
+            find("Toy", Some("Truck & Co"), true, &both).map(repo_of),
+            Ok("Toy-Truck".into()),
+            "a name no repository can have is no error"
+        );
         let offline = |_: &str| Err("GitHub could not be reached: no network".to_string());
         assert!(find("Toy", None, true, &offline)
             .unwrap_err()
