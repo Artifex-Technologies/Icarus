@@ -264,7 +264,7 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              (locked while the vehicle moves)
 
 Module data (definition files; nothing is sent to a vehicle):
-  icarus import obdb FILE.json [--name SET] [--make NAME] [--dry-run] [--replace]
+  icarus import obdb FILE.json [--name SET] [--make NAME] [--model WORDS] [--dry-run] [--replace]
                                              import a vehicle's OBDb signal set you downloaded (github.com/OBDb, e.g.
                                              Toyota-Tacoma/signalsets/v3/default.json) into ~/.config/icarus/data/SET.
                                              OBDb's data is CC BY-SA 4.0: Icarus ships none of it, and shows its
@@ -3072,10 +3072,7 @@ fn asbuilt_set(
         Some(y) => Some(y.parse::<u16>().map_err(|_| "--year needs a model year")?),
         None => garage::model_year(vin),
     };
-    let model = vin
-        .and_then(garage::get)
-        .map(|d| d.model)
-        .filter(|m| !m.is_empty());
+    let model = garage::model(vin);
     let state = match moddata::state_path(vin)? {
         Some(p) => moddata::State::load(&p)?,
         None => moddata::State::default(),
@@ -3598,6 +3595,9 @@ fn cmd_vin(a: &[String]) -> Result<(), String> {
         "vehicle      {} (positions 4-8: model, body, engine; the maker's own code)",
         &i.vin[3..8]
     );
+    if let Some(m) = i.year.and_then(|y| icarus_obd::vinmodel::model(&i.vin, y)) {
+        println!("model        {m} (positions 1-8, by NHTSA's public decoder)");
+    }
     println!(
         "check digit  {} (position 9){}",
         &i.vin[8..9],
