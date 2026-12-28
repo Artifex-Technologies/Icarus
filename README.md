@@ -1374,6 +1374,7 @@ or another assistant (`icarus mcp`'s `module_data`), with the same set chosen th
 
 ```sh
 icarus import obdb ~/Downloads/Toyota-Tacoma/signalsets/v3/default.json   # an OBDb signal set (github.com/OBDb)
+icarus data get Subaru Forester                 # OBDb's set for a make and model, downloaded and imported (or --adapter A)
 icarus import abrp ~/Downloads/ev-obd-pids/hkmc/Ioniq5.json --model "Ioniq 5"  # an EV's PID list (A Better Routeplanner)
 icarus data                                     # the sets you have; icarus data SET --module 701 lists one module's values
 icarus obd data 701 --adapter A                 # the transmission's values now (US units where those are the custom)
