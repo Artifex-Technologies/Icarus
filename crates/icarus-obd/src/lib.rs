@@ -105,6 +105,7 @@ pub mod simtime;
 pub mod slcan;
 pub mod snapshot;
 pub mod socketcan;
+pub mod ssm;
 pub mod systree;
 pub mod taskrun;
 pub mod timing;

@@ -229,6 +229,9 @@ pub const GM_VIN: &str = "1G1ICARUSSIM00003";
 /// The Ford-like simulation's VIN (Ford's 1FA prefix; the I makes it no real VIN).
 pub const FORD_VIN: &str = "1FAICARUSSIM00004";
 
+/// The simulated Subaru's VIN (Subaru's JF2 prefix; the I makes it no real VIN).
+pub const SUBARU_VIN: &str = "JF2ICARUSSIM00005";
+
 /// Which maker's layout the simulated vehicle has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Make {
@@ -412,6 +415,8 @@ pub struct SimCar {
     /// the EGR temperature (6B), two EGR results in Mode 06 (MID 31, one failing, one close to its
     /// limit), P0401 stored and P0404 pending.
     diesel: bool,
+    /// The engine computer answers Subaru's SSM reads (`subaru`, `sim:subaru`, ICA-284), as `ssm::made_up` has them.
+    ssm: bool,
     /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.
     no_misfire_tests: bool,
     /// Only the engine answers OBD-II's broadcasts (`engine_only`); by default the transmission answers some too.
@@ -862,6 +867,7 @@ impl SimCar {
             obd_codes: None,
             no_misfire_tests: false,
             diesel: false,
+            ssm: false,
             engine_only: false,
             no_count: false,
             replay: None,
@@ -1145,6 +1151,16 @@ impl SimCar {
         SimCar {
             diesel: true,
             obd_codes: Some((vec![0x04, 0x01], vec![0x04, 0x04])),
+            ..SimCar::new()
+        }
+    }
+
+    /// A turbo Subaru (`sim:subaru`, ICA-284): its engine computer answers SSM's reads; the rest is the Toyota-like
+    /// vehicle. Made-up values.
+    pub fn subaru() -> SimCar {
+        SimCar {
+            ssm: true,
+            vin: SUBARU_VIN.to_string(),
             ..SimCar::new()
         }
     }
@@ -2168,6 +2184,10 @@ impl SimCar {
             if b.alone() {
                 return None;
             }
+        }
+        if self.ssm && tx == 0x7E0 && matches!(req.first(), Some(0xA0 | 0xA8 | 0xAA | 0xB0 | 0xB8))
+        {
+            return Some(crate::ssm::made_up::answer(req));
         }
         let refuse = |code: u8| Some(vec![0x7F, req[0], code]);
         if let Some((_, codes)) = self.gmlan.iter().find(|g| g.0 == tx && !self.ms) {
