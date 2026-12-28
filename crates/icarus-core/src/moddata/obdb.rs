@@ -1094,7 +1094,7 @@ fn parse_with(
         };
         let (service, ident) = match (service.as_str(), ident.len()) {
             ("01", _) => {
-                leave("standard OBD-II value: already in Icarus's live data");
+                leave("standard OBD-II value: not read from a set (icarus obd pids lists the ones Icarus knows)");
                 continue;
             }
             ("22", 4) | ("21", 2) => match u16::from_str_radix(&ident, 16) {

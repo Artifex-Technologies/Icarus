@@ -73,9 +73,18 @@ fn cat_temp(b: &[u8]) -> Option<f64> {
 fn o2_volts(b: &[u8]) -> Option<f64> {
     a(b).map(|v| v / 200.0)
 }
-/// A value after a first byte that says which sensors are fitted (PIDs 66, 67, 78, 79): from the second byte on.
-fn after_support(b: &[u8]) -> &[u8] {
-    b.get(1..).unwrap_or(&[])
+/// Two bytes as a signed number (two's complement), as PIDs 32 and 54 are (Wikipedia's OBD-II PID table and OBDb's
+/// SAEJ1979 set agree; ICA-299).
+fn signed(b: &[u8]) -> Option<f64> {
+    (b.len() >= 2).then(|| i16::from_be_bytes([b[0], b[1]]) as f64)
+}
+/// The bytes from `at` on of an answer whose first byte says which of its values there are (66, 67, 68 and most from 6A
+/// to 9A), when `bit` says this one is there; nothing otherwise, so a sensor that is not fitted reads as no value.
+fn fitted(b: &[u8], bit: u8, at: usize) -> &[u8] {
+    match b.first() {
+        Some(s) if s & (1 << bit) != 0 => b.get(at..).unwrap_or(&[]),
+        _ => &[],
+    }
 }
 
 /// The pressure in the high-pressure rail from PID 6D's 11 bytes: which of its values there are (bit 1: this one), then the
@@ -172,7 +181,7 @@ pub static PIDS: &[Pid] = &[
     pid!(0x4E, "Time since codes cleared", "min", ab, "Engine minutes since trouble codes were last cleared."),
     pid!(0x52, "Ethanol content", "%", pct, "Flex-fuel sensor reading: more ethanol needs more fuel and allows more timing."),
     pid!(0x53, "Evaporative system vapour pressure (absolute)", "kPa", |b| ab(b).map(|v| v / 200.0), "Fuel tank vapour pressure as an absolute pressure."),
-    pid!(0x54, "Evaporative system vapour pressure (wide range)", "Pa", |b| ab(b).map(|v| v - 32767.0), "Fuel tank vapour pressure against the outside air, over a wider range than PID 32."),
+    pid!(0x54, "Evaporative system vapour pressure (wide range)", "Pa", signed, "Fuel tank vapour pressure against the outside air, over a wider range than PID 32."),
     pid!(0x55, "Short-term secondary O2 trim, bank 1", "%", trim, "The correction from the sensor after the catalyst, right now."),
     pid!(0x56, "Long-term secondary O2 trim, bank 1", "%", trim, "The learned correction from the sensor after the catalyst."),
     pid!(0x57, "Short-term secondary O2 trim, bank 2", "%", trim, "As bank 1, on bank 2."),
@@ -186,18 +195,35 @@ pub static PIDS: &[Pid] = &[
     pid!(0x61, "Driver's demand torque", "%", |b| a(b).map(|v| v - 125.0), "Torque requested by the pedal, as a share of the engine's reference torque."),
     pid!(0x62, "Actual engine torque", "%", |b| a(b).map(|v| v - 125.0), "Torque the ECU calculates the engine makes."),
     pid!(0x63, "Engine reference torque", "Nm", ab, "The torque that the two percentages above are shares of."),
-    pid!(0x66, "Mass air flow, sensor A", "g/s", |b| ab(after_support(b)).map(|v| v / 32.0), "Air flow from the first MAF sensor, on engines that report it this way (a first byte says which sensors there are)."),
-    pid!(0x67, "Coolant temperature, sensor 1", "°C", |b| temp(after_support(b)), "The first of two coolant temperature sensors."),
+    pid!(0x64, "Engine torque at idle", "%", |b| a(b).map(|v| v - 125.0), "The most torque the engine makes at idle, as a share of the reference torque (the answer also holds four more points of its curve)."),
+    pid!(0x66, "Mass air flow, sensor A", "g/s", |b| ab(fitted(b, 0, 1)).map(|v| v / 32.0), "Air flow from the first MAF sensor, on engines that report it this way (a first byte says which sensors there are)."),
+    pid!(0x67, "Coolant temperature, sensor 1", "°C", |b| temp(fitted(b, 0, 1)), "The first of two coolant temperature sensors."),
+    pid!(0x68, "Intake air temperature, bank 1 sensor 1", "°C", |b| temp(fitted(b, 0, 1)), "The first of up to six intake air sensors, on engines that report them this way (often one before and one after the turbo's cooler)."),
     pid!(0x69, "Commanded EGR A (diesel)", "%", |b| crate::egr::parse_69(b).iter().find(|v| v.name == "EGR valve A").and_then(|v| v.commanded), "How far the ECU opens EGR valve A. The answer also holds the actual opening and the error of valves A and B: icarus obd egr and the EGR card read them all."),
+    pid!(0x6A, "Intake air flow valve A position (diesel)", "%", |b| pct(fitted(b, 1, 2)), "How far a diesel's intake air valve is open."),
     pid!(0x6B, "EGR temperature, bank 1 sensor 1", "°C", |b| crate::egr::parse_6b(b).first().filter(|t| t.0 == "bank 1 sensor 1").map(|t| t.1), "EGR gas temperature (the sensor may sit before or after the cooler): before the cooler it should rise well above coolant when the valve is open."),
+    pid!(0x6C, "Throttle A position, relative", "%", |b| pct(fitted(b, 1, 2)), "How far throttle A is open, against its learned rest position, on engines that report it this way."),
     pid!(0x6D, "Fuel rail pressure, high side", "kPa", high_rail, "Pressure in the rail that feeds the direct injectors, on engines that report it this way (the answer also holds its target and the low-pressure side)."),
-    pid!(0x78, "Exhaust gas temperature, bank 1 sensor 1", "°C", |b| cat_temp(after_support(b)), "Exhaust temperature at bank 1's first sensor (turbo and diesel engines): watch it under load."),
-    pid!(0x79, "Exhaust gas temperature, bank 2 sensor 1", "°C", |b| cat_temp(after_support(b)), "As bank 1."),
+    pid!(0x6F, "Turbo A inlet pressure", "kPa", |b| a(fitted(b, 0, 1)), "Pressure of the air going into the compressor. Engines may give it above a vacuum, as the manifold pressure is: with the engine off it then reads about the outside air."),
+    pid!(0x70, "Boost pressure A", "kPa", |b| ab(fitted(b, 1, 3)).map(|v| v / 32.0), "Pressure the turbo or supercharger makes, by its own sensor (the answer also holds the target). Engines may give it above a vacuum, as the manifold pressure is: with the engine off it then reads about the outside air."),
+    pid!(0x71, "Turbo A vane position", "%", |b| pct(fitted(b, 1, 2)), "Where the vanes of a variable turbo are: 0 % lets the exhaust past them."),
+    pid!(0x72, "Wastegate A position", "%", |b| pct(fitted(b, 1, 2)), "How far the wastegate is open: open, it lets exhaust past the turbo and limits boost."),
+    pid!(0x73, "Exhaust pressure, bank 1", "kPa", |b| ab(fitted(b, 0, 1)).map(|v| v / 100.0), "Pressure in the exhaust at bank 1's sensor: high under load can mean a blocked exhaust."),
+    pid!(0x74, "Turbo A speed", "rpm", |b| ab(fitted(b, 0, 1)).map(|v| v * 10.0), "How fast the turbo's shaft turns."),
+    pid!(0x75, "Turbo A exhaust temperature, going in", "°C", |b| cat_temp(fitted(b, 2, 3)), "Exhaust temperature before the turbo's turbine: watch it under load (the answer also holds the air's temperatures)."),
+    pid!(0x77, "Charge air temperature, bank 1 sensor 1", "°C", |b| temp(fitted(b, 0, 1)), "The boosted air's temperature at its cooler: cooler air is denser."),
+    pid!(0x78, "Exhaust gas temperature, bank 1 sensor 1", "°C", |b| cat_temp(fitted(b, 0, 1)), "Exhaust temperature at bank 1's first sensor (turbo and diesel engines): watch it under load."),
+    pid!(0x79, "Exhaust gas temperature, bank 2 sensor 1", "°C", |b| cat_temp(fitted(b, 0, 1)), "As bank 1."),
+    pid!(0x7A, "Particulate filter pressure drop, bank 1", "kPa", |b| signed(fitted(b, 0, 1)).map(|v| v / 100.0), "Pressure lost across a diesel's soot filter: it rises as the filter fills."),
+    pid!(0x7C, "Particulate filter temperature going in, bank 1", "°C", |b| cat_temp(fitted(b, 0, 1)), "Exhaust temperature before a diesel's soot filter: high while the filter burns itself clean."),
     pid!(0x84, "Manifold surface temperature", "°C", temp, "The intake manifold's surface temperature."),
     pid!(0x8E, "Engine friction torque", "%", |b| a(b).map(|v| v - 125.0), "Torque lost to friction, as a share of the reference torque."),
+    pid!(0x9A, "Hybrid or electric battery voltage", "V", |b| ab(fitted(b, 1, 2)).map(|v| v / 64.0), "The high-voltage battery's voltage, by the car itself. Never measure it by hand."),
     pid!(0x9D, "Engine fuel rate (mass)", "g/s", |b| ab(b).map(|v| v / 50.0), "Fuel used by the engine per second, by mass."),
     pid!(0xA2, "Cylinder fuel rate", "mg/stroke", |b| ab(b).map(|v| v / 32.0), "Fuel injected per cylinder per stroke."),
+    pid!(0xA4, "Transmission gear ratio in use", ":1", |b| ab(fitted(b, 1, 2)).map(|v| v / 1000.0), "The transmission's input speed over its output speed now."),
     pid!(0xA6, "Odometer", "km", |b| (b.len() >= 4).then(|| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64 / 10.0), "Total distance as the engine computer reports it (newer vehicles only); read, never changed."),
+    pid!(0xB2, "Hybrid or electric battery health", "%", pct, "How much of its first capacity the high-voltage battery still has, as the car works it out."),
 ];
 
 pub fn pid(n: u8) -> Option<&'static Pid> {
@@ -278,10 +304,13 @@ pub fn data_len(pid: u8) -> Option<usize> {
         | 0x65
         | 0x9E
         | 0xA2 => 2,
-        0x67 => 3,
+        0x67 | 0x6F => 3,
         0x24..=0x2B | 0x34..=0x3B | 0x4F | 0x50 | 0x9D | 0xA6 => 4,
-        0x64 | 0x66 => 5,
-        0x78 | 0x79 => 9,
+        0x64 | 0x66 | 0x6A | 0x6C | 0x72..=0x74 | 0x77 => 5,
+        0x71 => 6,
+        0x75 | 0x7A => 7,
+        0x78 | 0x79 | 0x7C => 9,
+        0x70 => 10,
         0x6D => 11,
         _ => return None,
     })
@@ -1261,7 +1290,9 @@ mod tests {
         );
         // signed: -1 Pa as two's complement is -0.25 Pa
         assert_eq!(pid(0x32).unwrap().decode(&[0xFF, 0xFF]), Some(-0.25));
-        assert_eq!(pid(0x54).unwrap().decode(&[0x7F, 0xFF]), Some(0.0));
+        assert_eq!(pid(0x54).unwrap().decode(&[0x7F, 0xFF]), Some(32767.0));
+        assert_eq!(pid(0x54).unwrap().decode(&[0x00, 0x00]), Some(0.0));
+        assert_eq!(pid(0x54).unwrap().decode(&[0xFF, 0x43]), Some(-189.0));
         // a first byte that says which sensors are fitted, then the value
         assert_eq!(pid(0x78).unwrap().decode(&[0x01, 0x1F, 0x40]), Some(760.0));
         assert_eq!(pid(0x67).unwrap().decode(&[0x01, 0x7B]), Some(83.0));
@@ -1270,6 +1301,26 @@ mod tests {
             pid(0xA6).unwrap().decode(&[0x00, 0x01, 0xE2, 0x40]),
             Some(12345.6)
         );
+        // a turbo's values, each only when its bit says the sensor is there (ICA-300)
+        let boost = [0x02, 0, 0, 0x12, 0xC0, 0, 0, 0, 0, 0];
+        assert_eq!(pid(0x70).unwrap().decode(&boost), Some(150.0));
+        let no_sensor = [0x01, 0, 0, 0x12, 0xC0, 0, 0, 0, 0, 0];
+        assert_eq!(pid(0x70).unwrap().decode(&no_sensor), None);
+        assert_eq!(pid(0x6F).unwrap().decode(&[1, 98, 0]), Some(98.0));
+        assert_eq!(pid(0x72).unwrap().decode(&[2, 0, 255, 0, 0]), Some(100.0));
+        let speed = [1, 0x27, 0x10, 0, 0];
+        assert_eq!(pid(0x74).unwrap().decode(&speed), Some(100_000.0));
+        let hot = [4, 0, 0, 0x1F, 0x40, 0, 0];
+        assert_eq!(pid(0x75).unwrap().decode(&hot), Some(760.0));
+        assert_eq!(pid(0x77).unwrap().decode(&[1, 80, 0, 0, 0]), Some(40.0));
+        let drop = [1, 0xFF, 0x9C, 0, 0, 0, 0];
+        assert_eq!(pid(0x7A).unwrap().decode(&drop), Some(-1.0));
+        assert_eq!(
+            pid(0x9A).unwrap().decode(&[2, 0, 0x64, 0, 0, 0]),
+            Some(400.0)
+        );
+        assert_eq!(pid(0xA4).unwrap().decode(&[2, 0, 0x0D, 0xAC]), Some(3.5));
+        assert_eq!(pid(0x67).unwrap().decode(&[0x02, 0x7B, 0x7B]), None);
         let mut seen = std::collections::HashSet::new();
         assert!(PIDS.iter().all(|p| seen.insert(p.pid)), "each PID once");
         assert!(PIDS.windows(2).all(|w| w[0].pid < w[1].pid), "in order");
@@ -1279,8 +1330,8 @@ mod tests {
     fn several_values_in_one_answer() {
         assert!(
             PIDS.iter()
-                .all(|p| data_len(p.pid).is_some() || [0x69, 0x6B].contains(&p.pid)),
-            "every PID Icarus decodes has a length, but the unchecked EGR ones (69, 6B), left out of batches"
+                .all(|p| data_len(p.pid).is_some() || [0x68, 0x69, 0x6B, 0x9A, 0xA4, 0xB2].contains(&p.pid)),
+            "every PID Icarus decodes has a length, but those no two sources agree on, left out of batches"
         );
         assert!(data_len(0x69).is_none() && data_len(0x6B).is_none());
         assert_eq!(frames_for(&[0x69]), 0);
