@@ -17,9 +17,9 @@ On the simulated truck (`sim`) and a made-up demo engine; nothing from a real ve
 | | |
 |:--|:--|
 | ![Vehicle](docs/screenshots/vehicle.png) **Vehicle**: identity, codes explained with look-up and parts links, freeze frame, readiness | ![Modules](docs/screenshots/modules.png) **Modules**: every module's identity and codes, dealer-tool style |
-| ![Live data](docs/screenshots/live.png) **Live data**: values with what they mean, drawn as they change | ![Tests](docs/screenshots/tests.png) **Tests**: actuator tests, hold to run |
+| ![Live data](docs/screenshots/live.png) **Live data**: a card for each value, with its last minutes and its limits | ![Tests](docs/screenshots/tests.png) **Tests**: actuator tests, hold to run |
 | ![Bus](docs/screenshots/bus.png) **Bus**: every ID and changing byte; another tool's tests learned | ![Maps](docs/screenshots/maps.png) **Maps**: a fuel table, cells another image changed outlined |
-| ![Tools](docs/screenshots/tools.png) **Tools**: tires and gears, speedometer check | |
+| ![Tools](docs/screenshots/tools.png) **Tools**: tires and gears, speedometer check | ![Tuning](docs/screenshots/tuning.png) **Tuning**: live values beside the map in use, its cell marked |
 
 Maps shows, compares and edits tables (fuel, spark, limits): click a cell, type a value or step it, and save the result as a
 new file (never over the original), its checksums corrected where they are known. Writing an image to an ECU comes only after
@@ -565,7 +565,7 @@ the overlay does not check a limiter (that is `--limiter` on the command only), 
 bytes as opened, not a stock file you choose (the command takes `--stock`).
 
 On the Maps page, a table's "Live trace" (ICA-145) puts a green cursor on the cell the engine is working in, with a short
-fading trail of the cells before it, while the window is connected and reading live values (start Live data first). An axis
+fading trail of the cells before it, while the window is connected and reading live values (Start on Tuning or on Live data). An axis
 follows the live value of its unit: engine speed for rpm, engine load for %, road speed, intake pressure or coolant
 temperature; the nearest breakpoint is the cell. Engine speed and road speed follow by unit alone; a %, temperature or
 kPa axis follows only when the table's title names it (load, coolant or ECT, MAP or manifold), since those units are
@@ -1791,6 +1791,14 @@ the codes explained with Look up and parts buttons, the freeze frame, the check-
 often its monitors have run, the vehicle's name, the Health check (beside the vehicle's earlier checks), and Save report,
 with a Bench make for an ECU on the bench; **Modules** scans every module for its identity and codes, each code with the
 snapshot records the module kept when it set;
+**Tuning** (at the Tuning level) shows the live values as cards and in two charts, engine and fuel, beside the map in use, with
+the cell the engine is in marked. The divider between them moves. It also reads the values the map's axes follow, so nothing has
+to be picked for that. Opening files, saving and versions stay on the Maps page.
+
+The cards are the same on Live data, Trail gauges and Tuning: the line is the last three minutes in the value's usual range, so a
+steady idle looks steady, with the amber and red limits dashed. The "…" on a card moves or hides it; what I pick and the order are
+kept for each vehicle, never for a guest's.
+
 **Live data** picks values (one by one, or Select all and Clear selections) and draws them as they change, each with what it means, and above them what they give together (manifold vacuum in inHg, AFR as lambda x 14.7, each bank's total fuel trim, the gear by ratio from the ratios entered on the Tools page, named once the ratio has held for three readings); **Trail gauges** shows the trail values the vehicle gives (coolant, oil and intake temperatures, voltage, engine and road speed, load, fuel level, outside air, air pressure) as big readouts in your units, each outlined amber when it wants watching and red when it is time to stop (general bands for a petrol engine: coolant from 230 °F and 245 °F, voltage under 12.0 V and 11.5 V or over 15.0 V and 15.5 V...), with the lowest and highest since they started and road speed corrected for the tires; a value that stays red for 5 s (not a crank's voltage dip or a reading out of line for a moment) raises a desktop notification with the warning tone, once, and again only after it has been back in its normal band (amber is not enough, so a value sitting at the red line does not say it over and over), whichever page reads it: the gauges and Live data read it every second or so, and a recording reads these slower values in turn every few seconds, so a value red at two readings 5 s or more apart is said, while one not read for much longer than usual starts its red time again; and while live values are read or a drive is recorded, the window reads the codes again every 5 minutes (stored, pending and permanent: the code read the Vehicle page uses, nothing else sent, none while parked, none through a device set to listen only, nothing kept) and says a code that was not there when it connected once, as a notice with no tone (Settings' tone and notice choice silences both); **Tests** runs actuator tests while a
 button is held; **Settings** shows each module setting's value and changes it (asks first; undo puts the last change
 back); **Learning** watches another tool and names what it learned; **Bus** shows every ID and message; **Maps** opens a
