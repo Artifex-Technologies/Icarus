@@ -63,6 +63,7 @@ pub mod isotpfd;
 pub mod j1939;
 pub mod j1979;
 pub mod j1979_2;
+pub mod j1979_parts;
 pub mod kline;
 pub mod labels;
 pub mod learning;

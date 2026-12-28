@@ -2,6 +2,11 @@
 //! has them, and the file, fetched with curl over HTTPS. Only the make and model are in the request, never a VIN. The file
 //! is imported like one downloaded by hand (`icarus import obdb`), with the same gates.
 
+use crate::moddata::{self, Loaded};
+use crate::vehicles::Profile;
+use icarus_core::moddata::obdb;
+use std::path::{Path, PathBuf};
+
 /// A set as OBDb has it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
@@ -98,16 +103,227 @@ pub fn find(
     ))
 }
 
-/// The set file of `repo` from GitHub, None when there is none.
-pub fn fetch(repo: &str) -> Result<Option<String>, String> {
-    let url = format!(
+/// Where OBDb's files are kept as they were downloaded, for reading without the internet: `~/.local/share/icarus/obdb`
+/// (`XDG_DATA_HOME`). They stay OBDb's files under their own license; nothing in them is of a vehicle I read.
+pub fn dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+        .map(|p| p.join("icarus").join("obdb"))
+}
+
+/// The kept file of `repo`, its name matched without regard to letter case.
+fn kept(dir: &Path, repo: &str) -> Option<(String, PathBuf)> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|f| {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let stem = name.strip_suffix(".json")?;
+        stem.eq_ignore_ascii_case(repo)
+            .then(|| (stem.to_string(), f.path()))
+    })
+}
+
+/// Whether `text` is one of OBDb's set files.
+fn is_set(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .is_ok_and(|v| v.get("commands").is_some_and(|c| c.is_array()))
+}
+
+/// Keeps a downloaded file in `dir`, whole or not at all.
+pub fn keep(dir: &Path, found: &Found) -> Result<(), String> {
+    crate::guest::writes("a file of OBDb's")?;
+    if !is_set(&found.text) {
+        return Err(format!("{} is not a set file of OBDb's", found.repo));
+    }
+    let e = |x: std::io::Error| format!("{}: {x}", dir.display());
+    std::fs::create_dir_all(dir).map_err(e)?;
+    let part = dir.join(format!("{}.part", found.repo));
+    std::fs::write(&part, &found.text).map_err(e)?;
+    std::fs::rename(&part, dir.join(format!("{}.json", found.repo))).map_err(e)
+}
+
+/// The repositories that may have a vehicle's set, best first: make and model, the model with fewer of its last words
+/// ("Tacoma TRD Sport" is OBDb's Tacoma), the whole make.
+fn names(make: &str, model: Option<&str>) -> Vec<String> {
+    let words: Vec<&str> = model.unwrap_or("").split_whitespace().collect();
+    (0..=words.len())
+        .rev()
+        .filter_map(|n| repo(make, Some(&words[..n].join(" "))).ok())
+        .collect()
+}
+
+/// The set kept in `dir` that fits a vehicle, read in memory: nothing is written, so a guest's vehicle can use it. `make`
+/// is OBDb's word (`make_of`), `profile` the vehicle profile it is for.
+pub fn stored(
+    dir: &Path,
+    make: &str,
+    model: Option<&str>,
+    profile: &str,
+    profiles: &[Profile],
+) -> Result<Option<Loaded>, String> {
+    let Some((repo_name, file)) = names(make, model).iter().find_map(|r| kept(dir, r)) else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&file).map_err(|x| format!("{}: {x}", file.display()))?;
+    let whole = repo_name.eq_ignore_ascii_case(&repo(make, None)?);
+    let imp = obdb::parse(
+        &text,
+        &obdb::Options {
+            path: path(&repo_name),
+            name: whole.then(|| format!("{}-all", repo_name.to_lowercase())),
+            make: Some(profile.to_string()),
+            today: String::new(),
+        },
+    )?;
+    moddata::from_import(imp, format!("{} (kept)", file.display()), profiles).map(Some)
+}
+
+/// Adds the set kept from OBDb that fits this vehicle to `sets`, where none of them is for its model: the kept one of the
+/// model, or of the whole make when there is no set for that either. A set already there under its name comes first.
+/// Returns why a kept file could not be used, if so.
+pub fn add_stored(
+    sets: &mut Vec<Loaded>,
+    dir: Option<&Path>,
+    profiles: &[Profile],
+    profile: Option<&str>,
+    year: Option<u16>,
+    model: Option<&str>,
+    vin: Option<&str>,
+) -> Option<String> {
+    let (dir, profile, vin) = (dir?, profile?, vin?);
+    if vin == crate::sim::VIN {
+        return None;
+    }
+    let fit = moddata::sets_for(sets, Some(profile), year, model, Some(vin));
+    if fit.iter().any(|s| !s.set.models.is_empty()) {
+        return None;
+    }
+    let have_make = !fit.is_empty();
+    match stored(dir, make_of(vin)?, model, profile, profiles) {
+        Ok(Some(s))
+            if !(have_make && s.set.models.is_empty())
+                && !sets.iter().any(|o| o.set.name == s.set.name) =>
+        {
+            sets.push(s);
+            moddata::share_key_fence(sets);
+            None
+        }
+        Ok(_) => None,
+        Err(e) => Some(format!("a set kept from OBDb was left out: {e}")),
+    }
+}
+
+/// Every vehicle repository of OBDb's, from GitHub's list of them.
+fn list() -> Result<Vec<String>, String> {
+    let mut all = Vec::new();
+    for page in 1..=30 {
+        let url = format!("https://api.github.com/orgs/OBDb/repos?per_page=100&page={page}");
+        let text = curl(&url)?.ok_or("GitHub has no list of OBDb's repositories")?;
+        let names = listed(&text)?;
+        if names.is_empty() {
+            break;
+        }
+        all.extend(names);
+    }
+    Ok(all)
+}
+
+/// The names in one page of GitHub's list; those that are not a vehicle's (`.schemas`, the standard's own set) come out
+/// empty and are dropped later, so that a page of only those does not end the list.
+fn listed(text: &str) -> Result<Vec<String>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "GitHub's list cannot be read")?;
+    Ok(v.as_array()
+        .ok_or("GitHub's list cannot be read")?
+        .iter()
+        .filter_map(|r| r.get("name")?.as_str())
+        .map(|n| match repo(n, None) {
+            Ok(r) if r != "SAEJ1979" => r,
+            _ => String::new(),
+        })
+        .collect())
+}
+
+/// Downloads every set of OBDb's into `dir` (a few minutes at most): how many are kept, and how many repositories gave
+/// none (some are still empty). Nothing of any vehicle is sent.
+pub fn get_all(dir: &Path) -> Result<(usize, usize), String> {
+    crate::guest::writes("OBDb's files")?;
+    let repos: Vec<String> = list()?.into_iter().filter(|r| !r.is_empty()).collect();
+    let e = |x: std::io::Error| format!("{}: {x}", dir.display());
+    let part = dir.join("part");
+    std::fs::create_dir_all(&part).map_err(e)?;
+    let config: String = repos
+        .iter()
+        .map(|r| {
+            format!(
+                "url = \"{}\"\noutput = \"{}\"\n",
+                url(r),
+                part.join(format!("{r}.json"))
+                    .display()
+                    .to_string()
+                    .replace('\\', "/")
+            )
+        })
+        .collect();
+    let list_file = part.join("list.curl");
+    std::fs::write(&list_file, config).map_err(e)?;
+    // a repository without a set gives 404 and curl a failure at the end: what came is counted instead
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "--fail", "--parallel", "--parallel-max", "8"])
+        .args(["--max-time", "60", "--max-filesize", "20000000"])
+        .args(["--proto", "=https", "-A", "Icarus vehicle tool", "-K"])
+        .arg(&list_file)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    let mut n = 0;
+    for r in &repos {
+        let p = part.join(format!("{r}.json"));
+        if std::fs::read_to_string(&p).is_ok_and(|t| is_set(&t)) {
+            std::fs::rename(&p, dir.join(format!("{r}.json"))).map_err(e)?;
+            n += 1;
+        }
+    }
+    std::fs::remove_dir_all(&part).map_err(e)?;
+    if n == 0 {
+        return Err(format!(
+            "nothing came from GitHub: {}",
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .next()
+                .unwrap_or("no reason given")
+        ));
+    }
+    Ok((n, repos.len() - n))
+}
+
+fn url(repo: &str) -> String {
+    format!(
         "https://raw.githubusercontent.com/OBDb/{}",
         path(repo).replacen('/', "/HEAD/", 1)
-    );
+    )
+}
+
+/// The set file of `repo` from GitHub, None when there is none.
+pub fn fetch(repo: &str) -> Result<Option<String>, String> {
+    curl(&url(repo))
+}
+
+/// `fetch`, or the file kept in `dir` when GitHub cannot be reached.
+pub fn fetch_or_kept(dir: Option<&Path>, repo: &str) -> Result<Option<String>, String> {
+    fetch(repo).or_else(|why| {
+        dir.and_then(|d| kept(d, repo))
+            .and_then(|(_, p)| std::fs::read_to_string(p).ok())
+            .map(Some)
+            .ok_or(why)
+    })
+}
+
+/// What an address answers, None for 404.
+fn curl(url: &str) -> Result<Option<String>, String> {
     let out = std::process::Command::new("curl")
         .args(["-sS", "--max-time", "30", "--max-filesize", "20000000"])
         .args(["--proto", "=https", "-A", "Icarus vehicle tool"])
-        .args(["-w", "\n%{http_code}", &url])
+        .args(["-w", "\n%{http_code}", url])
         .output()
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
@@ -189,5 +405,93 @@ mod tests {
         assert_eq!(answered("404: Not Found\n404"), Ok(None));
         assert!(answered("\n500").unwrap_err().contains("500"));
         assert!(answered("").is_err());
+    }
+
+    const SET: &str = r#"{"commands": [{"hdr": "7E0", "rax": "7E8", "cmd": {"22": "4A01"}, "freq": 1,
+        "signals": [{"id": "TOY_T", "name": "Toy temperature", "fmt": {"len": 8, "add": -40, "unit": "celsius"}}]}]}"#;
+
+    fn found(repo: &str) -> Found {
+        Found {
+            repo: repo.into(),
+            text: SET.into(),
+        }
+    }
+
+    #[test]
+    fn a_kept_file_fits_a_vehicle_without_being_written_again() {
+        let dir = std::env::temp_dir().join(format!("icarus-obdb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (profiles, _) = crate::vehicles::load(None);
+        let vin = "JF2SH00000X000000";
+        let add = |sets: &mut Vec<Loaded>, model: Option<&str>| {
+            add_stored(
+                sets,
+                Some(&dir),
+                &profiles,
+                Some("subaru"),
+                Some(2009),
+                model,
+                Some(vin),
+            )
+        };
+        let mut sets = Vec::new();
+        assert_eq!(add(&mut sets, Some("Forester")), None);
+        assert!(sets.is_empty(), "nothing kept yet");
+        keep(&dir, &found("Subaru")).unwrap();
+        keep(&dir, &found("Subaru-Forester")).unwrap();
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(add(&mut sets, Some("Forester XT")), None);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].set.name, "subaru-forester");
+        assert_eq!(sets[0].set.make, "subaru");
+        assert!(sets[0].modules.iter().any(|m| !m.requests.is_empty()));
+        let fit = moddata::sets_for(
+            &sets,
+            Some("subaru"),
+            Some(2009),
+            Some("Forester XT"),
+            Some(vin),
+        );
+        assert_eq!(fit.len(), 1);
+        // a set for the model is there: nothing is added
+        add(&mut sets, Some("Forester XT"));
+        assert_eq!(sets.len(), 1);
+        // another model, or none known, gets the make's
+        for model in [Some("Outback"), None] {
+            let mut sets = Vec::new();
+            add(&mut sets, model);
+            assert_eq!(sets[0].set.name, "subaru-all");
+            assert!(sets[0].set.models.is_empty());
+        }
+        // never for the simulated vehicle
+        let mut none = Vec::new();
+        add_stored(
+            &mut none,
+            Some(&dir),
+            &profiles,
+            Some("toyota"),
+            Some(2025),
+            None,
+            Some(crate::sim::VIN),
+        );
+        assert!(none.is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+        let bad = Found {
+            repo: "Toy".into(),
+            text: "404".into(),
+        };
+        assert!(keep(&dir, &bad).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn githubs_list_keeps_the_vehicles() {
+        let l = listed(r#"[{"name": ".schemas"}, {"name": "SAEJ1979"}, {"name": "Toy-Truck"}]"#);
+        assert_eq!(l, Ok(vec!["".into(), "".into(), "Toy-Truck".into()]));
+        assert!(listed("{\"message\": \"limit\"}").is_err());
+        assert_eq!(
+            names("Toy", Some("Truck XL")),
+            ["Toy-Truck-XL", "Toy-Truck", "Toy"]
+        );
     }
 }

@@ -10,6 +10,9 @@ use crate::moddata::{
 use crate::vehicles::{self, Profile};
 use crate::{garage, j1979, report};
 
+/// How the message starts when no set fits: the window then offers to get one.
+pub const NO_SET: &str = "no module-data set fits this vehicle";
+
 /// The set for this vehicle: `wanted` (`--set`), else the one its state names, else the only one that fits. Nothing is
 /// guessed: with the make, model year or model unknown, a set that names one does not fit (it is named with --set), and
 /// the simulated vehicle's set is refused on any other vehicle however it is named.
@@ -46,7 +49,7 @@ pub fn choose<'a>(
                 unknown.push("model (name the vehicle: icarus garage VIN \"2017 Toyota Tacoma\")");
             }
             Err(format!(
-                "no module-data set fits this vehicle ({} {}{}){}: get one with icarus data get MAKE MODEL (from \
+                "{NO_SET} ({} {}{}){}: get one with icarus data get MAKE MODEL (from \
                  github.com/OBDb), import a file with icarus import obdb FILE.json, or name one with --set",
                 year.map(|y| y.to_string()).unwrap_or_default(),
                 make.unwrap_or("unknown make"),
@@ -237,7 +240,16 @@ fn chosen_set(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, Strin
                 .to_string(),
         );
     }
-    let (sets, problems) = moddata::load_all(moddata::user_dir().as_deref(), profiles);
+    let (mut sets, problems) = moddata::load_all(moddata::user_dir().as_deref(), profiles);
+    notes.extend(crate::obdb_get::add_stored(
+        &mut sets,
+        crate::obdb_get::dir().as_deref(),
+        profiles,
+        make.as_deref(),
+        year,
+        model.as_deref(),
+        vin,
+    ));
     notes.extend(
         problems
             .into_iter()

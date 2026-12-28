@@ -568,7 +568,7 @@ const DATA_OPTIONS: [&str; 14] = [
 ];
 
 const GET_USAGE: &str =
-    "usage: icarus data get MAKE [MODEL] | --adapter A [--dry-run] [--replace] (Subaru Forester; the make alone gets a set for the whole make)";
+    "usage: icarus data get MAKE [MODEL] | --adapter A | --all [--dry-run] [--replace] (Subaru Forester; the make alone gets a set for the whole make; --all keeps every set of OBDb's for use without the internet)";
 
 /// `icarus data get MAKE [MODEL]` or `icarus data get --adapter A`: OBDb's set for a make and model, or for the vehicle
 /// connected, from the internet (ICA-298, `obdb_get`), then imported as `icarus import obdb` does. Only the make and model
@@ -576,6 +576,18 @@ const GET_USAGE: &str =
 fn data_get(a: &[String]) -> Result<(), String> {
     use icarus_obd::obdb_get;
     let args = super::parse_args(a.get(1..).unwrap_or(&[]), &["adapter"])?;
+    let dir = obdb_get::dir();
+    if args.opt("all").is_some() {
+        let dir = dir.ok_or("no home folder")?;
+        println!("Getting every set from OBDb (github.com/OBDb, CC BY-SA 4.0)...");
+        let (n, none) = obdb_get::get_all(&dir)?;
+        println!(
+            "{n} sets kept in {} ({none} of OBDb's repositories have none yet). A vehicle without a set of its own uses them, as a \
+             guest too.",
+            dir.display()
+        );
+        return Ok(());
+    }
     let connected = args.opt("adapter").is_some();
     let (make, model) = if connected {
         let mut elm = connect(&args)?;
@@ -600,7 +612,9 @@ fn data_get(a: &[String]) -> Result<(), String> {
             model.unwrap_or_default()
         ));
     }
-    let found = obdb_get::find(&make, model.as_deref(), connected, &obdb_get::fetch)?;
+    let found = obdb_get::find(&make, model.as_deref(), connected, &|r| {
+        obdb_get::fetch_or_kept(dir.as_deref(), r)
+    })?;
     let whole_make = found.repo == obdb_get::repo(&make, None)?;
     let imp = obdb::parse(
         &found.text,
@@ -2126,9 +2140,20 @@ fn open_set(args: &Args) -> Result<Opened, String> {
         }
     };
     let user = moddata::user_dir();
-    let (sets, problems) = moddata::load_all(user.as_deref(), &all);
+    let (mut sets, problems) = moddata::load_all(user.as_deref(), &all);
     for p in problems {
         eprintln!("note: a module-data set was left out: {p}");
+    }
+    if let Some(n) = icarus_obd::obdb_get::add_stored(
+        &mut sets,
+        icarus_obd::obdb_get::dir().as_deref(),
+        &all,
+        make.as_deref(),
+        year,
+        model.as_deref(),
+        vin,
+    ) {
+        eprintln!("note: {n}");
     }
     let set = choose(
         &sets,

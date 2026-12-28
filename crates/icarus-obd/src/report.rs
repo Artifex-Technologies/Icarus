@@ -57,6 +57,9 @@ pub struct Diagnosis {
     /// there are none where that is worth saying (`snapshot`, ICA-176).
     pub snapshots: Vec<(u32, Option<u8>, crate::snapshot::ModuleSnapshots)>,
     pub snapshot: Vec<(u8, f64)>,
+    /// What else the answers behind the snapshot held (targets, bank 2, turbo B), and the fuel in words (ICA-300).
+    pub parts: Vec<crate::j1979_parts::Value>,
+    pub fuel: Option<&'static str>,
     /// On-board test results (service 06; CAN vehicles).
     pub selftests: Vec<crate::mode06::TestResult>,
     /// Why Mode 06 was not read, when it was not (a vehicle not on CAN): the misfire summary then says so, instead of
@@ -163,6 +166,23 @@ pub fn collect(
                 d.snapshot.push((p, x.value));
             }
         }
+    }
+    // then every other value the engine offers and Icarus knows (ICA-300)
+    let offered = j1979::supported(elm).unwrap_or_default();
+    if let Some((_, _, pids)) = offered.iter().find(|o| o.0 == "7E8").or(offered.first()) {
+        let rest: Vec<u8> = pids
+            .iter()
+            .copied()
+            .filter(|p| j1979::pid(*p).is_some() && !d.snapshot.iter().any(|s| s.0 == *p))
+            .collect();
+        for group in rest.chunks(j1979::PIDS_PER_REQUEST) {
+            for (p, r) in j1979::read_many(elm, group).unwrap_or_default() {
+                if let Some(x) = r.iter().find(|x| x.from == "7E8").or(r.first()) {
+                    d.snapshot.push((p, x.value));
+                }
+            }
+        }
+        (d.parts, d.fuel) = crate::j1979_parts::read(elm, pids);
     }
     if scan {
         let profile = d
@@ -590,6 +610,17 @@ pub fn markdown(d: &Diagnosis) -> String {
                     crate::units::both_pid(*p, x.unit, *v, 2)
                 );
             }
+        }
+        for x in &d.parts {
+            let _ = writeln!(
+                o,
+                "- {}: {}",
+                x.name,
+                crate::units::both(x.unit, x.value, 2)
+            );
+        }
+        if let Some(f) = d.fuel {
+            let _ = writeln!(o, "- Fuel in use: {f}");
         }
         let _ = writeln!(o);
     }
