@@ -26,7 +26,7 @@ const CAPTURE_USAGE: &str =
     "usage: icarus import btlog|buslog FILE [--name SET] [--make NAME] [--transcript OUT.csv] \
                              [--keep-vin] [--dry-run] [--replace]";
 
-/// `icarus import obdb FILE.json [--name SET] [--make NAME] [--dry-run] [--replace]`, `icarus import abrp FILE.json ...`,
+/// `icarus import obdb FILE.json [--name SET] [--make NAME] [--model WORDS] [--dry-run] [--replace]`, `icarus import abrp FILE.json ...`,
 /// `icarus import btlog|buslog FILE ...`
 pub fn cmd_import(a: &[String]) -> Result<(), String> {
     let args = parse_args(
@@ -39,7 +39,7 @@ pub fn cmd_import(a: &[String]) -> Result<(), String> {
         Some("btlog" | "buslog") => import_capture(&args),
         Some("ddt") => import_ddt(&args),
         _ => Err(format!(
-            "usage: icarus import obdb FILE.json [--name SET] [--make NAME] [--dry-run] [--replace]\n{ABRP_USAGE}\n{CAPTURE_USAGE}"
+            "usage: icarus import obdb FILE.json [--name SET] [--make NAME] [--model WORDS] [--dry-run] [--replace]\n{ABRP_USAGE}\n{CAPTURE_USAGE}"
         )),
     }
 }
@@ -70,7 +70,7 @@ fn name_from_profile(imp: &mut moddata::Imported, all: &[vehicles::Profile]) {
 
 fn import_obdb(args: &Args) -> Result<(), String> {
     let [path] = args.pos.as_slice() else {
-        return Err("usage: icarus import obdb FILE.json [--name SET] [--make NAME] [--dry-run] [--replace]".into());
+        return Err("usage: icarus import obdb FILE.json [--name SET] [--make NAME] [--model WORDS] [--dry-run] [--replace]".into());
     };
     let text = std::fs::read_to_string(path).map_err(|x| format!("{path}: {x}"))?;
     let imp = obdb::parse(
@@ -85,12 +85,12 @@ fn import_obdb(args: &Args) -> Result<(), String> {
     finish_import("OBDb signal set", path, imp, args)
 }
 
-/// `icarus import ddt ECU.xml [--name SET] [--make NAME] [--dry-run] [--replace]`: a DDT2000 ECU file (ICA-5), the user's
+/// `icarus import ddt ECU.xml [--name SET] [--make NAME] [--model WORDS] [--dry-run] [--replace]`: a DDT2000 ECU file (ICA-5), the user's
 /// own copy (Renault's material, never shipped with Icarus).
 fn import_ddt(args: &Args) -> Result<(), String> {
     let [path] = args.pos.as_slice() else {
         return Err(
-            "usage: icarus import ddt ECU.xml [--name SET] [--make NAME] [--dry-run] [--replace]"
+            "usage: icarus import ddt ECU.xml [--name SET] [--make NAME] [--model WORDS] [--dry-run] [--replace]"
                 .into(),
         );
     };
@@ -139,6 +139,9 @@ fn finish_import(
 ) -> Result<(), String> {
     let all = profiles();
     if let Some(set) = imp.set.as_mut() {
+        if let Some(m) = args.opt("model") {
+            set.models = vec![m.to_string()];
+        }
         match vehicles::find(&all, &set.make) {
             Ok(p) => set.make = p.id.clone(),
             Err(_) => eprintln!(
@@ -308,6 +311,12 @@ fn learn(
 /// `icarus import btlog|buslog FILE [--name SET] [--make NAME] [--transcript OUT.csv] [--keep-vin] [--dry-run]
 /// [--replace]`: either name reads either kind of capture (told apart by its first bytes).
 fn import_capture(args: &Args) -> Result<(), String> {
+    if args.opt("model").is_some() {
+        return Err(
+            "--model is not for a capture: its set goes by the vehicle's make and model year"
+                .into(),
+        );
+    }
     let [path] = args.pos.as_slice() else {
         return Err(CAPTURE_USAGE.into());
     };
@@ -2043,10 +2052,7 @@ fn open_set(args: &Args) -> Result<Opened, String> {
             .and_then(|v| vehicles::for_vin(&all, v))
             .map(|p| p.id.clone()),
     };
-    let model = vin
-        .and_then(garage::get)
-        .map(|d| d.model)
-        .filter(|m| !m.is_empty());
+    let model = garage::model(vin);
     let state_path = moddata::state_path(vin)?;
     let mut state = match &state_path {
         Some(p) => State::load(p)?,

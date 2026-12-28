@@ -1383,8 +1383,10 @@ icarus obd data --check 701 VALUE_ID --note "matched the gauge" --adapter A   # 
 
 An import goes to `~/.config/icarus/data/SET/` (a `set.toml` and one TOML file per module, which can also be written by hand
 and checked with `icarus data check FILE.toml`). The set is chosen by the VIN's make, the model year and the model (the
-vehicle's name from `icarus garage`; a set's model, such as OBDb's "F 150", must appear in it as whole words), or `--set`:
-when one of them is not known, no set is guessed. What each request did on a vehicle (answered, refused as not there, too
+vehicle's name from `icarus garage`, else the model its VIN names: Icarus knows the common Subaru, Toyota and Hyundai ones
+offline, from NHTSA's public decoder; a set's model, such as OBDb's "F 150", must appear in it as whole words), or `--set`:
+when one of them is not known, no set is guessed. A set for the whole make (one with no model, such as github.com/OBDb/Subaru)
+is used when no set names the vehicle's model; `--model WORDS` on an import says which model a set is for. What each request did on a vehicle (answered, refused as not there, too
 short) and the values checked on it are kept in its folder, `Definitions/module-data.toml`; a vehicle whose VIN could not
 be read keeps them for the run only. Each entry is kept by the module's request ID and, behind a gateway, its address
 byte, so the modules behind one gateway (Toyota's 750) each keep their own; a module behind one is named with its byte

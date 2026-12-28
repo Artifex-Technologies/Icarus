@@ -1445,7 +1445,7 @@ pub fn load_all(user: Option<&Path>, profiles: &[Profile]) -> (Vec<Loaded>, Vec<
 
 /// The sets that fit a vehicle: its profile's make, its model year and its model. Nothing is guessed: a set that names a
 /// make, years or models fits only a vehicle whose make, year or model is known and matches (otherwise it is chosen with
-/// `--set`). The simulated vehicle gets only the built-in "sim" set, and no real vehicle gets it.
+/// `--set`). A set that names the model comes before the make-wide ones, which are for a model without a set of its own. The simulated vehicle gets only the built-in "sim" set, and no real vehicle gets it.
 pub fn sets_for<'a>(
     sets: &'a [Loaded],
     make: Option<&str>,
@@ -1454,7 +1454,8 @@ pub fn sets_for<'a>(
     vin: Option<&str>,
 ) -> Vec<&'a Loaded> {
     let sim = vin == Some(crate::sim::VIN);
-    sets.iter()
+    let mut fit: Vec<&Loaded> = sets
+        .iter()
         .filter(|s| (s.set.name == SIM_SET) == sim)
         .filter(|s| {
             sim || make
@@ -1465,7 +1466,12 @@ pub fn sets_for<'a>(
             s.set.models.is_empty()
                 || model.is_some_and(|m| s.set.models.iter().any(|p| model_fits(p, m)))
         })
-        .collect()
+        .collect();
+    // a set for this model comes before one for the whole make (OBDb's make-wide sets, ICA-295)
+    if fit.iter().any(|s| !s.set.models.is_empty()) {
+        fit.retain(|s| !s.set.models.is_empty());
+    }
+    fit
 }
 
 /// The built-in set for the simulated vehicle: never used on any other.
@@ -3806,6 +3812,23 @@ mod tests {
             )),
             vec!["toy-truck"]
         );
+        // a make-wide set (no models) is for a model without its own, or not known; the model's own set comes first
+        let wide = || {
+            let mut all = load_all(Some(&dir), &profiles).0;
+            for s in &mut all {
+                if s.set.name == "toy-truck" {
+                    s.set.name = "toy-all".into();
+                    s.set.models.clear();
+                }
+            }
+            all.extend(load_all(Some(&dir), &profiles).0);
+            all
+        };
+        let all = wide();
+        let fit = |model| names(sets_for(&all, Some("toyota"), Some(2017), model, Some("X")));
+        assert_eq!(fit(Some("Truck")), vec!["toy-truck"]);
+        assert_eq!(fit(Some("Car")), vec!["toy-all"]);
+        assert_eq!(fit(None), vec!["toy-all"]);
         assert!(sets_for(&sets, Some("toyota"), Some(2030), None, None).is_empty());
         assert!(sets_for(
             &sets,

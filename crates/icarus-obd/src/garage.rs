@@ -535,6 +535,15 @@ pub fn model_year(vin: Option<&str>) -> Option<u16> {
     crate::vin::model_year(vin, vin.and_then(get).and_then(|d| d.year))
 }
 
+/// The vehicle's model: from the name I gave it, else the one its VIN names (`vinmodel`, offline). None when neither says.
+pub fn model(vin: Option<&str>) -> Option<String> {
+    let vin = vin?;
+    get(vin)
+        .map(|d| d.model)
+        .filter(|m| !m.is_empty())
+        .or_else(|| crate::vinmodel::model(vin, model_year(Some(vin))?).map(str::to_string))
+}
+
 pub fn get(vin: &str) -> Option<Described> {
     load()
         .get(&vin.trim().to_uppercase())

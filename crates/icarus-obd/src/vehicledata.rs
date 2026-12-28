@@ -219,10 +219,7 @@ fn chosen_set(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, Strin
     let make = vin
         .and_then(|v| vehicles::for_vin(profiles, v))
         .map(|p| p.id.clone());
-    let model = vin
-        .and_then(garage::get)
-        .map(|d| d.model)
-        .filter(|m| !m.is_empty());
+    let model = garage::model(vin);
     let state_path = moddata::state_path(vin)?;
     let mut state = match &state_path {
         Some(p) => State::load(p)?,
