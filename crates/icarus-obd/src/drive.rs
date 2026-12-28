@@ -126,7 +126,7 @@ pub fn stamp() -> String {
 }
 
 /// Today, local time: 2026-11-27.
-fn today() -> String {
+pub fn today() -> String {
     stamp().chars().take(10).collect()
 }
 

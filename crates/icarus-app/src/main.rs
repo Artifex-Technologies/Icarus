@@ -10,6 +10,7 @@ mod connlog;
 mod crank;
 mod devices;
 mod dyno;
+mod findings;
 mod fuel;
 mod gauges;
 mod levels;
@@ -434,6 +435,8 @@ struct App {
     /// The clear, service routine and setting change waiting for the person's yes, each tied to the connection it was asked
     /// on and closed when that one ends (ICA-105).
     confirms: confirm::Confirms,
+    /// What Icarus found in a drive, to be named (ICA-73).
+    findings: findings::Findings,
     selftests: Option<Vec<icarus_obd::mode06::TestResult>>,
     /// The misfire summary the last scan ended with (ICA-175): Scan my vehicle shows it under the codes.
     misfire: Option<icarus_obd::misfire::Summary>,
@@ -787,6 +790,7 @@ impl App {
             test_note: String::new(),
             test_reading: None,
             confirms: Default::default(),
+            findings: Default::default(),
             selftests: None,
             misfire: None,
             egr: None,
@@ -3386,6 +3390,9 @@ impl App {
     fn page_modules(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
         if self.link != Link::On {
             ui.label("Connect on the Vehicle page first.");
+            ui.add_space(8.0);
+            // naming needs no vehicle
+            self.findings_card(ui, pal);
             return;
         }
         ui.horizontal(|ui| {
@@ -3502,6 +3509,7 @@ impl App {
                 let _ = self.tx.send(cmd);
             }
         });
+        self.findings_card(ui, pal);
         let mut links: Vec<String> = Vec::new();
         let all = icarus_obd::vehicles::load(icarus_obd::vehicles::user_dir().as_deref()).0;
         let chosen = icarus_obd::vehicles::find(&all, &self.profile_choice)
@@ -3707,6 +3715,13 @@ impl App {
             });
         }
         self.open_links(links);
+    }
+
+    fn findings_card(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
+        let guest = self.guest;
+        card(ui, pal, "Findings to name", |ui| {
+            self.findings.show(ui, pal, guest)
+        });
     }
 
     fn page_live(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
