@@ -1215,6 +1215,8 @@ pub struct Plan {
 pub struct Sweep {
     /// Every standard value read, for the live view: (PID, value).
     pub values: Vec<(u8, f64)>,
+    /// The other values in the same answers (ICA-300): (PID, them).
+    pub others: Vec<(u8, Vec<crate::j1979_parts::Value>)>,
     /// A row was written.
     pub row: bool,
     /// Engine speed, when it was read.
@@ -1350,6 +1352,9 @@ pub struct Recorder {
     /// The module columns: (item, value id), then the raw answers (one per item).
     value_cols: Vec<(usize, String)>,
     names: Vec<String>,
+    /// The columns of the other values in the standard answers (ICA-300): (PID, name), and where they begin.
+    other_cols: Vec<(u8, &'static str)>,
+    others_at: usize,
     /// The column of the elevation estimated from barometric pressure (ICA-243), when the vehicle offers PID 33, and the
     /// latest reading (kPa, when): PID 33 is read every `BARO_EVERY_S`, so a row uses the last one within `BARO_HOLD_S`.
     baro_col: Option<usize>,
@@ -1530,6 +1535,16 @@ impl Recorder {
             names.push(gps::BARO_ELEVATION_COLUMN.to_string());
             names.len() - 1
         });
+        // the other values the answers hold (ICA-300), a column each, fitted or not: which are there is only known once
+        // the vehicle answers, and the header is written before
+        let others_at = names.len();
+        let mut other_cols = Vec::new();
+        for p in &pids {
+            for (name, unit) in crate::j1979_parts::columns(*p) {
+                other_cols.push((*p, name));
+                names.push(format!("{name} [{unit}]"));
+            }
+        }
         if let Some(md) = &plan.modules {
             for i in 0..md.items.len() {
                 let (m, r) = md.item(i);
@@ -1546,6 +1561,8 @@ impl Recorder {
             pids,
             value_cols,
             names,
+            other_cols,
+            others_at,
             baro_col,
             baro: None,
             baro_offered,
@@ -1861,11 +1878,16 @@ impl Recorder {
             }
         }
         let mut s = Sweep::default();
-        match j1979::read_many(link, &ask) {
+        let mut others = Vec::new();
+        match j1979::read_many_with(link, &ask, &mut others) {
             Ok(all) => {
                 for (pid, r) in all {
                     if let Some(x) = preferred(&r) {
                         s.values.push((pid, x.value));
+                    }
+                    let o = crate::j1979_parts::preferred(&others, pid);
+                    if !o.is_empty() {
+                        s.others.push((pid, o.to_vec()));
                     }
                 }
             }
@@ -1905,7 +1927,9 @@ impl Recorder {
         s.notes.extend(self.gps_news());
         // a value read in turn that never answered in the first minute is no longer asked (ICA-87)
         if !turn.is_empty() {
-            let answered: Vec<u8> = s.values.iter().map(|v| v.0).collect();
+            let answered: Vec<u8> = (s.values.iter().map(|v| v.0))
+                .chain(s.others.iter().map(|o| o.0))
+                .collect();
             self.unanswered.see(t, &turn, &answered);
             if let Some(gone) = self.unanswered.decide(t).filter(|g| !g.is_empty()) {
                 self.rest.retain(|p| !gone.contains(p));
@@ -1980,6 +2004,13 @@ impl Recorder {
         for (pid, v) in &s.values {
             if let Some(i) = self.pids.iter().position(|p| p == pid) {
                 cells[i] = Cell::Num(*v);
+            }
+        }
+        for (pid, vs) in &s.others {
+            for v in vs {
+                if let Some(i) = (self.other_cols.iter()).position(|c| *c == (*pid, v.name)) {
+                    cells[self.others_at + i] = Cell::Num(v.value);
+                }
             }
         }
         if let Some(c) = self.baro_col {
@@ -3024,6 +3055,69 @@ mod tests {
 
     fn baro_recorder(dir: &Path, elm: &mut Elm) -> Recorder {
         Recorder::start(plan(elm, dir, false)).unwrap()
+    }
+
+    /// ICA-300: a recording keeps the other values of an answer in columns of their own (a boost target beside the boost),
+    /// the elevation and the standard values in theirs; what is not fitted stays empty.
+    #[test]
+    fn a_recording_keeps_the_other_values_of_an_answer() {
+        struct Turbo;
+        impl Link for Turbo {
+            fn request(&mut self, d: &[u8]) -> Result<Vec<crate::elm::Answer>, ObdError> {
+                let mut data = vec![0x41];
+                for p in &d[1..] {
+                    data.push(*p);
+                    match p {
+                        0x0C => data.extend([0x1A, 0xF8]),
+                        0x33 => data.push(101),
+                        // boost A: its target 150 kPa and 140 kPa measured, no turbo B
+                        0x70 => data.extend([0x03, 0x12, 0xC0, 0x11, 0x80, 0, 0, 0, 0, 0]),
+                        _ => return Err(ObdError::NoData),
+                    }
+                }
+                let from = "7E8".to_string();
+                Ok(vec![crate::elm::Answer { from, data }])
+            }
+            fn request_to(
+                &mut self,
+                _: u32,
+                _: u32,
+                _: &[u8],
+            ) -> Result<Vec<crate::elm::Answer>, ObdError> {
+                Err(ObdError::NoData)
+            }
+            fn protocol(&self) -> crate::elm::Protocol {
+                crate::elm::Protocol::Can11At500
+            }
+            fn adapter(&self) -> String {
+                "made-up".into()
+            }
+            fn voltage(&mut self) -> Option<f64> {
+                None
+            }
+        }
+        let dir = scratch("other-values");
+        let mut elm = Elm::connect(Box::new(SimCar::new())).unwrap();
+        let mut p = plan(&mut elm, &dir, false);
+        p.offered = vec![0x0C, 0x33, 0x70];
+        let mut r = Recorder::start(p).unwrap();
+        let s = r.sweep(&mut Turbo, &[], 0.0).unwrap();
+        assert!(s.row);
+        assert_eq!(s.others[0].1[0].name, "Boost pressure A target");
+        let files = r.close().unwrap();
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+        let head: Vec<&str> = lines.next().unwrap().split(",\"").collect();
+        let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+        assert_eq!(head.len(), row.len(), "{text}");
+        let cell = |name: &str| {
+            let i = head.iter().position(|h| h.contains(name));
+            row[i.unwrap_or_else(|| panic!("no column {name}: {head:?}"))]
+        };
+        assert!(cell("Boost pressure A target [kPa]").starts_with("150"));
+        assert_eq!(cell("Boost pressure B target [kPa]"), "");
+        assert!(cell("Engine speed").starts_with("1726"), "{text}");
+        assert!(!cell(gps::BARO_ELEVATION_COLUMN).is_empty());
     }
 
     /// ICA-252: barometric pressure is asked in the first sweep, then no sooner than `BARO_EVERY_S` and in the first sweep

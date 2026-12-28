@@ -5,6 +5,7 @@
 //! Each value carries a short "about" so the numbers teach something while you watch them.
 
 use crate::elm::{Answer, ObdError, Protocol};
+use crate::j1979_parts::Others;
 use crate::link::Link;
 
 /// One entry per answering module: its header, what it most likely is, and what it said.
@@ -240,6 +241,15 @@ pub struct Reading {
 
 /// Every module's answer to a live value.
 pub fn read(elm: &mut dyn Link, n: u8) -> Result<Vec<Reading>, ObdError> {
+    read_with(elm, n, &mut Vec::new())
+}
+
+/// `read`, the other values in each answer added to `others` (ICA-300).
+fn read_with(
+    elm: &mut dyn Link,
+    n: u8,
+    others: &mut Vec<Others>,
+) -> Result<Vec<Reading>, ObdError> {
     let p =
         pid(n).ok_or_else(|| ObdError::Garbled(format!("Icarus does not know PID {n:02X} yet")))?;
     let answers = elm.request_counted(&[0x01, n], frames_for(&[n]))?;
@@ -247,6 +257,7 @@ pub fn read(elm: &mut dyn Link, n: u8) -> Result<Vec<Reading>, ObdError> {
         .iter()
         .filter(|a| a.data.len() > 2 && a.data[0] == 0x41 && a.data[1] == n)
         .filter_map(|a| {
+            others.extend(Others::of(n, &a.from, &a.data[2..]));
             p.decode(&a.data[2..]).map(|value| Reading {
                 from: a.from.clone(),
                 module: a.module(),
@@ -359,14 +370,31 @@ pub const PIDS_PER_REQUEST: usize = 6;
 /// one at a time. An answer that does not split exactly is not read, and a group a module refuses is asked again one PID
 /// at a time. Returns each PID asked (that Icarus knows) with its readings, in the order asked.
 pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading>)>, ObdError> {
+    read_many_with(elm, pids, &mut Vec::new())
+}
+
+/// `read_many`, the other values in the same answers added to `others` (ICA-300): nothing more is asked. They come even
+/// when the main value is not there (only the second sensor fitted).
+pub fn read_many_with(
+    elm: &mut dyn Link,
+    pids: &[u8],
+    others: &mut Vec<Others>,
+) -> Result<Vec<(u8, Vec<Reading>)>, ObdError> {
     let known: Vec<u8> = pids.iter().copied().filter(|p| pid(*p).is_some()).collect();
     // a PID whose length is not known (69 and 6B: their layouts are unchecked against a real vehicle) would mis-split a
     // group: it is asked alone, after the others
     let (batchable, alone): (Vec<u8>, Vec<u8>) =
         known.iter().partition(|p| data_len(**p).is_some());
     let mut out: Vec<(u8, Vec<Reading>)> = known.iter().map(|p| (*p, Vec::new())).collect();
-    fn one(elm: &mut dyn Link, p: u8, out: &mut [(u8, Vec<Reading>)]) -> Result<(), ObdError> {
-        match read(elm, p) {
+    fn one(
+        elm: &mut dyn Link,
+        p: u8,
+        out: &mut [(u8, Vec<Reading>)],
+        others: &mut Vec<Others>,
+    ) -> Result<(), ObdError> {
+        // asked again after a refused group: what the group gave for it is replaced, not doubled
+        others.retain(|o| o.pid != p);
+        match read_with(elm, p, others) {
             Ok(r) => {
                 if let Some(slot) = out.iter_mut().find(|o| o.0 == p) {
                     slot.1 = r;
@@ -383,16 +411,16 @@ pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading
     );
     if !can {
         for &p in &known {
-            one(elm, p, &mut out)?;
+            one(elm, p, &mut out, others)?;
         }
         return Ok(out);
     }
     for &p in &alone {
-        one(elm, p, &mut out)?;
+        one(elm, p, &mut out, others)?;
     }
     for group in batchable.chunks(PIDS_PER_REQUEST) {
         if group.len() == 1 {
-            one(elm, group[0], &mut out)?;
+            one(elm, group[0], &mut out, others)?;
             continue;
         }
         let answers = match elm.request_counted(&[&[0x01][..], group].concat(), frames_for(group)) {
@@ -413,6 +441,7 @@ pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading
                 let (Some(def), Some(slot)) = (pid(p), out.iter_mut().find(|o| o.0 == p)) else {
                     continue;
                 };
+                others.extend(Others::of(p, &a.from, bytes));
                 if let Some(value) = def.decode(bytes) {
                     slot.1.push(Reading {
                         from: a.from.clone(),
@@ -424,7 +453,7 @@ pub fn read_many(elm: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading
         }
         if refused {
             for &p in group {
-                one(elm, p, &mut out)?;
+                one(elm, p, &mut out, others)?;
             }
         }
     }

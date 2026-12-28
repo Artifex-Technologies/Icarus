@@ -396,6 +396,8 @@ pub enum Event {
         value: f64,
         at: f64,
     },
+    /// The other values that came in the same answer as a live value (ICA-300).
+    Others(u8, Vec<icarus_obd::j1979_parts::Value>),
     Recording(Rec),
 }
 
@@ -2009,6 +2011,9 @@ pub(crate) fn run_paced(
                             });
                             red_said(&mut reds, *pid, *value, t, &mut notifier, &send);
                         }
+                        for (pid, o) in std::mem::take(&mut s.others) {
+                            send(Event::Others(pid, o));
+                        }
                         for n in std::mem::take(&mut s.notes) {
                             send(Event::Status(n));
                         }
@@ -2091,7 +2096,8 @@ pub(crate) fn run_paced(
                 let Some(e) = elm.as_mut() else { continue };
                 // up to six values a request on CAN (j1979::read_many); a vehicle that answers none (asleep: every
                 // request NO DATA, which read_many gives as no readings) is not asked at full speed
-                match j1979::read_many(e, &live) {
+                let mut others = Vec::new();
+                match j1979::read_many_with(e, &live, &mut others) {
                     Ok(all) => {
                         let t = now();
                         let mut any = false;
@@ -2104,6 +2110,11 @@ pub(crate) fn run_paced(
                                     at: t,
                                 });
                                 red_said(&mut reds, pid, x.value, t, &mut notifier, &send);
+                            }
+                            let o = icarus_obd::j1979_parts::preferred(&others, pid);
+                            if !o.is_empty() {
+                                any = true;
+                                send(Event::Others(pid, o.to_vec()));
                             }
                         }
                         live_answering = any;
