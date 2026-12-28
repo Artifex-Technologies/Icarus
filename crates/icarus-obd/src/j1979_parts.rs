@@ -117,6 +117,40 @@ pub fn parts(pid: u8, b: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+/// The other values an answer to `pid` can hold: name and unit, fitted or not (a recording's columns are fixed as it starts).
+pub fn columns(pid: u8) -> impl Iterator<Item = (&'static str, &'static str)> {
+    PARTS.iter().filter(move |p| p.0 == pid).map(|p| (p.3, p.4))
+}
+
+/// The other values one module gave with a live value (`j1979::read_many_with`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Others {
+    pub pid: u8,
+    pub from: String,
+    pub values: Vec<Value>,
+}
+
+impl Others {
+    /// What `from`'s answer to `pid` holds beside its main value; None when it holds nothing more.
+    pub fn of(pid: u8, from: &str, b: &[u8]) -> Option<Others> {
+        let values = parts(pid, b);
+        (!values.is_empty()).then(|| Others {
+            pid,
+            from: from.to_string(),
+            values,
+        })
+    }
+}
+
+/// The other values of `pid` to show: the engine computer's (7E8) when it gave some, else the first module's.
+pub fn preferred(all: &[Others], pid: u8) -> &[Value] {
+    let mut of = all.iter().filter(|o| o.pid == pid);
+    let first = of.clone().next();
+    of.find(|o| o.from == "7E8")
+        .or(first)
+        .map_or(&[], |o| &o.values)
+}
+
 /// PID 51, the fuel the vehicle uses now, in words.
 pub fn fuel_type(v: u8) -> Option<&'static str> {
     Some(match v {
@@ -204,6 +238,83 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), PARTS.len());
+    }
+
+    /// A link whose modules answer every request with the same made-up answers; the requests are kept.
+    struct Canned(Vec<crate::elm::Answer>, Vec<Vec<u8>>);
+
+    impl Link for Canned {
+        fn request(
+            &mut self,
+            data: &[u8],
+        ) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+            self.1.push(data.to_vec());
+            Ok(self.0.clone())
+        }
+        fn request_to(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &[u8],
+        ) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+            Err(crate::elm::ObdError::NoData)
+        }
+        fn protocol(&self) -> crate::elm::Protocol {
+            crate::elm::Protocol::Can11At500
+        }
+        fn adapter(&self) -> String {
+            "canned".into()
+        }
+        fn voltage(&mut self) -> Option<f64> {
+            None
+        }
+    }
+
+    /// ICA-300: the other values come with the main ones from one request, the engine computer's before another module's,
+    /// and also when the main value is not there (only turbo B's sensor fitted).
+    #[test]
+    fn the_other_values_come_in_the_same_answer() {
+        let a = |from: &str, data: &[u8]| crate::elm::Answer {
+            from: from.into(),
+            data: data.to_vec(),
+        };
+        let mut link = Canned(
+            vec![
+                a("7E9", &[0x41, 0x72, 0x04, 0, 0, 0xFF, 0]),
+                a(
+                    "7E8",
+                    &[0x41, 0x0C, 0x1A, 0xF8, 0x72, 0x03, 0xFF, 0x33, 0, 0],
+                ),
+            ],
+            vec![],
+        );
+        let mut others = Vec::new();
+        let all = crate::j1979::read_many_with(&mut link, &[0x0C, 0x72], &mut others).unwrap();
+        assert_eq!(link.1, [vec![0x01, 0x0C, 0x72]], "one request");
+        assert_eq!(all[0].1[0].value, 1726.0);
+        assert_eq!(all[1].1.len(), 1, "{all:?}");
+        let v = preferred(&others, 0x72);
+        assert_eq!(
+            (v.len(), v[0].name, v[0].value),
+            (1, "Wastegate A target", 100.0)
+        );
+        assert!(preferred(&others, 0x0C).is_empty());
+
+        let mut b_only = Canned(vec![a("7E8", &[0x41, 0x6F, 0x02, 0, 150])], vec![]);
+        others.clear();
+        let all = crate::j1979::read_many_with(&mut b_only, &[0x6F], &mut others).unwrap();
+        assert!(all[0].1.is_empty(), "no sensor A: {all:?}");
+        assert_eq!(preferred(&others, 0x6F)[0].name, "Turbo B inlet pressure");
+    }
+
+    /// A recording's columns can be told apart from every standard value's.
+    #[test]
+    fn no_other_value_has_a_standard_values_name() {
+        for p in PARTS {
+            assert!(crate::j1979::PIDS.iter().all(|d| d.name != p.3), "{}", p.3);
+        }
+        assert_eq!(columns(0x72).count(), 3);
+        assert_eq!(columns(0x0C).count(), 0);
     }
 
     #[test]

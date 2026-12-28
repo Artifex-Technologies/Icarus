@@ -23,6 +23,7 @@
 
 use crate::elm::{Answer, ObdError};
 use crate::j1979::{self, PerModule, Reading};
+use crate::j1979_parts::Others;
 use crate::link::Link;
 
 /// The functional group of the emissions-related codes (ISO 14229-1's group identifier as J1979-2 uses it, from memory).
@@ -83,11 +84,21 @@ pub fn supported(link: &mut dyn Link) -> Result<PerModule<Vec<u8>>, ObdError> {
 
 /// Every module's reading of the live value `pid` (`22 F4<pid>`, read by `j1979::pid`'s formula).
 pub fn read(link: &mut dyn Link, pid: u8) -> Result<Vec<Reading>, ObdError> {
+    read_with(link, pid, &mut Vec::new())
+}
+
+/// `read`, the other values in each answer added to `others` (ICA-300).
+fn read_with(
+    link: &mut dyn Link,
+    pid: u8,
+    others: &mut Vec<Others>,
+) -> Result<Vec<Reading>, ObdError> {
     let p = j1979::pid(pid)
         .ok_or_else(|| ObdError::Garbled(format!("Icarus does not know PID {pid:02X} yet")))?;
     Ok(did(link, 0xF400 | pid as u16)?
         .into_iter()
         .filter_map(|(a, data)| {
+            others.extend(Others::of(pid, &a.from, &data));
             p.decode(&data).map(|value| Reading {
                 from: a.from.clone(),
                 module: a.module(),
@@ -101,9 +112,18 @@ pub fn read(link: &mut dyn Link, pid: u8) -> Result<Vec<Reading>, ObdError> {
 /// most, and one a request keeps an answer from being split by guessed lengths): each PID asked that Icarus knows, with
 /// its readings, in the order asked, as `j1979::read_many` gives them.
 pub fn read_many(link: &mut dyn Link, pids: &[u8]) -> Result<Vec<(u8, Vec<Reading>)>, ObdError> {
+    read_many_with(link, pids, &mut Vec::new())
+}
+
+/// `read_many`, the other values in the same answers added to `others`, as `j1979::read_many_with` does.
+pub fn read_many_with(
+    link: &mut dyn Link,
+    pids: &[u8],
+    others: &mut Vec<Others>,
+) -> Result<Vec<(u8, Vec<Reading>)>, ObdError> {
     pids.iter()
         .filter(|p| j1979::pid(**p).is_some())
-        .map(|&p| read(link, p).map(|r| (p, r)))
+        .map(|&p| read_with(link, p, others).map(|r| (p, r)))
         .collect()
 }
 

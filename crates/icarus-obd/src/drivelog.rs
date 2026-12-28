@@ -64,8 +64,8 @@ fn cols(header: &[String]) -> Cols {
         timing: find(header, &["timing advance"]),
         maf: find(header, &["mass air flow"]),
         throttle: find(header, &["throttle position"]),
-        o2_1: find(header, &["bank 1 sensor 2"]),
-        o2_2: find(header, &["bank 2 sensor 2"]),
+        o2_1: find(header, &["o2 sensor", "bank 1 sensor 2"]),
+        o2_2: find(header, &["o2 sensor", "bank 2 sensor 2"]),
         volts: find(header, &["module voltage"]),
         pedal: find(header, &["accelerator pedal"]),
     }
@@ -1104,6 +1104,23 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\",\"Coolant temperature [°C]\",\"Short-term fuel trim, bank 1 [%]\",\"Long-term fuel trim, bank 1 [%]\",\"Short-term fuel trim, bank 2 [%]\",\"Long-term fuel trim, bank 2 [%]\",\"Timing advance [° before TDC]\",\"Mass air flow [g/s]\",\"Throttle position [%]\",\"Engine load [%]\",\"O2 sensor bank 1 sensor 2 [V]\",\"O2 sensor bank 2 sensor 2 [V]\",\"Control module voltage [V]\"";
+
+    /// A temperature at the same place is no rear oxygen sensor: its hundreds of degrees were shown as volts.
+    #[test]
+    fn only_an_oxygen_sensor_is_the_rear_oxygen_sensor() {
+        let head =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let hot = head(&[
+            "Catalyst temperature, bank 1 sensor 2 [°C]",
+            "Exhaust gas temperature, bank 2 sensor 2 [°C]",
+        ]);
+        assert_eq!((cols(&hot).o2_1, cols(&hot).o2_2), (None, None));
+        let both = head(&[
+            "Catalyst temperature, bank 1 sensor 2 [°C]",
+            "O2 sensor bank 1 sensor 2 [V]",
+        ]);
+        assert_eq!(cols(&both).o2_1, Some(1));
+    }
 
     #[test]
     fn a_value_over_rpm_and_load_and_a_track() {

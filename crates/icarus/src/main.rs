@@ -5943,6 +5943,14 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         })
         .collect();
     let mut names = names;
+    // the other values the same answers hold (ICA-300), after the ones asked for
+    let mut other_cols: Vec<(u8, &str)> = Vec::new();
+    for p in &pids {
+        for (name, unit) in icarus_obd::j1979_parts::columns(*p) {
+            names.push(format!("{name} [{unit}]"));
+            other_cols.push((*p, name));
+        }
+    }
     if let Some(f) = factor {
         names.push(format!(
             "Vehicle speed, corrected for the tires (x{f:.3}) [km/h]"
@@ -6048,10 +6056,11 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         let t0 = Instant::now();
         // up to six values a request on CAN; the engine's answer when it gives one, else the first module's
         // a vehicle on OBD over UDS (ICA-188) is read as 22 F4xx, by the same formulas
+        let mut others = Vec::new();
         let all = if elm.obd_on_uds() {
-            icarus_obd::j1979_2::read_many(elm, &asked)
+            icarus_obd::j1979_2::read_many_with(elm, &asked, &mut others)
         } else {
-            j1979::read_many(elm, &asked)
+            j1979::read_many_with(elm, &asked, &mut others)
         }
         .map_err(|x| x.to_string())?;
         let value = |p: u8| {
@@ -6064,6 +6073,12 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             .iter()
             .map(|p| value(*p).map(|v| format!("{v:.2}")).unwrap_or_default())
             .collect();
+        let other = |p: u8| icarus_obd::j1979_parts::preferred(&others, p);
+        row.extend(other_cols.iter().map(|(p, name)| {
+            (other(*p).iter().find(|v| v.name == *name))
+                .map(|v| format!("{:.2}", v.value))
+                .unwrap_or_default()
+        }));
         if let Some(f) = factor {
             row.push(
                 value(0x0D)
@@ -6094,7 +6109,8 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         }
         let secs = start.elapsed().as_secs_f64();
         if let Some(p) = pruner.as_mut() {
-            p.see(secs, &pids.iter().map(|q| value(*q)).collect::<Vec<_>>());
+            let seen = |q: &u8| value(*q).or_else(|| other(*q).first().map(|v| v.value));
+            p.see(secs, &pids.iter().map(seen).collect::<Vec<_>>());
             if let Some(dropped) = p.decide(secs) {
                 for w in icarus_obd::prune::words(&dropped) {
                     eprintln!("note: {w} (--all keeps asking)");

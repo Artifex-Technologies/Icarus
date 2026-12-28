@@ -664,6 +664,8 @@ struct App {
     history: HashMap<u8, VecDeque<(f64, f64)>>,
     /// When each PID last gave a reading (the Maps page drops stale ones).
     reading_seen: HashMap<u8, std::time::Instant>,
+    /// The other values in a live value's last answer (ICA-300).
+    others: HashMap<u8, Vec<icarus_obd::j1979_parts::Value>>,
     /// A drive being recorded by the worker (icarus_obd::drive): its file, values a row and rows so far.
     recording: Option<Recording>,
     logs: logs::Logs,
@@ -943,6 +945,7 @@ impl App {
             chosen: [0x0C, 0x05, 0x06, 0x07, 0x44].into_iter().collect(),
             history: HashMap::new(),
             reading_seen: HashMap::new(),
+            others: HashMap::new(),
             recording: None,
             logs: logs::Logs::default(),
             maps: Maps::empty(),
@@ -1382,6 +1385,7 @@ impl App {
                     self.modules.clear();
                     self.history.clear();
                     self.reading_seen.clear();
+                    self.others.clear();
                     self.selftests = None;
                     self.misfire = None;
                     self.health = None;
@@ -1651,6 +1655,9 @@ impl App {
                 }
                 Event::Recording(r) => self.on_recording(r),
                 Event::Parked(p) => self.parked = p,
+                Event::Others(pid, values) => {
+                    self.others.insert(pid, values);
+                }
                 Event::Reading { pid, value, at } => {
                     let h = self.history.entry(pid).or_default();
                     h.push_back((at, value));
@@ -3914,6 +3921,10 @@ impl App {
                             }
                             if let Some(h) = h {
                                 graph(ui, pal, h);
+                            }
+                            // what else the same answer held: a target, the second bank, turbo B (ICA-300)
+                            for v in self.others.get(p).into_iter().flatten() {
+                                ui.label(other_line(v));
                             }
                             ui.label(RichText::new(d.about).small().weak());
                         });
@@ -6686,6 +6697,11 @@ fn card(ui: &mut egui::Ui, pal: &theme::Palette, title: &str, body: impl FnOnce(
             body(ui);
         });
     ui.add_space(8.0);
+}
+
+/// One of the other values in an answer, in the units chosen: "Boost pressure A target: 14.5 psi".
+fn other_line(v: &icarus_obd::j1979_parts::Value) -> String {
+    format!("{}: {}", v.name, logs::value_text(v.unit, v.value, 2))
 }
 
 /// The readings a second over the last `PACE_S` of the live values, every value's together (ICA-118). None until they
@@ -9862,5 +9878,19 @@ mod setting_words {
         assert!(error.is_some());
         let (status, error) = setting_done(Ok("Chime: on -> off".into()));
         assert_eq!((status.as_str(), error), ("Chime: on -> off", None));
+    }
+}
+
+#[cfg(test)]
+mod other_values {
+    /// ICA-300: another value of an answer is shown with its name and unit.
+    #[test]
+    fn a_line_names_the_value_and_its_unit() {
+        let v = icarus_obd::j1979_parts::Value {
+            name: "Wastegate A target",
+            unit: "%",
+            value: 50.0,
+        };
+        assert_eq!(super::other_line(&v), "Wastegate A target: 50.00 %");
     }
 }
