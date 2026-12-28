@@ -702,8 +702,73 @@ pub fn set_tires(vin: &str, t: Option<TireSetting>) -> Result<(), String> {
     set_tires_in(&tires_path().ok_or("no config folder")?, vin, t)
 }
 
+/// `~/.config/icarus/cards.toml`: the live values shown for each vehicle as standard value numbers, in my order (ICA-279).
+fn cards_path() -> Option<PathBuf> {
+    crate::vehicles::user_dir().and_then(|d| d.parent().map(|p| p.join("cards.toml")))
+}
+
+fn cards_in(file: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(t) => toml::from_str(&t).map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// The live values picked for the vehicle with this VIN, in their order; None when none were ever picked for it.
+pub fn cards(vin: &str) -> Option<Vec<u8>> {
+    cards_in(&cards_path()?)
+        .ok()?
+        .remove(&vin.trim().to_uppercase())
+}
+
+/// Keeps the live values picked for a vehicle, in their order.
+pub fn set_cards(vin: &str, pids: &[u8]) -> Result<(), String> {
+    set_cards_in(&cards_path().ok_or("no config folder")?, vin, pids)
+}
+
+pub fn set_cards_in(file: &Path, vin: &str, pids: &[u8]) -> Result<(), String> {
+    crate::guest::writes("a vehicle's live values")?;
+    unsavable(vin)?;
+    // a file that does not read is left as it is, not written over
+    let mut all = cards_in(file)?;
+    all.insert(vin.trim().to_uppercase(), pids.to_vec());
+    let body = toml::to_string(&all).map_err(|e| e.to_string())?;
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let tmp = file.with_extension("tmp");
+    std::fs::write(
+        &tmp,
+        format!("# Icarus: the live values shown for each vehicle, by VIN, in their order (standard value numbers).\n{body}"),
+    )
+    .and_then(|_| std::fs::rename(&tmp, file))
+    .map_err(|e| format!("{}: {e}", file.display()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_live_values_of_a_vehicle_keep_their_order() {
+        use super::*;
+        let dir = crate::TestDir::new("cards");
+        let f = dir.join("cards.toml");
+        let (a, b) = ("1M8GDM9AXKP042788", "1M8GDM9AXKP042789");
+        set_cards_in(&f, a, &[0x44, 0x0C, 0x05]).unwrap();
+        set_cards_in(&f, b, &[]).unwrap();
+        let all = cards_in(&f).unwrap();
+        assert_eq!(all[a], [0x44, 0x0C, 0x05]);
+        assert!(all[b].is_empty(), "none picked is an answer too");
+        assert!(set_cards_in(&f, "", &[1]).is_err());
+        std::fs::write(&f, "not a list").unwrap();
+        assert!(set_cards_in(&f, a, &[1]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "not a list",
+            "left as it was"
+        );
+    }
+
     #[test]
     fn a_vehicle_is_listed_with_its_own_name_and_its_details_are_kept() {
         use super::*;
