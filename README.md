@@ -240,8 +240,10 @@ icarus obd ssm --csv ssm.csv        # recorded until Ctrl+C (or --secs 60)
 A Subaru's engine computer gives more over Subaru's own protocol, SSM, than over OBD-II: knock correction, learned ignition
 timing, boost, wastegate duty, each cam's advance, fuel learning. It says itself which of them it has, and Icarus asks only
 those. It asks only when the VIN is a Subaru's, only reads one listed value at a time (SSM can also write and read memory;
-Icarus has neither, and the read-only floor refuses them), and works in a guest session. Over CAN only so far, not yet over
-the K-line of older cars. Tested on the simulated Subaru (`--adapter sim:subaru`), not yet on a real one.
+Icarus has neither, and the read-only floor refuses them), and works in a guest session. It asks over
+CAN first; a computer that does not answer there is asked on the K-line (pin 7, 4800 baud, no wake-up), which needs an ELM327
+or OBDLink adapter, and the adapter is set back after. Tested on the simulated Subaru (`--adapter sim:subaru`), not yet on a
+real one, and the K-line commands not yet on a real adapter.
 
 ## Health check
 

@@ -716,6 +716,8 @@ pub struct Elm {
     bus: Option<Bus>,
     /// Why this adapter cannot switch to the medium-speed CAN, once it refused to.
     no_ms_can: Option<String>,
+    /// The adapter is set to Subaru's K-line (`ssm_kline`); the next request of any other kind sets it back.
+    ssm_line: bool,
     /// Why this adapter cannot switch to 29-bit CAN on an 11-bit vehicle (`Bus::Can29`), once it refused to.
     no_can29: Option<String>,
     /// The vehicle's own OBD-II protocol while the adapter is switched to 29-bit CAN (`self.protocol` is protocol 7 then).
@@ -1138,6 +1140,7 @@ impl Elm {
             want_bus: Bus::Main,
             bus: Some(Bus::Main),
             no_ms_can: None,
+            ssm_line: false,
             no_can29: None,
             home: None,
             no_wide: None,
@@ -1508,6 +1511,7 @@ impl Elm {
     /// Puts the adapter on `bus` when it is not there (or not known to be). After a switch the adapter's header, filters
     /// and extended addressing are said again before the next request.
     fn bus_to(&mut self, bus: Bus) -> Result<(), ObdError> {
+        self.leave_ssm_line()?;
         if self.bus == Some(bus) {
             return Ok(());
         }
@@ -2282,6 +2286,53 @@ impl Elm {
         Ok("stopped".into())
     }
 
+    /// One of `ssm::kline_read`'s requests to a Subaru's engine computer (address 10) on the K-line, and the data of its
+    /// answer (ICA-284): 4800 baud, no wake-up of any kind and no idle messages, `80 10 F0`, the length, the data and a
+    /// checksum the adapter adds. The caller has made sure the vehicle is a Subaru (`ssm::computer`).
+    ///
+    /// UNVERIFIED ON HARDWARE: the commands are the ELM327 data sheet's (`IB 48`, `BI`, `SW 00`, `SR`, `AL`), tested only
+    /// against the simulated adapter.
+    pub fn ssm_kline(&mut self, data: &[u8]) -> Result<Vec<u8>, ObdError> {
+        if !crate::ssm::kline_read(data) {
+            return Err(ObdError::ReadOnly(
+                "not one of the reads Icarus sends a Subaru over the K-line".into(),
+            ));
+        }
+        if !self.ssm_line {
+            self.bus_to(Bus::Main)?;
+            // set first: whatever of it was taken is undone by the next request, also when a command is refused halfway
+            self.ssm_line = true;
+            self.protocol_close_and("ATTP3")?;
+            self.ok_commands(&["ATIB48", "ATSW00", "ATBI", "ATAL", "ATSH8010F0", "ATSRF0"])?;
+        }
+        let framed = [&[data.len() as u8][..], data].concat();
+        let lines = self.request_lines(&framed)?;
+        lines
+            .iter()
+            .find_map(|l| ssm_answer(l))
+            .ok_or_else(|| ObdError::Garbled(lines.join(" ")))
+    }
+
+    /// Puts the adapter back from Subaru's K-line to the vehicle's own OBD-II protocol, as it was.
+    pub fn leave_ssm_line(&mut self) -> Result<(), ObdError> {
+        if !self.ssm_line {
+            return Ok(());
+        }
+        self.target = Some(UNKNOWN_TARGET);
+        self.ok_commands(&["ATIB10", "ATSW92", "ATNL", "ATAR"])?;
+        // a tried protocol, never a stored one (`TRY_CAN29`)
+        let own = self.protocol;
+        self.protocol_close_and(&format!("ATTP{:X}", own.number()))?;
+        // the header OBD-II's requests carry off CAN; on CAN each request says its own again
+        match own {
+            Protocol::Iso9141 => self.ok_commands(&["ATSH686AF1"])?,
+            Protocol::Kwp5Baud | Protocol::KwpFast => self.ok_commands(&["ATSHC233F1"])?,
+            _ => {}
+        }
+        self.ssm_line = false;
+        Ok(())
+    }
+
     fn ok_commands(&mut self, cmds: &[&str]) -> Result<(), ObdError> {
         for c in cmds {
             let r = self.command(c, Duration::from_secs(2))?;
@@ -2314,6 +2365,26 @@ impl Elm {
         let lines = self.raw_request(&hex, Duration::from_secs(5))?;
         check_errors(&lines)?;
         Ok(lines)
+    }
+}
+
+/// The data of an engine computer's SSM message on the K-line (`80 F0 10`, the length, the data, the checksum), if `line` is
+/// one, whole.
+fn ssm_answer(line: &str) -> Option<Vec<u8>> {
+    let hex: Vec<u8> = line.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let bytes = hex
+        .chunks(2)
+        .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let (sum, rest) = bytes.split_last()?;
+    match rest {
+        [0x80, 0xF0, 0x10, len, data @ ..]
+            if *len as usize == data.len()
+                && *sum == rest.iter().fold(0u8, |s, b| s.wrapping_add(*b)) =>
+        {
+            Some(data.to_vec())
+        }
+        _ => None,
     }
 }
 

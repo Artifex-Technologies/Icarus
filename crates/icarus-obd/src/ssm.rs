@@ -1,4 +1,4 @@
-//! Subaru's own protocol for detailed live values (SSM, "Subaru Select Monitor"; ICA-284), over CAN: values OBD-II has no
+//! Subaru's own protocol for detailed live values (SSM, "Subaru Select Monitor"; ICA-284): values OBD-II has no
 //! number for (knock correction, learned ignition timing, wastegate duty, boost, each camshaft's advance).
 //!
 //! The engine computer (7E0) is asked `AA` for its identity: `EA`, three bytes, its five-byte ROM ID and then flags, a bit
@@ -9,8 +9,11 @@
 //! read-only floor on every link (`lock::changes_vehicle`) lets through only the two forms `is_read` names, whose address
 //! is in the computer's table of values, never its memory. Asked of a vehicle whose VIN is a Subaru's and of no other.
 //!
-//! The facts are from public protocol notes (docs/REFERENCES.md). On the K-line (older cars) this is not built yet. Not yet
-//! checked on a real Subaru.
+//! The facts are from public protocol notes (docs/REFERENCES.md). Not yet checked on a real
+//! Subaru.
+//!
+//! A computer that does not answer over CAN is asked on the K-line (`Elm::ssm_kline`: 4800 baud, no wake-up), where the
+//! first request is `BF`, answered `FF` and the same bytes; the reads are the same.
 
 use crate::elm::Protocol;
 use crate::link::Link;
@@ -144,8 +147,15 @@ pub fn is_read(data: &[u8]) -> bool {
     }
 }
 
+/// The same two on the K-line, where the first is `BF`. The read-only floor does not know `BF`: only `Elm::ssm_kline` sends it.
+pub fn kline_read(data: &[u8]) -> bool {
+    data == [0xBF] || (data.first() == Some(&0xA8) && is_read(data))
+}
+
 /// What the engine computer says it is and has.
 pub struct Computer {
+    /// It answers on the K-line, not over CAN.
+    pub kline: bool,
     /// Its ROM ID, ten hex digits: the software it runs.
     pub rom_id: String,
     pub values: Vec<&'static Def>,
@@ -153,13 +163,6 @@ pub struct Computer {
 
 /// Why SSM is not asked of this vehicle, if it is not.
 fn refused(link: &mut dyn Link, profiles: &[Profile]) -> Option<String> {
-    if link.protocol() != Protocol::Can11At500 {
-        return Some(
-            "Subaru's own values are read over CAN only so far, and this vehicle's OBD-II is not on 11-bit CAN at 500 \
-             kbit/s"
-                .into(),
-        );
-    }
     match crate::j1979::vin(link) {
         Ok(Some(v)) if vehicles::for_vin(profiles, &v).is_some_and(|p| p.id == "subaru") => None,
         Ok(Some(_)) => Some(
@@ -176,22 +179,30 @@ fn refused(link: &mut dyn Link, profiles: &[Profile]) -> Option<String> {
     }
 }
 
-fn ask(link: &mut dyn Link, data: &[u8]) -> Result<Vec<u8>, String> {
-    if !is_read(data) {
-        return Err("not one of the reads Icarus sends a Subaru".into());
-    }
+fn ask(link: &mut dyn Link, kline: bool, data: &[u8]) -> Result<Vec<u8>, String> {
     let (tx, rx) = ENGINE;
-    let answers = link.request_to(tx, rx, data).map_err(|e| e.to_string())?;
-    if let Some((_, code)) = answers.iter().find_map(|a| a.refusal()) {
+    let answers = if kline {
+        vec![link.ssm_kline(data).map_err(|e| e.to_string())?]
+    } else if is_read(data) {
+        let a = link.request_to(tx, rx, data).map_err(|e| e.to_string())?;
+        a.into_iter().map(|a| a.data).collect()
+    } else {
+        return Err("not one of the reads Icarus sends a Subaru".into());
+    };
+    if let Some([_, _, code, ..]) = answers
+        .iter()
+        .find(|a| a.first() == Some(&0x7F))
+        .map(Vec::as_slice)
+    {
         return Err(format!(
             "the engine computer refuses it ({})",
-            crate::uds::nrc(code)
+            crate::uds::nrc(*code)
         ));
     }
     answers
         .into_iter()
-        .map(|a| a.data)
-        .find(|a| a.first() == Some(&(data[0] + 0x40)))
+        // BF is answered FF, AA EA, A8 E8
+        .find(|a| a.first() == Some(&(data[0] | 0x40)))
         .ok_or_else(|| "the engine computer gave no answer Icarus can read".into())
 }
 
@@ -200,11 +211,33 @@ pub fn computer(link: &mut dyn Link, profiles: &[Profile]) -> Result<Computer, S
     if let Some(why) = refused(link, profiles) {
         return Err(why);
     }
-    let a = ask(link, &[0xAA])?;
+    // over CAN where the vehicle has it; else, or if the computer does not answer there, on the K-line
+    let can = if link.protocol() == Protocol::Can11At500 {
+        ask(link, false, &[0xAA])
+    } else {
+        Err("this vehicle's OBD-II is not on 11-bit CAN at 500 kbit/s".into())
+    };
+    let (kline, a) = match can {
+        Ok(a) => (false, a),
+        Err(can) => match ask(link, true, &[0xBF]) {
+            Ok(a) => (true, a),
+            Err(line) => {
+                let back = link.leave_ssm_line();
+                let back = back.map_err(|e| {
+                    format!(" The adapter was not set back ({e}): unplug it and plug it in again.")
+                });
+                return Err(format!(
+                    "no values of Subaru's own: over CAN, {can}; on the K-line, {line}.{}",
+                    back.err().unwrap_or_default()
+                ));
+            }
+        },
+    };
     if a.len() <= FLAGS {
         return Err("the engine computer's answer is too short to say which values it has".into());
     }
     Ok(Computer {
+        kline,
         rom_id: a[4..FLAGS].iter().map(|b| format!("{b:02X}")).collect(),
         values: VALUES
             .iter()
@@ -213,10 +246,10 @@ pub fn computer(link: &mut dyn Link, profiles: &[Profile]) -> Result<Computer, S
     })
 }
 
-/// One value now, in its unit. Ask only a `Computer`'s own values.
-pub fn read(link: &mut dyn Link, v: &Def) -> Result<f64, String> {
+/// One value of the computer's own now, in its unit.
+pub fn read(link: &mut dyn Link, c: &Computer, v: &Def) -> Result<f64, String> {
     let [hi, lo] = v.address.to_be_bytes();
-    match ask(link, &[0xA8, 0x00, 0x00, hi, lo])?.as_slice() {
+    match ask(link, c.kline, &[0xA8, 0x00, 0x00, hi, lo])?.as_slice() {
         [_, b] => Ok((v.convert)(f64::from(*b))),
         other => Err(format!(
             "{} bytes came where one was asked for",
@@ -304,8 +337,8 @@ pub(crate) mod made_up {
 
     pub(crate) fn answer(req: &[u8]) -> Vec<u8> {
         match req {
-            [0xAA] => {
-                let mut a = vec![0xEA, 0xA2, 0x10, 0x0F, 0x12, 0x34, 0x56, 0x78, 0x9A];
+            [first @ (0xAA | 0xBF)] => {
+                let mut a = vec![first | 0x40, 0xA2, 0x10, 0x0F, 0x12, 0x34, 0x56, 0x78, 0x9A];
                 a.resize(57, 0);
                 for v in VALUES
                     .iter()
@@ -390,7 +423,7 @@ mod tests {
         assert!(!c.values.iter().any(|v| v.name == "Exhaust gas temperature"));
         let mut now = |name: &str| {
             let v = c.values.iter().find(|v| v.name == name).unwrap();
-            v.text(read(&mut elm, v).unwrap())
+            v.text(read(&mut elm, &c, v).unwrap())
         };
         assert_eq!(now("Knock correction"), "0.0 °");
         assert_eq!(now("Learned ignition timing"), "3.0 °");
@@ -399,6 +432,48 @@ mod tests {
         assert_eq!(now("Battery voltage"), "14.1 V");
         assert_eq!(now("Air/fuel sensor 1"), "1.00 λ");
         assert!(now("Manifold pressure against outside air (boost)").starts_with("-9.9 psi"));
+    }
+
+    #[test]
+    fn a_computer_silent_over_can_is_read_on_the_k_line_and_the_adapter_set_back() {
+        let (rec, sent) = crate::sim::recording::Recorder::new(SimCar::subaru_kline());
+        let mut elm = Elm::connect(Box::new(rec)).unwrap();
+        let c = computer(&mut elm, &profiles()).unwrap();
+        assert!(c.kline && c.rom_id == "123456789A" && c.values.len() == 20);
+        let v = |n: &str| *c.values.iter().find(|v| v.name == n).unwrap();
+        let coolant = v("Coolant temperature");
+        assert_eq!(read(&mut elm, &c, coolant), Ok(88.0));
+        // OBD-II in between puts the adapter back, and the K-line is set again after
+        assert!(coolant.standard(&mut elm).is_some());
+        assert_eq!(read(&mut elm, &c, v("Learned ignition timing")), Ok(3.0));
+        assert!(elm.request_to(0x7E1, 0x7E9, &[0x3E, 0x00]).is_ok());
+        for no in [
+            &[0xB8, 0, 0, 0x6F, 1][..],
+            &[0xA0, 0, 0, 0, 0, 1],
+            &[0xAA],
+            &[0xBF, 0],
+            &[],
+        ] {
+            let before = sent.lock().unwrap().len();
+            assert!(elm.ssm_kline(no).is_err());
+            assert_eq!(sent.lock().unwrap().len(), before, "{no:02X?}");
+        }
+        let log = sent.lock().unwrap().concat();
+        assert_eq!(log.matches("ATIB48").count(), 2);
+        assert_eq!(log.matches("ATIB10").count(), 2);
+        assert!(!log.contains("ATSP3"), "never stored as the default");
+    }
+
+    #[test]
+    fn a_subaru_that_answers_neither_way_says_so_and_still_gives_obd() {
+        let car = SimCar::new().with_vin(crate::sim::SUBARU_VIN);
+        let mut elm = Elm::connect(Box::new(car)).unwrap();
+        let why = computer(&mut elm, &profiles()).err().unwrap();
+        assert!(
+            why.contains("over CAN") && why.contains("on the K-line"),
+            "{why}"
+        );
+        assert!(crate::j1979::read(&mut elm, 0x0C).is_ok());
     }
 
     #[test]

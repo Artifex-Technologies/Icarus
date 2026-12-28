@@ -1,7 +1,7 @@
 name = "Subaru"
 wmi = ["JF1", "JF2", "4S3", "4S4", "4S6"]
 notes = """The engine computer also answers Subaru's own SSM protocol, which tuning tools use for logging and flashing; Icarus
-reads its live values over CAN (icarus obd ssm), not yet over the K-line, and writes nothing. Addresses below are from public sources and still to be checked."""
+reads its live values over CAN or the K-line (icarus obd ssm) and writes nothing. Addresses below are from public sources and still to be checked."""
 
 [[module]]
 tx = 0x7E0

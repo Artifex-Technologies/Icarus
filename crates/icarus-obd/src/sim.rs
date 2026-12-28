@@ -417,6 +417,9 @@ pub struct SimCar {
     diesel: bool,
     /// The engine computer answers Subaru's SSM reads (`subaru`, `sim:subaru`, ICA-284), as `ssm::made_up` has them.
     ssm: bool,
+    /// Its engine computer answers SSM on the K-line only (`subaru_kline`), and what the adapter has been set to for it.
+    ssm_kline_only: bool,
+    ssm_set: Vec<String>,
     /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.
     no_misfire_tests: bool,
     /// Only the engine answers OBD-II's broadcasts (`engine_only`); by default the transmission answers some too.
@@ -868,6 +871,8 @@ impl SimCar {
             no_misfire_tests: false,
             diesel: false,
             ssm: false,
+            ssm_kline_only: false,
+            ssm_set: Vec::new(),
             engine_only: false,
             no_count: false,
             replay: None,
@@ -1162,6 +1167,35 @@ impl SimCar {
             ssm: true,
             vin: SUBARU_VIN.to_string(),
             ..SimCar::new()
+        }
+    }
+
+    /// `subaru` whose engine computer refuses SSM over CAN and answers it on the K-line.
+    pub fn subaru_kline() -> SimCar {
+        SimCar {
+            ssm_kline_only: true,
+            ..SimCar::subaru()
+        }
+    }
+
+    /// An SSM request on the K-line, answered only with the adapter set as it must be: 4800 baud, no wake-up, no idle
+    /// messages, long answers, the engine computer's header and the tester's address.
+    fn ssm_line_answer(&self, req: &[u8]) -> Vec<String> {
+        let set = ["ATIB48", "ATSW00", "ATBI", "ATAL", "ATSH8010F0", "ATSRF0"];
+        let on3 = self.tried.as_deref() == Some("3");
+        match req {
+            [len, data @ ..]
+                if on3
+                    && self.ssm
+                    && *len as usize == data.len()
+                    && set.iter().all(|c| self.ssm_set.iter().any(|s| s == c)) =>
+            {
+                let p = crate::ssm::made_up::answer(data);
+                let mut b = [&[0x80, 0xF0, 0x10, p.len() as u8][..], &p].concat();
+                b.push(b.iter().fold(0u8, |s, x| s.wrapping_add(*x)));
+                vec![b.iter().map(|x| format!("{x:02X}")).collect()]
+            }
+            _ => vec!["NO DATA".into()],
         }
     }
 
@@ -2185,7 +2219,10 @@ impl SimCar {
                 return None;
             }
         }
-        if self.ssm && tx == 0x7E0 && matches!(req.first(), Some(0xA0 | 0xA8 | 0xAA | 0xB0 | 0xB8))
+        if self.ssm
+            && !self.ssm_kline_only
+            && tx == 0x7E0
+            && matches!(req.first(), Some(0xA0 | 0xA8 | 0xAA | 0xB0 | 0xB8))
         {
             return Some(crate::ssm::made_up::answer(req));
         }
@@ -3090,6 +3127,21 @@ impl SimCar {
                 }
                 Err(_) => vec!["?".into()],
             },
+            // Subaru's K-line (`Elm::ssm_kline`) and the way back from it
+            "ATIB48" | "ATSW00" | "ATBI" | "ATAL" | "ATSH8010F0" | "ATSRF0" => {
+                self.ssm_set.push(c.to_string());
+                ok
+            }
+            "ATIB10" | "ATSW92" | "ATNL" | "ATAR" => {
+                let undone = match &c[..4] {
+                    "ATNL" => "ATAL",
+                    "ATAR" => "ATSR",
+                    k => k,
+                };
+                self.ssm_set
+                    .retain(|s| !s.starts_with(undone) && s != "ATBI" && s != "ATSH8010F0");
+                ok
+            }
             _ if c.starts_with("ATCEA") && c.len() == 7 => match u8::from_str_radix(&c[5..], 16) {
                 Ok(a) => {
                     self.cea = Some(a);
@@ -3186,7 +3238,9 @@ impl SimCar {
                     .step_by(2)
                     .map(|i| u8::from_str_radix(&c[i..i + 2], 16).unwrap())
                     .collect();
-                let mut lines = if self.caf && req.len() > if self.cea.is_some() { 6 } else { 7 } {
+                let mut lines = if self.ssm_set.iter().any(|s| s == "ATIB48") {
+                    self.ssm_line_answer(&req)
+                } else if self.caf && req.len() > if self.cea.is_some() { 6 } else { 7 } {
                     // more than one CAN frame carries: an ELM327 sends single frames only
                     vec!["?".into()]
                 } else if self.caf {
