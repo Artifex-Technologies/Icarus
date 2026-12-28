@@ -3525,6 +3525,10 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
     for p in &mut found {
         p.set = run.set.clone();
     }
+    // which drive they come from, by its file's bytes, wherever it is kept (ICA-303)
+    let run_id = std::fs::read(args.opt("reads").unwrap_or_default())
+        .map(|b| icarus_core::moddata::sha256_hex(&b))
+        .map_err(|e| format!("--reads: {e}"))?;
     if let Some(cap) = args.opt("frames") {
         let frames: Vec<labels::Frame> = icarus_obd::canlog::read_file(cap)
             .map_err(|e| format!("--frames: {e}"))?
@@ -3537,6 +3541,20 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
             })
             .collect();
         found.extend(labels::map_frames(&frames, &refs, dbc.as_ref()));
+    }
+    for p in &mut found {
+        p.run = run_id.clone();
+    }
+    let store = args.opt("store").unwrap_or("latest");
+    // a guest session keeps nothing, so it changes nothing kept either
+    let old = match labels::proposals_dir() {
+        Some(dir) if !icarus_obd::guest::on() => {
+            labels::drop_old_in(&dir, store, &run_id, args.opt("frames").is_some(), &found)?
+        }
+        _ => 0,
+    };
+    if old > 0 {
+        say!("{old} kept proposal(s) from this drive are no longer made, and are not listed any more.");
     }
     if found.is_empty() {
         say!("Nothing to propose: no field showed a kind or a scaling that fits over enough samples.");
@@ -3552,7 +3570,6 @@ fn obd_dbc(args: &Args) -> Result<(), String> {
     // a guest session saves nothing, proposals included
     icarus_obd::guest::writes("the proposals")?;
     let dir = labels::proposals_dir().ok_or("no state folder to keep proposals in")?;
-    let store = args.opt("store").unwrap_or("latest");
     let kept = labels::store_in(&dir, store, &found)?;
     say!(
         "{} proposal(s) kept, unverified, in {} (outside the repository){}. Nothing here changes a vehicle's profile.",

@@ -687,6 +687,46 @@ fn kept_proposals_keep_their_numbers_and_their_confirmation() {
     }
 }
 
+/// ICA-303: a drive read again drops its own unconfirmed proposals it no longer makes, and only those; the numbers stay, and
+/// one made again is back.
+#[test]
+fn a_drive_read_again_drops_what_it_no_longer_makes() {
+    let dir = TestDir::new("proposal-again");
+    let p = |run: &str, place: &str| Proposal {
+        run: run.into(),
+        ..Proposal::new(place, "engine speed", "a drive", vec![])
+    };
+    let all = [
+        p("one", "a"),
+        p("one", "b"),
+        p("two", "c"),
+        p("", "d"),
+        p("one", "CAN 1A0 byte 3"),
+        p("one", "e"),
+    ];
+    store_in(dir.path(), "latest", &all).unwrap();
+    confirm_in(dir.path(), "latest", 2, "today").unwrap();
+    let old = |run: &str, frames, found: &[Proposal]| {
+        drop_old_in(dir.path(), "latest", run, frames, found).unwrap()
+    };
+    let dropped = || -> Vec<usize> {
+        let kept = load_in(dir.path(), "latest").unwrap();
+        (1..=kept.len())
+            .filter(|n| kept[n - 1].status == DROPPED)
+            .collect()
+    };
+    let again = [p("one", "e")];
+    assert_eq!(old("", true, &[]), 0, "kept before drives were noted");
+    assert_eq!(old("one", false, &again), 1);
+    store_in(dir.path(), "latest", &again).unwrap();
+    assert_eq!(dropped(), [1], "not the confirmed one, nor another drive's");
+    assert_eq!(get_in(dir.path(), "latest", 6).unwrap().place, "e");
+    assert_eq!(old("one", true, &again), 1, "the frame's, frames read too");
+    assert_eq!(dropped(), [1, 5]);
+    store_in(dir.path(), "latest", &all[..1]).unwrap();
+    assert_eq!(dropped(), [5], "made again");
+}
+
 /// ICA-129: the checklist's lock holds for what a command passes: no speed, or a speed above 0, locks the driver's screen.
 #[test]
 fn a_speed_typed_in_mph_locks_the_checklist_above_zero() {
