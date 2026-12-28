@@ -3,6 +3,7 @@
 //! bus, and maps from an image and a definition (with what a tune changed). Yggdrasil's look (yggdrasil-ui).
 
 mod autoconn;
+mod cards;
 mod codecheck;
 mod confirm;
 mod conn;
@@ -663,8 +664,14 @@ struct App {
     live_on: bool,
     /// The live values read are the trail gauges' (their page started them), not the ones chosen on Live data.
     gauges_on: bool,
-    chosen: BTreeSet<u8>,
+    /// In the order their cards are shown (kept per vehicle, ICA-279).
+    chosen: Vec<u8>,
+    /// The list of values to choose from is open on Live data.
+    choosing: bool,
     history: HashMap<u8, VecDeque<(f64, f64)>>,
+    /// The lowest and highest of each value since the gauges were started, or the connection made (the history is only
+    /// the last minutes).
+    extremes: HashMap<u8, (f64, f64)>,
     /// When each PID last gave a reading (the Maps page drops stale ones).
     reading_seen: HashMap<u8, std::time::Instant>,
     /// The other values in a live value's last answer (ICA-300).
@@ -946,8 +953,10 @@ impl App {
             unreachable: Vec::new(),
             live_on: false,
             gauges_on: false,
-            chosen: [0x0C, 0x05, 0x06, 0x07, 0x44].into_iter().collect(),
+            chosen: vec![0x0C, 0x05, 0x06, 0x07, 0x44],
+            choosing: false,
             history: HashMap::new(),
+            extremes: HashMap::new(),
             reading_seen: HashMap::new(),
             others: HashMap::new(),
             recording: None,
@@ -1008,7 +1017,7 @@ impl App {
         let wanted: Vec<u8> = if self.gauges_on {
             gauges::gauge_pids(self.info.as_ref().map_or(&[][..], |i| &i.live))
         } else {
-            self.chosen.iter().copied().collect()
+            self.chosen.clone()
         };
         let _ = self.tx.send(Cmd::Live(wanted));
     }
@@ -1359,6 +1368,10 @@ impl App {
                             sweep: false,
                         });
                     }
+                    // the values I picked for this vehicle, in my order (ICA-279)
+                    if let Some(c) = info.vin.as_deref().and_then(icarus_obd::garage::cards) {
+                        self.chosen = c;
+                    }
                     self.chosen.retain(|p| info.live.contains(p));
                     // a name to start from: the saved one, else the model year and the make from the VIN
                     self.name_edit = info.vehicle.as_ref().map(|v| v.name()).unwrap_or_else(|| {
@@ -1388,6 +1401,7 @@ impl App {
                     self.refresh_tires();
                     self.modules.clear();
                     self.history.clear();
+                    self.extremes.clear();
                     self.reading_seen.clear();
                     self.others.clear();
                     self.selftests = None;
@@ -1663,12 +1677,10 @@ impl App {
                     self.others.insert(pid, values);
                 }
                 Event::Reading { pid, value, at } => {
-                    let h = self.history.entry(pid).or_default();
-                    h.push_back((at, value));
+                    let e = self.extremes.entry(pid).or_insert((value, value));
+                    *e = (e.0.min(value), e.1.max(value));
+                    cards::keep(self.history.entry(pid).or_default(), at, value);
                     self.reading_seen.insert(pid, std::time::Instant::now());
-                    while h.len() > 300 {
-                        h.pop_front();
-                    }
                 }
             }
         }
@@ -3851,101 +3863,222 @@ impl App {
                 );
             }
         }
-        self.egr_card(ui, pal);
         ui.add_space(6.0);
-        ui.columns(2, |cols| {
+        let before = self.chosen.clone();
+        ui.horizontal(|ui| {
+            let label = if self.choosing {
+                "Done choosing"
+            } else {
+                "Choose values"
+            };
+            if ui.button(label).clicked() {
+                self.choosing = !self.choosing;
+            }
             // every value at once, or none: the same as ticking or clearing each box (a recording keeps its own values)
-            cols[0].horizontal(|ui| {
-                let mut changed = false;
-                if ui
-                    .add_enabled(self.chosen.len() < offered.len(), egui::Button::new("Select all"))
-                    .on_hover_text("Every value the vehicle offers; with many values each one updates more slowly")
-                    .clicked()
-                {
-                    self.chosen.extend(offered.iter().copied());
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(!self.chosen.is_empty(), egui::Button::new("Clear selections"))
-                    .clicked()
-                {
-                    self.chosen.clear();
-                    changed = true;
-                }
-                if changed && self.live_on {
-                    self.send_live();
-                }
-            });
-            cols[0].add_space(4.0);
-            egui::ScrollArea::vertical()
-                .id_salt("pick")
-                .show(&mut cols[0], |ui| {
-                    for p in &offered {
-                        let d = j1979::pid(*p).unwrap();
-                        let mut on = self.chosen.contains(p);
-                        if ui
-                            .checkbox(&mut on, pid_label(*p, d.name, adv))
-                            .on_hover_text(d.about)
-                            .changed()
-                        {
-                            if on {
-                                self.chosen.insert(*p);
-                            } else {
-                                self.chosen.remove(p);
-                            }
-                            if self.live_on {
-                                self.send_live();
+            if ui
+                .add_enabled(
+                    self.chosen.len() < offered.len(),
+                    egui::Button::new("Select all"),
+                )
+                .on_hover_text(
+                    "Every value the vehicle offers; with many values each one updates more slowly",
+                )
+                .clicked()
+            {
+                let more: Vec<u8> = offered
+                    .iter()
+                    .copied()
+                    .filter(|p| !self.chosen.contains(p))
+                    .collect();
+                self.chosen.extend(more);
+            }
+            if ui
+                .add_enabled(
+                    !self.chosen.is_empty(),
+                    egui::Button::new("Clear selections"),
+                )
+                .clicked()
+            {
+                self.chosen.clear();
+            }
+        });
+        ui.add_space(4.0);
+        if self.choosing {
+            card(ui, pal, "Values this vehicle offers", |ui| {
+                let columns = cards::per_row(ui.available_width(), 270.0);
+                let rows = offered.len().div_ceil(columns).max(1);
+                ui.columns(columns, |cols| {
+                    for (col, list) in cols.iter_mut().zip(offered.chunks(rows)) {
+                        for p in list {
+                            let d = j1979::pid(*p).unwrap();
+                            let mut on = self.chosen.contains(p);
+                            if col
+                                .checkbox(&mut on, pid_label(*p, d.name, adv))
+                                .on_hover_text(d.about)
+                                .changed()
+                            {
+                                self.chosen.retain(|x| x != p);
+                                if on {
+                                    self.chosen.push(*p);
+                                }
                             }
                         }
                     }
                 });
-            egui::ScrollArea::vertical()
-                .id_salt("values")
-                .show(&mut cols[1], |ui| {
-                    self.derived_card(ui, pal);
-                    for p in &self.chosen {
-                        let d = j1979::pid(*p).unwrap();
-                        let h = self.history.get(p);
-                        let last = h.and_then(|h| h.back()).map(|x| x.1);
-                        card(ui, pal, &pid_label(*p, d.name, adv), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(last.map_or("-".to_string(), |v| {
-                                        format!("{:.2}", logs::shown(d.unit, v).0)
-                                    }))
-                                    .size(24.0)
-                                    .strong(),
-                                );
-                                // "psi absolute" for manifold and barometric pressure (ICA-224)
-                                ui.label(logs::pid_unit(*p, d.unit));
-                                // both units chosen: the other beside it
-                                if let Some((x, u)) = last.and_then(|v| logs::pid_also(*p, d.unit, v))
-                                {
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new(format!("{x:.1} {u}")).size(16.0).weak());
-                                }
-                            });
-                            if let (0x0D, Some((_, f)), Some(v)) = (*p, &self.tires, last) {
-                                let (x, unit) = logs::shown(d.unit, v * f);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{x:.1} {unit} corrected for the tires (x{f:.3})"
-                                    ))
-                                    .color(pal.accent),
-                                );
-                            }
-                            if let Some(h) = h {
-                                graph(ui, pal, h);
-                            }
-                            // what else the same answer held: a target, the second bank, turbo B (ICA-300)
-                            for v in self.others.get(p).into_iter().flatten() {
-                                ui.label(other_line(v));
-                            }
-                            ui.label(RichText::new(d.about).small().weak());
-                        });
-                    }
-                });
-        });
+            });
+        }
+        self.derived_card(ui, pal);
+        let shown = self.chosen.clone();
+        if shown.is_empty() {
+            ui.label(
+                RichText::new("No values chosen: Choose values lists what this vehicle offers.")
+                    .weak(),
+            );
+        }
+        if let Some((pid, act)) = self.card_grid(ui, pal, &shown, CardSize::Small) {
+            cards::apply(&mut self.chosen, pid, act);
+        }
+        self.egr_card(ui, pal);
+        if self.chosen != before {
+            self.keep_cards();
+            let same_values = {
+                let set = |v: &[u8]| v.iter().copied().collect::<BTreeSet<u8>>();
+                set(&before) == set(&self.chosen)
+            };
+            if self.live_on && !self.gauges_on && !same_values {
+                self.send_live();
+            }
+        }
+    }
+
+    /// Keeps the values chosen and their order for the vehicle connected (none in a guest session, which keeps nothing).
+    fn keep_cards(&mut self) {
+        let Some(vin) = self.info.as_ref().and_then(|i| i.vin.clone()) else {
+            return;
+        };
+        if self.guest || icarus_obd::garage::unsavable(&vin).is_err() {
+            return;
+        }
+        if let Err(e) = icarus_obd::garage::set_cards(&vin, &self.chosen) {
+            self.status = format!("The values chosen could not be kept: {e}");
+        }
+    }
+
+    /// The cards of `pids`, as many beside each other as fit: what a card's menu asked, if anything.
+    fn card_grid(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &theme::Palette,
+        pids: &[u8],
+        size: CardSize,
+    ) -> Option<(u8, cards::Act)> {
+        let (least, text) = match size {
+            CardSize::Small => (230.0, 26.0),
+            CardSize::Large => (250.0, 44.0),
+        };
+        let mut asked = None;
+        let per_row = cards::per_row(ui.available_width(), least);
+        for row in pids.chunks(per_row) {
+            ui.columns(per_row, |cols| {
+                for (c, p) in cols.iter_mut().zip(row) {
+                    let Some(card) = self.live_card(*p, size) else {
+                        continue;
+                    };
+                    let act = c
+                        .push_id(("card", *p), |ui| {
+                            cards::show(ui, pal, &card, text, size == CardSize::Small)
+                        })
+                        .inner;
+                    asked = asked.or(act.map(|a| (*p, a)));
+                }
+            });
+            ui.add_space(8.0);
+        }
+        asked
+    }
+
+    /// What the card of standard value `pid` says now. The large ones are the trail gauges': speed corrected for the tires,
+    /// and the lowest and highest.
+    fn live_card(&self, pid: u8, size: CardSize) -> Option<cards::Card<'_>> {
+        let d = j1979::pid(pid)?;
+        let large = size == CardSize::Large;
+        let h = self.history.get(&pid);
+        let last = h.and_then(|h| h.back()).map(|x| x.1);
+        let tires = match (pid, &self.tires) {
+            (0x0D, Some((_, f))) => Some(*f),
+            _ => None,
+        };
+        let f = tires.filter(|_| large).unwrap_or(1.0);
+        let dec = match (large, pid) {
+            // volts and pressure move in small steps: one decimal
+            (true, 0x42 | 0x33) => 1,
+            (true, _) | (false, 0x0C) => 0,
+            // tenths of a degree, a mile an hour or a percent are as fine as these are read
+            (false, _) if matches!(d.unit, "°C" | "km/h" | "%") => 1,
+            (false, _) => 2,
+        };
+        let text = |v: f64| format!("{:.dec$}", logs::shown(d.unit, v * f).0);
+        let mut lines = Vec::new();
+        if large {
+            lines.push((
+                self.extremes
+                    .get(&pid)
+                    .map_or("low - · high -".to_string(), |&(lo, hi)| {
+                        format!("low {} · high {}", text(lo), text(hi))
+                    }),
+                false,
+            ));
+        }
+        match (tires, last) {
+            (Some(f), _) if large => {
+                lines.push((format!("corrected for the tires (x{f:.3})"), true))
+            }
+            (Some(f), Some(v)) => {
+                let (x, unit) = logs::shown(d.unit, v * f);
+                lines.push((
+                    format!("{x:.1} {unit} corrected for the tires (x{f:.3})"),
+                    true,
+                ));
+            }
+            _ => {}
+        }
+        // what else the same answer held: a target, the second bank, turbo B (ICA-300)
+        if !large {
+            lines.extend(
+                self.others
+                    .get(&pid)
+                    .into_iter()
+                    .flatten()
+                    .map(|v| (other_line(v), false)),
+            );
+        }
+        let gauge = gauges::GAUGES.iter().find(|g| g.pid == pid);
+        Some(cards::Card {
+            pid,
+            name: if large {
+                d.name.to_string()
+            } else {
+                pid_label(pid, d.name, self.levels.advanced)
+            },
+            value: last.map_or("-".to_string(), text),
+            // "psi absolute" for manifold and barometric pressure (ICA-224)
+            unit: logs::pid_unit(pid, d.unit),
+            // both units chosen: the other beside it
+            also: last
+                .and_then(|v| logs::pid_also(pid, d.unit, v * f))
+                .map(|(x, u)| format!("{x:.1} {u}")),
+            level: last.map_or(gauges::Level::Fine, |v| gauges::level(pid, v)),
+            raw_unit: d.unit,
+            history: h,
+            lines,
+            about: match gauge {
+                Some(g) if large => g.about.to_string(),
+                Some(g) if g.high_watch.is_some() || g.low_watch.is_some() => {
+                    format!("{}\nFor a petrol engine in general: {}", d.about, g.about)
+                }
+                _ => d.about.to_string(),
+            },
+        })
     }
 
     /// The EGR card (ICA-96, icarus-obd's `egr`): commanded against actual (2C/2D, or 69), the EGR temperature (6B), the
@@ -4011,7 +4144,7 @@ impl App {
     /// only those whose values are chosen, from each one's latest reading. Nothing more is asked of the vehicle.
     fn derived_card(&self, ui: &mut egui::Ui, pal: &theme::Palette) {
         use icarus_obd::derived;
-        let chosen: Vec<u8> = self.chosen.iter().copied().collect();
+        let chosen = self.chosen.clone();
         let drivetrain = self.drivetrain.as_ref().and_then(|d| d.as_ref().ok());
         let which = derived::available(&chosen, drivetrain.is_some());
         // why no gear, when engine speed and road speed are both chosen
@@ -4126,6 +4259,7 @@ impl App {
             {
                 self.gauges_on = true;
                 self.live_on = true;
+                self.extremes.clear();
                 self.send_live();
             }
             ui.label(
@@ -4137,80 +4271,12 @@ impl App {
             );
         });
         ui.add_space(8.0);
-        let per_row = ((ui.available_width() / 250.0).floor() as usize).clamp(1, 4);
-        for row in pids.chunks(per_row) {
-            ui.columns(per_row, |cols| {
-                for (c, p) in cols.iter_mut().zip(row) {
-                    self.gauge_tile(c, pal, *p);
-                }
-            });
-            ui.add_space(10.0);
-        }
+        self.card_grid(ui, pal, &pids, CardSize::Large);
         ui.label(
             RichText::new("The bands are general ones for a petrol engine, not this vehicle's own limits: point at a gauge for them.")
                 .small()
                 .weak(),
         );
-    }
-
-    fn gauge_tile(&self, ui: &mut egui::Ui, pal: &theme::Palette, pid: u8) {
-        let (Some(d), Some(g)) = (
-            j1979::pid(pid),
-            gauges::GAUGES.iter().find(|g| g.pid == pid),
-        ) else {
-            return;
-        };
-        let h = self.history.get(&pid);
-        let last = h.and_then(|h| h.back()).map(|x| x.1);
-        let level = last.map_or(gauges::Level::Fine, |v| gauges::level(pid, v));
-        let (color, edge, width) = match level {
-            gauges::Level::Fine => (pal.text, pal.border, 1.0),
-            gauges::Level::Watch => (pal.amber, pal.amber, 2.5),
-            gauges::Level::Act => (pal.red, pal.red, 3.0),
-        };
-        // speed corrected for the tires when they are set (Garage page)
-        let f = match (pid, &self.tires) {
-            (0x0D, Some((_, f))) => *f,
-            _ => 1.0,
-        };
-        // volts and pressure move in small steps: one decimal
-        let dec = if matches!(pid, 0x42 | 0x33) { 1 } else { 0 };
-        let unit = logs::pid_unit(pid, d.unit);
-        egui::Frame::new()
-            .fill(pal.field)
-            .stroke(Stroke::new(width, edge))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(d.name).strong());
-                ui.horizontal(|ui| {
-                    let text = last.map_or("-".to_string(), |v| {
-                        format!("{:.dec$}", logs::shown(d.unit, v * f).0)
-                    });
-                    ui.label(RichText::new(text).size(44.0).strong().color(color));
-                    ui.label(RichText::new(unit).size(16.0).weak());
-                });
-                let span =
-                    h.and_then(gauges::range)
-                        .map_or("low - · high -".to_string(), |(lo, hi)| {
-                            format!(
-                                "low {:.dec$} · high {:.dec$}",
-                                logs::shown(d.unit, lo * f).0,
-                                logs::shown(d.unit, hi * f).0
-                            )
-                        });
-                ui.label(RichText::new(span).weak());
-                if f != 1.0 {
-                    ui.label(
-                        RichText::new(format!("corrected for the tires (x{f:.3})"))
-                            .small()
-                            .color(pal.accent),
-                    );
-                }
-            })
-            .response
-            .on_hover_text(g.about);
     }
 
     fn page_tests(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {
@@ -6412,6 +6478,7 @@ impl App {
     }
 }
 
+/// A signal's line on the Bus page, stretched to its own lowest and highest: what range it has is not known.
 fn graph(ui: &mut egui::Ui, pal: &theme::Palette, h: &VecDeque<(f64, f64)>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
     ui.painter()
@@ -6695,6 +6762,13 @@ fn switch(ui: &mut egui::Ui, pal: &theme::Palette, on: &mut bool) -> egui::Respo
         if *on { pal.on_accent() } else { Color32::WHITE },
     );
     resp
+}
+
+/// How large a live value's card is: Live data's, or the trail gauges' to be read while driving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardSize {
+    Small,
+    Large,
 }
 
 fn card(ui: &mut egui::Ui, pal: &theme::Palette, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -8083,6 +8157,68 @@ mod window_writes {
             assert!(Instant::now() < end, "no {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// ICA-279: the cards on Live data keep what I picked and their order for the vehicle, after a restart too; a guest's
+    /// are not kept. The gauges' lowest and highest are of the whole time, not of the line's last minutes.
+    #[test]
+    fn the_cards_picked_and_their_order_are_kept_for_the_vehicle() {
+        use egui_kittest::{kittest::Queryable, Harness};
+        let page = |app: App| {
+            Harness::builder()
+                .with_size(vec2(1100.0, 900.0))
+                .build_ui_state(
+                    |ui, app: &mut App| {
+                        app.page_live(ui, &theme::palette_for(true, None));
+                    },
+                    app,
+                )
+        };
+        let home = TestHome::new("app-ica279");
+        let (mut app, worker) = window(|| Ok(()));
+        until(&mut app, "connection", |a| a.info.is_some());
+        assert_eq!(app.chosen[..2], [0x0C, 0x05]);
+        let mut h = page(app);
+        h.step();
+        // the second card's menu
+        h.get_all_by_label("…").nth(1).unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("Move earlier").click();
+        h.run_steps(3);
+        assert_eq!(h.state().chosen[..2], [0x05, 0x0C]);
+        h.get_by_label("Choose values").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Vehicle speed").click();
+        h.run_steps(3);
+        let picked = h.state().chosen.clone();
+        assert_eq!(picked.last(), Some(&0x0D), "a new one comes last");
+        // read for longer than the line keeps: the extremes stay
+        for (at, v) in [(0.0, 20.0), (1.0, 90.0), (500.0, 50.0)] {
+            let app = h.state_mut();
+            let e = app.extremes.entry(0x05).or_insert((v, v));
+            *e = (e.0.min(v), e.1.max(v));
+            cards::keep(app.history.entry(0x05).or_default(), at, v);
+        }
+        let gauge = h.state().live_card(0x05, CardSize::Large).unwrap();
+        assert_eq!(gauge.history.unwrap().len(), 1);
+        assert!(!gauge.lines[0].0.contains('-'), "{:?}", gauge.lines);
+        drop(h);
+        worker.join().unwrap();
+        // started again
+        let (mut app, worker) = window(|| Ok(()));
+        until(&mut app, "connection", |a| a.info.is_some());
+        assert_eq!(app.chosen, picked);
+        // a guest's picks are not kept
+        app.guest = true;
+        app.chosen = vec![0x0C];
+        app.keep_cards();
+        assert_eq!(
+            icarus_obd::garage::cards(app.info.as_ref().unwrap().vin.as_deref().unwrap()),
+            Some(picked)
+        );
+        drop(app);
+        worker.join().unwrap();
+        drop(home);
     }
 
     fn number(app: &App) -> u64 {

@@ -391,6 +391,11 @@ mod tests {
             },
         ));
         guest(garage::set_tires_in(&lib.join("tires.toml"), FRIEND, None));
+        guest(garage::set_cards_in(
+            &lib.join("cards.toml"),
+            FRIEND,
+            &[0x0C],
+        ));
         // the code history, the health history, the record of what its modules answered
         guest(history::append(
             &mine.join("Logs").join(history::FILE),
