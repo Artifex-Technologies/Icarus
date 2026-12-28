@@ -1475,6 +1475,8 @@ pub fn sets_for<'a>(
     vin: Option<&str>,
 ) -> Vec<&'a Loaded> {
     let sim = vin == Some(crate::sim::VIN);
+    let other = model.and_then(crate::vinmodel::other_name);
+    let named: Vec<&str> = model.into_iter().chain(other.as_deref()).collect();
     let mut fit: Vec<&Loaded> = sets
         .iter()
         .filter(|s| (s.set.name == SIM_SET) == sim)
@@ -1485,7 +1487,7 @@ pub fn sets_for<'a>(
         .filter(|s| s.set.years.is_empty() || year.is_some_and(|y| md::year_in(&s.set.years, y)))
         .filter(|s| {
             s.set.models.is_empty()
-                || model.is_some_and(|m| s.set.models.iter().any(|p| model_fits(p, m)))
+                || (s.set.models.iter()).any(|p| named.iter().any(|m| model_fits(p, m)))
         })
         .collect();
     // a set for this model comes before one for the whole make (OBDb's make-wide sets, ICA-295)
