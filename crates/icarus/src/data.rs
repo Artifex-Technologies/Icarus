@@ -6,6 +6,10 @@ use super::{connect, e, parse_args, profiles, Args};
 use icarus_core::moddata::{self as md, capture, obdb, units, ModuleDef, Shown, ValueDef};
 use icarus_obd::link::Link;
 use icarus_obd::moddata::{self, Loaded, Outcome, Pacer, Scope, State};
+use icarus_obd::ownset::{
+    self, module_files, named_attribution, origin, own_set, unread_too, write_module, Confirm,
+    Named,
+};
 use icarus_obd::{
     actuator, garage, j1979, labels, naming, report, sessionread, uds, vehicles, vin,
 };
@@ -870,81 +874,6 @@ const NAME_USAGE: &str =
      [--signed|--unsigned] [--low-byte-first|--high-byte-first] [--mul X] [--div X] [--add X] [--unit U] \
      [--kind number|text|hex]";
 
-/// A value named by `name_value`: the module file written, the module as read back, and where the value is in it.
-struct Named {
-    set: String,
-    path: std::path::PathBuf,
-    module: ModuleDef,
-    request: usize,
-    id: String,
-    /// The files as they were, where they held comments (`write_over`).
-    before: Vec<std::path::PathBuf>,
-}
-
-/// The folder and the information of the set `set` in `root` (the user's data folder).
-fn own_set(root: &std::path::Path, set: &str) -> Result<(std::path::PathBuf, md::SetInfo), String> {
-    md::check_set_name(set)?;
-    let dir = root.join(set);
-    if !dir.join("set.toml").is_file() {
-        return Err(format!(
-            "no set {set:?} in {} (icarus data lists the sets; a built-in one is never changed)",
-            root.display()
-        ));
-    }
-    let (info, _, _) = moddata::read_dir(&dir)?;
-    Ok((dir, info))
-}
-
-/// Where a set is from, after its name: "came from OBDb", "was written by hand".
-fn origin(s: &md::Source) -> String {
-    match s.from.as_str() {
-        "hand" => "was written by hand".into(),
-        from => format!("came from {from}"),
-    }
-}
-
-/// The module files of the set's folder `dir` as they are written (without the names kept beside them), in order, and why
-/// for each that cannot be read.
-fn module_files(dir: &std::path::Path) -> Result<Files, String> {
-    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .map_err(|x| format!("{}: {x}", dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().is_some_and(|x| x == "toml")
-                && !p.ends_with("set.toml")
-                && !p.ends_with(moddata::OWN_NAMES)
-        })
-        .collect();
-    paths.sort();
-    let (mut read, mut unread) = (Vec::new(), Vec::new());
-    for p in paths {
-        let what = p.display().to_string();
-        match std::fs::read_to_string(&p)
-            .map_err(|x| format!("{what}: {x}"))
-            .and_then(|t| md::parse_module(&t, &what))
-        {
-            Ok(m) => read.push((p, m)),
-            Err(why) => unread.push(why),
-        }
-    }
-    Ok((read, unread))
-}
-
-/// Module files read (each with its path), and why for each that could not be.
-type Files = (Vec<(std::path::PathBuf, ModuleDef)>, Vec<String>);
-
-/// What ends a message that something is not in a set: the files it may be in, had they been read.
-fn unread_too(unread: &[String]) -> String {
-    match unread {
-        [] => String::new(),
-        _ => format!(
-            "\nnot looked in, as it cannot be read: {}",
-            unread.join("\nand: ")
-        ),
-    }
-}
-
 /// Says which files of a set that could not be read whole, now written anew, are kept, and where (`moddata::write_set`).
 pub fn say_copies(copies: &[std::path::PathBuf]) {
     for c in copies {
@@ -954,44 +883,6 @@ pub fn say_copies(copies: &[std::path::PathBuf]) {
             c.display()
         );
     }
-}
-
-/// Writes `text` over the file `path`, whole or not at all. Comments are not in what Icarus writes, so a file with any is
-/// first kept beside it as it was ("7E0.toml.before-1"), and that copy's path given back.
-fn write_over(path: &std::path::Path, text: &str) -> Result<Option<std::path::PathBuf>, String> {
-    let e = |p: &std::path::Path, x: std::io::Error| format!("{}: {x}", p.display());
-    let now = std::fs::read_to_string(path).map_err(|x| e(path, x))?;
-    let commented = |l: &str| l.contains('#') && !text.contains(l);
-    let before = now
-        .lines()
-        .map(str::trim)
-        .any(commented)
-        .then(|| moddata::before_path(path));
-    if let Some(b) = &before {
-        std::fs::copy(path, b).map_err(|x| e(b, x))?;
-    }
-    let tmp = path.with_extension("toml.new");
-    std::fs::write(&tmp, text).map_err(|x| e(&tmp, x))?;
-    std::fs::rename(&tmp, path).map_err(|x| e(path, x))?;
-    Ok(before)
-}
-
-/// Writes `m` over its file `path` in the set's folder `dir` (`write_over`), checked as Icarus checks every module file
-/// when it reads it, and brings the set's attribution up to date. Returns it as read back, and the copies kept of files
-/// with comments.
-fn write_module(
-    dir: &std::path::Path,
-    path: &std::path::Path,
-    m: &mut ModuleDef,
-) -> Result<(ModuleDef, Vec<std::path::PathBuf>), String> {
-    let what = path.display().to_string();
-    md::validate(m).map_err(|x| format!("{what}: {x}; nothing written"))?;
-    let text = md::module_to_toml(m);
-    // as Icarus will read it back
-    let back = md::parse_module(&text, &what).map_err(|x| format!("{x}; nothing written"))?;
-    let before = write_over(path, &text)?;
-    let set = named_attribution(dir)?;
-    Ok((back, before.into_iter().chain(set).collect()))
 }
 
 /// Names a value of any set but a built-in one, and lays out one of a set learned from a capture (an imported set's
@@ -1204,21 +1095,6 @@ fn name_value(root: &std::path::Path, args: &Args, today: &str) -> Result<Named,
     })
 }
 
-/// Brings the attribution of a set Icarus made from answers up to date with its naming (ICA-61): how many of its values are
-/// named by hand. A hand-written attribution is left alone. Returns the copy kept of a set.toml with comments.
-fn named_attribution(dir: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
-    let (mut info, modules, _) = moddata::read_dir(dir)?;
-    let (named, total) = capture::naming_counts(&modules);
-    let Some(now) = capture::attribution_named(&info.source.attribution, named, total) else {
-        return Ok(None);
-    };
-    if now == info.source.attribution {
-        return Ok(None);
-    }
-    info.source.attribution = now;
-    write_over(&dir.join("set.toml"), &md::set_to_toml(&info))
-}
-
 /// `icarus data name SET MODULE VALUE_ID --name TEXT ...` (see `name_value`).
 fn data_name(args: &Args) -> Result<(), String> {
     let root = moddata::user_dir().ok_or("no config folder")?;
@@ -1326,36 +1202,8 @@ fn data_proposals(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// The value ID a name gives: its letters and digits in capitals, every other run of characters an underscore, and a number
-/// after it when the module has that ID already.
-fn id_from(name: &str, taken: &[String]) -> String {
-    let words: Vec<String> = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_ascii_uppercase)
-        .collect();
-    let base = if words.is_empty() {
-        "VALUE".to_string()
-    } else {
-        words.join("_")
-    };
-    let free = |id: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(id));
-    if free(&base) {
-        return base;
-    }
-    (2..)
-        .map(|n| format!("{base}_{n}"))
-        .find(|id| free(id))
-        .expect("some number is free")
-}
-
-/// Confirms proposal N of the ones kept in `dir` (`--store`, "latest" as `icarus obd dbc` keeps them): the name I type is
-/// the confirmation, and there is no default. The value is added to SET, to the request its bytes answer, laid out as the
-/// proposal says and checked as every naming is (`write_module`); then the proposal is marked. Refused, with nothing
-/// written: one about a broadcast frame, one read with another set of mine (another vehicle's, it may be), bytes a named
-/// value covers already (so confirming twice adds nothing), bytes the set does not know the answer to have, and a set whose
-/// files are not Icarus's own. The new value's ID is one no other set has for the module, nor any vehicle's checks
-/// (`checked`), which go by the ID alone.
+/// Confirms proposal N of the ones kept in `dir` (`--store`, "latest" as `icarus obd dbc` keeps them) by the name typed
+/// (`ownset::confirm`, as the window does).
 fn confirm_proposal(
     root: &std::path::Path,
     dir: &std::path::Path,
@@ -1376,202 +1224,18 @@ fn confirm_proposal(
             "--{o} is not for confirming (a proposal has its layout; icarus data name lays a value out by hand)\n{CONFIRM_USAGE}"
         ));
     }
-    let store = args.opt("store").unwrap_or("latest");
-    // as it is typed again
-    let kept_as = match args.opt("store") {
-        Some(s) => format!(" --store {s}"),
-        None => String::new(),
-    };
     let n: usize = n
         .parse()
         .map_err(|_| format!("{n:?} is not a proposal's number\n{CONFIRM_USAGE}"))?;
-    let p = labels::get_in(dir, store, n)?;
-    if p.status == labels::DROPPED {
-        return Err(format!(
-            "proposal {n} is no longer made: its drive, read again, did not show it (icarus data proposals lists the rest)"
-        ));
-    }
-    let f = p
-        .field()
-        .map_err(|why| format!("proposal {n} is {}\n{why}", p.line()))?;
-    let name = args.opt("name").map(str::trim).unwrap_or_default();
-    if name.is_empty() {
-        return Err(format!(
-            "proposal {n} is {}\nto confirm it, type its name: icarus data confirm {set} {n} --name TEXT{kept_as}",
-            p.line()
-        ));
-    }
-    let (mul, div, add) = match &p.scaling {
-        None => (1.0, 1.0, 0.0),
-        Some(s) => labels::layout(s, &p.unit).ok_or_else(|| {
-            format!(
-                "Icarus does not have the scaling {s:?}: lay the value out with icarus data name"
-            )
-        })?,
+    let c = Confirm {
+        set,
+        store: args.opt("store").unwrap_or("latest"),
+        n,
+        shown: None,
+        name: args.opt("name").unwrap_or_default(),
+        id: args.opt("id"),
     };
-    let (folder, info) = own_set(root, set)?;
-    if !capture::made_here(&info.source) {
-        return Err(format!(
-            "{set} {}: its files are not Icarus's to add a value to. Confirm it in a set made from a capture or a sweep \
-             that asks for the same (icarus import buslog, icarus obd discover)",
-            origin(&info.source)
-        ));
-    }
-    // a set of a database's cannot take it, and one that is gone cannot either: then SET is as I say
-    if !p.set.is_empty()
-        && p.set != *set
-        && own_set(root, &p.set).is_ok_and(|(_, i)| capture::made_here(&i.source))
-    {
-        return Err(format!(
-            "proposal {n} was read with the set {}, not {set}: icarus data confirm {} {n} --name TEXT{kept_as}",
-            p.set, p.set
-        ));
-    }
-    let mut at: Vec<(std::path::PathBuf, ModuleDef, usize)> = Vec::new();
-    let (files, unread) = module_files(&folder)?;
-    for (path, m) in files {
-        if m.module.label().eq_ignore_ascii_case(&f.module) {
-            for (i, r) in m.requests.iter().enumerate() {
-                if r.label().eq_ignore_ascii_case(&f.request) {
-                    at.push((path.clone(), m.clone(), i));
-                }
-            }
-        }
-    }
-    let (path, mut m, ri) = match at.len() {
-        0 => {
-            return Err(format!(
-                "{set} does not ask {} for {}: confirm it in a set that does{}{}",
-                f.module,
-                f.request,
-                if p.set.is_empty() || p.set == *set {
-                    String::new()
-                } else {
-                    format!(" (it was read with {})", p.set)
-                },
-                unread_too(&unread)
-            ))
-        }
-        1 => at.remove(0),
-        _ => {
-            return Err(format!(
-                "{set} asks {} for {} in more than one place (by model year, or in several files): add the value by hand \
-                 to the one you mean, then icarus data check FILE.toml",
-                f.module, f.request
-            ))
-        }
-    };
-    let r = &m.requests[ri];
-    let field = f.byte..f.byte + f.bytes;
-    // the bytes a value covers, as `naming::named_bytes` counts them
-    let covers = |v: &ValueDef| {
-        let bits = v.bit as usize + v.bits as usize;
-        v.byte..v.byte + bits.div_ceil(8).max(1)
-    };
-    // as the set is shown: a name kept beside its files is one too
-    let (_, shown, _) = moddata::read_dir(&folder)?;
-    if let Some(v) = shown
-        .iter()
-        .filter(|o| moddata::place(o) == moddata::place(&m))
-        .flat_map(|o| &o.requests)
-        .filter(|o| (o.service, o.ident) == (r.service, r.ident))
-        .flat_map(|o| &o.values)
-        .filter(|v| !capture::placeholder(v))
-        .find(|v| covers(v).start < field.end && field.start < covers(v).end)
-    {
-        return Err(format!(
-            "{} is named already in {set}: {} ({}){}",
-            p.place,
-            v.name,
-            v.id,
-            // the whole answer under one name, not laid out yet
-            if v.kind == md::ValueKind::Hex && covers(v).len() > field.len() {
-                format!(
-                    "; it stands for {} bytes: give it its own first (icarus data name {set} {} {} --name TEXT --byte N \
-                     --bits 8)",
-                    covers(v).len(),
-                    f.module,
-                    v.id
-                )
-            } else {
-                String::new()
-            }
-        ));
-    }
-    let known = r
-        .values
-        .iter()
-        .map(|v| covers(v).end)
-        .chain(r.min_len)
-        .chain(r.samples_data()?.iter().map(Vec::len))
-        .chain(r.sample_data()?.map(|d| d.len()))
-        .max()
-        .unwrap_or(0);
-    if field.end > known {
-        return Err(format!(
-            "{set} knows {known} byte(s) of that answer, and {} is past them",
-            p.place
-        ));
-    }
-    let ids = |m: &ModuleDef| -> Vec<String> {
-        let values = m.requests.iter().flat_map(|r| &r.values);
-        values.map(|v| v.id.clone()).collect()
-    };
-    let mut taken = ids(&m);
-    taken.extend(checked(moddata::place(&m)));
-    for d in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let d = d.path();
-        if d != folder && d.join("set.toml").is_file() {
-            for (_, o) in module_files(&d)?.0 {
-                if moddata::place(&o) == moddata::place(&m) {
-                    taken.extend(ids(&o));
-                }
-            }
-        }
-    }
-    let id = match args.opt("id") {
-        Some(id) if taken.iter().any(|t| t.eq_ignore_ascii_case(id)) => {
-            return Err(format!(
-                "a value of {} is called {id} already, in a set or in the values checked on a vehicle, and a check goes by \
-                 the ID alone: give another --id",
-                f.module
-            ))
-        }
-        Some(id) => id.to_string(),
-        None => id_from(name, &taken),
-    };
-    let bits = u16::try_from(f.bytes * 8).map_err(|_| format!("{}: too many bytes", p.place))?;
-    let mut v = ValueDef::new(&id, name, f.byte, bits);
-    (v.mul, v.div, v.add, v.unit) = (mul, div, add, p.unit.clone());
-    v.note = format!(
-        "named by hand on {today}, laid out as Icarus proposed it ({}){}; not checked",
-        p.what,
-        if p.set.is_empty() || p.set == *set {
-            String::new()
-        } else {
-            format!(" from reads with the set {}", p.set)
-        }
-    );
-    let r = &mut m.requests[ri];
-    r.min_len = r.min_len.max(Some(field.end));
-    r.values.push(v);
-    let (back, before) = write_module(&folder, &path, &mut m)?;
-    let named = Named {
-        set: set.clone(),
-        path,
-        module: back,
-        request: ri,
-        id,
-        before,
-    };
-    let p = labels::confirm_in(dir, store, n, &format!("{today} as {} in {set}", named.id))
-        .map_err(|x| {
-            format!(
-                "{} is written in {set}, but the proposal could not be marked confirmed: {x}",
-                named.id
-            )
-        })?;
-    Ok((p, named))
+    ownset::confirm(root, dir, checked, &c, today)
 }
 
 /// `icarus data confirm SET N --name TEXT [--id NEW_ID] [--store NAME]` (see `confirm_proposal`).
@@ -3793,15 +3457,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_value_id_comes_from_the_name_typed() {
-        assert_eq!(id_from("Engine speed", &[]), "ENGINE_SPEED");
-        assert_eq!(id_from("  Tire 1 (LF), psi", &[]), "TIRE_1_LF_PSI");
-        let taken = ["oil", "OIL_2"].map(String::from);
-        assert_eq!(id_from("Oil", &taken), "OIL_3");
-        assert_eq!(id_from("油", &[]), "VALUE");
     }
 
     /// ICA-129: a proposal goes into a set only under a name I type, laid out as it says, once; whatever is refused leaves

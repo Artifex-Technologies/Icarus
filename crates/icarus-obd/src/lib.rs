@@ -81,6 +81,7 @@ pub mod notify;
 pub mod obdb_get;
 pub mod obdex;
 pub mod openport;
+pub mod ownset;
 pub mod passthru;
 pub mod port;
 pub mod power_guard;
