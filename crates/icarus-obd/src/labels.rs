@@ -36,6 +36,9 @@ use std::path::{Path, PathBuf};
 pub const MIN_POINTS: usize = 20;
 /// The least correlation of a field with a standard value for a lagged-correlation proposal.
 pub const MIN_R: f64 = 0.98;
+/// The fewest changes, all of them one way, that make a field a total or a level (`Kind::Total`). A value that changed once
+/// moved only one way too, and a real drive holds hundreds of those (ICA-278).
+pub const MIN_CHANGES: usize = 6;
 /// A reference is used for a sample only when one lies within this many seconds.
 pub const MAX_GAP: f64 = 3.0;
 /// Below this engine speed (rpm) the engine counts as off.
@@ -144,13 +147,15 @@ pub struct Features {
     pub distinct: usize,
     pub min: f64,
     pub max: f64,
-    /// How many times a second it changes value.
+    /// How many times it changed value, and how many times a second.
+    pub changes: usize,
     pub rate: f64,
-    /// Only rises, or only falls (never the other way), and moved.
+    /// Only rises, or only falls (never the other way), and moved at least `MIN_CHANGES` times.
     pub monotone: Option<Way>,
     pub counter: Option<Counter>,
-    /// Zero while the engine is off and not always zero when it is on; Some(false) when it is not zero with the engine off;
-    /// None without engine-off samples to judge by.
+    /// Zero while the engine is off, and hardly ever zero while it runs (at most one sample in ten: a road speed is zero at
+    /// every stop, and a value that changed once during the drive began at zero too); Some(false) when it is not so; None
+    /// without engine-off samples to judge by.
     pub zero_when_off: Option<bool>,
     pub lagged: Option<Lagged>,
 }
@@ -215,6 +220,7 @@ pub fn features(s: &Series, rpm: Option<&Series>, reference: Option<&Series>) ->
         diffs.iter().any(|d| *d > 0.0),
         diffs.iter().any(|d| *d < 0.0),
     ) {
+        _ if changes < MIN_CHANGES => None,
         (true, false) => Some(Way::Rising),
         (false, true) => Some(Way::Falling),
         _ => None,
@@ -253,15 +259,19 @@ pub fn features(s: &Series, rpm: Option<&Series>, reference: Option<&Series>) ->
             })
     };
     let zero_when_off = rpm.and_then(|r| {
-        let (mut off, mut on_nonzero) = (Vec::new(), false);
+        let (mut off, mut on, mut on_nonzero) = (Vec::new(), 0usize, 0usize);
         for (t, v) in s.t.iter().zip(&s.v) {
             match r.at(*t) {
                 Some(x) if x < ENGINE_OFF_RPM => off.push(*v),
-                Some(_) if *v != 0.0 => on_nonzero = true,
-                _ => {}
+                Some(_) => {
+                    on += 1;
+                    on_nonzero += usize::from(*v != 0.0);
+                }
+                None => {}
             }
         }
-        (off.len() >= 3).then(|| off.iter().all(|v| *v == 0.0) && on_nonzero)
+        (off.len() >= 3)
+            .then(|| off.iter().all(|v| *v == 0.0) && on > 0 && on_nonzero * 10 >= on * 9)
     });
     let lagged = reference.and_then(|r| {
         lags()
@@ -285,6 +295,7 @@ pub fn features(s: &Series, rpm: Option<&Series>, reference: Option<&Series>) ->
         distinct: seen.len(),
         min,
         max,
+        changes,
         rate: changes as f64 / span,
         monotone,
         counter,
@@ -830,12 +841,13 @@ impl Proposal {
 }
 
 /// Proposals for one field from its features and scaling guesses. The first (best) scaling is the proposal; several guesses
-/// that fit are all kept in the evidence and the proposal is marked ambiguous.
+/// that fit are all kept in the evidence and the proposal is marked ambiguous. A scaling that fits goes before a count: a
+/// coolant temperature warming up a degree at a time goes up by one each time too (ICA-278).
 pub fn propose(place: &str, f: &Features, guesses: &[ScalingGuess]) -> Vec<Proposal> {
     const SRC: &str = "features and scalings from a drive";
     let mut out = Vec::new();
     match f.kind() {
-        Kind::Counter { wraps } => out.push(Proposal::new(
+        Kind::Counter { wraps } if guesses.is_empty() => out.push(Proposal::new(
             place,
             "message counter",
             SRC,
@@ -1349,7 +1361,6 @@ pub fn map_frames(frames: &[Frame], refs: &[(u8, Series)], dbc: Option<&Dbc>) ->
     let mut ids: Vec<u32> = frames.iter().map(|f| f.id).collect();
     ids.sort_unstable();
     ids.dedup();
-    let rpm = refs.iter().find(|(p, _)| *p == 0x0C).map(|(_, s)| s);
     for id in ids {
         let of: Vec<&Frame> = frames.iter().filter(|f| f.id == id).collect();
         let place = |what: String| format!("CAN {id:03X} {what}");
@@ -1394,37 +1405,14 @@ pub fn map_frames(frames: &[Frame], refs: &[(u8, Series)], dbc: Option<&Dbc>) ->
             }
             continue;
         }
-        // no DBC for it: each byte and each pair of bytes as a field of its own
-        let width = of.iter().map(|f| f.data.len()).min().unwrap_or(0);
-        for b in 0..width {
-            for w in [1usize, 2] {
-                if b + w > width || (w == 2 && b % 2 == 1) {
-                    continue;
-                }
-                let s = Series::new(
-                    &of.iter()
-                        .map(|f| {
-                            let v = if w == 1 {
-                                f64::from(f.data[b])
-                            } else {
-                                f64::from(u16::from_be_bytes([f.data[b], f.data[b + 1]]))
-                            };
-                            (f.t, v)
-                        })
-                        .collect::<Vec<_>>(),
-                );
-                let Some(f) = features(&s, rpm, None) else {
-                    continue;
-                };
-                let g = guess_scalings(&s, refs);
-                let at = if w == 1 {
-                    format!("byte {b}")
-                } else {
-                    format!("bytes {b}-{}", b + 1)
-                };
-                out.extend(propose(&place(at), &f, &g));
-            }
-        }
+        // no DBC for it: its bytes as fields of their own
+        let samples: Vec<(f64, &[u8])> = of.iter().map(|f| (f.t, f.data.as_slice())).collect();
+        out.extend(label_bytes(
+            &format!("CAN {id:03X}"),
+            &samples,
+            &|_| false,
+            refs,
+        ));
     }
     out
 }
@@ -1439,49 +1427,97 @@ pub fn refs_of(standard: &[(u8, Vec<(f64, f64)>)]) -> Vec<(u8, Series)> {
 }
 
 /// Proposals for the bytes of one request's answers that nothing names (`named`: first byte and count of each named
-/// value, left out), `reads` being (seconds, the answer's data). Each byte and each aligned pair of bytes is a field of its
-/// own, run through `features`, `guess_scalings` and `propose`. `place` is "7E0 22 1F06"; nothing is sent.
+/// value, left out), `reads` being (seconds, the answer's data): `label_bytes`. `place` is "7E0 22 1F06"; nothing is sent.
 pub fn label_reads(
     place: &str,
     named: &[(usize, usize)],
     reads: &[(f64, Vec<u8>)],
     refs: &[(u8, Series)],
 ) -> Vec<Proposal> {
-    let rpm = refs.iter().find(|(p, _)| *p == 0x0C).map(|(_, s)| s);
-    let width = reads.iter().map(|r| r.1.len()).min().unwrap_or(0);
     let covered = |b: usize| named.iter().any(|(s, n)| b >= *s && b < s + n);
-    let mut out = Vec::new();
-    for b in 0..width {
-        for w in [1usize, 2] {
-            if b + w > width || (w == 2 && b % 2 == 1) || (b..b + w).any(covered) {
-                continue;
+    let samples: Vec<(f64, &[u8])> = reads.iter().map(|(t, d)| (*t, d.as_slice())).collect();
+    label_bytes(place, &samples, &covered, refs)
+}
+
+/// The proposals for the bytes of one message, `samples` being (seconds, its bytes). Each byte, and each two beside each
+/// other, is a field of its own, run through `features`, `guess_scalings` and `propose`. A two-byte value need not begin on
+/// an even byte. Bytes `covered` are left out. A byte and the two bytes it
+/// is part of, or two pairs that share a byte, are one proposal when one of them says it all (ICA-278):
+/// - two bytes whose first never moves are their second byte;
+/// - two bytes that moved hardly more often than the first of them are that first byte, and what comes after it is another
+///   value; when they moved clearly more often, all one way, they are one number, and neither byte is proposed by itself;
+/// - a standard value found (a scaling fits) goes before a count or a total beside it;
+/// - of two pairs proposed as the same thing, the one that changed more often stays.
+fn label_bytes(
+    place: &str,
+    samples: &[(f64, &[u8])],
+    covered: &dyn Fn(usize) -> bool,
+    refs: &[(u8, Series)],
+) -> Vec<Proposal> {
+    let rpm = refs.iter().find(|(p, _)| *p == 0x0C).map(|(_, s)| s);
+    let width = samples.iter().map(|s| s.1.len()).min().unwrap_or(0);
+    // what the `bytes` bytes from `first` on did, and what they are proposed to be
+    let field = |first: usize, bytes: usize| -> (usize, Option<Proposal>) {
+        if first + bytes > width || (first..first + bytes).any(covered) {
+            return (0, None);
+        }
+        let number = |d: &[u8]| {
+            d[first..first + bytes]
+                .iter()
+                .fold(0.0, |n, b| n * 256.0 + f64::from(*b))
+        };
+        let s = Series::new(
+            &samples
+                .iter()
+                .map(|(t, d)| (*t, number(d)))
+                .collect::<Vec<_>>(),
+        );
+        let Some(f) = features(&s, rpm, None) else {
+            return (0, None);
+        };
+        let at = match bytes {
+            1 => format!("{place} byte {first}"),
+            _ => format!("{place} bytes {first}-{}", first + bytes - 1),
+        };
+        let p = propose(&at, &f, &guess_scalings(&s, refs));
+        (f.changes, p.into_iter().next())
+    };
+    let mut one: Vec<(usize, Option<Proposal>)> = (0..width).map(|b| field(b, 1)).collect();
+    let mut two: Vec<(usize, Option<Proposal>)> = (0..width).map(|b| field(b, 2)).collect();
+    let known = |p: &Option<Proposal>| p.as_ref().is_some_and(|p| p.scaling.is_some());
+    let same = |a: &Option<Proposal>, b: &Option<Proposal>| match (a, b) {
+        (Some(a), Some(b)) => (&a.what, &a.scaling, &a.unit) == (&b.what, &b.scaling, &b.unit),
+        _ => false,
+    };
+    for b in 0..width.saturating_sub(1) {
+        let (first, second) = (&one[b], &one[b + 1]);
+        let says_more = if first.0 == 0 {
+            second.1.is_none() || (known(&two[b].1) && !same(&two[b].1, &second.1))
+        } else {
+            known(&two[b].1)
+                || (!known(&first.1) && !known(&second.1) && two[b].0 >= first.0 + MIN_CHANGES)
+        };
+        if !says_more {
+            two[b].1 = None;
+        } else if two[b].1.is_some() {
+            for i in [b, b + 1] {
+                if !known(&one[i].1) {
+                    one[i].1 = None;
+                }
             }
-            let s = Series::new(
-                &reads
-                    .iter()
-                    .map(|(t, d)| {
-                        let v = if w == 1 {
-                            f64::from(d[b])
-                        } else {
-                            f64::from(u16::from_be_bytes([d[b], d[b + 1]]))
-                        };
-                        (*t, v)
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            let Some(f) = features(&s, rpm, None) else {
-                continue;
-            };
-            let g = guess_scalings(&s, refs);
-            let at = if w == 1 {
-                format!("byte {b}")
-            } else {
-                format!("bytes {b}-{}", b + 1)
-            };
-            out.extend(propose(&format!("{place} {at}"), &f, &g));
         }
     }
-    out
+    for b in 1..width {
+        if same(&two[b - 1].1, &two[b].1) {
+            let less = if two[b].0 > two[b - 1].0 { b - 1 } else { b };
+            two[less].1 = None;
+        }
+    }
+    one.into_iter()
+        .zip(two)
+        .flat_map(|(o, t)| [o.1, t.1])
+        .flatten()
+        .collect()
 }
 
 /// A road speed in km/h from what is typed in mph (US units for the person at the wheel); None for text that is not a
