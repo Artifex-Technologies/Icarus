@@ -2702,7 +2702,7 @@ fn scan(
         }
     };
     let list = if sweep {
-        uds::sweep_on(profiles, elm.protocol())
+        uds::sweep_on(profiles, Some(&profile.id), elm.protocol())
     } else {
         vehicles::candidates_on(&profile, elm.protocol())
     };

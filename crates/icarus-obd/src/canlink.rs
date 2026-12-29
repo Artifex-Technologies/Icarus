@@ -1614,7 +1614,7 @@ mod tests {
         // a scan through the guard finds the Honda-like modules by the 29-bit sweep
         let all = crate::vehicles::builtin();
         let mut guard = uds::ScanGuard::default();
-        let found: Vec<u32> = uds::sweep_on(&all, l.protocol())
+        let found: Vec<u32> = uds::sweep_on(&all, None, l.protocol())
             .iter()
             .filter(|m| guard.present(&mut l, m).unwrap())
             .map(|m| m.tx)

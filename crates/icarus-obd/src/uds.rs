@@ -872,7 +872,8 @@ pub fn present(elm: &mut dyn Link, tx: u32, rx: u32) -> Result<bool, ObdError> {
 
 /// IDs the sweep never sends on, from the loaded profiles: OBD's broadcast (7DF, and 18DB33F1 on 29-bit CAN), the OBD-II
 /// answer IDs (7E8-7EF, and 18DAF1xx: every 29-bit answer to the tester), and the answer ID of every module any profile
-/// names (its `rx`, or its request ID + 8), its ranges' too.
+/// names (its `rx`, or its request ID + 8), its ranges' too. A make whose answer IDs are other makes' request IDs
+/// (`Profile::answers_shared`) is left out here: `sweep_skips_on` adds them on that make.
 ///
 /// A request sent on one of these would look, to every module on the bus, like that module's own answer: a gateway or the
 /// tester side of another module can act on it, and the module whose ID it is sees a frame it did not send (on some
@@ -885,6 +886,21 @@ pub fn sweep_skips(profiles: &[crate::vehicles::Profile]) -> std::collections::B
     skip.extend(
         profiles
             .iter()
+            .filter(|p| !p.answers_shared)
+            .flat_map(|p| crate::vehicles::named(p).into_iter().map(|m| m.rx())),
+    );
+    skip
+}
+
+/// `sweep_skips` for a vehicle of `make` (a profile's id; None: not known), with every answer ID its own profile names.
+pub fn sweep_skips_on(
+    profiles: &[crate::vehicles::Profile],
+    make: Option<&str>,
+) -> std::collections::BTreeSet<u32> {
+    let mut skip = sweep_skips(profiles);
+    let own = make.and_then(|m| profiles.iter().find(|p| p.id.eq_ignore_ascii_case(m)));
+    skip.extend(
+        own.into_iter()
             .flat_map(|p| crate::vehicles::named(p).into_iter().map(|m| m.rx())),
     );
     skip
@@ -967,7 +983,10 @@ impl ScanGuard {
         for i in 0..8 {
             known.entry(0x7E8 + i).or_default().insert(0x7E0 + i);
         }
-        for m in profiles.iter().flat_map(crate::vehicles::named) {
+        // a make whose answer IDs are other makes' request IDs, or answer IDs of other modules there, pairs nothing: its own
+        // modules' answer IDs are given, not guessed
+        let paired = profiles.iter().filter(|p| !p.answers_shared);
+        for m in paired.flat_map(crate::vehicles::named) {
             if m.ext.is_none() {
                 known.entry(m.rx()).or_default().insert(m.tx);
             }
@@ -1179,20 +1198,22 @@ fn gmlan_identity(
 /// `sweep_skips`: the broadcast and every known answer ID, which the sweep must not transmit on. The answer IDs of modules
 /// the sweep itself finds are left out as it goes, by [`ScanGuard`].
 pub fn sweep(profiles: &[crate::vehicles::Profile]) -> Vec<crate::vehicles::ModuleAddr> {
-    swept(profiles, 0x700..=0x7F7)
+    swept(sweep_skips(profiles), 0x700..=0x7F7)
 }
 
 /// `sweep` for a vehicle whose OBD-II uses `protocol`: on 29-bit CAN, every 29-bit physical request ID 18DAxxF1 instead
-/// (xx 00-FF but F1, the tester's own address; their answers are 18DAF1xx, which no request uses).
+/// (xx 00-FF but F1, the tester's own address; their answers are 18DAF1xx, which no request uses). `make` is the vehicle's
+/// (a profile's id; None: not known): its own answer IDs are left out too (`sweep_skips_on`).
 pub fn sweep_on(
     profiles: &[crate::vehicles::Profile],
+    make: Option<&str>,
     protocol: crate::elm::Protocol,
 ) -> Vec<crate::vehicles::ModuleAddr> {
     if !crate::link::Reach::of(protocol).can29 {
-        return sweep(profiles);
+        return swept(sweep_skips_on(profiles, make), 0x700..=0x7F7);
     }
     swept(
-        profiles,
+        sweep_skips_on(profiles, make),
         (0..=0xFFu32)
             .map(|a| crate::vehicles::FIXED29 | a << 8 | 0xF1)
             .filter(|&id| crate::vehicles::is_fixed29_request(id)),
@@ -1200,10 +1221,9 @@ pub fn sweep_on(
 }
 
 fn swept(
-    profiles: &[crate::vehicles::Profile],
+    skip: std::collections::BTreeSet<u32>,
     ids: impl IntoIterator<Item = u32>,
 ) -> Vec<crate::vehicles::ModuleAddr> {
-    let skip = sweep_skips(profiles);
     ids.into_iter()
         .filter(|id| !skip.contains(id))
         .map(|tx| crate::vehicles::ModuleAddr {
@@ -1225,6 +1245,21 @@ mod tests {
     use super::*;
     use crate::elm::Elm;
     use crate::sim::SimCar;
+
+    /// ICA-294: Nissan's modules answer from 760 and 764, where other makes' modules are asked: kept clear of on a Nissan,
+    /// and no other make loses a request ID to it.
+    #[test]
+    fn a_makes_shared_answer_ids_are_kept_clear_of_on_that_make_only() {
+        let all = crate::vehicles::builtin();
+        let sweeps = |make: Option<&str>| {
+            sweep_on(&all, make, crate::elm::Protocol::Can11At500)
+                .iter()
+                .any(|m| m.tx == 0x760)
+        };
+        assert!(!sweeps(Some("nissan")));
+        assert!(sweeps(Some("ford")) && sweeps(Some("mazda")) && sweeps(None));
+        assert_eq!(crate::vehicles::request_id_refused(0x760, &all), None);
+    }
 
     #[test]
     fn only_reading_services_go_out() {
@@ -2160,17 +2195,21 @@ mod tests {
         assert_eq!(vin, crate::sim::HONDA_VIN);
         let honda = for_vin(&all, &vin).unwrap();
         assert_eq!(honda.id, "honda");
-        // the profile's scan: OBD-II's engine and transmission at their 29-bit addresses, not 7E0-7E7
+        // the profile's scan: OBD-II's engine and transmission at their 29-bit addresses, not 7E0-7E7, and the stability
+        // control and power steering the profile names
         let list = candidates_on(honda, elm.protocol);
         assert!(list.iter().all(|m| m.is_29bit()), "{list:?}");
-        assert_eq!(scan(&mut elm, &list), vec![0x18DA_10F1, 0x18DA_18F1]);
+        assert_eq!(
+            scan(&mut elm, &list),
+            vec![0x18DA_10F1, 0x18DA_18F1, 0x18DA_28F1, 0x18DA_30F1]
+        );
         // 11-bit IDs cannot reach these modules, and say why
         let toyota_like = crate::vehicles::candidates(honda);
         let why = toyota_like[0].unreachable(elm.reach()).unwrap();
         assert!(why.contains("11-bit") && why.contains("29-bit"), "{why}");
         // the sweep asks every 29-bit address and finds all five modules
         sent.lock().unwrap().clear();
-        let sweep = sweep_on(&all, elm.protocol);
+        let sweep = sweep_on(&all, None, elm.protocol);
         assert_eq!(sweep.len(), 255, "18DA00F1-18DAFFF1 but 18DAF1F1");
         assert_eq!(scan(&mut elm, &sweep), crate::sim::HONDA_MODULES);
         let on = sent_on(&sent.lock().unwrap());

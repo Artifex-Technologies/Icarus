@@ -1,5 +1,56 @@
 name = "Peugeot / Citroen / DS"
 wmi = ["VF3", "VF7", "VR1", "VR3", "VR7"]
 makes = ["Peugeot", "Citroen", "DS"]
-notes = """Only the OBD-II side is listed so far; --sweep finds the rest. No airbag module is named, so a module whose kind is not
-known gets its identity read and nothing else. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+notes = """Module addresses from one public list, still to be checked. The body computer (752) holds the immobilizer on these cars and
+is left out on purpose. One list does not cover every model, so a module whose kind is not known still gets its identity
+read and nothing else. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+airbag_elsewhere = true
+
+[[module]]
+tx = 0x744
+rx = 0x644
+name = "airbags"
+kind = "airbag"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6A8
+rx = 0x688
+name = "engine"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6A9
+rx = 0x689
+name = "transmission"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6A2
+rx = 0x682
+name = "vehicle control unit (electric)"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6A6
+rx = 0x686
+name = "electric motor control"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6B4
+rx = 0x694
+name = "traction battery (BMS)"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6AD
+rx = 0x68D
+name = "ABS / stability control"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6B5
+rx = 0x695
+name = "power steering"
+source = "ludwig-v/arduino-psa-diag, its ECU_LIST.md (the maker's module families and their IDs); not yet seen by Icarus"

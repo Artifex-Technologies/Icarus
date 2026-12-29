@@ -296,6 +296,8 @@ pub struct Gates {
     /// own file says.
     airbag_tx: BTreeSet<(u32, Option<u8>)>,
     airbag_rx: BTreeSet<u32>,
+    /// The make is known (the set's and the vehicle's): a file's reads may go to the OBD-II computers (`obd_computer`).
+    make_known: bool,
     /// Addresses (request ID, extended address) the vehicle's profile names as a chassis or driver-assist module (with
     /// the make unknown, every profile's): (the profile's id, the name it gives, what kind of module that is).
     chassis_at: BTreeMap<(u16, Option<u8>), (String, String, &'static str)>,
@@ -515,7 +517,7 @@ pub fn is_airbag(m: &ModuleHead) -> bool {
 impl Gates {
     /// The gates for a set of `make` (a vehicle profile's id; "" when the set names none).
     pub fn new(profiles: &[Profile], modules: &[ModuleDef], make: &str) -> Gates {
-        let mut skips = uds::sweep_skips(profiles);
+        let mut skips = uds::sweep_skips_on(profiles, Some(make));
         skips.extend(
             modules
                 .iter()
@@ -544,6 +546,10 @@ impl Gates {
                 "the {} profile names no airbag module on 11-bit CAN",
                 p.id
             )),
+            Some(p) if p.airbag_elsewhere => Some(format!(
+                "the {} profile names the airbag module of some models only",
+                p.id
+            )),
             Some(_) => None,
         };
         let airbags: Vec<&crate::vehicles::ModuleAddr> = profiles
@@ -558,10 +564,19 @@ impl Gates {
         };
         Gates {
             skips,
+            make_known: profile.is_some(),
             chassis_at,
             fence: crate::fence::Fence::of(profiles),
             profiles: profiles.to_vec(),
-            airbag_tx: airbags.iter().map(|a| (a.tx, a.ext)).collect(),
+            airbag_tx: airbags
+                .iter()
+                .filter(|a| {
+                    // another module's ID on this make, as far as its own profile knows (`SHARED_CAN`)
+                    !crate::actuator::SHARED_CAN.contains(&a.tx)
+                        || profile.is_none_or(|p| p.modules.iter().any(|m| m == **a))
+                })
+                .map(|a| (a.tx, a.ext))
+                .collect(),
             airbag_rx: airbags
                 .iter()
                 .filter(|a| a.ext.is_none())
@@ -612,6 +627,9 @@ impl Gates {
                         format!("the set is for {set_make:?} but this vehicle is {v:?}, and {why}")
                     });
                 }
+                g.airbag_tx.extend(other.airbag_tx);
+                g.skips.extend(other.skips);
+                g.make_known &= other.make_known;
                 g.named = g.named.intersection(&other.named).copied().collect();
                 g.named_behind = g
                     .named_behind
@@ -628,6 +646,8 @@ impl Gates {
                         "this vehicle's make is not known (the set is for {set_make:?}; --make NAME)"
                     ));
                 }
+                g.airbag_tx = Gates::new(profiles, &[], "").airbag_tx;
+                g.make_known = false;
                 g.named.clear();
                 g.named_behind.clear();
                 for (k, v) in chassis_named(profiles) {
@@ -670,7 +690,11 @@ impl Gates {
         service: u8,
         range: std::ops::RangeInclusive<u16>,
     ) -> Result<Sweep, String> {
-        if let Some(why) = self.module_refused(m) {
+        // an OBD-II computer nothing names takes the reads its file lists, not a sweep
+        if let Some(why) = self
+            .module_refused(m)
+            .or_else(|| self.unknown_kind(&m.module))
+        {
             return Err(why);
         }
         let Some(what) = self.chassis(&m.module) else {
@@ -712,8 +736,8 @@ impl Gates {
 
     /// Why `h` could be the airbag module, if it could: what it is, is not known (no `kind` in its file, and the make's
     /// profile does not name its request ID), and either
-    /// - it is on 11-bit CAN and the make's profile names no airbag module (or the make is not known: `caution`), so any
-    ///   module could be it; or
+    /// - it is on 11-bit CAN and the make's profile names no airbag module, or not every model's (or the make is not known:
+    ///   `caution`), so any module could be it. The reads a file lists still go to 7E0-7E7 (`obd_computer`); or
     /// - it is on 29-bit CAN or K-line, whatever the make: the airbag list knows few such addresses (`actuator::SRS_CAN`,
     ///   none on K-line), so the fence cannot tell such a module apart (ICA-108).
     ///
@@ -882,7 +906,10 @@ impl Gates {
         let (Ok(tx), Ok(rx)) = (u16::try_from(h.tx), u16::try_from(h.rx())) else {
             return Some("not an 11-bit CAN ID".into());
         };
-        if let Some(why) = self.unknown_kind(h) {
+        if let Some(why) = self
+            .unknown_kind(h)
+            .filter(|_| !(self.make_known && obd_computer(h)))
+        {
             return Some(why);
         }
         if tx == rx {
@@ -890,7 +917,15 @@ impl Gates {
                 "refused: {tx:03X} would answer on its own request ID"
             ));
         }
-        if let Some(why) = data_request_id_refused(tx.into(), h.ext, &self.profiles) {
+        // Peugeot's and Citroen's engine and gearbox are asked below 700 (6A8, 6A9): where the vehicle's own profile names
+        // the module there, and nowhere else (ICA-294)
+        let below = h.ext.is_none()
+            && (0x600..0x700).contains(&tx)
+            && self.named.contains(&h.tx)
+            && !self.skips.contains(&h.tx);
+        if let Some(why) =
+            data_request_id_refused(tx.into(), h.ext, &self.profiles).filter(|_| !below)
+        {
             return Some(why);
         }
         if self.skips.contains(&tx.into()) {
@@ -1004,6 +1039,13 @@ pub(crate) fn only_an_address(name: &str) -> bool {
     at.is_empty()
         || (at.chars().any(|c| c.is_ascii_digit())
             && at.chars().all(|c| c.is_ascii_hexdigit() || c == '.'))
+}
+
+/// Whether `h` is at one of the request IDs ISO 15765-4 gives to the emissions-related (OBD-II) computers on every make,
+/// 7E0-7E7, which the airbag module is not: the reads its file lists go to it with no profile naming it, once the vehicle's make is known (ICA-294). Writes
+/// and sweeps ask `Gates::unknown_kind` as for any module.
+fn obd_computer(h: &ModuleHead) -> bool {
+    h.ids == Ids::Can11 && h.ext.is_none() && (0x7E0..=0x7E7).contains(&h.tx)
 }
 
 /// Why Icarus cannot reach this module yet, if it cannot.
@@ -4147,6 +4189,110 @@ mod tests {
         );
     }
 
+    /// ICA-294: 744 is the airbag module on Dodge and Peugeot and another module on other makes (`actuator::SHARED_CAN`).
+    #[test]
+    fn the_airbag_module_at_a_shared_id_is_fenced_on_its_makes_and_where_the_make_is_not_known() {
+        let profiles = crate::vehicles::builtin();
+        // with a kind, so only the airbag fence can refuse it
+        let at_744 = |rx: &str| module("0x744", &format!("rx = {rx}\nkind = \"body\""));
+        let why = |set: &str, vehicle: Option<&str>, rx: &str| {
+            let m = at_744(rx);
+            Gates::for_vehicle(&profiles, std::slice::from_ref(&m), set, vehicle).module_refused(&m)
+        };
+        let fenced = Some("airbag module: identity only".to_string());
+        for (set, vehicle, rx) in [
+            ("stellantis", Some("stellantis"), "0x4C4"),
+            ("stellantis", Some("stellantis"), "0x7AE"), // whatever answer ID a file gives
+            ("peugeot-citroen", Some("peugeot-citroen"), "0x644"),
+            ("vw-audi", Some("stellantis"), "0x7AE"), // another make's set on a Dodge
+            ("stellantis", Some("vw-audi"), "0x7AE"),
+            ("vw-audi", None, "0x7AE"), // the vehicle's make not known
+            ("", None, "0x7AE"),
+            ("vw-audi", Some("vw-audi"), "0x4C4"), // its answer ID, on any make
+        ] {
+            assert_eq!(why(set, vehicle, rx), fenced, "{set} on {vehicle:?}, {rx}");
+        }
+        for (make, rx) in [
+            ("vw-audi", "0x7AE"),
+            ("nissan", "0x764"),
+            ("hyundai-kia", "0x74C"),
+        ] {
+            assert_eq!(why(make, Some(make), rx), None, "{make}");
+        }
+        for make in [Some("stellantis"), Some("peugeot-citroen"), None] {
+            assert_eq!(
+                Gates::write_caution(&profiles, make, 0x744, 0x74C),
+                Some(Caution::Airbag),
+                "{make:?}"
+            );
+        }
+        assert_eq!(
+            Gates::write_caution(&profiles, Some("stellantis"), 0x18DA_C0F1, 0x18DA_F1C0),
+            Some(Caution::Airbag)
+        );
+    }
+
+    /// ICA-294: ISO 15765-4 gives 7E0-7E7 to the OBD-II computers on every make, so the reads a file lists need no name in a
+    /// profile; a sweep and a write still do.
+    #[test]
+    fn the_obd_ii_computers_take_listed_reads_on_every_known_make() {
+        let profiles = crate::vehicles::builtin();
+        for make in profiles.iter().map(|p| p.id.as_str()).chain([""]) {
+            for tx in 0x7E0..=0x7E7 {
+                let mut m = module(&format!("0x{tx:03X}"), "");
+                m.module.kind.clear();
+                m.module.name = format!("module ({tx:03X})");
+                let gates = Gates::new(&profiles, std::slice::from_ref(&m), make);
+                let refused = gates.module_refused(&m).is_some();
+                assert_eq!(refused, make.is_empty(), "{make} {tx:03X}");
+                let unknown = Gates::for_vehicle(&profiles, std::slice::from_ref(&m), make, None);
+                assert!(unknown.module_refused(&m).is_some(), "{make} {tx:03X}");
+                let named = gates.unknown_kind(&m.module).is_none();
+                assert_eq!(
+                    gates.sweep(&m, 0x22, 0..=0xFFFF).is_ok(),
+                    named,
+                    "{make} {tx:03X}"
+                );
+                let make = (!make.is_empty()).then_some(make);
+                let write = Gates::write_caution(&profiles, make, tx, tx + 8);
+                assert_eq!(write.is_none(), named, "{make:?} {tx:03X}");
+                // a file that calls it the airbag module is believed
+                m.module.name = "SRS".into();
+                assert!(gates.module_refused(&m).is_some(), "{make:?} {tx:03X}");
+            }
+        }
+    }
+
+    /// ICA-294: Peugeot's modules below 700 are read where its own profile names them, and never written to; the body
+    /// computer with the immobilizer (752) and anything unnamed stay closed, as does 6A8 on another make.
+    #[test]
+    fn modules_below_700_are_read_only_where_the_makes_profile_names_them() {
+        let profiles = crate::vehicles::builtin();
+        let why = |make: &str, tx: &str, rx: &str| {
+            let mut m = module(tx, &format!("rx = {rx}"));
+            m.module.kind.clear();
+            m.module.name = "module".into();
+            Gates::for_vehicle(&profiles, std::slice::from_ref(&m), make, Some(make))
+                .module_refused(&m)
+        };
+        assert_eq!(why("peugeot-citroen", "0x6A8", "0x688"), None);
+        assert_eq!(why("peugeot-citroen", "0x6A9", "0x689"), None);
+        assert!(why("peugeot-citroen", "0x6B7", "0x697").is_some());
+        assert!(why("peugeot-citroen", "0x752", "0x652").is_some());
+        assert!(why("stellantis", "0x6A8", "0x688")
+            .unwrap()
+            .contains("the airbag module of some models only"));
+        assert!(why("toyota", "0x6A8", "0x688").is_some());
+        assert!(crate::clear::refused_on(
+            &profiles,
+            Some("peugeot-citroen"),
+            0x6A8,
+            0x688,
+            "engine"
+        )
+        .is_some());
+    }
+
     /// ICA-108: modules on 29-bit CAN and K-line. An airbag module there (Honda's 18DA53F1, by its address alone; a K-line
     /// module whose file calls it the SRS unit) and one the fence cannot classify (no kind in its file, not named by the
     /// make's profile) get identity only, on every make (Toyota's, whose profile names its airbag module, included): no
@@ -4383,16 +4529,19 @@ mod tests {
             Some("toyota"),
         );
         assert!(gm.module_refused(&unknown).is_some());
-        // a module only one of the two profiles names is not of known kind on the other make's vehicle (GM names 7E2)
+        // a module only one of the two profiles names is not of known kind on the other make's vehicle (Nissan names 743)
         let mut tcm = unknown.clone();
-        tcm.module.tx = 0x7E2;
-        let on_gm = Gates::for_vehicle(&profiles, std::slice::from_ref(&tcm), "gm", Some("honda"));
-        assert!(on_gm.module_refused(&tcm).is_some());
-        assert_eq!(
-            Gates::for_vehicle(&profiles, std::slice::from_ref(&tcm), "gm", Some("gm"))
-                .module_refused(&tcm),
-            None
-        );
+        tcm.module.tx = 0x743;
+        let on = |vehicle| {
+            Gates::for_vehicle(
+                &profiles,
+                std::slice::from_ref(&tcm),
+                "nissan",
+                Some(vehicle),
+            )
+        };
+        assert!(on("honda").module_refused(&tcm).is_some());
+        assert_eq!(on("nissan").module_refused(&tcm), None);
     }
 
     #[test]
