@@ -13,6 +13,7 @@
 //! | --- | --- |
 //! | the repository folder `Make-Model` | `set.make` (the first word, or two for makes such as Mercedes-Benz) and `set.models` (the rest, as one phrase: `Ford-F-150` is the model "F 150") |
 //! | `hdr`, `rax`, `eax`, `tst` | `module.tx`, `module.rx` (tx + 8 when not given, noted), `module.ext`, `module.tester` |
+//! | `pri`, `hdr` (four digits), `tst`, `rax` | on 29-bit CAN, the parts of `module.tx` and `module.rx` (`wide_ids`): 17, FC00, 7B is 17FC007B |
 //! | `cmd {"22": "1F01"}` / `{"21": "05"}` | `request.service`, `request.ident`; any other service, and 7DF, are left out |
 //! | `freq`, `tmo` (units of 4 ms), `din` | `every`, `timeout_ms`, `needs_session` ("10 <din>": never sent) |
 //! | `filter`, `dbgfilter`, `dbg` | `years`, `unverified` (`dbg`: every year) |
@@ -959,11 +960,85 @@ fn signal(s: &Value) -> Result<ValueDef, String> {
     Ok(v)
 }
 
+/// A 29-bit module's request and answer IDs from OBDb's parts, the way an ELM327 is given them: the priority (`pri`, 18
+/// when not given), the header's two bytes and the tester's address (`tst`, F1 when not given). The answer (`rax`) is
+/// whole (four bytes), all but its priority (three), or the module's own address (one byte: 18DAF1xx). The third part
+/// says what was assumed.
+fn wide_ids(
+    hdr: u32,
+    pri: Option<u8>,
+    tst: Option<u8>,
+    rax: Option<&str>,
+) -> Result<(u32, u32, Option<String>), String> {
+    // DA: ISO 15765-4's normal fixed addressing, one module. DB: the same standard's broadcast
+    let fixed = hdr >> 8 == 0xDA;
+    if hdr >> 8 == 0xDB {
+        return Err(
+            "sent on 18DB33F1, the broadcast every module hears: Icarus asks one module at a time"
+                .into(),
+        );
+    }
+    let pri = match pri {
+        Some(p) if p <= 0x1F => u32::from(p),
+        Some(p) => return Err(format!("its priority (pri) {p:X} is not a 29-bit ID's")),
+        None if fixed => 0x18,
+        None => return Err(format!("no priority (pri) for its 29-bit header {hdr:04X}")),
+    };
+    let rax = rax.map(str::trim);
+    let answer = match rax {
+        Some(r) => Some((
+            r.len(),
+            u32::from_str_radix(r, 16).map_err(|_| format!("answer ID (rax): {r:?} is not hex"))?,
+        )),
+        None => None,
+    };
+    let (tester, assumed) = match (tst, answer) {
+        (Some(t), _) => (t, None),
+        (None, _) if fixed => (0xF1, None),
+        // VW's pairs, 17FC00xx answered from 17FE00xx: the request's last byte is the answer's
+        (None, Some((6, r))) if hdr == 0xFC00 && r >> 8 == 0xFE00 => {
+            let t = r as u8;
+            let said = format!(
+                "no last byte of the request ID given (tst); {t:02X} assumed, as in its answer ID"
+            );
+            (t, Some(said))
+        }
+        (None, _) => {
+            return Err(format!(
+                "no last byte (tst) for its 29-bit header {hdr:04X}"
+            ));
+        }
+    };
+    let tx = pri << 24 | hdr << 8 | u32::from(tester);
+    let rx = match answer {
+        Some((8, r)) if r <= 0x1FFF_FFFF => r,
+        Some((6, r)) => pri << 24 | r,
+        Some((2, r)) if fixed && r == hdr & 0xFF => {
+            pri << 24 | 0xDA_0000 | u32::from(tester) << 8 | r
+        }
+        Some((_, r)) => {
+            return Err(format!(
+                "answer ID (rax) {r:X} is not one its 29-bit header {hdr:04X} says how to read"
+            ))
+        }
+        None if fixed && pri == 0x18 => 0x18DA_0000 | u32::from(tester) << 8 | (hdr & 0xFF),
+        None => {
+            return Err(format!(
+                "no answer ID (rax) for its 29-bit header {hdr:04X}"
+            ))
+        }
+    };
+    if tx == rx {
+        return Err(format!("its request ID and its answer ID are both {tx:X}"));
+    }
+    Ok((tx, rx, assumed))
+}
+
 /// Which `ecu[]` entry describes a module: the most specific one that matches (hdr, then eax and rax when given).
-fn ecu_kind(ecus: &[Value], tx: u32, rx: u32, ext: Option<u8>) -> String {
+fn ecu_kind(ecus: &[Value], hdr: u32, is_rx: impl Fn(u32) -> bool, ext: Option<u8>) -> String {
     let mut best: Option<(usize, String)> = None;
     for e in ecus {
-        if hex_of(e.get("hdr")).and_then(|r| r.ok()) != Some(tx) {
+        if hex_of(e.get("hdr")).and_then(|r| r.ok()) != Some(hdr) {
             continue;
         }
         let mut score = 1;
@@ -973,7 +1048,7 @@ fn ecu_kind(ecus: &[Value], tx: u32, rx: u32, ext: Option<u8>) -> String {
             None => {}
         }
         match hex_of(e.get("rax")).and_then(|r| r.ok()) {
-            Some(x) if x != rx => continue,
+            Some(x) if !is_rx(x) => continue,
             Some(_) => score += 1,
             None => {}
         }
@@ -1072,11 +1147,11 @@ fn parse_with(
                 .unwrap_or_else(|| format!("command {}", i + 1))
         );
         let mut leave = |why: &str| out.left_out.push((what.clone(), why.to_string()));
-        let Some(Ok(tx)) = hex_of(c.get("hdr")) else {
+        let Some(Ok(hdr)) = hex_of(c.get("hdr")) else {
             leave("no header (hdr)");
             continue;
         };
-        if tx == 0x7DF {
+        if hdr == 0x7DF {
             leave(
                 "sent on 7DF, the broadcast every module hears: Icarus asks one module at a time",
             );
@@ -1123,11 +1198,24 @@ fn parse_with(
             _ => Ids::Can11,
         };
         let top = super::id_top(ids);
-        if tx > top {
-            leave(&format!("header {tx:X} is not a {} ID", ids.word()));
+        if hdr > top {
+            leave(&format!("header {hdr:X} is not a {} ID", ids.word()));
             continue;
         }
-        let rx_given = match hex_of(c.get("rax")) {
+        // an answer ID some commands of a module leave out is the one its others give, when they agree
+        let told = c.get("rax").or_else(|| {
+            let same = |o: &&Value| {
+                ["hdr", "eax", "pri", "tst"]
+                    .iter()
+                    .all(|k| o.get(k) == c.get(k))
+            };
+            let mut given = commands.iter().filter(same).filter_map(|o| o.get("rax"));
+            let first = given.next()?;
+            given.all(|r| r == first).then_some(first)
+        });
+        // a 29-bit ID in parts, not whole
+        let parts = ids == Ids::Can29 && hdr <= 0xFFFF;
+        let rx_given = match hex_of(told) {
             Some(Ok(r)) if r <= top => Some(r),
             Some(Ok(r)) => {
                 leave(&format!("answer ID (rax) {r:X} is not a {} ID", ids.word()));
@@ -1153,6 +1241,30 @@ fn parse_with(
                 leave(&e);
                 continue;
             }
+        };
+        let (tx, rx_given, tester) = if parts {
+            let pri = match byte_of("pri") {
+                Ok(p) => p,
+                Err(e) => {
+                    leave(&e);
+                    continue;
+                }
+            };
+            match wide_ids(hdr, pri, tester, told.and_then(|r| r.as_str())) {
+                Ok((tx, rx, assumed)) => {
+                    if let Some(a) = assumed {
+                        out.notes.push(format!("{what}: {a}"));
+                    }
+                    // the tester's address is part of the ID here, not a byte of the data
+                    (tx, Some(rx), None)
+                }
+                Err(e) => {
+                    leave(&e);
+                    continue;
+                }
+            }
+        } else {
+            (hdr, rx_given, tester)
         };
         let years = match c
             .get("filter")
@@ -1311,7 +1423,12 @@ fn parse_with(
             }) {
             Some(i) => i,
             None => {
-                let kind = ecu_kind(&ecus, tx, rx, ext);
+                let kind = ecu_kind(
+                    &ecus,
+                    hdr,
+                    |x| x == rx || (parts && hex_of(told) == Some(Ok(x))),
+                    ext,
+                );
                 if rx_given.is_none() && ids == Ids::Can11 {
                     out.notes.push(format!(
                         "{}: no answer ID given (rax); {:03X} assumed (request ID + 8)",
@@ -1329,7 +1446,12 @@ fn parse_with(
                     file: String::new(),
                     module: ModuleHead {
                         name: format!(
-                            "{label} ({hdr_s}{})",
+                            "{label} ({}{})",
+                            if parts {
+                                format!("{tx:08X}")
+                            } else {
+                                hdr_s.to_string()
+                            },
                             ext.map(|e| format!("+{e:02X}")).unwrap_or_default()
                         ),
                         tx,
@@ -1463,7 +1585,7 @@ mod tests {
     {"hdr": "7A4", "rax": "7AC", "cmd": {"22": "4A05"}, "freq": 1, "signals": [{"id": "D", "name": "Belt", "fmt": {"len": 1}}]},
     {"hdr": "7A6", "rax": "7AE", "eax": "3C", "tst": "3C", "tmo": "96", "fcm1": true, "cmd": {"21": "30"}, "freq": 5,
      "signals": [{"id": "E", "name": "Tire", "fmt": {"len": 8, "unit": "kilopascal"}}]},
-    {"hdr": "18DA", "cmd": {"22": "4A06"}, "freq": 1, "signals": [{"id": "F", "name": "F", "fmt": {"len": 8}}]},
+    {"hdr": "DA30", "rax": "30", "cmd": {"22": "4A06"}, "freq": 1, "signals": [{"id": "F", "name": "F", "fmt": {"len": 8}}]},
     {"hdr": "7A3", "proto": "14230", "cmd": {"21": "01"}, "freq": 1, "signals": [{"id": "G", "name": "G", "fmt": {"len": 8, "unit": "ascii"}}]}
   ]
 }"#;
@@ -1635,7 +1757,11 @@ mod tests {
         );
         assert_eq!(tpms.requests[0].timeout_ms, Some(600));
         assert!(i.notes.iter().any(|n| n.contains("fcm1")));
-        let can29 = i.modules.iter().find(|m| m.module.tx == 0x18DA).unwrap();
+        let can29 = i
+            .modules
+            .iter()
+            .find(|m| m.module.tx == 0x18DA_30F1)
+            .unwrap();
         assert_eq!(can29.module.ids, Ids::Can29);
         let k = i.modules.iter().find(|m| m.module.tx == 0x7A3).unwrap();
         assert_eq!(k.module.ids, Ids::Kline);
@@ -1695,6 +1821,66 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_29_bit_id_is_put_together_from_its_parts() {
+        let ids = |h, p, t, r| wide_ids(h, p, t, r).map(|(tx, rx, _)| (tx, rx));
+        // VW, Volvo, ISO's fixed addressing in its three spellings, GM's
+        assert_eq!(
+            ids(0xFC00, Some(0x17), Some(0x7B), Some("FE007B")),
+            Ok((0x17FC_007B, 0x17FE_007B))
+        );
+        assert_eq!(
+            ids(0xD016, Some(0x1D), Some(0x35), Some("1EC6AE80")),
+            Ok((0x1DD0_1635, 0x1EC6_AE80))
+        );
+        for r in [Some("10"), Some("DAF110"), None] {
+            assert_eq!(ids(0xDA10, None, None, r), Ok((0x18DA_10F1, 0x18DA_F110)));
+        }
+        assert_eq!(
+            ids(0xDA11, Some(0x14), None, Some("2AF111")),
+            Ok((0x14DA_11F1, 0x142A_F111))
+        );
+        // the last byte from the answer's, and said so
+        let (tx, _, said) = wide_ids(0xFC00, Some(0x17), None, Some("FE0076")).unwrap();
+        assert_eq!(tx, 0x17FC_0076);
+        assert!(said.unwrap().contains("76 assumed"));
+        // never guessed: a broadcast, no priority, no last byte, no answer ID, another module's address
+        for (h, p, t, r) in [
+            (0xDB33, None, None, None),
+            (0xFC00, None, None, Some("FE007B")),
+            (0xD016, Some(0x1D), None, Some("1EC6AE80")),
+            (0xDA11, Some(0x14), None, None),
+            (0xD016, Some(0x1D), Some(0x35), None),
+            (0xDA10, None, None, Some("18")),
+            (0xDA10, Some(0x20), None, Some("10")),
+        ] {
+            assert!(wide_ids(h, p, t, r).is_err(), "{h:X}");
+        }
+    }
+
+    #[test]
+    fn a_missing_answer_id_is_the_one_the_modules_other_commands_give() {
+        let sig = r#""signals": [{"id": "A", "name": "A", "fmt": {"len": 8}}]"#;
+        let cmd = |id: &str, rax: &str| {
+            format!(r#"{{"hdr": "714", {rax} "cmd": {{"22": "{id}"}}, {sig}}}"#)
+        };
+        let ids = |cmds: &[String]| -> Vec<(u32, usize)> {
+            one(&cmds.join(","))
+                .modules
+                .iter()
+                .map(|m| (m.module.rx(), m.requests.len()))
+                .collect()
+        };
+        let (none, e, f) = ("", r#""rax": "77E","#, r#""rax": "77F","#);
+        assert_eq!(ids(&[cmd("01A1", none), cmd("01A2", e)]), [(0x77E, 2)]);
+        // they do not agree, or none gives it: the usual one, as before
+        assert_eq!(ids(&[cmd("01A1", none)]), [(0x71C, 1)]);
+        assert_eq!(
+            ids(&[cmd("01A1", none), cmd("01A2", e), cmd("01A3", f)]).len(),
+            3
+        );
     }
 
     #[test]
