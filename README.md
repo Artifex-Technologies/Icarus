@@ -2269,7 +2269,9 @@ only.
 
 **Vehicles.** Icarus is for any make: what it knows about each one (where its modules answer, its quirks) is a small TOML
 file in `crates/icarus-obd/vehicles/`, picked by the VIN. Built in: Toyota/Lexus, Subaru, Ford/Lincoln, GM, Stellantis,
-Honda/Acura, Nissan, Hyundai/Kia, Mazda, VW/Audi, BMW/Mini, Mitsubishi, and a generic OBD-II profile. A file of the same name
+Honda/Acura, Nissan, Hyundai/Kia, Mazda, VW/Audi, BMW/Mini, Mitsubishi, Volvo/Polestar,
+Mercedes-Benz, Jaguar/Land Rover, Porsche, Suzuki, Renault/Dacia, Peugeot/Citroen, and a generic OBD-II profile. The VIN picks
+the profile: by who built the car, else by the make NHTSA's table gives it. A file of the same name
 in `~/.config/icarus/vehicles/` replaces a built-in one, and a new name adds a make, so a module found on a vehicle can be
 written down without rebuilding. Addresses from public sources are marked "not yet checked" until seen on a real vehicle.
 

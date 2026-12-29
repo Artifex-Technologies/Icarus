@@ -1,5 +1,6 @@
 name = "Volkswagen / Audi / Seat / Skoda"
 wmi = ["WVW", "WV1", "WV2", "3VW", "1VW", "WAU", "WA1", "WUA"]
+makes = ["Volkswagen", "Audi", "Bentley", "Lamborghini"]
 notes = "On VW group cars most modules answer 6A above their request ID (713 -> 77D), not 8."
 
 [[module]]
