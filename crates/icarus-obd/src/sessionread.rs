@@ -290,6 +290,10 @@ pub fn read_module<'m>(
     // has not been checked on a vehicle, so none is sent, not even the VIN read (ICA-189 review)
     let gateway = on && m.module.ext.is_some();
     const GATEWAY: &str = "behind a gateway: session reads not supported yet";
+    // nor to a 29-bit module (ICA-304: only its reads outside a session)
+    let wide = on && m.module.ids == icarus_core::moddata::Ids::Can29;
+    const WIDE: &str = "on 29-bit CAN: session reads not supported yet";
+    let (kept_out, why_out) = (gateway || wide, if gateway { GATEWAY } else { WIDE });
     for r in m.requests.iter().filter(|r| r.needs_session.is_some()) {
         let wanted: Vec<&ValueDef> = r
             .values
@@ -299,8 +303,8 @@ pub fn read_module<'m>(
         if wanted.is_empty() {
             continue;
         }
-        if gateway {
-            out.got.push((r, Outcome::Skipped(GATEWAY.into())));
+        if kept_out {
+            out.got.push((r, Outcome::Skipped(why_out.into())));
             continue;
         }
         match moddata::may_send_in(gates, m, r, scope, on) {
@@ -309,8 +313,8 @@ pub fn read_module<'m>(
         }
     }
     let label = m.module.label();
-    if gateway && !out.got.is_empty() {
-        out.notes.push(format!("{label}: {GATEWAY}"));
+    if kept_out && !out.got.is_empty() {
+        out.notes.push(format!("{label}: {why_out}"));
     }
     if todo.is_empty() {
         return out;

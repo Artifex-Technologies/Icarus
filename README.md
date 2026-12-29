@@ -1480,8 +1480,10 @@ session is in the action log. `icarus obd data` does this on its first pass, and
 no session reads yet. The window, recordings and `icarus mcp` open no session. At least 50 ms between any two sends, a busy module
 slowed, a refused request, one that keeps failing or a silent module dropped. Modules behind a gateway that answer
 with their own address byte first (Toyota's 750: tire pressure 2A, as OBDb's Tacoma set has it) are read through the
-adapter's extended addressing; a gateway whose answers carry another byte (BMW's), 29-bit IDs and K-line are listed as
-not reachable yet. `--adapter sim` has a set of
+adapter's extended addressing; a gateway whose answers carry another byte (BMW's) and K-line are listed as
+not reachable yet. A module on 29-bit CAN (Honda, VW, Volvo, GM, some Dodge) is read when its set or the make's profile says
+what it is and its address is shaped like one module's; on a vehicle whose OBD-II is on 11-bit CAN the adapter switches to
+29-bit IDs for it and back. `--adapter sim` has a set of
 its own (made-up identifiers on 700, 701 and 7E0) to try it on.
 
 ## Learning module data from a capture
