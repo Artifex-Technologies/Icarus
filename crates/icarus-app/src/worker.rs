@@ -2403,6 +2403,7 @@ fn start_recording(
         stand_in: icarus_obd::link::Link::stand_in(e),
         modules,
         gps: how.gps.clone(),
+        accel: None,
         settings_error: how.settings_error.clone(),
         // the GPS setting (ICA-234): one that does not open, or has no fix, is said and never holds the drive up
         dir,

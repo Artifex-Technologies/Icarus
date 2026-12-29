@@ -1189,6 +1189,8 @@ pub struct Plan {
     /// (said in `gps_missing` and the file's `# gps:` line) rather than stopping the recording: a missing GPS never holds
     /// a drive up (ICA-234).
     pub gps: Option<String>,
+    /// A phone's accelerometer followed (`accel`), and how it is mounted: a file of its own beside each part's.
+    pub accel: Option<(String, Option<crate::accel::Mount>)>,
     /// Why the recording settings (`recsettings`, where the GPS is chosen) did not read, when no GPS was named for this
     /// recording and they did not: said at the start and in the `# gps:` line, never taken for "none chosen".
     pub settings_error: Option<String>,
@@ -1347,6 +1349,9 @@ pub struct Recorder {
     unanswered: prune::Unanswered,
     modules: Option<Modules>,
     gps: Option<gps::Follower>,
+    /// The accelerometer followed, or why the one asked for is not; what to say of the file of a part just closed.
+    accel: Option<Result<crate::accel::Follower, String>>,
+    accel_said: Vec<String>,
     /// The standard columns, in order.
     pids: Vec<u8>,
     /// The module columns: (item, value id), then the raw answers (one per item).
@@ -1558,6 +1563,10 @@ impl Recorder {
             unanswered: prune::Unanswered::new(prune_after),
             modules: plan.modules,
             gps,
+            accel: plan
+                .accel
+                .map(|(spec, mount)| crate::accel::Follower::start(&spec, mount)),
+            accel_said: Vec::new(),
             pids,
             value_cols,
             names,
@@ -1624,6 +1633,31 @@ impl Recorder {
                 None,
             ),
         }
+    }
+
+    /// What the recording says about measured acceleration as it starts, when it was asked for.
+    pub fn accel_start(&self) -> Option<String> {
+        Some(match self.accel.as_ref()? {
+            Ok(a) => format!(
+                "Acceleration: {}, mounted {}: every sample goes into the {} folder beside the drive.",
+                a.said,
+                a.mount_words(),
+                crate::accel::FOLDER
+            ),
+            Err(e) => format!("Note: no acceleration is recorded: {e}."),
+        })
+    }
+
+    /// Closes the acceleration file of the part being written, if any.
+    fn end_accel(&mut self) {
+        if let Some(Ok(a)) = &self.accel {
+            self.accel_said.extend(a.end());
+        }
+    }
+
+    /// What to say of the acceleration files closed since the last call.
+    pub fn take_accel_said(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.accel_said)
     }
 
     /// ICA-242: a listening GPS source (`listen`) that connects, drops, or gains or loses its fix while recording, said
@@ -1703,6 +1737,7 @@ impl Recorder {
         if let Some(p) = self.part.as_mut() {
             p.finish()?;
         }
+        self.end_accel();
         // a pressure read in the last part says nothing about this one
         self.baro = None;
         self.baro_asked = None;
@@ -1745,6 +1780,21 @@ impl Recorder {
             head.push(line.replace(['\r', '\n'], " "));
         }
         head.push(self.gps_line());
+        match &self.accel {
+            None => {}
+            Some(Ok(a)) => head.push(format!(
+                "# accel: {}, mounted {}: its samples, if any came, in {}/{}",
+                a.said,
+                a.mount_words(),
+                crate::accel::FOLDER,
+                crate::accel::file_for(&path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )),
+            Some(Err(e)) => head
+                .push(format!("# accel: none in this recording: {e}").replace(['\r', '\n'], " ")),
+        }
         if no > 1 {
             head.push(format!(
                 "# part {no} of the drive that began in drive-{stamp}.csv ({})",
@@ -1808,6 +1858,7 @@ impl Recorder {
                 self.part.as_mut().expect("a part").finish()?;
                 let p = self.part.take().expect("a part").path;
                 self.closed.push(p.clone());
+                self.end_accel();
                 self.resting = Some(why);
                 Ok(Some((p, why)))
             }
@@ -1925,6 +1976,7 @@ impl Recorder {
             }
         }
         s.notes.extend(self.gps_news());
+        s.notes.append(&mut self.accel_said);
         // a value read in turn that never answered in the first minute is no longer asked (ICA-87)
         if !turn.is_empty() {
             let answered: Vec<u8> = (s.values.iter().map(|v| v.0))
@@ -2077,6 +2129,9 @@ impl Recorder {
         let Some(part) = self.part.as_mut() else {
             return Ok(s);
         };
+        if let (None, Some(Ok(a))) = (part.t0, &self.accel) {
+            a.begin(&part.path, Instant::now());
+        }
         let t0 = *part.t0.get_or_insert(t);
         let line: Vec<String> = cells.iter().map(cell_text).collect();
         writeln!(part.out, "{:.2},{}", t - t0, line.join(","))
@@ -2416,8 +2471,12 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
         n: &mut Notifier,
         written: &mut Vec<PathBuf>,
     ) -> Result<(), String> {
-        let Some(r) = rec else { return Ok(()) };
+        let Some(mut r) = rec else { return Ok(()) };
         let (rows, name) = (r.rows, r.name());
+        r.end_accel();
+        for l in r.take_accel_said() {
+            d.say(&l);
+        }
         let paths = r.close()?;
         n.stopped(rows, &name);
         d.say(&format!(
@@ -2702,6 +2761,9 @@ pub fn run(cfg: &Config, d: &mut dyn Driver, n: &mut Notifier) -> Result<Vec<Pat
                     if let Some(title) = notice {
                         n.notice(title, &line);
                     }
+                    if let Some(l) = r.accel_start() {
+                        d.say(&l);
+                    }
                     rec = Some(r);
                 }
                 Err(e) => {
@@ -2958,6 +3020,7 @@ mod tests {
             stand_in: None,
             modules: modules.then(sim_modules),
             gps: None,
+            accel: None,
             settings_error: None,
             dir: dir.to_path_buf(),
             keep_awake: false,

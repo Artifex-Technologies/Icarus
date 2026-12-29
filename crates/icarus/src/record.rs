@@ -15,14 +15,25 @@ use icarus_obd::{actuator, drivelog, j1979, vehicledata, vehicles};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules] [--watch-list NAME] [--watch NAME]...\n       \
+pub const USAGE: &str = "usage: icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--accel phyphox[:HOST[:PORT]] [--mount x=right,y=forward,z=up]] [--no-modules] [--watch-list NAME] [--watch NAME]...\n       \
 icarus record redecode FILE.csv [--set SET] [--year YYYY] [--out NEW.csv]";
 
 pub fn cmd_record(a: &[String]) -> Result<(), String> {
     if a.first().map(String::as_str) == Some("redecode") {
         return redecode(&parse_args(&a[1..], &["set", "year", "out"])?);
     }
-    let args = parse_args(a, &["adapter", "off-after", "gps", "watch", "watch-list"])?;
+    let args = parse_args(
+        a,
+        &[
+            "adapter",
+            "off-after",
+            "gps",
+            "accel",
+            "mount",
+            "watch",
+            "watch-list",
+        ],
+    )?;
     if !args.pos.is_empty() {
         return Err(USAGE.into());
     }
@@ -91,6 +102,7 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
     let gps = recsettings::gps_for_run(args.opt("gps"), &saved);
     // the recording says the settings did not read, unless --gps named the GPS for this run
     let settings_error = unread.filter(|_| args.opt("gps").is_none());
+    let accel = crate::accel::wanted(&args)?;
     // the watch list (--watch-list, else the one marked for every recording), and --watch's names besides
     let (watch, watching) = watch_of(&args, &saved.watch)?;
     let dir = drivelog::folders()
@@ -102,6 +114,7 @@ pub fn cmd_record(a: &[String]) -> Result<(), String> {
         spec: spec.clone(),
         target,
         gps,
+        accel,
         settings_error,
         modules: args.opt("no-modules").is_none(),
         watch,
@@ -165,6 +178,8 @@ struct Cli {
     spec: String,
     target: Target,
     gps: Option<String>,
+    /// The accelerometer source and how it is mounted (--accel, --mount).
+    accel: Option<(String, Option<icarus_obd::accel::Mount>)>,
     /// Why the recording settings did not read, when the GPS was not named for this run and they did not.
     settings_error: Option<String>,
     modules: bool,
@@ -370,6 +385,7 @@ impl Driver for Cli {
             stand_in: link.stand_in(),
             modules,
             gps: self.gps.clone(),
+            accel: self.accel.clone(),
             settings_error: self.settings_error.clone(),
             // a GPS left unplugged, or without a fix, does not hold the drive up: recorded without positions, said
             dir: self.dir.clone(),
@@ -484,6 +500,7 @@ mod tests {
                 spec: adapter.clone(),
                 target: Target::parse(adapter).unwrap(),
                 gps: None,
+                accel: None,
                 modules: false,
                 settings_error: None,
                 watch: WatchList::default(),
@@ -514,6 +531,7 @@ mod tests {
             spec: "sim".into(),
             target: Target::parse("sim").unwrap(),
             gps: None,
+            accel: None,
             modules: false,
             settings_error: None,
             watch: WatchList::default(),
@@ -537,6 +555,7 @@ mod tests {
             spec: "sim".into(),
             target: Target::parse("sim").unwrap(),
             gps: None,
+            accel: None,
             modules: false,
             settings_error: None,
             watch: WatchList::default(),
@@ -639,6 +658,7 @@ mod tests {
                 target: Target::parse(&spec).unwrap(),
                 spec,
                 gps: None,
+                accel: None,
                 modules: false,
                 settings_error: None,
                 watch: WatchList::default(),

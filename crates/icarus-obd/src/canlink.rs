@@ -2208,6 +2208,7 @@ mod tests {
                     stand_in: link.stand_in(),
                     modules: None,
                     gps: None,
+                    accel: None,
                     settings_error: None,
                     dir: self.dir.clone(),
                     keep_awake: false,
