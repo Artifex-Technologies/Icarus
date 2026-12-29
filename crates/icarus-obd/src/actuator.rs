@@ -275,9 +275,12 @@ const AIRBAG_ACRONYMS: &[&str] = &[
 ///   diagnostic reference (github.com/Caldis/fl5-can-signals, its module table), which addresses a module as request
 ///   18DA<module>F1 and answer 18DAF1<module> (ISO 15765-4's normal fixed addressing, the tester at F1).
 ///
-/// GM's 247 and Stellantis' 744 (answering from 4C4) are leads no independent public source has confirmed yet, so they
-/// are not listed: on those makes, whose profiles name no airbag module, a module of unknown kind gets identity only
-/// instead (`moddata::Gates::unknown_kind`, `clear::refused_on`).
+/// - Stellantis 18DAC0F1, answering from 18DAF1C0: the "srs" entry of the Jeep Cherokee in opendbc's car fingerprints
+///   (github.com/commaai/opendbc).
+///
+/// 744 is not on this list but on `SHARED_CAN`. GM's 247 is a lead no independent public source has confirmed yet, so it is
+/// not listed: on that make, whose profile names no airbag module, a module of unknown kind gets identity only instead
+/// (`moddata::Gates::unknown_kind`, `clear::refused_on`).
 const SRS_CAN: &[(u32, u32)] = &[
     (0x780, 0x788),
     (0x781, 0x789),
@@ -287,7 +290,14 @@ const SRS_CAN: &[(u32, u32)] = &[
     (0x7D2, 0x7DA),
     (0x752, 0x772),
     (0x18DA_53F1, 0x18DA_F153),
+    (0x18DA_C0F1, 0x18DA_F1C0),
 ];
+/// Request IDs that are the airbag module's on some makes and another module's on others: 744 is the airbag module on
+/// Chrysler, Dodge, Jeep and Ram (nine cars in opendbc's fingerprints, answering from 4C4) and on Peugeot and Citroen
+/// (ludwig-v/arduino-psa-diag, answering from 644), and the climate control on a Nissan Leaf (answering from 764).
+/// Fenced by request ID on the makes whose profile names it an airbag module, and wherever the make is not known; by those
+/// two answer IDs on every make (`moddata::Gates`).
+pub(crate) const SHARED_CAN: &[u32] = &[0x744];
 /// Airbag modules on K-line, by address byte: none confirmed by a public source yet, so a K-line module whose kind is not
 /// known gets identity only (`moddata::Gates::unknown_kind`).
 const SRS_KLINE: &[u8] = &[];

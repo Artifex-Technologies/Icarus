@@ -2884,7 +2884,7 @@ fn scan_lines(elm: &mut dyn Link, args: &Args, out: &mut dyn FnMut(String)) -> R
         },
     };
     let list = if args.opt("sweep").is_some() {
-        uds::sweep_on(&all, elm.protocol())
+        uds::sweep_on(&all, Some(&profile.id), elm.protocol())
     } else {
         vehicles::candidates_on(&profile, elm.protocol())
     };

@@ -44,6 +44,14 @@ pub struct Profile {
     /// since four bytes at local identifier 00 mean something else elsewhere. A user file can turn it on for a make.
     #[serde(default)]
     pub local_id_maps: bool,
+    /// The airbag module this profile names is not where every model of the make has it, as far as its sources say: a module
+    /// whose kind is not known could still be the airbag module (`moddata::Gates::unknown_kind`), as where none is named.
+    #[serde(default)]
+    pub airbag_elsewhere: bool,
+    /// This make's modules answer on IDs where other makes' modules take requests (Nissan's ABS answers from 760, where Ford's
+    /// and Mazda's is asked): its answer IDs are kept clear of on this make only (`uds::sweep_skips`, `uds::sweep_skips_on`).
+    #[serde(default)]
+    pub answers_shared: bool,
     #[serde(default, rename = "module")]
     pub modules: Vec<ModuleAddr>,
     /// Ranges of module request IDs (`[[range]]` entries), asked like modules.
@@ -927,6 +935,8 @@ fn merge(base: &mut Profile, user: Profile) {
         base.notes = user.notes;
     }
     base.local_id_maps |= user.local_id_maps;
+    base.airbag_elsewhere |= user.airbag_elsewhere;
+    base.answers_shared |= user.answers_shared;
     for w in user.wmi {
         if !base.wmi.contains(&w) {
             base.wmi.push(w);
@@ -2191,14 +2201,21 @@ mod tests {
             );
         }
         // on 29-bit CAN the OBD-II range is the engine's and the transmission's 29-bit addresses, and the profile's airbag
-        // unit (ICA-108: asked for its identity and codes, as Toyota's 780 is, and nothing else)
+        // unit (ICA-108: asked for its identity and codes, as Toyota's 780 is, and nothing else), then the others it names
         let on29 = candidates_on(find(&builtin(), "honda").unwrap(), Can29At500);
         assert_eq!(
             on29.iter().map(|m| (m.tx, m.rx())).collect::<Vec<_>>(),
             vec![
                 (0x18DA_10F1, 0x18DA_F110),
                 (0x18DA_18F1, 0x18DA_F118),
-                (0x18DA_53F1, 0x18DA_F153)
+                (0x18DA_53F1, 0x18DA_F153),
+                (0x18DA_0BF1, 0x18DA_F10B),
+                (0x18DA_1EF1, 0x18DA_F11E),
+                (0x18DA_28F1, 0x18DA_F128),
+                (0x18DA_2BF1, 0x18DA_F12B),
+                (0x18DA_30F1, 0x18DA_F130),
+                (0x18DA_B0F1, 0x18DA_F1B0),
+                (0x18DA_B5F1, 0x18DA_F1B5)
             ]
         );
         // a 29-bit module request ID must be 18DAxxF1 (the broadcast 18DB33F1 and the answers 18DAF1xx are not)

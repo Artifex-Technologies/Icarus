@@ -1,4 +1,48 @@
 name = "Nissan / Infiniti"
 wmi = ["JN", "1N", "3N", "5N1", "3N6", "JN6"]
 makes = ["Nissan", "INFINITI"]
-notes = "Only the OBD-II side is listed so far; --sweep finds the rest."
+answers_shared = true
+notes = """Most modules answer 20 (hex) above their request ID. The airbag module is fenced at 752, which one Leaf-only source gives,
+but not named here, so a module whose kind is not known gets its identity read and nothing else."""
+
+[[module]]
+tx = 0x707
+rx = 0x727
+name = "front camera"
+source = "commaai/opendbc, its car fingerprints (which module answered at which address on real cars); not yet seen by Icarus"
+
+[[module]]
+tx = 0x740
+rx = 0x760
+name = "ABS / stability control"
+source = "commaai/opendbc, its car fingerprints (which module answered at which address on real cars); not yet seen by Icarus"
+
+[[module]]
+tx = 0x742
+rx = 0x762
+name = "power steering (EPS)"
+source = "commaai/opendbc, its car fingerprints (which module answered at which address on real cars); not yet seen by Icarus"
+
+[[module]]
+tx = 0x743
+rx = 0x763
+name = "instrument cluster"
+source = "commaai/opendbc, its car fingerprints (which module answered at which address on real cars); not yet seen by Icarus"
+
+[[module]]
+tx = 0x744
+rx = 0x764
+name = "climate control"
+source = "the Nissan Leaf CAN bus messages README, github.com/dalathegreat/leaf_can_bus_messages (its module table); not yet seen by Icarus"
+
+[[module]]
+tx = 0x797
+rx = 0x79A
+name = "vehicle control module (electric)"
+source = "the Nissan Leaf CAN bus messages README, github.com/dalathegreat/leaf_can_bus_messages (its module table); not yet seen by Icarus"
+
+[[module]]
+tx = 0x79B
+rx = 0x7BB
+name = "traction battery (LBC)"
+source = "the Nissan Leaf CAN bus messages README, github.com/dalathegreat/leaf_can_bus_messages (its module table); not yet seen by Icarus"
