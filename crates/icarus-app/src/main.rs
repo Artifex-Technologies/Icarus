@@ -2786,6 +2786,15 @@ impl App {
                         row(ui, "Built in", v.region);
                         if let Some(y) = v.year {
                             row(ui, "Model year", &y.to_string());
+                            let spec = icarus_obd::vinmodel::spec(&v.vin, y);
+                            for (what, is) in [
+                                ("Engine", spec.engine()),
+                                ("Body, drive", spec.body_and_drive()),
+                            ] {
+                                if !is.is_empty() {
+                                    row(ui, what, &is);
+                                }
+                            }
                         }
                     }
                     row(
