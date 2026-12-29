@@ -3629,6 +3629,18 @@ fn cmd_vin(a: &[String]) -> Result<(), String> {
     if let Some(m) = i.year.and_then(|y| icarus_obd::vinmodel::model(&i.vin, y)) {
         println!("model        {m} (positions 1-8, by NHTSA's public decoder)");
     }
+    let spec = i
+        .year
+        .map(|y| icarus_obd::vinmodel::spec(&i.vin, y))
+        .unwrap_or_default();
+    for (what, is) in [
+        ("engine", spec.engine()),
+        ("body, drive", spec.body_and_drive()),
+    ] {
+        if !is.is_empty() {
+            println!("{what:<12} {is}");
+        }
+    }
     println!(
         "check digit  {} (position 9){}",
         &i.vin[8..9],

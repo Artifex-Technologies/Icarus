@@ -2237,10 +2237,11 @@ fn codes_said(
             .map(|m| format!(": {m}"))
             .unwrap_or_default();
         let text = format!("{code} ({kind}, {module}){meaning}");
+        // the notice first, as `red_said` has it: whoever sees the status line finds the notice already given
+        notifier.notice("New trouble code", &text);
         send(Event::Status(format!(
             "A new trouble code during the drive: {text}. Scan my vehicle reads it with the rest."
         )));
-        notifier.notice("New trouble code", &text);
     }
 }
 

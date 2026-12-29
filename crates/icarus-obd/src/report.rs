@@ -388,6 +388,18 @@ pub fn markdown(d: &Diagnosis) -> String {
         let _ = writeln!(o, "| Built in | {} |", v.region);
         if let Some(y) = v.year {
             let _ = writeln!(o, "| Model year | {y} |");
+            if let Some(m) = crate::vinmodel::model(&v.vin, y) {
+                let _ = writeln!(o, "| Model, by the VIN | {m} |");
+            }
+            let spec = crate::vinmodel::spec(&v.vin, y);
+            for (what, is) in [
+                ("Engine, by the VIN", spec.engine()),
+                ("Body and drive, by the VIN", spec.body_and_drive()),
+            ] {
+                if !is.is_empty() {
+                    let _ = writeln!(o, "| {what} | {is} |");
+                }
+            }
         }
     }
     if let Some(p) = &d.profile {

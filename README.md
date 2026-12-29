@@ -272,7 +272,8 @@ passes. Every clear is in `~/.local/state/icarus/actions.log`.
 
 ## NHTSA
 
-`icarus vin VIN --nhtsa` (or "Fill in from NHTSA" next to the vehicle's name) asks NHTSA's public vPIC database for the
+`icarus vin VIN` says the model, engine, body and driven wheels with no network, from a table made of NHTSA's public data,
+each only where the VIN settles it. `icarus vin VIN --nhtsa` (or "Fill in from NHTSA" next to the vehicle's name) asks NHTSA's public vPIC database for the
 model, engine, trim and drive; it sends the VIN to NHTSA, so only when asked. `icarus recalls "2017 Toyota Tacoma"` (or the
 Recalls card) lists the recalls on record for that year, make and model, sending only those three; whether one vehicle is
 affected and still open is a VIN check at nhtsa.gov/recalls (the button opens it).
@@ -2316,7 +2317,7 @@ dtc`, a report, `icarus mcp`) chooses by the same vehicle. A profile without the
 does not know is refused, as before.
 
 ```sh
-icarus vin VIN       # where it was built, maker, model year, check digit
+icarus vin VIN       # where it was built, maker, model, year, engine, body, driven wheels and check digit, all offline
 icarus vehicles      # the makes Icarus knows
 ```
 

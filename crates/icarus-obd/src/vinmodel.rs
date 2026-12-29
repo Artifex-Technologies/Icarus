@@ -89,6 +89,114 @@ fn only(mut all: impl Iterator<Item = &'static str>) -> Option<&'static str> {
     all.all(|m| m == first).then_some(first)
 }
 
+/// `vin_engines.txt`'s rules by maker's code: what a VIN says of the engine, the body and the driven wheels (ICA-15).
+static ENGINES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    include_str!("../vin_engines.txt")
+        .split("\n=")
+        .skip(1)
+        .filter_map(|s| s.split_once('\n'))
+        .collect()
+});
+
+/// What a VIN says of a vehicle besides its model, each part only where the rules agree on it ("" or None otherwise).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spec {
+    pub liters: Option<&'static str>,
+    pub cylinders: Option<&'static str>,
+    /// How the cylinders stand: "I", "V", "W", "H" (flat) or "rotary".
+    pub layout: Option<&'static str>,
+    pub turbo: bool,
+    /// "gasoline", "diesel", "hybrid", "electric"...
+    pub fuel: Option<&'static str>,
+    pub body: Option<&'static str>,
+    /// "AWD", "4WD", "FWD", "RWD", or "2WD" when only that is known.
+    pub drive: Option<&'static str>,
+}
+
+/// What `vin` says of a vehicle of model year `year`.
+pub fn spec(vin: &str, year: u16) -> Spec {
+    let Some(vin) = whole(vin) else {
+        return Spec::default();
+    };
+    let lines = ENGINES.get(&vin[..3]).copied().unwrap_or_default();
+    let said: Vec<&'static str> = lines
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(3, ' ');
+            Some((p.next()?, p.next()?, p.next()?))
+        })
+        .filter(|(rule, years, _)| year_fits(years, year) && rule_fits(rule, &vin))
+        .flat_map(|(_, _, said)| said.split(';'))
+        .collect();
+    let all = |letter: char| said.iter().filter_map(move |s| s.strip_prefix(letter));
+    // a value without a word here ("?") counts: beside it nothing else is certain
+    let one = |letter: char| only(all(letter)).filter(|v| *v != "?");
+    let cylinders = one('c');
+    let fuel = match one('f') {
+        // an electric motor's fuel on an engine with cylinders
+        Some("electric") if all('c').next().is_some() => Some("hybrid"),
+        None if all('f').count() > 0 && all('f').all(|f| matches!(f, "gasoline" | "electric")) => {
+            Some("hybrid")
+        }
+        f => f,
+    };
+    Spec {
+        // worked out from cubic inches only where no size in liters is given, as NHTSA does
+        liters: if all('l').next().is_some() {
+            one('l')
+        } else {
+            one('m')
+        },
+        cylinders,
+        layout: one('s'),
+        turbo: one('t') == Some("turbo"),
+        fuel,
+        body: one('b'),
+        // 2WD beside FWD or RWD says the same less exactly
+        drive: only(all('d').filter(|d| *d != "2WD"))
+            .or_else(|| one('d'))
+            .filter(|d| {
+                *d != "?" && !(all('d').any(|o| o == "2WD") && matches!(*d, "AWD" | "4WD"))
+            }),
+    }
+}
+
+impl Spec {
+    /// "2.5 L flat 4 turbo, gasoline"; "" when nothing of the engine is known.
+    pub fn engine(&self) -> String {
+        let liters = self.liters.map(|l| {
+            if l.contains('.') {
+                format!("{l} L")
+            } else {
+                format!("{l}.0 L")
+            }
+        });
+        let cylinders = match (self.layout, self.cylinders) {
+            (Some("rotary"), _) => Some("rotary".to_string()),
+            (Some("H"), Some(c)) => Some(format!("flat {c}")),
+            (Some(l), Some(c)) => Some(format!("{l}{c}")),
+            (None, Some(c)) => Some(format!("{c} cylinders")),
+            (_, None) => None,
+        };
+        let turbo = self.turbo.then(|| "turbo".to_string());
+        let engine: Vec<String> = [liters, cylinders, turbo].into_iter().flatten().collect();
+        [engine.join(" "), self.fuel.unwrap_or_default().to_string()]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// "SUV, AWD"; "" when neither is known.
+    pub fn body_and_drive(&self) -> String {
+        [self.body, self.drive]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// The model `vin` names for a vehicle of model year `year`, if the table knows it.
 pub fn model(vin: &str, year: u16) -> Option<&'static str> {
     let vin = whole(vin)?;
@@ -187,6 +295,57 @@ mod tests {
         ] {
             assert_eq!(model(vin, year), is, "{vin} {year}");
         }
+    }
+
+    #[test]
+    fn a_vin_says_its_engine_body_and_drive() {
+        for (vin, year, engine, body) in [
+            ("JF2SH63609X000000", 2009, "2.5 L", "SUV, AWD"),
+            (
+                "5TFCZ5AN0HX000000",
+                2017,
+                "3.5 L V6, gasoline",
+                "pickup, 4WD",
+            ),
+            (
+                "4T1C11AK0MU000000",
+                2021,
+                "2.5 L I4, gasoline",
+                "sedan, 2WD",
+            ),
+            (
+                "1FTFW1ET0EK000000",
+                2014,
+                "3.5 L V6, gasoline",
+                "pickup, 4WD",
+            ),
+            ("ZZZZZ00000X000000", 2009, "", ""),
+            ("JF2SH", 2009, "", ""),
+        ] {
+            let s = spec(vin, year);
+            assert_eq!(
+                (s.engine().as_str(), s.body_and_drive().as_str()),
+                (engine, body),
+                "{vin}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_engine_line_can_be_read() {
+        let mut n = 0;
+        for l in ENGINES.values().flat_map(|s| s.lines()) {
+            let p: Vec<&str> = l.splitn(3, ' ').collect();
+            assert_eq!(p.len(), 3, "{l}");
+            assert!((1990..2040).any(|y| year_fits(p[1], y)), "{l}");
+            assert!(
+                p[2].split(';')
+                    .all(|s| s.len() > 1 && "bcdflmst".contains(&s[..1])),
+                "{l}"
+            );
+            n += 1;
+        }
+        assert!(n > 50_000, "{n} lines");
     }
 
     #[test]
