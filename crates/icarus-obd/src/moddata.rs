@@ -38,7 +38,8 @@
 //!    lane and parking assistance; by their kind, their name, or the vehicle profile's name for their address) get
 //!    identity only, unless their own module file lists identifiers of the sweep, which are then the only ones read. A
 //!    module file's own requests are listed by definition, so module data reads them as before;
-//! 4. reachable: 11-bit CAN, no extended address, the main bus;
+//! 4. reachable: 11-bit CAN, or 29-bit CAN at an address shaped like one module's (`one_wide_module`, ICA-304), on the main
+//!    bus; a 29-bit module of an 11-bit vehicle through the adapter's switch and back, as a scan does (`on_bus`);
 //! 5. no request that needs a diagnostic session is sent here; since ICA-189, `sessionread` reads those that need the
 //!    extended session (10 03), and only those, inside it, for a vehicle with session reads switched on, behind its own
 //!    checks and allow-list (never the programming session, never on a Read-Only vehicle or in a guest session);
@@ -863,10 +864,20 @@ impl Gates {
         if let Some(why) = self.identity_only(h) {
             return Some(why);
         }
-        if h.ids != Ids::Can11 {
-            // not reachable yet, which `reachable` says, and its IDs are not 11-bit request IDs; but one the fence cannot
-            // classify gets identity only even once it is reachable (ICA-108)
+        if h.ids == Ids::Kline {
+            // not reachable yet, which `reachable` says; one the fence cannot classify gets identity only (ICA-108)
             return self.unknown_kind(h);
+        }
+        if h.ids == Ids::Can29 {
+            // one the fence cannot classify gets identity only (ICA-108)
+            return self.unknown_kind(h).or_else(|| {
+                (!one_wide_module(h) || self.skips.contains(&h.tx)).then(|| {
+                    format!(
+                        "refused: {} is not a 29-bit address Icarus knows to be one module's",
+                        h.label()
+                    )
+                })
+            });
         }
         let (Ok(tx), Ok(rx)) = (u16::try_from(h.tx), u16::try_from(h.rx())) else {
             return Some("not an 11-bit CAN ID".into());
@@ -921,6 +932,43 @@ impl Gates {
     }
 }
 
+/// Whether a 29-bit module's request and answer IDs are a pair that reaches one module and no more (ICA-304): ISO
+/// 15765-4's 18DAxxF1 answered from 18DAF1xx, GM's 14DAxxF1 from 142AF1xx, VW's 17FC00xx from 17FE00xx, Volvo's 1DD0xxxx
+/// from 1ECxxxxx-1F4xxxxx. A bus's own broadcasts are 29-bit IDs too (J1939's), so any other shape gets no request.
+fn one_wide_module(h: &ModuleHead) -> bool {
+    let (tx, rx) = (h.tx, h.rx());
+    let module = tx >> 8 & 0xFF;
+    // F1 is the tester's own address, FE and FF are nobody's and everybody's
+    let one = tx & 0xFF == 0xF1 && !matches!(module, 0xF1 | 0xFE | 0xFF);
+    h.ext.is_none()
+        && match tx >> 16 {
+            0x18DA => one && rx == 0x18DA_F100 | module,
+            0x14DA => one && rx == 0x142A_F100 | module,
+            0x17FC => module == 0 && rx == 0x17FE_0000 | (tx & 0xFF),
+            0x1DD0 => (0x1EC0_0000..0x1F50_0000).contains(&rx),
+            _ => false,
+        }
+}
+
+/// Runs `f` with the requests to `h` on its bus: a 29-bit module of a vehicle whose OBD-II is on 11-bit CAN through the
+/// adapter's switch to 29-bit CAN and back (ICA-64), whatever `f` returned; any other as `uds::at` has it.
+fn on_bus<T>(
+    link: &mut dyn Link,
+    h: &ModuleHead,
+    f: impl FnOnce(&mut dyn Link) -> Result<T, ObdError>,
+) -> Result<T, ObdError> {
+    if h.ids != Ids::Can29 || link.reach().can29 {
+        return uds::at(link, h.ext, f);
+    }
+    let r = link
+        .set_bus(crate::link::Bus::Can29)
+        .and_then(|()| uds::at(link, h.ext, f));
+    let back = link.set_bus(crate::link::Bus::Main);
+    let v = r?;
+    back?;
+    Ok(v)
+}
+
 /// Why a module-data read may not go to `tx` (with the module's extended address), if it may not: as any request ID
 /// (`vehicles::request_id_refused`: 700-7F7, not 7DF, not an answer ID the profiles know), and besides those BMW's modules
 /// on the tester ID 6F1 with their own address first (not DF or EF, which every module hears) and GM's body modules on
@@ -962,9 +1010,9 @@ pub(crate) fn only_an_address(name: &str) -> bool {
 pub fn reachable(m: &ModuleDef) -> Result<(), &'static str> {
     let h = &m.module;
     match h.ids {
-        Ids::Can29 => return Err("not reachable yet: 29-bit CAN IDs"),
         Ids::Kline => return Err("not reachable yet: K-line"),
-        Ids::Can11 => {}
+        // whether this link and vehicle carry 29-bit IDs is asked when a request goes out (`fetch_request_in`)
+        Ids::Can11 | Ids::Can29 => {}
     }
     // behind a gateway: reached when the module answers with its own address byte first (Toyota's 750), not when the
     // answers carry another one (BMW's tester address F1)
@@ -1302,7 +1350,7 @@ pub fn variant_identity(
     m: &ModuleDef,
 ) -> Result<Option<IdentityValues>, ObdError> {
     let h = &m.module;
-    let answers = uds::at(link, h.ext, |l| uds::identity_without_vin(l, h.tx, h.rx()))?;
+    let answers = on_bus(link, h, |l| uds::identity_without_vin(l, h.tx, h.rx()))?;
     let values: IdentityValues = answers
         .into_iter()
         .filter_map(|(did, a)| match a {
@@ -1855,13 +1903,18 @@ pub(crate) fn fetch_request_in(
     in_session: bool,
 ) -> Result<Vec<u8>, Outcome> {
     may_send_in(gates, m, r, scope, in_session)?;
+    let reach = link.reach();
+    if m.module.ids == Ids::Can29 && !reach.can29 && !reach.switch29 {
+        return Err(Outcome::Skipped(
+            "a 29-bit ID, and this vehicle's CAN carries 11-bit IDs to this adapter".into(),
+        ));
+    }
     let k = key(m, r);
     pacer.before(k, r.every)?;
-    // `reachable` and the gates hold both to 11 bits
+    // the gates hold both to one module's IDs
     let (tx, rx) = (m.module.tx, m.module.rx());
     let nap = pacer.nap();
-    let ext = m.module.ext;
-    let ask = |link: &mut dyn Link| match uds::at(link, ext, |l| {
+    let ask = |link: &mut dyn Link| match on_bus(link, &m.module, |l| {
         uds::read_data_with(l, tx, rx, r.service, r.ident, &mut |d| nap(d))
     }) {
         Ok(DataAnswer::Data(d)) => Ok(d),
@@ -3491,7 +3544,7 @@ mod tests {
             "t",
         )
         .unwrap();
-        assert!(reachable(&can29).unwrap_err().contains("29-bit"));
+        assert!(reachable(&can29).is_ok(), "since ICA-304");
     }
 
     #[test]
@@ -4177,7 +4230,79 @@ mod tests {
         let body = head("0x28", "0x28", "kline", "body", "body");
         assert_eq!(gates.module_refused(&engine), None);
         assert_eq!(gates.module_refused(&body), None);
-        assert!(reachable(&engine).is_err() && reachable(&body).is_err());
+        assert!(reachable(&engine).is_ok() && reachable(&body).is_err());
+    }
+
+    /// ICA-304: a classified 29-bit module's values are read, on a 29-bit vehicle as it is and on an 11-bit one through the
+    /// switch and back; an address that is not one module's gets nothing.
+    #[test]
+    fn a_29_bit_module_is_read_only_at_one_modules_address() {
+        use crate::sim::recording::Recorder;
+        let gates = Gates::new(&crate::vehicles::builtin(), &[], "honda");
+        let made = |tx: u32, rx: u32, kind: &str| {
+            let mut m = module(
+                &format!("{tx:#X}"),
+                &format!("rx = {rx:#X}\nids = \"can29\"\nkind = \"{kind}\""),
+            );
+            // the part number, which the simulated modules answer
+            m.requests[0].ident = 0xF187;
+            m
+        };
+        let ask = |car: SimCar, m: &ModuleDef| {
+            let (port, log) = Recorder::new(car);
+            let mut elm = Elm::connect(Box::new(port)).unwrap();
+            log.lock().unwrap().clear();
+            let o = fetch_request(
+                &mut elm,
+                &mut pacer(),
+                &gates,
+                m,
+                &m.requests[0],
+                &Scope::default(),
+            );
+            let log = log.lock().unwrap().concat();
+            assert!(
+                crate::j1979::read(&mut elm, 0x0C).is_ok(),
+                "OBD-II after it"
+            );
+            (o, log)
+        };
+        let engine = made(0x18DA_10F1, 0x18DA_F110, "engine");
+        let (o, log) = ask(SimCar::honda(), &engine);
+        assert_eq!(o.unwrap(), b"37820-ICARUS");
+        assert!(
+            !log.contains("ATTP"),
+            "no switch on a 29-bit vehicle: {log}"
+        );
+        // an 11-bit vehicle: 29-bit CAN is tried for it and left again
+        let (o, log) = ask(SimCar::new(), &engine);
+        assert_eq!(o, Err(Outcome::Silent));
+        assert!(log.contains("ATTP7") && log.ends_with("ATTP6\r"), "{log}");
+        for (tx, rx, kind) in [
+            (0x18DA_53F1, 0x18DA_F153, "body"), // Honda's airbag module, by its address
+            (0x18DA_10F1, 0x18DA_F110, "airbag"), // by its kind
+            (0x18DA_10F1, 0x18DA_F110, ""),     // not known
+            (0x18DA_10F1, 0x18DA_F111, "engine"), // another module's answer
+            (0x18DB_33F1, 0x18DA_F110, "engine"), // the broadcast
+            (0x18DA_F110, 0x18DA_10F1, "engine"), // an answer ID
+            (0x18DA_FFF1, 0x18DA_F1FF, "body"),
+            (0x18FE_F100, 0x18FE_F108, "body"), // J1939's
+            (0x0000_FC00, 0x0000_FC08, "body"), // a header alone, as sets imported before ICA-294 have it
+        ] {
+            let (o, log) = ask(SimCar::honda(), &made(tx, rx, kind));
+            assert!(
+                matches!(o, Err(Outcome::Skipped(_))),
+                "{tx:X} {kind}: {o:?}"
+            );
+            assert!(log.is_empty(), "{tx:X}: {log}");
+        }
+        for (tx, rx) in [
+            (0x17FC_007B, 0x17FE_007B),
+            (0x14DA_11F1, 0x142A_F111),
+            (0x1DD0_1635, 0x1EC6_AE80),
+        ] {
+            assert_eq!(gates.module_refused(&made(tx, rx, "body")), None, "{tx:X}");
+        }
     }
 
     #[test]

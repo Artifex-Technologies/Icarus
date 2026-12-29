@@ -52,7 +52,7 @@
 //! identifiers read only by the identifiers its own module-data file lists (`Gates::sweep`, ICA-100), while `19 0A` is
 //! one request without an identifier, as the code read Icarus already makes of such a module is; the request ID must be
 //! one module's (never 7DF, never an answer ID); and a module is reached as module data reaches one
-//! (`moddata::reachable`): 11-bit CAN on the main bus, behind a gateway by its own address byte (`uds::at`); 29-bit
+//! (`moddata::reachable`, and no 29-bit module): 11-bit CAN on the main bus, behind a gateway by its own address byte (`uds::at`); 29-bit
 //! IDs, K-line and a second bus are refused with that reason.
 //!
 //! `09 00` goes to no one module, so no module's gate is asked for it: it is the broadcast every OBD-II read of Icarus
@@ -580,6 +580,10 @@ impl<'a> Vehicle<'a> {
                 .find(|a| a.tx == m.tx && a.ext == m.ext)
         });
         for described in std::iter::once(m).chain(entries) {
+            // module data reads one of these (ICA-304); a sweep of unknown identifiers does not go to it yet
+            if described.is_29bit() {
+                return Err("not reachable yet: 29-bit CAN IDs".into());
+            }
             moddata::reachable(&ModuleDef {
                 format: 1,
                 file: String::new(),
