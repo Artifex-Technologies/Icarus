@@ -609,9 +609,14 @@ or adapter.
    must read through it, with a test when it lands. An import takes at most 4 reads of a part at a time and keeps 8, hashes and
    writes one file at a time, refuses one file given twice (even by hard link) and warns about two files of the same bytes and
    time; that two reads are independent is, in the end, my attestation. It never reaches `icarus mcp`, Norn, a report, a log or any repository (CONTRACTS.md; tests).
-5. **Not here yet** (ICA-156 part 2): Icarus's own memory read (`readmem.rs`) is not built; it needs services (10 03 or 10 02,
-   27, 23 or 35) that `lock::changes_vehicle` counts as changes and `uds.rs` refuses, so it will have its own module and an
-   allow-list of the simulator's fictional family only, until ICA-21. No CLI or window entry reaches a real target for it.
+5. **Icarus's own whole read** (`memread.rs`, `icarus backup read`, ICA-283), on the simulated engine computer only: every
+   link that reaches a real module is refused before anything is sent. ReadMemoryByAddress (23) in the extended session, by
+   its own allow-list (10 03, 10 01, 3E 00, and 23 inside the image, to 7E0 and 7E1), so no unlock and no programming session.
+   `lock::changes_vehicle` still counts 10 03 and 23 as changes. An answer to 23 does not name its address, so after a lost
+   answer the module must answer a tester present before the block is asked again, and the two reads use blocks of different
+   lengths, so a shifted answer cannot be the same in both. The engine speed, the vehicle speed and the battery (`preflight`'s
+   limits) are read every 64 blocks. Reads that differ, or one repeated byte, are not kept; the simulated ECM's image never
+   goes into the real vault. Next: a spare ECM on the bench (ICA-197), compared with an outside tool's read.
 
 The immobilizer rules (my decisions, 2026-11-27), which every later write and tool follows:
 

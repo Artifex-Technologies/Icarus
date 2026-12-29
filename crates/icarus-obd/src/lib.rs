@@ -71,6 +71,7 @@ pub mod link;
 pub mod lock;
 pub mod lookup;
 pub mod maintenance;
+pub mod memread;
 pub mod misfire;
 pub mod moddata;
 pub mod mode06;

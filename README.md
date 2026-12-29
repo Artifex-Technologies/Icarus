@@ -2470,6 +2470,8 @@ watch shows only the engine computer's own message. Icarus names 7E9 by its addr
 | `vehicle` | the same engine computer fitted in the simulated vehicle: its other modules (7B0, 780, 7C0, 7C4, the gateway at 750) answer as `sim` has them (`bench`, the default, has them silent), except its transmission, whose addresses (7E1/7E9, 701) are the Sub CPU's |
 | `vin=donor`, `vin=blank`, `vin=unprintable` | the VIN it gives: a made-up donor's (the default), seventeen zero bytes, or seventeen bytes none of which print; the last two read as no VIN |
 | `nosub` | no Sub CPU: the Main CPU gives both calibrations from 7E8 |
+| `memory=1536` | its flash can be read by address, 1536 KiB of made-up bytes on each CPU, in the extended session (see Keeping a whole-ECU backup) |
+| `obdlink` | the adapter is an OBDLink, which sends requests longer than one CAN frame, instead of a plain ELM327 |
 | `volts=steady`, `volts=sag`, `volts=high`, `volts=fail` | the supply as the adapter measures it: 13.5 V (the default); 12.8 V sagging 0.3 V at each reading; 16.4 V; or read once at the connect and never again |
 | `codes=none`, `codes=B2799+P0118` | the codes it keeps; by default B2799 (a maker's code: Toyota's engine immobilizer system) and three of the standard's that a harness with its sensors unplugged sets (P0113, P0118, P0335) |
 
@@ -2492,7 +2494,7 @@ VIN reads blank, as on a real bench ECM; the donor VIN names Toyota, so none is 
 ### Keeping a whole-ECU backup
 
 `icarus backup` keeps what an outside tool read out of an engine computer, in `~/Documents/Icarus/Backups/<label>/` (outside
-any repository), and sends nothing to any ECU:
+any repository), and sends nothing to any ECU, except for its own read below:
 
 ```sh
 icarus backup import --tool NAME --label spare-1 --part-number P --main-cal-id ID --sub-cal-id ID main=A.bin main=B.bin eeprom=E1.bin eeprom=E2.bin
@@ -2501,7 +2503,18 @@ icarus backup export spare-1 main --out copy.bin   # byte for byte; never the EE
 ```
 
 Each dump is kept as it came, read-only, with its SHA-256. The EEPROM and immobilizer area is secret: kept, never shown,
-exported, opened on the Maps page, or sent to `icarus mcp`. Icarus's own memory read is not built yet.
+exported, opened on the Maps page, or sent to `icarus mcp`.
+
+Icarus's own whole read works on the simulated engine computer only for now; a spare one on the bench comes next:
+
+```sh
+icarus backup read --label try-1 --vault /tmp/try --adapter sim:bench:obdlink,memory=1536
+```
+
+It sends reading requests alone (`23`, in the extended session), with no unlock and no programming session: the engine off,
+the battery and the engine speed looked at all the way, the whole flash read twice and kept only when both reads are the same.
+A refusal, an answer that stays lost, a low battery or Ctrl+C stops it, and the computer goes back to its default session. A
+plain ELM327 cannot send these requests; an OBDLink, an OpenPort and a Linux CAN interface can.
 
 ### Checking a bench ECM
 

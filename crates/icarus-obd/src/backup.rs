@@ -1,7 +1,7 @@
 //! The whole-ECU backup vault (ICA-156, part 1): `~/Documents/Icarus/Backups/<label>/`. It keeps what an outside tool read
 //! out of an engine computer (the main flash, the Sub CPU's or transmission MCU's flash, the EEPROM) byte for byte, each
 //! read with its SHA-256, made read-only (0400) in a folder of mine alone (0700), outside any repository. This part sends
-//! nothing to any ECU: it only copies files in and out.
+//! nothing to any ECU: it only copies files in and out (Icarus's own read is `memread`, which keeps its reads here).
 //!
 //! - **Verified** only when two independent reads of each part match (DESIGN rule 1). Reads are added to a label one at a
 //!   time (`import` onto an existing label appends, never replaces); a part with one read is unverified, and so is one
@@ -291,6 +291,53 @@ pub struct Status {
 pub struct Backup {
     pub dir: PathBuf,
     pub manifest: Manifest,
+}
+
+/// Keeps reads Icarus made itself (`memread`): each is written to a file in a folder of mine alone inside `lib`, taken in
+/// by `import_in` under its rules, and that folder is removed.
+pub(crate) fn keep_reads(
+    lib: &Path,
+    label: &str,
+    tool: &str,
+    part: Part,
+    reads: &[Vec<u8>],
+    identity: &Identity,
+) -> Result<Status, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    crate::guest::writes("a backup")?;
+    label_ok(label)?;
+    outside_repo(lib, "the backup folder")?;
+    let e = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    std::fs::create_dir_all(lib).map_err(|x| e(lib, x))?;
+    let tmp = lib.join(format!(".reading-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp)
+        .map_err(|x| e(&tmp, x))?;
+    let kept = (|| {
+        let mut parts = Vec::new();
+        for (n, bytes) in reads.iter().enumerate() {
+            let p = tmp.join(format!("{}-{}", part.name(), n + 1));
+            put(&p, bytes, 0o600)?;
+            parts.push((part, p));
+        }
+        import_in(
+            lib,
+            &Import {
+                label: label.into(),
+                tool: tool.into(),
+                tool_version: Some(env!("CARGO_PKG_VERSION").into()),
+                parts,
+                identity: identity.clone(),
+            },
+        )
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    // the two files are two reads made here one after the other, not copies: the import's warning about their times is not so
+    kept.map(|st| Status {
+        warnings: vec![],
+        ..st
+    })
 }
 
 fn save_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {

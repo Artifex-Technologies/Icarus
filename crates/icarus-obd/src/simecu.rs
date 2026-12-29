@@ -202,6 +202,40 @@ pub struct Bench {
     pub supply: Supply,
     /// What a failed task left it in (`fault=`).
     pub fault: Fault,
+    /// The adapter is an OBDLink, which sends requests longer than one frame, not a plain ELM327.
+    pub obdlink: bool,
+    /// Its flash can be read by address (`memory=KIB`, `memread`): it takes the extended session (10 03), and 23 in it.
+    pub memory: Option<Memory>,
+}
+
+/// A bench ECM's readable flash: `size` made-up bytes on each CPU (`flash_byte`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub size: u32,
+    pub fault: ReadFault,
+}
+
+/// What goes wrong while the flash is read, at the block holding an offset (tests only: no option sets it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadFault {
+    #[default]
+    None,
+    /// The block is refused (31).
+    Refused(u32),
+    /// The block's answer is lost this many times.
+    Lost(u32, u32),
+    /// The byte reads differently from the second time on.
+    Changes(u32),
+    /// Every byte reads FF, as a protected flash can.
+    Blank,
+}
+
+/// The made-up flash's byte at `at` (no program: an xorshift of the offset and the CPU).
+pub fn flash_byte(main: bool, at: u32) -> u8 {
+    let mut x = at.wrapping_mul(0x9E37_79B9) ^ if main { 0x1CA2_0283 } else { 0x5B00_0283 };
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    (x ^ (x >> 13)) as u8
 }
 
 impl Default for Bench {
@@ -215,13 +249,15 @@ impl Default for Bench {
             codes: CODES.iter().map(|c| c.to_string()).collect(),
             supply: Supply::Steady,
             fault: Fault::None,
+            obdlink: false,
+            memory: None,
         }
     }
 }
 
 impl Bench {
     /// The options after `sim:bench:`, comma-separated: `vehicle` (or `bench`, the default), `vin=donor|blank|unprintable`,
-    /// `nosub`, `volts=steady|sag|high|fail`, and `codes=none` or `codes=CODE+CODE` ("codes=B2799+P0118"). Empty: the
+    /// `nosub`, `obdlink`, `memory=KIB`, `volts=steady|sag|high|fail`, and `codes=none` or `codes=CODE+CODE` ("codes=B2799+P0118"). Empty: the
     /// default bench. Anything else is refused, with what it takes.
     pub fn parse(options: &str) -> Result<Bench, String> {
         let mut b = Bench::default();
@@ -231,6 +267,13 @@ impl Bench {
                 ("bench", "") => b.variant = Variant::Bench,
                 ("vehicle", "") => b.variant = Variant::Vehicle,
                 ("nosub", "") => b.sub = false,
+                ("obdlink", "") => b.obdlink = true,
+                ("memory", kib) if kib.parse::<u32>().is_ok_and(|k| (1..=4096).contains(&k)) => {
+                    b.memory = Some(Memory {
+                        size: kib.parse::<u32>().unwrap_or(1) * 1024,
+                        fault: ReadFault::None,
+                    })
+                }
                 ("vin", "donor") => b.vin = Vin::Donor,
                 ("vin", "blank") => b.vin = Vin::Blank,
                 ("vin", "unprintable") => b.vin = Vin::Unprintable,
@@ -259,7 +302,7 @@ impl Bench {
                 }
                 _ => {
                     return Err(format!(
-                        "sim:bench: {opt:?} is not an option it takes: vehicle, bench, nosub, \
+                        "sim:bench: {opt:?} is not an option it takes: vehicle, bench, nosub, obdlink, memory=KIB (1 to 4096), \
                          vin=donor|blank|unprintable|truck, cal=other, fault=sag|interrupted-read|eeprom|boot, \
                          volts=steady|sag|high|fail, codes=none or codes=CODE+CODE"
                     ))
@@ -274,6 +317,9 @@ impl Bench {
 pub(crate) struct BenchEcu {
     pub(crate) setup: Bench,
     readings: u32,
+    /// The CPUs in the extended session (Main, Sub), and how often the block a `ReadFault` names was asked.
+    extended: [bool; 2],
+    asked: u32,
     state: std::sync::Arc<std::sync::Mutex<EcuState>>,
 }
 
@@ -327,6 +373,8 @@ impl BenchEcu {
         BenchEcu {
             setup,
             readings: 0,
+            extended: [false; 2],
+            asked: 0,
             state,
         }
     }
@@ -554,6 +602,9 @@ impl BenchEcu {
         if obd_service(*req.first()?) {
             return self.obd(main, req);
         }
+        if let Some(answer) = self.memory(main, req) {
+            return answer;
+        }
         self.uds(main, req)
     }
 
@@ -623,6 +674,53 @@ impl BenchEcu {
                 }
             }
             _ => refuse(0x11),
+        }
+    }
+
+    /// The answer to the extended session and to a read by address (23), when its flash can be read (`Bench::memory`); None
+    /// for anything else, which `uds` answers.
+    fn memory(&mut self, main: bool, req: &[u8]) -> Option<Option<Vec<u8>>> {
+        let m = self.setup.memory?;
+        let cpu = usize::from(!main);
+        let refuse = |code: u8| Some(Some(vec![0x7F, req[0], code]));
+        match *req {
+            [0x10, 0x03] => {
+                self.extended[cpu] = true;
+                Some(Some(vec![0x50, 0x03, 0x00, 0x32, 0x01, 0xF4]))
+            }
+            [0x10, 0x01] => {
+                self.extended[cpu] = false;
+                None
+            }
+            [0x23, ..] if !self.extended[cpu] => refuse(0x7F),
+            [0x23, 0x15, 0x01, a, b, c, d, len] => {
+                let at = u32::from_be_bytes([a, b, c, d]);
+                let end = u64::from(at) + u64::from(len);
+                if len == 0 || end > u64::from(m.size) {
+                    return refuse(0x31);
+                }
+                let here = |o: u32| u64::from(at) <= u64::from(o) && u64::from(o) < end;
+                let mut out = vec![0x63];
+                out.extend((at..end as u32).map(|o| flash_byte(main, o)));
+                match m.fault {
+                    ReadFault::Refused(o) if here(o) => return refuse(0x31),
+                    ReadFault::Lost(o, times) if here(o) && self.asked < times => {
+                        self.asked += 1;
+                        return Some(None);
+                    }
+                    ReadFault::Changes(o) if here(o) => {
+                        self.asked += 1;
+                        if self.asked > 1 {
+                            out[(o - at) as usize + 1] ^= 1;
+                        }
+                    }
+                    ReadFault::Blank => out[1..].fill(0xFF),
+                    _ => {}
+                }
+                Some(Some(out))
+            }
+            [0x23, ..] => refuse(0x13),
+            _ => None,
         }
     }
 
