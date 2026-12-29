@@ -934,6 +934,7 @@ impl SimCar {
     /// turning. In its `vehicle` variant the simulated vehicle's other modules answer around it.
     pub fn bench(setup: crate::simecu::Bench) -> SimCar {
         SimCar {
+            stn: setup.obdlink,
             bench: Some(crate::simecu::BenchEcu::new(setup)),
             engine_on: false,
             ..SimCar::new()

@@ -218,13 +218,13 @@ pub struct SessionReads<'m> {
 }
 
 /// Why a session request did not go: the module's refusal (`7F 10 xx`), or no answer, or the adapter's error.
-enum Control {
+pub(crate) enum Control {
     Refused(u8),
     Failed(String),
 }
 
 impl Control {
-    fn words(&self) -> String {
+    pub(crate) fn words(&self) -> String {
         match self {
             Control::Refused(c) => format!("7F {c:02X}: {}", crate::uds::nrc(*c)),
             Control::Failed(e) => e.clone(),
@@ -234,7 +234,7 @@ impl Control {
 
 /// Sends one session request (`10 03`, `10 01`, `3E 00`) to the module, through `check`; waits through "response
 /// pending" and "busy" with the pacer's clock.
-fn control(
+pub(crate) fn control(
     link: &mut dyn Link,
     tx: u32,
     rx: u32,
@@ -341,14 +341,7 @@ pub fn read_module<'m>(
     pacer.begin();
     // from here the session is open (or may be): the guard sends 10 01 if this function is left any other way than by
     // `close` below, a panic included
-    let mut open = Open {
-        link,
-        tx,
-        rx,
-        nap,
-        label: label.clone(),
-        closed: false,
-    };
+    let mut open = Open::new(link, tx, rx, nap, label.clone());
     let link: &mut dyn Link = &mut *open.link;
     match control(link, tx, rx, &[0x10, 0x03], nap) {
         Err(c) => {
@@ -434,8 +427,8 @@ pub fn read_module<'m>(
 
 /// A module put in the extended session (`read_module`): `close` sends 10 01, and if the session reads are left any
 /// other way (a panic between 10 03 and 10 01), dropping it sends 10 01 all the same (ICA-189 review).
-struct Open<'l, 'd> {
-    link: &'l mut (dyn Link + 'd),
+pub(crate) struct Open<'l, 'd> {
+    pub(crate) link: &'l mut (dyn Link + 'd),
     tx: u32,
     rx: u32,
     nap: fn(Duration),
@@ -443,9 +436,27 @@ struct Open<'l, 'd> {
     closed: bool,
 }
 
-impl Open<'_, '_> {
+impl<'l, 'd> Open<'l, 'd> {
+    /// Made just before 10 03 is sent (the memory read, `memread`, holds one too).
+    pub(crate) fn new(
+        link: &'l mut (dyn Link + 'd),
+        tx: u32,
+        rx: u32,
+        nap: fn(Duration),
+        label: String,
+    ) -> Self {
+        Open {
+            link,
+            tx,
+            rx,
+            nap,
+            label,
+            closed: false,
+        }
+    }
+
     /// Sends 10 01; the warning to say, loudly, when the module did not go back.
-    fn close(&mut self) -> Result<(), String> {
+    pub(crate) fn close(&mut self) -> Result<(), String> {
         self.closed = true;
         match control(&mut *self.link, self.tx, self.rx, &[0x10, 0x01], self.nap) {
             Ok(()) => {
