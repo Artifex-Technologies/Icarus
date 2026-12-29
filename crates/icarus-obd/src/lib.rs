@@ -9,6 +9,7 @@
 //! values from definition files, with read-only requests only, and `discover` asks a module what it has (the codes it
 //! can set, its identification block, its local identifiers) through an allow-list of its own that holds reads only.
 
+pub mod accel;
 pub mod actuator;
 pub mod adapter_bench;
 pub mod asbuilt;

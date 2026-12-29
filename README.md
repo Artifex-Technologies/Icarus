@@ -1123,6 +1123,25 @@ A vehicle that gives its barometric pressure gets one more column, "Elevation fr
 rough. The pressure comes in whole kilopascals, so it moves in steps of about 300 feet, and it carries the day's weather
 (on my truck up to 270 feet off on average over a drive, 760 at worst): fit for a mountain pass, not for a grade.
 
+**Measured acceleration from my phone.** `icarus record --accel phyphox` records the phone's accelerometer with a drive, for
+part loads, ride and braking. The app is phyphox (free, iPhone and Android): open "Acceleration with g", switch on "Allow
+remote access" in its menu and press play. I have not tried it with a real phone yet; it is built from phyphox's own
+documentation and tested on a made-up phone.
+
+```sh
+icarus accel --mount x=right,y=forward,z=up      # at rest first: about 9.81 m/s² in all, and whether the mounting fits
+icarus record --accel phyphox --mount x=right,y=forward,z=up
+icarus record --accel phyphox:192.0.2.10:8080    # by its address (an iPhone's port is 80, an Android phone's 8080)
+```
+
+`phyphox` alone finds the phone on the USB tether, as `--gps phone` does. Every sample goes into a file of its own,
+`Acceleration/<drive>-accel.csv` beside the drive: `time_s` on the drive's clock (good to some hundredths of a second) and
+x, y, z in m/s² with gravity in them, with the source, the rate and the mounting named above. The axes are the phone's: x to
+its right edge, y to its top, z out of the screen. Keep phyphox on the phone's screen while it records. A value the phone does
+not give is left out, never written as zero, and a drive without acceleration says so. Icarus only reads: it never starts or
+stops the phone's measurement. The connection is plain HTTP without a password (phyphox has none), so use the USB tether or my
+own network. None of the adapters Icarus knows documents an acceleration sensor of its own.
+
 **Recording with GPS is a setting.** The Tools page's GPS source and Live data's "with GPS positions" are kept (in
 `~/.config/icarus/recording.toml`), and every recording follows them: the window's Record drive and `icarus record`, by
 hand or as the service. `icarus record --gps SOURCE` uses another source for one run, and `--gps none` records without

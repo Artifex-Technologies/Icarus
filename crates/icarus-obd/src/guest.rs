@@ -453,6 +453,7 @@ mod tests {
             stand_in: None,
             modules: None,
             gps: None,
+            accel: None,
             settings_error: None,
             dir: lib.join("logs"),
             keep_awake: false,

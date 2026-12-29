@@ -13,6 +13,7 @@ use icarus_obd::{
     actuator, benchmake, bus, charging, clear, dtc, garage, lock, lookup, mode06, nhtsa, report,
     settings, sim, slcan, socketcan, uds, vehicles, vin,
 };
+mod accel;
 mod backup;
 mod bench;
 mod data;
@@ -151,7 +152,7 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              --raw asks each value once and shows the answer's bytes, also of a value
                                              Icarus has no formula for (e.g. 6D)
   icarus record [--adapter A] [--auto [--off-after SECS]] [--quiet] [--gps SOURCE|none] [--no-modules]
-                [--watch-list NAME] [--watch NAME]...
+                [--watch-list NAME] [--watch NAME]... [--accel SOURCE [--mount x=right,y=forward,z=up]]
                                              record a drive (~/Documents/Icarus/logs, as the window's Record drive):
                                              every value the vehicle offers, the fast ones every sweep, and each
                                              module's own values (the set obd data would choose) in turn, their answers
@@ -181,8 +182,15 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              connect or send over the USB tether, TCP or UDP) for this run, --gps
                                              none for none.
                                              Whether it has positions is said at the start and in the file's # gps:
-                                             line; a GPS missing or without a fix never holds the drive up. Its
+                                             line; a GPS missing or without a fix never holds the drive up.
+                                             --accel records a phone's accelerometer too (phyphox, free, with its
+                                             remote access on: phyphox for the phone on the USB tether, or
+                                             phyphox:HOST[:PORT]), every sample in a file of its own in the
+                                             Acceleration folder beside the drive. Its
                                              service: systemctl --user enable --now icarus-record
+  icarus accel [--accel phyphox[:HOST[:PORT]]|sim] [--mount x=right,y=forward,z=up] [--seconds N]
+                                             checks a phone's accelerometer at rest (about 9.81 m/s2 in all) and
+                                             whether the mounting named fits what it reads
   icarus record redecode FILE.csv [--set SET] [--year YYYY] [--out NEW.csv]
                                              a recording's module values decoded again from its kept answers with the
                                              set as it is now (a better definition), into a new file
@@ -930,6 +938,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("dyno") => dyno::cmd_dyno(&args[1..]),
         Some("realdash") => realdash::cmd_realdash(&args[1..]),
         Some("gps") => gps::cmd_gps(&args[1..]),
+        Some("accel") => accel::cmd_accel(&args[1..]),
         Some("recalls") => cmd_recalls(&args[1..]),
         Some("import") => data::cmd_import(&args[1..]),
         Some("data") => data::cmd_data(&args[1..]),
