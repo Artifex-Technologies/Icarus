@@ -148,6 +148,11 @@ fn finish_import(
         }
         match vehicles::find(&all, &set.make) {
             Ok(p) => set.make = p.id.clone(),
+            // said first: without a make, a module Icarus does not know gets no request (it could be the airbag module)
+            Err(_) if set.make.is_empty() => eprintln!(
+                "note: no make given, so most of this set is left out: import it with --make NAME (icarus vehicles lists \
+                 them)"
+            ),
             Err(_) => eprintln!(
                 "note: no vehicle profile named {:?}; the set will only be used with --set (or import with --make NAME, see icarus vehicles)",
                 set.make
