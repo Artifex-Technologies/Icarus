@@ -1,5 +1,6 @@
 name = "Hyundai / Kia / Genesis"
 wmi = ["KM", "KN", "5NP", "5NM", "5XY", "5XX"]
+makes = ["Hyundai", "Kia", "Genesis"]
 notes = "Addresses from public sources, still to be checked."
 
 [[module]]

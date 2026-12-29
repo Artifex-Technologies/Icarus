@@ -1,5 +1,6 @@
 name = "Mazda"
-wmi = ["JM", "3MZ", "3MV", "4F"]
+wmi = ["JM", "3MZ", "3MV", "4F", "3MY"]
+makes = ["Mazda"]
 notes = "Mazda shares much of Ford's module layout (FORScan covers both); addresses still to be checked."
 
 [[module]]

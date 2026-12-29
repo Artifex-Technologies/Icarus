@@ -1,3 +1,4 @@
 name = "Nissan / Infiniti"
-wmi = ["JN", "1N", "3N", "5N1"]
+wmi = ["JN", "1N", "3N", "5N1", "3N6", "JN6"]
+makes = ["Nissan", "INFINITI"]
 notes = "Only the OBD-II side is listed so far; --sweep finds the rest."

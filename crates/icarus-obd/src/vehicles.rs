@@ -30,8 +30,13 @@ pub struct Profile {
     /// Required for a make of its own; a user file that adds to a built-in profile may leave it out.
     #[serde(default)]
     pub name: String,
+    /// The VIN's first characters. All three name who built the car, which decides the profile before `makes` does: a Toyota
+    /// 86 (JF1) is a Subaru inside.
     #[serde(default)]
     pub wmi: Vec<String>,
+    /// The makes it is for, as NHTSA's table names them (`vinmodel::make`).
+    #[serde(default)]
+    pub makes: Vec<String>,
     #[serde(default)]
     pub notes: String,
     /// The make's modules keep bit maps of their KWP2000 local identifiers at `21 00`, `21 20`, `21 40`... (as I
@@ -399,6 +404,19 @@ const BUILTIN: &[(&str, &str)] = &[
     ("vw-audi", include_str!("../vehicles/vw-audi.toml")),
     ("bmw", include_str!("../vehicles/bmw.toml")),
     ("mitsubishi", include_str!("../vehicles/mitsubishi.toml")),
+    ("volvo", include_str!("../vehicles/volvo.toml")),
+    ("mercedes", include_str!("../vehicles/mercedes.toml")),
+    (
+        "jaguar-land-rover",
+        include_str!("../vehicles/jaguar-land-rover.toml"),
+    ),
+    ("porsche", include_str!("../vehicles/porsche.toml")),
+    ("suzuki", include_str!("../vehicles/suzuki.toml")),
+    ("renault", include_str!("../vehicles/renault.toml")),
+    (
+        "peugeot-citroen",
+        include_str!("../vehicles/peugeot-citroen.toml"),
+    ),
 ];
 
 /// Why `tx`/`rx` are not a module's CAN IDs, if they are not: both 11-bit (up to 7FF), or both 29-bit written with all
@@ -914,6 +932,11 @@ fn merge(base: &mut Profile, user: Profile) {
             base.wmi.push(w);
         }
     }
+    for m in user.makes {
+        if !base.makes.contains(&m) {
+            base.makes.push(m);
+        }
+    }
     for m in user.modules {
         match base
             .modules
@@ -1398,21 +1421,37 @@ pub fn toml_string(s: &str) -> String {
     t
 }
 
-/// The profile for a VIN: the longest matching manufacturer prefix wins (5TF before 5T).
+/// The profile for a VIN: the one that lists its whole maker's code (positions 1-3), else the one for the make NHTSA's
+/// table gives it, else the one with the first two characters.
 pub fn for_vin<'a>(profiles: &'a [Profile], vin: &str) -> Option<&'a Profile> {
     let v = vin.trim().to_uppercase();
-    profiles
-        .iter()
-        .flat_map(|p| p.wmi.iter().map(move |w| (w, p)))
-        .filter(|(w, _)| v.starts_with(w.as_str()))
-        .max_by_key(|(w, _)| w.len())
-        .map(|(_, p)| p)
+    let starts = |len: usize| {
+        profiles.iter().find(|p| {
+            p.wmi
+                .iter()
+                .any(|w| w.len() == len && v.starts_with(w.as_str()))
+        })
+    };
+    let by_make = || {
+        let make = crate::vinmodel::make(&v)?;
+        profiles.iter().find(|p| p.is_for(make))
+    };
+    starts(3).or_else(by_make).or_else(|| starts(2))
 }
 
-/// A profile by its file name, else the only one whose name contains `text`.
+impl Profile {
+    /// Whether it is for `make`, however its words are joined ("land-rover", "Land Rover").
+    fn is_for(&self, make: &str) -> bool {
+        let plain = |m: &str| m.replace('-', " ").to_lowercase();
+        self.makes.iter().any(|m| plain(m) == plain(make))
+    }
+}
+
+/// A profile by its file name, else the one for the make `text`, else the only one whose name contains it.
 pub fn find<'a>(profiles: &'a [Profile], text: &str) -> Result<&'a Profile, String> {
     let t = text.to_lowercase();
-    if let Some(p) = profiles.iter().find(|p| p.id == t) {
+    let named = profiles.iter().find(|p| p.id == t);
+    if let Some(p) = named.or_else(|| profiles.iter().find(|p| p.is_for(&t))) {
         return Ok(p);
     }
     let hits: Vec<&Profile> = profiles
@@ -1967,6 +2006,63 @@ mod tests {
                     "VIN prefix {w} is in two profiles"
                 );
             }
+        }
+    }
+
+    /// Each maker's code of NHTSA's table that is of one make's cars alone gets that make's profile, but for the cars another
+    /// maker built. Before, a Corolla (5YF) had none and an Equinox (2CN) was a Chrysler.
+    #[test]
+    fn every_makers_code_gets_its_makes_profile() {
+        let all = builtin();
+        // who built them: a Toyota 86 and a Subaru Solterra, a Supra, a Yaris iA, a Routan, NV200s sold by Chevrolet
+        let built = [
+            "JF1", "JTM", "WZ1", "3MY", "2V4", "2V8", "WD0", "WD8", "3N6", "JN6",
+        ];
+        let mut n = 0;
+        for l in include_str!("../vin_models.txt").lines() {
+            let Some((wmi, make)) = l.strip_prefix('=').and_then(|l| l.split_once(' ')) else {
+                continue;
+            };
+            let Some(want) = all.iter().find(|p| p.is_for(make)) else {
+                continue;
+            };
+            let vin = format!("{wmi}00000000000000");
+            // a code two makes share is settled by the rest of the VIN
+            if built.contains(&wmi) || crate::vinmodel::make(&vin) != Some(make) {
+                continue;
+            }
+            assert_eq!(
+                for_vin(&all, &vin).map(|p| &p.id),
+                Some(&want.id),
+                "{wmi} {make}"
+            );
+            n += 1;
+        }
+        assert!(n > 200, "{n} codes");
+        let make = |vin: &str| for_vin(&all, vin).map(|p| p.id.as_str());
+        for (vin, is) in [
+            ("5YFBURHE0HP000000", "toyota"),
+            ("7MUAAAAG0NV000000", "toyota"),
+            ("5NTJB4AE0NH000000", "hyundai-kia"),
+            ("KMHLM4AG0NU000000", "hyundai-kia"),
+            ("4T1C11AK0MU000000", "toyota"),
+            ("JF2SH63609H000000", "subaru"),
+            ("JF1ZNAA10H0000000", "subaru"),
+            ("2CNFLNEY0A0000000", "gm"),
+            ("WVGAV7AX0HK000000", "vw-audi"),
+            ("YV1RS5920A0000000", "volvo"),
+            ("VF100000000000000", "renault"),
+        ] {
+            assert_eq!(make(vin), Some(is), "{vin}");
+        }
+        for (name, is) in [
+            ("land-rover", "jaguar-land-rover"),
+            ("Mercedes-Benz", "mercedes"),
+            ("Lexus", "toyota"),
+            ("citroen", "peugeot-citroen"),
+            ("Ram", "stellantis"),
+        ] {
+            assert_eq!(find(&all, name).unwrap().id, is, "{name}");
         }
     }
 
