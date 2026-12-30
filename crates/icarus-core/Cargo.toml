@@ -14,5 +14,10 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 # OBDb signal sets are JSON (MIT/Apache-2.0)
 serde_json = "1"
-# O_NONBLOCK and O_NOCTTY for opening an image (identity.rs): already icarus-obd's, the same crate (MIT/Apache-2.0)
+# opening a file quietly, renaming without replacing, local time (platform.rs): already icarus-obd's, the same crate
+# (MIT/Apache-2.0)
 libc = "0.2"
+
+# Windows' own calls for the same (platform.rs; MIT/Apache-2.0, Microsoft's)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

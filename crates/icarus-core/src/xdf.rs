@@ -795,9 +795,8 @@ fn put(
 
 /// Whether `a` and `b` name one file (the same path written two ways, or two links to one file).
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+    match (crate::platform::path_id(a), crate::platform::path_id(b)) {
+        (Ok(x), Ok(y)) => x == y,
         _ => {
             // `b` not there yet: the same name in the same folder as `a`
             let dir = match b.parent() {
@@ -1951,7 +1950,6 @@ second line</description>
     /// permissions; only the new file is left.
     #[test]
     fn save_keeps_what_it_should_and_writes_whole() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::TestDir::new("xdf-save");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let input = dir.join("in.xdf");
@@ -1973,10 +1971,14 @@ second line</description>
         assert!(err.contains("a file the definition is built from"), "{err}");
         std::fs::hard_link(&input, dir.join("link.xdf")).unwrap();
         assert!(save(&def, &[&input], &dir.join("link.xdf"), true).is_err());
-        std::os::unix::fs::symlink(dir.join("elsewhere.xdf"), dir.join("sym.xdf")).unwrap();
-        let err = save(&def, &[&input], &dir.join("sym.xdf"), true).unwrap_err();
-        assert!(err.contains("is a symbolic link"), "{err}");
-        assert!(!dir.join("elsewhere.xdf").exists());
+        // (Windows lets only an administrator make one)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("elsewhere.xdf"), dir.join("sym.xdf")).unwrap();
+            let err = save(&def, &[&input], &dir.join("sym.xdf"), true).unwrap_err();
+            assert!(err.contains("is a symbolic link"), "{err}");
+            assert!(!dir.join("elsewhere.xdf").exists());
+        }
         assert_eq!(std::fs::read_to_string(&input).unwrap(), ROUND, "untouched");
         assert_eq!(
             std::fs::read_to_string(&base).unwrap(),
@@ -1986,7 +1988,9 @@ second line</description>
 
         let out = dir.join("out.xdf");
         std::fs::write(&out, "an older export").unwrap();
-        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::platform::set_mode(&out, 0o600).unwrap();
+        let before = crate::platform::mode_of(&std::fs::metadata(&out).unwrap());
+        assert!(before == 0o600 || cfg!(windows));
         let err = save(&def, &[&input], &out, false).unwrap_err();
         assert!(err.contains("is already there: pass --force"), "{err}");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "an older export");
@@ -1998,8 +2002,8 @@ second line</description>
             def
         );
         assert_eq!(
-            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
-            0o600,
+            crate::platform::mode_of(&std::fs::metadata(&out).unwrap()),
+            before,
             "the replaced file's permissions kept"
         );
         save(&def, &[&input], &dir.join("new.xdf"), false).unwrap();
@@ -2007,10 +2011,11 @@ second line</description>
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
+        names.retain(|n| n != "sym.xdf");
         names.sort();
         assert_eq!(
             names,
-            ["base.xml", "in.xdf", "link.xdf", "new.xdf", "out.xdf", "sub", "sym.xdf"],
+            ["base.xml", "in.xdf", "link.xdf", "new.xdf", "out.xdf", "sub"],
             "no temporary file left"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -17,6 +17,7 @@ pub mod hunt;
 pub mod identity;
 pub mod mapunits;
 pub mod moddata;
+pub mod platform;
 pub mod review;
 pub mod rom;
 pub mod romxml;
