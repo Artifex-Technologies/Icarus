@@ -20,6 +20,9 @@
 //!   automatic** (`protocol_reset_check`, ICA-236): `ATSP00` to an ELM327 or STN adapter, an adapter setting and the one
 //!   thing the doctor changes; nothing goes to the vehicle.
 //!
+//! On Windows (ICA-313) the ports are Windows' own list, and the checks of groups, udev, Bluetooth's programs and packages,
+//! which it does not have, are left out.
+//!
 //! Nothing here changes the computer: every read goes through a `SystemTree` (no write in it; commands only from its
 //! read-only list), what to do is advice text only (`sudo usermod -aG uucp $USER, then log in again`), and no program is
 //! ever stopped. Every line is passed through `scrub`, so no MAC address or VIN is shown in full; a device's serial number
@@ -453,6 +456,9 @@ pub fn obd_name(name: &str) -> bool {
 
 /// Every check but the adapter's own, read through `tree`.
 pub fn run(tree: &dyn SystemTree) -> Report {
+    if let Some(ports) = tree.com_ports() {
+        return run_windows(tree, ports);
+    }
     let me = me(tree);
     let ports = serial_ports(tree, &me);
     let found = crate::devices::scan_in(tree, Path::new(USB_DEVICES));
@@ -474,6 +480,79 @@ pub fn run(tree: &dyn SystemTree) -> Report {
     Report {
         checks: checks.into_iter().map(Check::scrubbed).collect(),
     }
+}
+
+/// The checks that mean something on Windows (ICA-313): the ports as Windows lists them, and what is the same everywhere.
+/// It has no groups, udev rules, rfcomm or packages, so nothing is said of them.
+fn run_windows(
+    tree: &dyn SystemTree,
+    ports: Result<Vec<crate::winports::ComPort>, String>,
+) -> Report {
+    let checks = [
+        com_ports(ports),
+        Check::new(
+            "notices",
+            "Notices and tones",
+            Verdict::Note,
+            "on Windows a recording shows no notices and plays no tones yet: look at its own output".into(),
+        ),
+        Check::new(
+            "version",
+            "Version",
+            Verdict::Note,
+            format!("this build is {BUILD_VERSION}"),
+        ),
+        units(tree),
+        read_only(tree),
+        files(tree),
+    ];
+    Report {
+        checks: checks.into_iter().map(Check::scrubbed).collect(),
+    }
+}
+
+/// The serial ports Windows lists. Whether one can be opened is not known without opening it, so it is not said.
+fn com_ports(ports: Result<Vec<crate::winports::ComPort>, String>) -> Check {
+    use crate::winports::On;
+    const T: &str = "Adapters";
+    let ports = match ports {
+        Ok(p) => p,
+        Err(e) => {
+            return Check::new(
+                "adapters",
+                T,
+                Verdict::Warn,
+                format!("Windows' list of serial ports could not be read: {e}"),
+            )
+            .fix("look under Ports in Device Manager for the adapter's COM number, and name it with --adapter")
+        }
+    };
+    let lines = crate::winports::listing(&ports)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let usable = ports
+        .iter()
+        .filter(|p| p.on != On::Other && p.known().is_none_or(|k| k.speed.is_some()))
+        .count();
+    if usable > 0 {
+        let s = if usable == 1 { "" } else { "s" };
+        return Check::new(
+            "adapters",
+            T,
+            Verdict::Ok,
+            format!("{usable} serial port{s} an OBD adapter may be on"),
+        )
+        .lines(lines);
+    }
+    Check::new(
+        "adapters",
+        T,
+        Verdict::Note,
+        "no serial port on USB or Bluetooth is there for an OBD adapter (a Wi-Fi one needs none)"
+            .into(),
+    )
+    .lines(lines)
 }
 
 fn adapters(tree: &dyn SystemTree, found: &[crate::devices::Found], ports: &[SerialPort]) -> Check {

@@ -766,3 +766,51 @@ fn the_read_only_list_names_vehicles_never_vins() {
     assert!(c.lines[1].starts_with("ICARUS_READ_ONLY is set"), "{c:?}");
     assert!(!format!("{c:?}").contains("1FTFW1E50JF"), "{c:?}");
 }
+
+/// ICA-313: on Windows the doctor lists Windows' own ports and gives no Linux advice.
+#[test]
+fn on_windows_nothing_is_said_of_linux() {
+    use crate::winports::ComPort;
+    let of = |n: u16, id: &str| ComPort::of(&format!("USB Serial Port (COM{n})"), id).unwrap();
+    let report = |ports| {
+        let mut t = MadeUp::default();
+        t.set_var("HOME", "/home/sam").set_var("LANG", "en_US");
+        t.set_com_ports(ports);
+        let r = run(&t);
+        assert!(t.asked().is_empty(), "{:?}", t.asked());
+        r
+    };
+    let cable = r"FTDIBUS\COMPORT&VID_0403&PID_6015";
+    let r = report(Ok(vec![of(3, cable)]));
+    let text = r.text();
+    assert_eq!(r.get("adapters").unwrap().verdict, Verdict::Ok, "{text}");
+    assert!(text.contains("--adapter COM3@115200"), "{text}");
+    for linux in [
+        "sudo",
+        "pacman",
+        "udev",
+        "/proc",
+        "/etc",
+        "uucp",
+        "rfcomm",
+        "notify-send",
+    ] {
+        assert!(!text.contains(linux), "{linux}: {text}");
+    }
+    for id in ["units", "readonly", "files", "version"] {
+        assert!(r.get(id).is_some(), "{id}: {text}");
+    }
+    // a tuner Icarus does not use there, a built-in port and no port at all are no adapter
+    for ports in [
+        vec![of(4, r"USB\VID_0403&PID_CC4D"), of(1, r"ACPI\PNP0501")],
+        vec![],
+    ] {
+        let r = report(Ok(ports));
+        assert_eq!(r.get("adapters").unwrap().verdict, Verdict::Note);
+        assert_eq!(r.count(Verdict::Fail) + r.count(Verdict::Warn), 0);
+    }
+    let r = report(Err("access denied".into()));
+    let c = r.get("adapters").unwrap();
+    assert_eq!(c.verdict, Verdict::Warn);
+    assert!(c.found.contains("access denied") && c.fix.is_some());
+}
