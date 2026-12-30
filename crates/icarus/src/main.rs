@@ -380,6 +380,10 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              (half a second or longer) is flagged LEAN, a stretch with fewer rows says
                                              too few to judge; a limiter's fuel cut and the rows a second either side of
                                              it are left out; a drive with no such stretch says so
+  icarus logs mlg FILE [--out OUT.mlg] [--with-gps]
+                                             a recording as a MegaLogViewer log (.mlg), beside it unless --out says
+                                             where, never over a file; where the vehicle was (GPS) is left out unless
+                                             --with-gps is given
   icarus logs derived FILE [--vin VIN]       values worked out from a recording: manifold vacuum (barometric less
                                              manifold pressure, inHg), AFR (lambda x 14.7), each bank's total fuel
                                              trim, and the time in each gear: as the transmission reports it when the
@@ -1114,6 +1118,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--stand",
             "--emissions-ok",
             "--with-axes",
+            "--with-gps",
         ]
         .contains(&a[i].as_str())
             || flags.contains(&a[i].as_str())
@@ -5838,6 +5843,7 @@ const LOGS_USAGE: &str = "usage: icarus logs compare A B [C...] [--min-rows N]  
        icarus logs observed [A B... | --vin VIN] [--by-fuel] [--min-count N] [--csv DIR]   (observed maps: what the tune did, as logged)
        icarus logs speedo FILE  (how far the speed the vehicle reports is off, over a whole drive recorded with GPS)
        icarus logs limits FILE   (what limited the vehicle: the speed limiter, the rev limit, the throttle held back)
+       icarus logs mlg FILE [--out OUT.mlg] [--with-gps]   (the recording as a MegaLogViewer log)
        icarus logs events FILE [--all]   (each change of a lock, a door, the gear, 4WD...: its time and the other values then)";
 
 /// `icarus replay --def DEF --stock IMG --edited IMG --log FILE --map TABLE` (ICA-150).
@@ -5870,6 +5876,7 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
             "min-hits",
             "min-count",
             "csv",
+            "out",
         ],
     )?;
     let Some((what, files)) = args.pos.split_first() else {
@@ -5908,6 +5915,9 @@ fn cmd_logs(a: &[String]) -> Result<(), String> {
     }
     if what == "derived" {
         return tuning::cmd_derived(&args);
+    }
+    if what == "mlg" {
+        return tuning::cmd_mlg(&args);
     }
     if what == "histogram" {
         return tuning::cmd_histogram(&args);
