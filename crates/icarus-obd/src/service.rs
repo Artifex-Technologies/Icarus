@@ -26,8 +26,8 @@ pub struct ServiceDef {
     pub module: u16,
     #[serde(default)]
     pub rx: Option<u16>,
-    /// The address byte of a module behind a gateway (Toyota's body modules at 750). Such an entry is learned and shown;
-    /// nothing is sent to it yet (`fence::not_sent_behind`, ICA-274).
+    /// The address byte of a module behind a gateway (Toyota's body modules at 750). What is sent there carries
+    /// it (`fence::request_at`, ICA-275).
     #[serde(default)]
     pub ext: Option<u8>,
     /// The routine's identifier (UDS `31 01 <hi> <lo>`).
@@ -156,13 +156,8 @@ pub fn check(data: &[u8]) -> Result<(), String> {
 
 fn send(link: &mut dyn Link, s: &ServiceDef, data: &[u8]) -> Result<Answer, String> {
     check(data)?;
-    if let Some(why) = crate::fence::not_sent_behind(s.at()) {
-        return Err(why);
-    }
     for _ in 0..8 {
-        let a = link
-            .request_to(s.module.into(), s.rx().into(), data)
-            .map_err(|e| e.to_string())?;
+        let a = crate::fence::request_at(link, s.at(), s.rx(), data).map_err(|e| e.to_string())?;
         let Some(a) = a.into_iter().last() else {
             return Err("no answer".into());
         };
@@ -215,9 +210,6 @@ pub fn run(link: &mut dyn Link, s: &ServiceDef, wired: bool) -> Result<String, S
         ));
         return Err(why);
     }
-    if let Some(why) = crate::fence::not_sent_behind(s.at()) {
-        return Err(why);
-    }
     crate::lock::writes_allowed(link)?;
     if s.wired && !wired {
         return Err(format!(
@@ -228,7 +220,7 @@ pub fn run(link: &mut dyn Link, s: &ServiceDef, wired: bool) -> Result<String, S
     battery_holds(link, MIN_VOLTS, "a service routine")?;
     conditions_hold(link, &s.conditions)?;
     // where the vehicle's profile names no airbag module, not on a module it does not name (ICA-200)
-    crate::vehicles::caution_holds(link, s.module, s.rx(), "a service routine")?;
+    crate::vehicles::caution_holds(link, s.at(), s.rx(), "a service routine")?;
     let _awake = crate::power_guard::Inhibit::take(&format!("Service: {}", s.name)).ok();
     if s.extended {
         send(link, s, &[0x10, 0x03])?;
@@ -237,8 +229,10 @@ pub fn run(link: &mut dyn Link, s: &ServiceDef, wired: bool) -> Result<String, S
         let started = send(link, s, &s.routine_request(0x01))?;
         let mut status = started.data.get(4..).map(hex).unwrap_or_default();
         log(&format!(
-            "start {:03X} {:04X} \"{}\": {status}",
-            s.module, s.routine, s.name
+            "start {} {:04X} \"{}\": {status}",
+            s.at(),
+            s.routine,
+            s.name
         ));
         if s.results {
             let until = Instant::now() + Duration::from_secs(s.max_seconds as u64);
@@ -268,8 +262,10 @@ pub fn run(link: &mut dyn Link, s: &ServiceDef, wired: bool) -> Result<String, S
             }
         }
         log(&format!(
-            "done {:03X} {:04X} \"{}\": {status}",
-            s.module, s.routine, s.name
+            "done {} {:04X} \"{}\": {status}",
+            s.at(),
+            s.routine,
+            s.name
         ));
         Ok(status)
     })();
@@ -278,8 +274,10 @@ pub fn run(link: &mut dyn Link, s: &ServiceDef, wired: bool) -> Result<String, S
     }
     if let Err(e) = &result {
         log(&format!(
-            "failed {:03X} {:04X} \"{}\": {e}",
-            s.module, s.routine, s.name
+            "failed {} {:04X} \"{}\": {e}",
+            s.at(),
+            s.routine,
+            s.name
         ));
     }
     result
