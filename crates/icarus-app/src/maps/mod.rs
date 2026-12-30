@@ -559,18 +559,28 @@ impl Maps {
                 });
             }
         };
+        // (a grid gives a field in a middle column no more than its first, narrow guess: the least width says otherwise)
+        let field = vec2((ui.available_width() - 480.0).clamp(140.0, 520.0), 0.0);
         egui::Grid::new("paths")
             .num_columns(3)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
                 let name = ui.label("Definition (.xdf, .a2l, .xml, WinOLS .csv)");
-                ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0))
-                    .labelled_by(name.id);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.def_path)
+                        .desired_width(field.x)
+                        .min_size(field),
+                )
+                .labelled_by(name.id);
                 toggle(ui, "Definitions...", Pick::Definition);
                 ui.end_row();
                 let name = ui.label("Image (.bin)");
-                ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(520.0))
-                    .labelled_by(name.id);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.bin_path)
+                        .desired_width(field.x)
+                        .min_size(field),
+                )
+                .labelled_by(name.id);
                 toggle(ui, "Images...", Pick::Image);
                 ui.end_row();
                 let name = ui.label("Compare with");
@@ -579,7 +589,8 @@ impl Maps {
                         .hint_text(
                             "optional: a modified image or a .version.toml, to see what it changed",
                         )
-                        .desired_width(520.0),
+                        .desired_width(field.x)
+                        .min_size(field),
                 )
                 .labelled_by(name.id);
                 toggle(ui, "Images and versions...", Pick::Compare);

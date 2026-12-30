@@ -7225,35 +7225,54 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ui, |ui| {
+                // the window's buttons, where the desktop has them on the left
+                chrome::sidebar_start(ui, &pal);
                 ui.label(RichText::new("Icarus").size(20.0).strong());
                 ui.label(RichText::new("vehicle electronics").small().weak());
                 ui.add_space(14.0);
-                for (p, name) in PAGES {
-                    if !self.levels.allows(need(p)) {
-                        continue;
-                    }
-                    let sel = self.page == p;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                    if sel {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(8), pal.select);
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(8), pal.hover);
-                    }
-                    ui.painter().text(
-                        rect.left_center() + vec2(12.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        name,
-                        egui::FontId::proportional(14.0),
-                        pal.text,
-                    );
-                    if resp.clicked() {
-                        self.page = p;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                // the list keeps clear of what stands at the bottom (its height as last drawn): its rows close up in a low
+                // window, and it scrolls when they still do not fit
+                let foot_id = egui::Id::unique("pages-foot");
+                let foot = ui.data(|d| d.get_temp::<f32>(foot_id)).unwrap_or(90.0);
+                let shown = PAGES
+                    .iter()
+                    .filter(|p| self.levels.allows(need(p.0)))
+                    .count();
+                let room = ui.available_height() - foot;
+                let row = page_row(room, shown, ui.spacing().item_spacing.y);
+                egui::ScrollArea::vertical()
+                    .max_height(room.max(row))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (p, name) in PAGES {
+                            if !self.levels.allows(need(p)) {
+                                continue;
+                            }
+                            let sel = self.page == p;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), row),
+                                Sense::click(),
+                            );
+                            if sel {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(8), pal.select);
+                            } else if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(8), pal.hover);
+                            }
+                            ui.painter().text(
+                                rect.left_center() + vec2(12.0, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                name,
+                                egui::FontId::proportional(14.0),
+                                pal.text,
+                            );
+                            if resp.clicked() {
+                                self.page = p;
+                            }
+                        }
+                    });
+                let foot = ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     // the window's own settings: the levels (and later the units, the look and the devices)
                     let gear = ui
                         .selectable_label(
@@ -7277,7 +7296,9 @@ impl eframe::App for App {
                         dot(ui, col, true);
                         ui.label(RichText::new(text).color(col).small());
                     });
+                    ui.min_rect().height() + ui.spacing().item_spacing.y
                 });
+                ui.data_mut(|d| d.insert_temp(foot_id, foot.inner));
             });
 
         egui::CentralPanel::default()
@@ -7291,8 +7312,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     let title = PAGES.iter().find(|p| p.0 == self.page).map_or("", |p| p.1);
                     ui.label(RichText::new(title).size(18.0).strong());
-                    chrome::drag_area(ui, ui.available_width() - chrome::controls_width());
-                    chrome::window_controls(ui, &pal);
+                    chrome::strip_end(ui, &pal);
                 });
                 ui.label(RichText::new(&self.status).weak());
                 if let Some(words) = &self.low_battery {
@@ -7446,8 +7466,8 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Run").color(pal.on_accent()))
-                                .fill(pal.red),
+                            egui::Button::new(RichText::new("Run").color(pal.on(pal.red_fill)))
+                                .fill(pal.red_fill),
                         )
                         .clicked()
                     {
@@ -7489,9 +7509,10 @@ impl eframe::App for App {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Save a report and clear").color(pal.on_accent()),
+                                RichText::new("Save a report and clear")
+                                    .color(pal.on(pal.red_fill)),
                             )
-                            .fill(pal.red),
+                            .fill(pal.red_fill),
                         )
                         .clicked()
                     {
@@ -7678,6 +7699,12 @@ impl LearnSetting {
         d.values = values;
         Ok(d)
     }
+}
+
+/// The height of a row in the list of `n` pages with `gap` between them, in `room` high: as large as fits, within what is
+/// easy to press and to read.
+fn page_row(room: f32, n: usize, gap: f32) -> f32 {
+    (room / n.max(1) as f32 - gap).clamp(26.0, 34.0)
 }
 
 /// Opens a file or folder of mine with the program this computer has for it.
@@ -9916,6 +9943,16 @@ mod adapter_choice {
 
     fn tried(spec: &str) -> usize {
         TRIED.lock().unwrap().iter().filter(|t| *t == spec).count()
+    }
+
+    /// ICA-314: the list of pages closes up in a low window, within what can be pressed, and is no larger in a high one.
+    #[test]
+    fn the_pages_fit_the_window() {
+        assert_eq!(page_row(2000.0, 14, 6.0), 34.0);
+        let low = page_row(510.0, 14, 6.0);
+        assert!(14.0 * (low + 6.0) <= 510.1, "{low}");
+        assert_eq!(page_row(100.0, 14, 6.0), 26.0);
+        assert_eq!(page_row(-20.0, 0, 6.0), 26.0);
     }
 
     /// The third review's regression: a listen-only device is never talked through by its link. Its listen entry by
