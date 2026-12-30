@@ -128,11 +128,15 @@ fn def_export_writes_an_xdf_and_refuses_what_it_would_lose() {
     let (ok, _, err) = home.run(&["def", "export", "test.xdf", "--xdf", "out.xdf"]);
     assert!(!ok);
     assert!(err.contains("is already there: pass --force"), "{err}");
-    std::os::unix::fs::symlink("elsewhere.xdf", defs.join("link.xdf")).unwrap();
-    let (ok, _, err) = home.run(&["def", "export", "test.xdf", "--xdf", "link.xdf", "--force"]);
-    assert!(!ok);
-    assert!(err.contains("is a symbolic link"), "{err}");
-    std::fs::remove_file(defs.join("link.xdf")).unwrap();
+    // (Windows lets only an administrator make one)
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("elsewhere.xdf", defs.join("link.xdf")).unwrap();
+        let (ok, _, err) = home.run(&["def", "export", "test.xdf", "--xdf", "link.xdf", "--force"]);
+        assert!(!ok);
+        assert!(err.contains("is a symbolic link"), "{err}");
+        std::fs::remove_file(defs.join("link.xdf")).unwrap();
+    }
     std::fs::write(defs.join("out.xdf"), "an older export").unwrap();
     let (ok, out, err) = home.run(&["def", "export", "test.xdf", "--xdf", "out.xdf", "--force"]);
     assert!(ok, "{out}{err}");

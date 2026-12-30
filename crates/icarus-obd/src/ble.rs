@@ -1106,6 +1106,7 @@ mod tests {
             .iter()
             .all(|p| !IGNORED.iter().any(|g| uuid16(*g) == p.service)));
         assert_eq!(uuid16(0xFFE0), 0x0000FFE0_0000_1000_8000_00805F9B34FB);
+        #[cfg(unix)]
         assert_eq!(
             std::mem::size_of::<SockaddrL2>(),
             14,

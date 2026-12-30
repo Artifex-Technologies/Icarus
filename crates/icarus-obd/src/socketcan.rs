@@ -693,6 +693,7 @@ pub fn link_state_in(answer: &[u8]) -> Option<LinkState> {
 mod elsewhere {
     use super::*;
 
+    #[derive(Debug)]
     pub enum CanSocket {}
 
     impl CanSocket {
@@ -1082,6 +1083,7 @@ mod tests {
             .is_err()
         };
         assert!(bad(0x800, false, 1) && bad(0x2000_0000, true, 1) && bad(0x7E0, false, 9));
+        #[cfg(unix)]
         assert_eq!(
             std::mem::size_of::<SockaddrCan>(),
             24,

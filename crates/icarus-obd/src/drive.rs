@@ -5322,6 +5322,7 @@ mod tests {
     }
 
     /// One program per adapter: a recording that cannot have the port says so, naming it in use, and keeps waiting.
+    #[cfg(unix)]
     #[test]
     fn a_port_in_use_is_said() {
         let (_master, path) = crate::port::tests::pty();

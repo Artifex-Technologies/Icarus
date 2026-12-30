@@ -1174,6 +1174,7 @@ mod elsewhere {
     use super::*;
 
     /// A serial line or Bluetooth connection: none can be made here yet.
+    #[derive(Debug)]
     pub enum FdPort {}
 
     impl Port for FdPort {
@@ -1340,6 +1341,7 @@ pub(crate) mod tests {
     /// controller, which is on USB; with a udev symlink to it), an FTDI cable plugged into another computer and attached
     /// here over USB/IP (ttyUSB1), a socat pty standing in for a Wi-Fi adapter, the built-in serial port, a CANable (gs_usb
     /// can0) and a vcan. Each tty also by its device number (`dev/char`), as an open port is judged.
+    #[cfg(unix)]
     pub(crate) fn laptop() -> Made {
         let m = Made::new("laptop");
         let ftdi = format!("{HUB}/1-1/1-1:1.0/ttyUSB0");
@@ -1483,6 +1485,7 @@ pub(crate) mod tests {
 
     /// Who has a port open, read from a made-up /proc: the processes whose open files lead to it, by name, also when it is
     /// asked for by a symlink; other processes, and entries that are not processes, left out.
+    #[cfg(unix)]
     #[test]
     fn the_programs_holding_a_port_are_named_from_proc() {
         let m = Made::new("proc");
@@ -1740,6 +1743,7 @@ pub(crate) mod tests {
 
     /// An slcan interface (here over Bluetooth, through rfcomm0) has no device in sysfs, so it is not wired even
     /// named can0, or vcan0; and with no OpenPort plugged in, `openport` is not wired.
+    #[cfg(unix)]
     #[test]
     fn a_can_interface_over_bluetooth_is_not_wired_whatever_its_name() {
         let pc = Made::new("slcan");
@@ -1976,6 +1980,7 @@ pub(crate) mod tests {
         ] {
             assert!(Target::parse(bad).is_err(), "{bad}");
         }
+        #[cfg(unix)]
         assert_eq!(
             std::mem::size_of::<SockaddrRc>(),
             10,
