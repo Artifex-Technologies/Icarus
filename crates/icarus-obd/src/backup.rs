@@ -870,8 +870,14 @@ mod tests {
         assert_eq!(i.sub_calibration_id.as_deref(), Some("TESTSUB000002"));
         let mode =
             |p: &Path| icarus_core::platform::mode_of(&std::fs::metadata(p).unwrap()) & 0o777;
-        assert_eq!(mode(&backup.dir.join("main-1.bin")), 0o400);
-        assert_eq!(mode(&backup.dir), 0o700);
+        // (Windows knows only read-only or not)
+        let (file, folder) = if cfg!(unix) {
+            (0o400, 0o700)
+        } else {
+            (0o444, 0o644)
+        };
+        assert_eq!(mode(&backup.dir.join("main-1.bin")), file);
+        assert_eq!(mode(&backup.dir), folder);
         let out = d.0.join("out.bin");
         let sha = export_in(&lib, "spare-1", Part::Main, &out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), main);

@@ -850,7 +850,11 @@ mod tests {
         assert_eq!(air(&corrections_in(&dir)), None);
         assert!(keep_in(&dir, &[]).unwrap().0.tanks.is_empty());
         // only the two files, no temporary one left
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let left = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != icarus_core::platform::FOLDER_LOCK);
+        assert_eq!(left.count(), 2);
         // a file that does not read is refused and left as it is, and said by the corrections
         std::fs::write(&path, "[[tank]]\nratio = \"high\"\n").unwrap();
         assert!(keep_in(&dir, &found).is_err());

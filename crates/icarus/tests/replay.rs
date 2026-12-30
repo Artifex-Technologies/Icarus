@@ -61,7 +61,12 @@ impl Home {
                 if p.is_dir() {
                     walk(&p, root, out);
                 } else {
-                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                    out.push(
+                        p.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
                 }
             }
         }
@@ -420,7 +425,14 @@ fn a_file_that_is_no_capture_is_refused_by_the_command() {
     let notes = home.file("notes.txt", "a shopping list\n");
     for (file, why) in [
         (notes.as_str(), "not a capture Icarus replays"),
-        ("capture.txt", "No such file"),
+        (
+            "capture.txt",
+            if cfg!(windows) {
+                "cannot find"
+            } else {
+                "No such file"
+            },
+        ),
         ("", "needs the file"),
     ] {
         let o = home.icarus(&["obd", "info", "--adapter", &format!("replay:{file}")]);

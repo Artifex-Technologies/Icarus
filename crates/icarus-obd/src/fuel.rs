@@ -1006,7 +1006,11 @@ gallons = 12.5
             FuelLog::update(&dir, |l| l.add(fill("2026-11-03", 91.0, 0.0, 9.0))).unwrap();
         assert_eq!((log.fills.len(), log2.fills.len()), (1, 2));
         assert_eq!(FuelLog::load(&dir).unwrap(), log2);
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != icarus_core::platform::FOLDER_LOCK)
+            .collect();
         assert_eq!(left.len(), 1, "{left:?}");
     }
 

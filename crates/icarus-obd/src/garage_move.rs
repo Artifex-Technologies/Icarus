@@ -83,6 +83,10 @@ fn walk(
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let (kind, path) = (e.file_type().map_err(said)?, e.path());
+        // Windows' lock on the folder (`platform::lock_folder`) is this computer's, never part of the vehicle's data
+        if e.file_name() == icarus_core::platform::FOLDER_LOCK {
+            continue;
+        }
         let rel = path.strip_prefix(from).unwrap_or(&path).to_path_buf();
         if kind.is_dir() {
             walk(&path, from, out, left_out)?;

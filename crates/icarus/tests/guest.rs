@@ -44,7 +44,7 @@ impl Home {
                     p.strip_prefix(&self.0)
                         .unwrap()
                         .to_string_lossy()
-                        .into_owned(),
+                        .replace('\\', "/"),
                 );
                 if p.is_dir() {
                     todo.push(p);

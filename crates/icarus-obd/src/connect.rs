@@ -328,6 +328,7 @@ mod tests {
 
     /// ICA-241: a second program opening the same interface to send is refused, naming the first's purpose; watching
     /// it is not refused; another interface is free; and the lock goes with the link.
+    #[cfg(unix)]
     #[test]
     fn a_second_sender_on_one_interface_is_refused_but_a_watch_is_not() {
         let dir = crate::TestDir::new("connect-lock");

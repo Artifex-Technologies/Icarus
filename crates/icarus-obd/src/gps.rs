@@ -1150,10 +1150,12 @@ mod tests {
         drop(src);
         assert_eq!(phone.join().unwrap(), 0, "Icarus sent the phone nothing");
         // a port nothing takes connections on: 0, which nothing can listen on (a freed port could be another test's by now)
+        // (Windows calls port 0 no address at all)
         let e = open_phone(&here, 0, PHONE_LIMIT).err().unwrap();
         assert!(
-            e.contains("nothing takes connections on port")
-                && e.contains("no app sharing its GPS is running on the phone"),
+            cfg!(windows)
+                || e.contains("nothing takes connections on port")
+                    && e.contains("no app sharing its GPS is running on the phone"),
             "{e}"
         );
         // a GPS shared at tcp:HOST:PORT that does not answer is said as a GPS, not as an adapter (ICA-234 review)

@@ -109,6 +109,7 @@ mod tests {
 
     /// One sender per interface (another open of the file, as another program's would be, is refused naming the
     /// holder's purpose), another interface is free, and it is let go when dropped.
+    #[cfg(unix)]
     #[test]
     fn one_sender_per_interface_and_the_refusal_names_the_holder() {
         let d = crate::TestDir::new("ifacelock");

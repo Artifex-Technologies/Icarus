@@ -1042,6 +1042,11 @@ impl Listener {
             let (n, from) = match sock.recv_from(&mut b) {
                 Ok(r) => r,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // Windows says so (WSAEMSGSIZE) where Linux gives the part that fits; it names no sender
+                Err(e) if cfg!(windows) && e.raw_os_error() == Some(10040) => {
+                    self.oversize += 1;
+                    continue;
+                }
                 Err(_) => break, // nothing more waiting (or an error: looked at again next pass)
             };
             if !here.admits(from.ip()) {
@@ -1348,6 +1353,7 @@ pub(crate) mod tests {
     }
 
     /// The descriptors this process has open.
+    #[cfg(unix)]
     fn open_fds() -> usize {
         std::fs::read_dir("/proc/self/fd").unwrap().count()
     }
@@ -1355,6 +1361,7 @@ pub(crate) mod tests {
     /// A flood of connections that are not the phone (200, ten at a time) leaves nothing open: each one is closed (its
     /// peer sees the end), and the process holds no more descriptors after than before. Tests run side by side, so a
     /// few descriptors of other tests' may come and go; a leak here would be 200.
+    #[cfg(unix)]
     #[test]
     fn a_flood_of_refused_connections_leaves_nothing_open() {
         let (mut l, at) = bound(Ipv4Addr::new(127, 0, 0, 2));

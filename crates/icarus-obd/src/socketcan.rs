@@ -1022,6 +1022,7 @@ mod tests {
 
     /// The request is one the kernel answers: the loopback interface's link (read only, nothing sent on any network) comes
     /// back as RTM_NEWLINK with its name, and has no CAN bit timing; an interface that does not exist gives none.
+    #[cfg(unix)]
     #[test]
     fn the_kernel_answers_the_request() {
         let a = getlink("lo").expect("an answer for lo");
@@ -1092,6 +1093,10 @@ mod tests {
         assert!(open("no-such-can9")
             .unwrap_err()
             .to_string()
-            .contains("no network interface"));
+            .contains(if cfg!(unix) {
+                "no network interface"
+            } else {
+                "Linux's"
+            }));
     }
 }

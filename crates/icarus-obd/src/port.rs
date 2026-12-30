@@ -1811,7 +1811,11 @@ pub(crate) mod tests {
             assert!(t.wired());
             let why = t.open().err().unwrap().to_string();
             assert!(
-                why.contains("No such file") && !why.contains("/nowhere"),
+                why.contains(if cfg!(windows) {
+                    "cannot find"
+                } else {
+                    "No such file"
+                }) && !why.contains("/nowhere"),
                 "{why}"
             );
             assert!(crate::elm::connect_target(&t).is_err());

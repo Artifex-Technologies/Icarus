@@ -154,8 +154,11 @@ pub fn runs(m: &std::fs::Metadata) -> bool {
     m.is_file() && (cfg!(not(unix)) || mode_of(m) & 0o111 != 0)
 }
 
+/// The file `lock_folder` locks where a folder itself cannot be.
+pub const FOLDER_LOCK: &str = ".icarus.lock";
+
 /// Locks the folder `dir` against any other Icarus until the file returned is dropped, waiting for it. Windows cannot
-/// lock a folder: a file `.icarus.lock` in it is locked instead.
+/// lock a folder: a file (`FOLDER_LOCK`) in it is locked instead.
 pub fn lock_folder(dir: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let f = File::open(dir)?;
@@ -164,7 +167,7 @@ pub fn lock_folder(dir: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join(".icarus.lock"))?;
+        .open(dir.join(FOLDER_LOCK))?;
     f.lock()?;
     Ok(f)
 }

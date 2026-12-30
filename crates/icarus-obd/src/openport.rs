@@ -1423,6 +1423,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_cable_is_found_by_its_ids() {
         let root = crate::TestDir::new("openport");

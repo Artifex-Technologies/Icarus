@@ -1936,7 +1936,11 @@ mod tests {
         let mut b = check("").0.unwrap();
         b.label = "spare-ecm".into();
         assert!(save_in(&lib.0, &mut b).is_err());
-        assert!(!lib.0.join("spare-ecm").exists());
+        let names: Vec<_> = std::fs::read_dir(&lib.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Spare-ECM"]);
     }
 
     /// ICA-194: what a bench session prints and keeps has every VIN masked, wherever it stands; other runs of letters
