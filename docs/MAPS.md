@@ -44,6 +44,25 @@ the breakpoints must be the map's, all or a run of them in order found in one pl
 breakpoint can hold a short run twice: give more of it); a file whose axes are not the map's is refused with both
 lists.
 
+**A map from another image.** A map can be copied from another tune, a version, or another version of the same computer:
+
+```sh
+icarus set IMAGE.bin FILE.xdf "Spark" --from-image OTHER.bin --dry-run                  # what it would do, nothing written
+icarus set IMAGE.bin FILE.xdf "Spark" --from-image OTHER.bin                            # theirs, read at my breakpoints
+icarus set IMAGE.bin FILE.xdf "Spark" --from-image OTHER.bin --with-axes                # their breakpoints come too
+icarus set IMAGE.bin FILE.xdf "Spark" --from-image OTHER.bin --from-def OTHER.xdf --from-map "Ignition"
+```
+
+In the window it is "Copy this map from another image" under the map: theirs, mine, the result and the difference are shown
+before anything changes, and the copy is one edit to undo. With the same breakpoints the values go over cell for cell.
+Where they differ, theirs are read at mine (a straight line between their breakpoints); a cell outside their range takes the
+value at its edge and is marked. With its axes, their breakpoints are written over mine, and the other tables that read them
+are named. A value past what my table takes is held at its limit, with both numbers said. Maps or axes in different units,
+and a map whose values rest on an open check, are refused. `--rows` and `--cols` (or the cells chosen in the window) copy
+only those.
+
+`--dry-run` works with every `icarus set`.
+
 **Units.** Map values are shown in the units setting, as live data is: the window's Imperial or Metric (gear page), and
 for the command `ICARUS_UNITS=us|metric`, else the system's custom. With Imperial, a map kept in °C or km/h (and km,
 L/h, Nm) shows °F or mph, and so do its stored axes. A pressure is converted only when the definition says absolute or
