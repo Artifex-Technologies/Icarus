@@ -314,8 +314,7 @@ pub fn is_fixed29_request(id: u32) -> bool {
 impl ModuleAddr {
     pub fn rx(&self) -> u32 {
         self.rx.unwrap_or(if self.tx > 0x7FF {
-            // 18DA<module><tester> is answered from 18DA<tester><module>
-            (self.tx & 0xFFFF_0000) | ((self.tx & 0xFF) << 8) | ((self.tx >> 8) & 0xFF)
+            wide_rx(self.tx)
         } else {
             // on BMW's tester ID the module's address says where it answers
             match self.ext {
@@ -434,12 +433,15 @@ const BUILTIN: &[(&str, &str)] = &[
 
 /// Why `tx`/`rx` are not a module's CAN IDs, if they are not: both 11-bit (up to 7FF), or both 29-bit written with all
 /// eight digits (01000000-1FFFFFFF: a 29-bit ID's top byte is its priority, 18 in 18DAxxF1, so a shorter number is a
-/// mistyped 11-bit ID), and a 29-bit request outside ISO 15765-4's 18DAxxF1 form names its answer ID.
+/// mistyped 11-bit ID), and a 29-bit request whose answer ID does not follow from it (`wide_rx`) names it.
 fn ids_refused(m: &ModuleAddr) -> Option<String> {
     let wide = |id: u32| (0x0100_0000..=0x1FFF_FFFF).contains(&id);
     let ok = match (m.tx, m.rx()) {
         (t, r) if t <= 0x7FF && r <= 0x7FF => true,
-        (t, r) if wide(t) && wide(r) => m.rx.is_some() || is_fixed29_request(t),
+        (t, r) if wide(t) && wide(r) => {
+            // (GM's, VW's and Volvo's forms are known too: `wide_rx`)
+            m.rx.is_some() || is_fixed29_request(t) || matches!(t >> 16, 0x14DA | 0x17FC | 0x1DD0)
+        }
         _ => false,
     };
     (!ok).then(|| {
@@ -1617,6 +1619,19 @@ pub fn named(p: &Profile) -> Vec<ModuleAddr> {
         .collect()
 }
 
+/// Where a module asked on the 29-bit ID `tx` answers from: 18DA<module><tester> from 18DA<tester><module>, GM's 14DA from
+/// 142A the same way, VW's 17FC00xx from 17FE00xx, and Volvo's 1DD0 and a module's number from 1C000E80 with that number
+/// 13 bits up (each pair in OBDb's Volvo sets is so: 1DD01635 and 1EC6AE80).
+pub fn wide_rx(tx: u32) -> u32 {
+    let swapped = ((tx & 0xFF) << 8) | ((tx >> 8) & 0xFF);
+    match tx >> 16 {
+        0x14DA => 0x142A_0000 | swapped,
+        0x17FC => 0x17FE_0000 | (tx & 0xFFFF),
+        0x1DD0 => 0x1C00_0E80 | (tx & 0xFFFF) << 13,
+        _ => (tx & 0xFFFF_0000) | swapped,
+    }
+}
+
 /// OBD-II's own modules on 11-bit CAN: 7E0-7E7.
 fn obd_range() -> Vec<ModuleAddr> {
     (0..8u32)
@@ -2133,10 +2148,12 @@ mod tests {
     fn twenty_nine_bit_ids_and_ranges_in_a_profile() {
         let p = |t: &str| parse("x", "a file", &format!("name = \"x\"\n{t}"));
         let m = |t: &str| p(t).map(|p| p.modules[0].clone());
-        // 18DAxxF1 answers from 18DAF1xx unless given; other 29-bit forms name their answer
+        // 18DAxxF1 answers from 18DAF1xx unless given; a 29-bit form Icarus does not know names its answer
         let honda = m("[[module]]\ntx = 0x18DA30F1\nname = \"EPS\"\n").unwrap();
         assert_eq!((honda.rx(), honda.is_29bit()), (0x18DA_F130, true));
-        assert!(m("[[module]]\ntx = 0x17FC0076\nname = \"VW\"\n").is_err());
+        assert!(m("[[module]]\ntx = 0x1ABC0076\nname = \"odd\"\n").is_err());
+        let vw = m("[[module]]\ntx = 0x17FC0076\nname = \"VW\"\n").unwrap();
+        assert_eq!(vw.rx(), 0x17FE_0076, "a form Icarus knows");
         let vw = m("[[module]]\ntx = 0x17FC0076\nrx = 0x17FE0076\nname = \"VW\"\n").unwrap();
         assert_eq!(vw.rx(), 0x17FE_0076);
         // a short number above 7FF is a mistyped 11-bit ID, and widths do not mix
@@ -2220,7 +2237,14 @@ mod tests {
                 (0x18DA_2BF1, 0x18DA_F12B),
                 (0x18DA_30F1, 0x18DA_F130),
                 (0x18DA_B0F1, 0x18DA_F1B0),
-                (0x18DA_B5F1, 0x18DA_F1B5)
+                (0x18DA_B5F1, 0x18DA_F1B5),
+                (0x18DA_11F1, 0x18DA_F111),
+                (0x18DA_0EF1, 0x18DA_F10E),
+                (0x18DA_1DF1, 0x18DA_F11D),
+                (0x18DA_01F1, 0x18DA_F101),
+                (0x18DA_26F1, 0x18DA_F126),
+                (0x18DA_2AF1, 0x18DA_F12A),
+                (0x18DA_60F1, 0x18DA_F160),
             ]
         );
         // a 29-bit module request ID must be 18DAxxF1 (the broadcast 18DB33F1 and the answers 18DAF1xx are not)

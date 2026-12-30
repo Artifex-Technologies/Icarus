@@ -298,6 +298,11 @@ const SRS_CAN: &[(u32, u32)] = &[
 /// Fenced by request ID on the makes whose profile names it an airbag module, and wherever the make is not known; by those
 /// two answer IDs on every make (`moddata::Gates`).
 pub(crate) const SHARED_CAN: &[u32] = &[0x744];
+/// Pairs of the airbag list that are another module's on some makes: 7D2 is Hyundai's and Kia's airbag module and Toyota's
+/// hybrid computer (opendbc's Toyota firmware queries, where the airbag module is 780). Data reads go there only on a make
+/// whose own profile names that other module, with the vehicle's make known (`moddata::Gates`); nothing that writes, tests
+/// or clears ever does.
+pub(crate) const ELSEWHERE_CAN: &[(u32, u32)] = &[(0x7D2, 0x7DA)];
 /// Airbag modules on K-line, by address byte: none confirmed by a public source yet, so a K-line module whose kind is not
 /// known gets identity only (`moddata::Gates::unknown_kind`).
 const SRS_KLINE: &[u8] = &[];

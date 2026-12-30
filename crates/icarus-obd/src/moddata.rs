@@ -296,6 +296,9 @@ pub struct Gates {
     /// own file says.
     airbag_tx: BTreeSet<(u32, Option<u8>)>,
     airbag_rx: BTreeSet<u32>,
+    /// Request IDs of the airbag list that the make's own profile names another module at (`not_airbag`): the set's make
+    /// and the vehicle's.
+    elsewhere: BTreeSet<u32>,
     /// The make is known (the set's and the vehicle's): a file's reads may go to the OBD-II computers (`obd_computer`).
     make_known: bool,
     /// Addresses (request ID, extended address) the vehicle's profile names as a chassis or driver-assist module (with
@@ -514,6 +517,15 @@ pub fn is_airbag(m: &ModuleHead) -> bool {
     }
 }
 
+/// Whether a profile names a module at an ID of the airbag list that is another module on its make
+/// (`actuator::ELSEWHERE_CAN`), by a name and kind that are not an airbag module's.
+fn not_airbag(a: &crate::vehicles::ModuleAddr) -> bool {
+    use crate::actuator::{airbag_name, ELSEWHERE_CAN};
+    a.ext.is_none()
+        && ELSEWHERE_CAN.contains(&(a.tx, a.rx()))
+        && !airbag_name(&format!("{} {}", a.name, a.kind))
+}
+
 impl Gates {
     /// The gates for a set of `make` (a vehicle profile's id; "" when the set names none).
     pub fn new(profiles: &[Profile], modules: &[ModuleDef], make: &str) -> Gates {
@@ -529,7 +541,9 @@ impl Gates {
             .find(|p| !make.is_empty() && p.id.eq_ignore_ascii_case(make));
         // by its request ID (11- or 29-bit), its answer ID, or its name
         let airbag = |a: &crate::vehicles::ModuleAddr| {
-            crate::actuator::is_airbag(a.tx, &a.name) || crate::actuator::is_airbag(a.rx(), "")
+            !not_airbag(a)
+                && (crate::actuator::is_airbag(a.tx, &a.name)
+                    || crate::actuator::is_airbag(a.rx(), ""))
         };
         let caution = match profile {
             None => Some(if make.is_empty() {
@@ -564,6 +578,15 @@ impl Gates {
         };
         Gates {
             skips,
+            elsewhere: profile
+                .map(|p| {
+                    p.modules
+                        .iter()
+                        .filter(|a| not_airbag(a))
+                        .map(|a| a.tx)
+                        .collect()
+                })
+                .unwrap_or_default(),
             make_known: profile.is_some(),
             chassis_at,
             fence: crate::fence::Fence::of(profiles),
@@ -630,6 +653,11 @@ impl Gates {
                 g.airbag_tx.extend(other.airbag_tx);
                 g.skips.extend(other.skips);
                 g.make_known &= other.make_known;
+                g.elsewhere = g
+                    .elsewhere
+                    .intersection(&other.elsewhere)
+                    .copied()
+                    .collect();
                 g.named = g.named.intersection(&other.named).copied().collect();
                 g.named_behind = g
                     .named_behind
@@ -648,6 +676,7 @@ impl Gates {
                 }
                 g.airbag_tx = Gates::new(profiles, &[], "").airbag_tx;
                 g.make_known = false;
+                g.elsewhere.clear();
                 g.named.clear();
                 g.named_behind.clear();
                 for (k, v) in chassis_named(profiles) {
@@ -724,6 +753,16 @@ impl Gates {
     /// Whether `h` is an airbag or occupant module: by its own file (`is_airbag`), or at an address a vehicle profile
     /// names as one.
     pub fn is_airbag(&self, h: &ModuleHead) -> bool {
+        use crate::actuator::{airbag_name, ELSEWHERE_CAN};
+        // on this make another module's ID (Toyota's hybrid computer at 7D2), unless its own file says airbag
+        let elsewhere = h.ids == Ids::Can11
+            && h.ext.is_none()
+            && self.elsewhere.contains(&h.tx)
+            && ELSEWHERE_CAN.contains(&(h.tx, h.rx()))
+            && !airbag_name(&format!("{} {}", h.name, h.kind));
+        if elsewhere {
+            return false; // (Hyundai's profile names it an airbag module, as the list does)
+        }
         if is_airbag(h) {
             return true;
         }
@@ -846,7 +885,8 @@ impl Gates {
             header_byte: None,
         };
         let gates = Gates::for_make(profiles, make);
-        if gates.is_airbag(&head) {
+        // (a write keeps off every ID of the airbag list, on every make)
+        if is_airbag(&head) || gates.is_airbag(&head) {
             return Some(Caution::Airbag);
         }
         gates.unknown_kind(&head).map(Caution::Unknown)
@@ -973,7 +1013,7 @@ impl Gates {
 
 /// Whether a 29-bit module's request and answer IDs are a pair that reaches one module and no more (ICA-304): ISO
 /// 15765-4's 18DAxxF1 answered from 18DAF1xx, GM's 14DAxxF1 from 142AF1xx, VW's 17FC00xx from 17FE00xx, Volvo's 1DD0xxxx
-/// from 1ECxxxxx-1F4xxxxx. A bus's own broadcasts are 29-bit IDs too (J1939's), so any other shape gets no request.
+/// as `vehicles::wide_rx` has it. A bus's own broadcasts are 29-bit IDs too (J1939's), so any other shape gets no request.
 fn one_wide_module(h: &ModuleHead) -> bool {
     let (tx, rx) = (h.tx, h.rx());
     let module = tx >> 8 & 0xFF;
@@ -984,7 +1024,7 @@ fn one_wide_module(h: &ModuleHead) -> bool {
             0x18DA => one && rx == 0x18DA_F100 | module,
             0x14DA => one && rx == 0x142A_F100 | module,
             0x17FC => module == 0 && rx == 0x17FE_0000 | (tx & 0xFF),
-            0x1DD0 => (0x1EC0_0000..0x1F50_0000).contains(&rx),
+            0x1DD0 => rx == crate::vehicles::wide_rx(tx),
             _ => false,
         }
 }
@@ -1173,7 +1213,8 @@ fn whole_refusals(modules: &[ModuleDef], gates: &Gates) -> Vec<Option<String>> {
                     m.module.rx()
                 ))
             } else {
-                if ext.is_none() {
+                // (a 29-bit pair of IDs that is no module's is refused for that, and does not keep the right one out)
+                if ext.is_none() && (m.module.ids != Ids::Can29 || one_wide_module(&m.module)) {
                     first.entry(id).or_insert(m.module.rx());
                 }
                 None
@@ -4474,7 +4515,7 @@ mod tests {
         for (tx, rx, kind) in [
             (0x18DA_53F1, 0x18DA_F153, "body"), // Honda's airbag module, by its address
             (0x18DA_10F1, 0x18DA_F110, "airbag"), // by its kind
-            (0x18DA_10F1, 0x18DA_F110, ""),     // not known
+            (0x18DA_42F1, 0x18DA_F142, ""),     // not known
             (0x18DA_10F1, 0x18DA_F111, "engine"), // another module's answer
             (0x18DB_33F1, 0x18DA_F110, "engine"), // the broadcast
             (0x18DA_F110, 0x18DA_10F1, "engine"), // an answer ID
@@ -5777,6 +5818,78 @@ mod tests {
                 "{ext:02X}: {o:?}"
             );
             assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+
+    /// ICA-294: 7D2 is Hyundai's airbag module and Toyota's hybrid computer: read on a Toyota, fenced on every other make, on
+    /// a Toyota's set used on another car, where the make is not known, where its file says airbag, and for every write.
+    #[test]
+    fn toyotas_hybrid_computer_is_read_where_hyundai_has_its_airbags() {
+        let profiles = crate::vehicles::builtin();
+        let why = |set: &str, vehicle: Option<&str>, extra: &str| {
+            let m = module("0x7D2", extra);
+            Gates::for_vehicle(&profiles, std::slice::from_ref(&m), set, vehicle).module_refused(&m)
+        };
+        assert_eq!(why("toyota", Some("toyota"), ""), None);
+        let fenced = Some("airbag module: identity only".to_string());
+        for (set, vehicle, extra) in [
+            ("hyundai-kia", Some("hyundai-kia"), ""),
+            ("toyota", Some("hyundai-kia"), ""),
+            ("hyundai-kia", Some("toyota"), ""),
+            ("toyota", None, ""),
+            ("", None, ""),
+            ("toyota", Some("toyota"), "kind = \"airbag\""),
+        ] {
+            assert_eq!(
+                why(set, vehicle, extra),
+                fenced,
+                "{set} on {vehicle:?} {extra}"
+            );
+        }
+        assert_eq!(
+            Gates::write_caution(&profiles, Some("toyota"), 0x7D2, 0x7DA),
+            Some(Caution::Airbag)
+        );
+    }
+
+    /// ICA-294: each make's 29-bit modules are named, their answer IDs worked out, and the airbag module and the body
+    /// computers that hold the keys get no data read.
+    #[test]
+    fn wide_modules_are_named_by_make() {
+        let profiles = crate::vehicles::builtin();
+        for (tx, rx) in [
+            (0x18DA_10F1, 0x18DA_F110),
+            (0x14DA_11F1, 0x142A_F111),
+            (0x17FC_007B, 0x17FE_007B),
+            (0x1DD0_1635, 0x1EC6_AE80),
+            (0x1DD0_1801, 0x1F00_2E80),
+            (0x1DD0_1A11, 0x1F42_2E80),
+        ] {
+            assert_eq!(crate::vehicles::wide_rx(tx), rx, "{tx:X}");
+        }
+        for (make, tx, open) in [
+            ("vw-audi", 0x17FC_007B, true),
+            ("vw-audi", 0x17FC_0011, false),
+            ("gm", 0x14DA_11F1, true),
+            ("gm", 0x14DA_40F1, false),
+            ("volvo", 0x1DD0_1635, true),
+            ("volvo", 0x1DD0_1C01, false), // the airbag module
+            ("volvo", 0x1DD0_1A01, false), // the central module, which handles the keys
+            ("honda", 0x18DA_60F1, true),
+            ("honda", 0x18DA_53F1, false),
+            ("renault", 0x18DA_DBF1, true),
+        ] {
+            let m = md::parse_module(
+                &format!(
+                    "format = 1\n[module]\nname = \"module\"\ntx = {tx:#X}\nrx = {:#X}\nids = \"can29\"\n",
+                    crate::vehicles::wide_rx(tx)
+                ),
+                "t",
+            )
+            .unwrap();
+            let why = Gates::for_vehicle(&profiles, std::slice::from_ref(&m), make, Some(make))
+                .module_refused(&m);
+            assert_eq!(why.is_none(), open, "{make} {tx:X}: {why:?}");
         }
     }
 }

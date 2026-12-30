@@ -1,5 +1,72 @@
 name = "Renault / Dacia"
 wmi = ["VF1", "UU1"]
 makes = ["Renault", "Dacia"]
-notes = """Only the OBD-II side is listed so far; --sweep finds the rest. No airbag module is named, so a module whose kind is not
-known gets its identity read and nothing else. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+answers_shared = true
+notes = """Most 11-bit modules answer 20 (hex) above their request ID. The body computer (745) also handles the keys, so it is not
+named and gets its identity read and nothing else, as any module whose kind is not known. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+
+[[module]]
+tx = 0x18DA15F1
+name = "engine (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA2DF1
+name = "ABS / stability control (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DADAF1
+name = "electric vehicle control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DADBF1
+name = "traction battery"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DADDF1
+name = "on-board charger"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DADFF1
+name = "inverter"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x740
+rx = 0x760
+name = "ABS / stability control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x742
+rx = 0x762
+name = "power steering"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x743
+rx = 0x763
+name = "instrument cluster"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x744
+rx = 0x764
+name = "climate control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x748
+rx = 0x768
+name = "four-wheel drive"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x792
+rx = 0x793
+name = "charger"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"

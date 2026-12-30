@@ -1,5 +1,36 @@
 name = "Suzuki"
 wmi = ["JS2", "JS3", "JS4", "JSA", "2S2", "2S3", "5Z6", "KL5", "TSM"]
 makes = ["Suzuki"]
-notes = """Only the OBD-II side is listed so far; --sweep finds the rest. No airbag module is named, so a module whose kind is not
+answers_shared = true
+notes = """Some modules are listed, from what OBDb reads there; --sweep finds the rest. No airbag module is named, so a module whose kind is not
 known gets its identity read and nothing else. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+
+[[module]]
+tx = 0x700
+name = "engine (UDS)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x745
+name = "charging control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x747
+name = "hybrid battery"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x7B0
+name = "ABS / stability control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x7C4
+name = "air conditioning"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x7D2
+name = "hybrid control"
+source = "OBDb's sets for this make read the values of Toyota's hybrid computer there, on the models built with Toyota; not yet seen by Icarus"

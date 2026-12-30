@@ -46,3 +46,41 @@ tx = 0x79B
 rx = 0x7BB
 name = "traction battery (LBC)"
 source = "the Nissan Leaf CAN bus messages README, github.com/dalathegreat/leaf_can_bus_messages (its module table); not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA15F1
+name = "engine (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA2DF1
+name = "ABS / stability control (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DADAF1
+name = "electric vehicle control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DADBF1
+name = "traction battery (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x748
+rx = 0x768
+name = "all-wheel drive"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x723
+rx = 0x733
+name = "front radar"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x758
+rx = 0x778
+name = "tire pressure"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
