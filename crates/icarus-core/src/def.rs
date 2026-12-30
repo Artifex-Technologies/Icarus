@@ -701,7 +701,7 @@ impl Definition {
     }
 
     /// Where breakpoint `index` (from 0) of the stored axis `d` sits: an axis is one row or one column of cells.
-    fn axis_cell(d: &Data, index: usize) -> Result<(usize, usize), DefError> {
+    pub(crate) fn axis_cell(d: &Data, index: usize) -> Result<(usize, usize), DefError> {
         if d.rows > 1 && d.cols > 1 {
             return Err(DefError::Bad(
                 "a stored axis is a single row or column of breakpoints".into(),
