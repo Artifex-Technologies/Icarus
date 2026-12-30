@@ -27,6 +27,7 @@ use crate::bus::Frame;
 use crate::elm::{Answer, ObdError, Protocol};
 use crate::link::{Link, Reach};
 use crate::sim::SimCar;
+use icarus_core::moddata::capture::answer_ext;
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant};
@@ -348,7 +349,12 @@ impl<F: Frames> CanLink<F> {
         self.drain()?;
         let ext = self.ext;
         self.send_message(tx, Some(rx), ext, data)?;
-        let (answers, bad) = self.gather(&|id| id == rx, Some(&|_| tx), ext, true)?;
+        let (answers, bad) = self.gather(
+            &|id| id == rx,
+            Some(&|_| tx),
+            ext.zip(answer_ext(tx, ext)),
+            true,
+        )?;
         if let Some((_, why)) = bad.into_iter().next() {
             return Err(ObdError::Garbled(why));
         }
@@ -634,7 +640,7 @@ impl<F: Frames> CanLink<F> {
         self.keep_sent(sent);
         let (mut rest, mut seq) = (&data[first..], 1u8);
         while !rest.is_empty() {
-            let (block, pause) = self.flow_control(fc_from, ext)?;
+            let (block, pause) = self.flow_control(fc_from, answer_ext(to, ext))?;
             let mut n = 0;
             while !rest.is_empty() && (block == 0 || n < block) {
                 let (cf, take) = crate::isotpfd::consecutive(seq, rest, dl, x == 1);
@@ -716,11 +722,13 @@ impl<F: Frames> CanLink<F> {
     /// With no `fc_to` (a sweep's probe, whose answer is one frame) a first frame is taken as it is, the start of a longer
     /// message (its bytes after the length, so the scan's guard sees what kind of message it is), with no flow control, so
     /// nothing is sent into another sender's conversation; its consecutive frames are passed over.
+    ///
+    /// `ext`: the address byte Icarus's frames begin with, and the one the answers do (`answer_ext`).
     fn gather(
         &mut self,
         from: &dyn Fn(u32) -> bool,
         fc_to: Option<&dyn Fn(u32) -> u32>,
-        ext: Option<u8>,
+        ext: Option<(u8, u8)>,
         one: bool,
     ) -> Result<Gathered, ObdError> {
         struct Open {
@@ -752,7 +760,7 @@ impl<F: Frames> CanLink<F> {
                 continue;
             }
             let id = f.id;
-            let Some(d) = Self::payload(&f, id, ext) else {
+            let Some(d) = Self::payload(&f, id, ext.map(|e| e.1)) else {
                 continue;
             };
             let Some(&pci) = d.first() else { continue };
@@ -811,7 +819,7 @@ impl<F: Frames> CanLink<F> {
                             next: 1,
                         });
                         if let Some(fc_to) = fc_to {
-                            self.out(fc_to(id), ext, &[0x30, 0x00, 0x00])?;
+                            self.out(fc_to(id), ext.map(|e| e.0), &[0x30, 0x00, 0x00])?;
                         }
                         None
                     }
@@ -1197,7 +1205,7 @@ impl SimBus {
                 } else {
                     from - 8
                 };
-                self.held.push((fc_on, x, frames));
+                self.held.push((fc_on, ext, frames));
             }
         }
     }
@@ -1206,8 +1214,9 @@ impl SimBus {
     fn flow_control(&mut self, to: u32, ext: Option<u8>) {
         let from = match self.timed.as_ref().filter(|t| t.tx == to) {
             Some(t) => t.rx,
-            None => self.car.answer_id_of(to),
+            None => self.car.answer_id_of(to, ext),
         };
+        let ext = answer_ext(to, ext);
         for _ in 0..self.waits {
             self.out.extend(Self::control(from, ext, 0x31, 0, 0));
         }
@@ -2442,5 +2451,22 @@ mod tests {
         assert!(id.contains(&("part number", "89661-ICARUS".to_string())));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         car.join().unwrap().unwrap();
+    }
+
+    /// ICA-305: a BMW's engine computer (6F1.12), a value in one frame and one in several, over a CAN interface: every frame sent, flow control included, begins with the module's address.
+    #[test]
+    fn a_bmw_engine_is_read_over_can() {
+        let mut l = link(SimCar::bmw());
+        crate::sim::reads_as_a_bmw(&mut l);
+        let frames = sent(&mut l);
+        let to_modules: Vec<&Frame> = frames.iter().filter(|f| f.id == 0x6F1).collect();
+        assert!(!to_modules.is_empty());
+        assert!(
+            to_modules
+                .iter()
+                .all(|f| matches!(f.data[0], 0x12 | 0x18 | 0x5D)),
+            "{to_modules:?}"
+        );
+        assert!(to_modules.iter().any(|f| f.data[1] == 0x30), "flow control");
     }
 }

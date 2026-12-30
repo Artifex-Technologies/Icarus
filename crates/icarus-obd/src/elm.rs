@@ -6,6 +6,7 @@
 
 use crate::link::Bus;
 use crate::port::Port;
+use icarus_core::moddata::capture::answer_ext;
 use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
@@ -709,7 +710,7 @@ pub struct Elm {
     /// body modules behind 750), and the one the adapter is set to (`ATCEA`), which follows it before each request (None:
     /// not known, after a switch of bus, so it is said again).
     want_ext: Option<u8>,
-    ext: Option<Option<u8>>,
+    ext: Option<Option<(u8, u8)>>,
     /// The bus `request_to` uses from now on (`set_bus`), and the one the adapter is on (None: not known, after a switch
     /// that failed), which follows it before each request; broadcasts and watching always go on the main bus.
     want_bus: Bus,
@@ -1840,7 +1841,7 @@ impl Elm {
         let (wide, long) = self.sendable(tx, rx, data)?;
         self.bus_to(self.want_bus)?;
         self.format_frames()?;
-        self.ext_to(self.want_ext)?;
+        self.ext_to(self.want_ext.zip(answer_ext(tx, self.want_ext)))?;
         if self.target != Some((tx, rx)) {
             let cmds = header_commands(Some((tx, rx)), wide, self.want_ext);
             // unknown until all are taken: a header switch refused halfway (ATSH701 taken, ATCRA709 not) must not leave the
@@ -1873,9 +1874,10 @@ impl Elm {
             .behind
             .remove(&key)
             .filter(|_| self.behind_misses < COUNT_MISSES);
-        let r = self
-            .request_lines_counted(data, count)
-            .and_then(|l| parse_lines_ext(&strip_ext(&l, a, self.protocol), self.protocol));
+        let r = self.request_lines_counted(data, count).and_then(|l| {
+            let first = answer_ext(tx, Some(a)).unwrap_or(a);
+            parse_lines_ext(&strip_ext(&l, first, self.protocol), self.protocol)
+        });
         match &r {
             Ok(answers) => {
                 if count.is_some() {
@@ -1912,7 +1914,7 @@ impl Elm {
     }
 
     /// Puts the adapter's extended addressing where a request needs it (`ext_commands`).
-    fn ext_to(&mut self, want: Option<u8>) -> Result<(), ObdError> {
+    fn ext_to(&mut self, want: Option<(u8, u8)>) -> Result<(), ObdError> {
         if self.ext != Some(want) {
             // unknown until it is taken (as the header)
             self.ext = None;
@@ -2510,18 +2512,20 @@ pub fn header_commands(target: Option<(u32, u32)>, can29: bool, ext: Option<u8>)
     }
 }
 
-/// The commands that set the adapter for a module behind a gateway (`want`: its address byte), or back:
+/// The commands that set the adapter for a module behind a gateway (`want`: its address byte, and the one
+/// its answers begin with, `answer_ext`), or back:
 /// - `ATCEA hh`, extended addressing: the byte goes first in each frame the adapter sends;
 /// - `ATTA hh`, the tester address: with extended addressing on, the adapter passes on only the frames that have this byte
 ///   first (the ELM327 data sheet, under CEA), F1 unless said. Toyota's modules put their own address there, so without
-///   this every answer they gave was dropped (seen on my truck with an OBDLink EX, 2026-12-23: ICA-268, A2);
+///   this every answer they gave was dropped (seen on my truck with an OBDLink EX, 2026-12-23: ICA-268, A2); BMW's put
+///   the tester's there (F1);
 /// - `ATST96` with `ATAT0`, a wait of up to 0.6 s: my truck's tire module takes 0.11 to 0.24 s to answer, the adapter gives
 ///   up after 0.2 s at most by itself, and sooner once the engine has answered in 0.05 s.
-fn ext_commands(want: Option<u8>) -> Vec<String> {
+fn ext_commands(want: Option<(u8, u8)>) -> Vec<String> {
     match want {
-        Some(a) => vec![
+        Some((a, first)) => vec![
             format!("ATCEA{a:02X}"),
-            format!("ATTA{a:02X}"),
+            format!("ATTA{first:02X}"),
             "ATST96".into(),
             "ATAT0".into(),
         ],
@@ -4191,5 +4195,31 @@ pub(crate) mod tests {
         assert_eq!(requests(&log), ["0902", "03"]);
         assert_eq!(elm.counting(), "on (0 requests carried it)");
         assert_eq!(elm.take_asked_again(), 0);
+    }
+
+    /// ICA-305: BMW's modules begin their answers with the tester's address (F1), not their own: the adapter is told so, the
+    /// flow control keeps the module's, and going between 750.40 and 6F1.40 sets it again though the byte sent is the same.
+    #[test]
+    fn a_bmw_engine_is_read_over_an_adapter() {
+        use crate::sim::recording::Recorder;
+        let (port, sent) = Recorder::new(SimCar::bmw());
+        let mut elm = Elm::connect(Box::new(port)).unwrap();
+        crate::sim::reads_as_a_bmw(&mut elm);
+        let mut ask = |ext: u8, tx: u32, rx: u32| {
+            sent.lock().unwrap().clear();
+            elm.set_ext(Some(ext));
+            let a = elm.request_to(tx, rx, &[0x22, 0xF1, 0x87]);
+            (a, sent.lock().unwrap().join(" ").replace('\r', ""))
+        };
+        let (_, log) = ask(0x40, 0x750, 0x758);
+        assert!(log.contains("ATTA40"), "{log}");
+        let (a, log) = ask(0x40, 0x6F1, 0x640);
+        assert!(a.unwrap()[0].data.ends_with(b"ICARUS-BMW-FEM"));
+        assert!(
+            log.contains("ATCEA40 ATTAF1") && log.contains("ATFCSD40300000"),
+            "{log}"
+        );
+        let (_, log) = ask(0x40, 0x750, 0x758);
+        assert!(log.contains("ATTA40"), "{log}");
     }
 }

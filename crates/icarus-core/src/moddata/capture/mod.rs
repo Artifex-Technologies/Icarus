@@ -181,6 +181,12 @@ pub fn is_bmw(ids: Ids, tx: u32, ext: Option<u8>) -> bool {
     ids == Ids::Can11 && tx == BMW_TESTER && ext.is_some()
 }
 
+/// The address byte that comes first in an answer to a request on `tx` with the address byte `ext`: BMW's modules put the
+/// tester's address there (F1), every other gateway's module its own.
+pub fn answer_ext(tx: u32, ext: Option<u8>) -> Option<u8> {
+    ext.map(|a| if tx == BMW_TESTER { 0xF1 } else { a })
+}
+
 /// BMW's addresses that every module hears: DF (UDS, the F-series on) and EF (KWP2000, the E-series).
 pub fn bmw_every_module(ext: u8) -> bool {
     matches!(ext, 0xDF | 0xEF)

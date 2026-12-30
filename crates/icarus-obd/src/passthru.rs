@@ -13,6 +13,7 @@ use crate::elm::{Answer, ObdError, Protocol};
 use crate::link::Link;
 use crate::port::J2534Device;
 use crate::sim::SimCar;
+use icarus_core::moddata::capture::answer_ext;
 use std::time::{Duration, Instant};
 
 /// The link to the vehicle through the J2534 device `dev` names (`--adapter openport`, `sim:j2534`): ISO 15765 at
@@ -171,7 +172,8 @@ pub trait PassThru {
         }
     }
     /// `flow_control` for ISO 15765 with extended addressing (ISO15765_ADDR_TYPE): the address byte `ext` follows the ID in
-    /// the filter's mask, pattern and flow control. A device that cannot refuses it.
+    /// the filter's flow control, and the one the answers begin with (`answer_ext`) in its pattern. A device that cannot
+    /// refuses it.
     fn flow_control_ext(
         &mut self,
         channel: u32,
@@ -484,7 +486,7 @@ impl<D: PassThru> PassThruLink<D> {
                 continue;
             }
             // extended addressing: the module's address byte first, which is taken off; another's is not an answer
-            if let Some(a) = self.ext {
+            if let Some(a) = answer_ext(to, self.ext) {
                 if m.data.first() != Some(&a) {
                     continue;
                 }
@@ -630,8 +632,8 @@ impl<D: PassThru> Link for PassThruLink<D> {
 pub struct SimPassThru {
     car: SimCar,
     channel: Option<u32>,
-    /// rx IDs with a filter.
-    filters: Vec<u32>,
+    /// rx IDs with a filter, each with the address byte its answers begin with, if any.
+    filters: Vec<(u32, Option<u8>)>,
     inbox: std::collections::VecDeque<PassThruMsg>,
     /// Every message written to the device, for the tests to look at.
     pub sent: Vec<PassThruMsg>,
@@ -699,9 +701,19 @@ impl PassThru for SimPassThru {
         Ok(())
     }
 
-    fn flow_control(&mut self, channel: u32, _tx: u32, rx: u32) -> Result<u32, ObdError> {
+    fn flow_control(&mut self, channel: u32, tx: u32, rx: u32) -> Result<u32, ObdError> {
+        self.flow_control_ext(channel, tx, rx, None)
+    }
+
+    fn flow_control_ext(
+        &mut self,
+        channel: u32,
+        tx: u32,
+        rx: u32,
+        ext: Option<u8>,
+    ) -> Result<u32, ObdError> {
         self.open(channel)?;
-        self.filters.push(rx);
+        self.filters.push((rx, answer_ext(tx, ext)));
         Ok(self.filters.len() as u32)
     }
 
@@ -715,6 +727,16 @@ impl PassThru for SimPassThru {
         self.sent.push(msg.clone());
         if let Some(t) = self.timed.as_mut().filter(|t| t.tx == msg.id) {
             t.request(&msg.data);
+            return Ok(());
+        }
+        if msg.ext.is_some() {
+            for (id, ext, data) in self.car.can_answers(msg.id, msg.ext, &msg.data) {
+                if self.filters.contains(&(id, ext)) {
+                    // (as a device gives it: the address byte first in the data)
+                    let data = ext.into_iter().chain(data).collect();
+                    self.inbox.push_back(PassThruMsg::new(id, data));
+                }
+            }
             return Ok(());
         }
         let answers: Vec<(u32, Vec<u8>)> = if msg.id == OBD_FUNCTIONAL {
@@ -731,7 +753,7 @@ impl PassThru for SimPassThru {
                 .collect()
         };
         for (id, data) in answers {
-            if self.filters.contains(&id) {
+            if self.filters.contains(&(id, None)) {
                 self.inbox.push_back(PassThruMsg::new(id, data));
             }
         }
@@ -744,7 +766,7 @@ impl PassThru for SimPassThru {
             return Ok(Some(m));
         }
         match self.timed.as_mut() {
-            Some(t) if self.filters.contains(&t.rx) => Ok(t
+            Some(t) if self.filters.contains(&(t.rx, None)) => Ok(t
                 .next(timeout)
                 .map(|(_, data)| PassThruMsg::new(t.rx, data))),
             _ => Ok(None),
@@ -821,5 +843,12 @@ mod tests {
             l.request_to(0x800, 0x808, &[0x3E, 0x00]).is_err(),
             "29-bit IDs are refused"
         );
+    }
+
+    /// ICA-305: a BMW's engine computer (6F1.12), a value in one frame and one in several, over a J2534 device.
+    #[test]
+    fn a_bmw_engine_is_read_over_j2534() {
+        let mut l = PassThruLink::connect(SimPassThru::new(SimCar::bmw())).unwrap();
+        crate::sim::reads_as_a_bmw(&mut l);
     }
 }

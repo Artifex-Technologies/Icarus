@@ -1494,7 +1494,7 @@ services 21 and 22 only, built by Icarus from the identifier (files carry no raw
 identification, which is kept for a later build and never sent today); never on 7DF or any answer ID; airbag and occupant
 modules identity only, and so immobilizer, smart-key, certification, power-source and steering-lock modules (by their file's `kind` or name, or an
 address a vehicle profile or another set's file gives that kind, 29-bit IDs included), and on a make whose profile names
-no airbag module (GM, Nissan, Stellantis, BMW... today; Honda's names only its 29-bit one), a module of unknown kind
+no airbag module (GM, Nissan, Stellantis... today; Honda's names only its 29-bit one) or names some models' only (BMW), a module of unknown kind
 gets nothing either, and on 29-bit CAN or K-line a module of unknown kind gets nothing on any make; nor, on any make, does
 a module behind a gateway (Toyota's 750) that nothing names, which could be the smart key, until its file gives it a kind;
 a request that needs a diagnostic session is sent only inside the extended session (`10 03`), which Icarus opens only for
@@ -1508,7 +1508,8 @@ session is in the action log. `icarus obd data` does this on its first pass, and
 no session reads yet. The window, recordings and `icarus mcp` open no session. At least 50 ms between any two sends, a busy module
 slowed, a refused request, one that keeps failing or a silent module dropped. Modules behind a gateway that answer
 with their own address byte first (Toyota's 750: tire pressure 2A, as OBDb's Tacoma set has it) are read through the
-adapter's extended addressing; a gateway whose answers carry another byte (BMW's) and K-line are listed as
+adapter's extended addressing, and so are BMW's and Mini's, all asked on 6F1 by their own address and answering with the
+tester's (F1) first (tested on the simulated BMW, `--adapter sim:bmw`, not yet on a real one); K-line is listed as
 not reachable yet. A module on 29-bit CAN (Honda, VW, Volvo, GM, some Dodge) is read when its set or the make's profile says
 what it is and its address is shaped like one module's; on a vehicle whose OBD-II is on 11-bit CAN the adapter switches to
 29-bit IDs for it and back. `--adapter sim` has a set of
@@ -2369,6 +2370,7 @@ The adapter `A` is one of:
 | `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
 | `sim:j1979-2` | the simulated vehicle on OBD over UDS (SAE J1979-2): no answer to `01 00`, `22 F400` instead (see Trouble codes) |
 | `sim:subaru` | the simulated vehicle as a turbo Subaru whose engine computer answers SSM, for `icarus obd ssm` |
+| `sim:bmw` | the simulated vehicle as a BMW: its modules answer on 6F1 by their own address (12 the engine) |
 | `sim:battery=11.4[/10.8]` | the simulated vehicle with its engine off and the battery at that voltage, or falling to the second (see A low battery) |
 | `sim:diesel` | the simulated vehicle as a diesel with EGR: PIDs 2C, 2D, 69, 6B, Mode 06 MID 31 and P0401/P0404 (see EGR diagnosis) |
 | `doip:HOST[:PORT][#TARGET]` | a vehicle over Ethernet (DoIP, ISO 13400-2: newer VW and Audi, Volvo), read-only (see Vehicles over Ethernet) |
@@ -2469,8 +2471,6 @@ What a replay does not do:
 - A request longer than one CAN frame (over 7 bytes, 6 behind a gateway) can be in a recording made on a link that
   sends them (an OBDLink, a CAN interface), but the replayed adapter is a plain ELM327 that sends single frames, so
   Icarus does not ask it again on a replay.
-- Extended addressing is replayed Toyota's way (the answer under the request's address byte). BMW's, where the
-  answer carries the tester's address, is not faithful.
 
 `--record FILE` goes on a command that asks a vehicle's modules (`icarus obd ...`, `icarus record`) on a CAN link; any
 other command refuses it before it starts. It writes every request and its answers when the command ends, and Ctrl+C

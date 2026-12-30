@@ -208,14 +208,14 @@ serial identifier) is in the file. I treat one as private until I have read it.
 - A replay answers only requests the capture holds, byte for byte: several standard values asked in one request are
   not put together from answers to each asked alone, nor the other way around. Requests on K-line and J1850 are not
   replayed, and of a capture with both 11-bit and 29-bit requests only the width of its first one is. A request longer
-  than one CAN frame is not asked of a replay, and BMW-style extended addressing is not replayed faithfully.
+  than one CAN frame is not asked of a replay.
 - A replayed answer that did not name its sender (a capture made with headers off) is given the ID the adapter listened
   to, else the module's usual answer ID, and for a request to every module the engine computer's (7E8, 18DAF110).
 - Not yet tried on a real phone's log or a real bus log: the formats are read as their public descriptions give them, and
   tested on small files written for the tests.
 - Bus logs: BMW's and GM's modules (requests on 6F1 with the module's address, and on 240-24F) are kept in the set with
-  their reads, but `icarus obd data` does not reach BMW's gateway yet, and since neither make's built-in profile names an
-  airbag module, a module of either gets its reads only once its file gives it a kind (`kind = "body"`).
+  their reads. BMW's profile names the engine, the transmission and others; a BMW module it does not name, and any of GM's
+  (whose profile names no airbag module), gets its reads only once its file gives it a kind (`kind = "body"`).
 - Modules on K-line, J1850 and 29-bit CAN are imported, but `icarus obd data` does not reach them yet.
 - A Bluetooth capture that does not say who sent each packet (pcap link type 187): when the phone and the adapter cut
   their packets into fragments of the same size and both have one open, a fragment in the middle of a packet could be

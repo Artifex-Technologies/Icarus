@@ -20,6 +20,7 @@
 //! ICA-186), which has no `values`, goes in `MAKE.more` too: one in `MAKE.toml` is left out when the profiles load, and
 //! said.
 
+use icarus_core::moddata::capture::BMW_TESTER;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -316,7 +317,11 @@ impl ModuleAddr {
             // 18DA<module><tester> is answered from 18DA<tester><module>
             (self.tx & 0xFFFF_0000) | ((self.tx & 0xFF) << 8) | ((self.tx >> 8) & 0xFF)
         } else {
-            self.tx + 8
+            // on BMW's tester ID the module's address says where it answers
+            match self.ext {
+                Some(a) if self.tx == BMW_TESTER => 0x600 | u32::from(a),
+                _ => self.tx + 8,
+            }
         })
     }
 
