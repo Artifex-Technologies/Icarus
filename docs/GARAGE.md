@@ -11,6 +11,23 @@ the way back. Beside them, once made: `fuel.toml` (the [fuel log](#the-fuel-log)
 against the pump, with the fuel log) and `experiments.toml` (A/B experiments). A vehicle
 connected as a guest gets no folder ("Guest mode", below).
 
+### Taking a vehicle to another computer
+
+`icarus garage export VIN FILE` writes the vehicle's folder (reports, recordings, tunes, services, fuel) and what I told
+Icarus about it (name, details, tires, live values, its Read-Only switch) as one new file, and `icarus garage import FILE`
+brings it into the garage of another computer, byte for byte, dates included.
+
+- **`--encrypt`** asks for a passphrase, twice and unseen (`--passphrase-file FILE` takes the first line of a file). The
+  file is then of use to nobody without it, me included. **Without it the file is an ordinary `.tar.gz`** anyone can open:
+  it holds the VIN, and where I drove if a recording holds positions. The command says which of the two it wrote.
+- **Never in it:** module backups, which stay in this computer's vault, a copy of a backup's EEPROM or immobilizer area
+  lying in the folder, and links. What was left out is listed.
+- **Nothing of mine is written over.** A file that is here already with other contents stops the import before anything is
+  written, and is named; `--keep-mine` keeps mine and brings only what is missing. A name, details or tires I already gave
+  the vehicle here stay, and its Read-Only switch is only ever turned on.
+- A wrong passphrase, a damaged file and an archive that names a path outside the vehicle's folder are refused whole. A
+  guest session imports nothing.
+
 ## The Read-Only switch
 
 Each vehicle has a Read-Only switch on the Garage page (or `icarus garage read-only VIN on|off`), off by default. On, Icarus

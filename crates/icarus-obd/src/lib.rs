@@ -56,6 +56,7 @@ pub mod progecu;
 pub mod fuel;
 pub mod fuel_correction;
 pub mod garage;
+pub mod garage_move;
 pub mod gps;
 pub mod guest;
 pub mod health;
