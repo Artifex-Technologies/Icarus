@@ -2231,7 +2231,7 @@ pub(crate) mod tests {
             "bt:00:11:22:33:44:ZZ",
             "bt:00:11:22:33:44:55#0",
             "tcp:host",
-            "COM3",
+            if cfg!(windows) { "COM0" } else { "COM3" },
             "/dev/x@fast",
             "can:",
             "can:../x",

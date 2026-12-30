@@ -222,6 +222,58 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes `text` to `path` whole or not at all: into a new file beside it, flushed to the disk, then renamed over `path` and
+/// the folder flushed, so a crash or a full disk midway leaves the old file as it was. The new file's name is this call's
+/// alone (the process and a count), so two saves of one file at once, in one program or two, never write into one
+/// another's: the last one renamed is the file. It is taken away on any error.
+pub fn replace(path: &Path, text: impl AsRef<[u8]>) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let new = path.with_file_name(format!(
+        ".{name}.new-{}-{}",
+        std::process::id(),
+        SAVES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut f = File::create(&new)?;
+        f.write_all(text.as_ref())?;
+        f.sync_all()?;
+        drop(f);
+        rename_over(&new, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+        return written;
+    }
+    // the rename itself, on the disk
+    if let Some(d) = path.parent().and_then(|d| File::open(d).ok()) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// A rename over the file there. Windows refuses one for a moment while another program (a virus scanner, another save)
+/// has the file: tried again for up to half a second.
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && tries < 25 =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// A date and a time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Civil {
@@ -422,6 +474,27 @@ mod tests {
         assert_eq!(std::fs::read(&b).unwrap(), b"b");
         rename_new(&a, &c).unwrap();
         assert!(!a.exists() && c.exists());
+    }
+
+    /// Many saves of one file at once all succeed, and what is left is one of them whole, with nothing beside it.
+    #[test]
+    fn saves_at_once_do_not_meet() {
+        let d = crate::TestDir::new("platform-replace");
+        let a = d.join("list.toml");
+        let texts: Vec<String> = (0..8).map(|n| format!("{n}").repeat(20_000 + n)).collect();
+        std::thread::scope(|s| {
+            for t in &texts {
+                let a = &a;
+                s.spawn(move || {
+                    for _ in 0..10 {
+                        replace(a, t).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(texts.contains(&std::fs::read_to_string(&a).unwrap()));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        assert!(replace(&d.join("none/list.toml"), "x").is_err());
     }
 
     #[test]

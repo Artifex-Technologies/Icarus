@@ -140,12 +140,7 @@ impl Setup {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let f = dir.join(SETUP_FILE);
         let body = toml::to_string(self).map_err(|e| e.to_string())?;
-        let tmp = f.with_extension("tmp");
-        std::fs::write(
-            &tmp,
-            format!("# Icarus: what this vehicle's dyno pulls need (entered by me; pounds, square feet).\n{body}"),
-        )
-        .and_then(|_| std::fs::rename(&tmp, &f))
+        icarus_core::platform::replace(&f, format!("# Icarus: what this vehicle's dyno pulls need (entered by me; pounds, square feet).\n{body}"))
         .map_err(|e| format!("{}: {e}", f.display()))?;
         Ok(f)
     }
@@ -482,12 +477,10 @@ impl Run {
         }
         let body = toml::to_string(self).map_err(|e| e.to_string())?;
         // written whole under another name and renamed, so a failed write never leaves half a run
-        let tmp = f.with_extension("tmp");
-        std::fs::write(
-            &tmp,
+        icarus_core::platform::replace(
+            &f,
             format!("# Icarus: a rough dyno run (an estimate with a stated error band).\n{body}"),
         )
-        .and_then(|_| std::fs::rename(&tmp, &f))
         .map_err(|e| format!("{}: {e}", f.display()))?;
         Ok(f)
     }
