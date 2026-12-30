@@ -53,3 +53,13 @@ fn a_read_module_says_which_unit_it_is() {
         assert!(!ok && t.contains("refused"), "{none}: {t}");
     }
 }
+
+/// ICA-288: a file that is none is refused by the command, with a reason.
+#[test]
+fn a_file_that_is_no_update_is_refused() {
+    let t = icarus_obd::TestDir::new("headunit-file");
+    let f = t.join("17TDT0NA-EA00_1010.kwi");
+    std::fs::write(&f, "not one").unwrap();
+    let (ok, t) = icarus(&["headunit", "file", f.to_str().unwrap()]);
+    assert!(!ok && t.contains("not an update file Icarus knows"), "{t}");
+}

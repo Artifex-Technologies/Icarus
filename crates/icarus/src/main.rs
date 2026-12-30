@@ -602,6 +602,10 @@ Head units (nothing is sent to a vehicle):
                                              updated, whether owners have a tool for it, what to be careful of, each
                                              with its source. --vehicle: the units its maker lists for it. Alone: every
                                              unit Icarus knows. It is only named, never opened or changed
+  icarus headunit file FILE.kwi [--unit MODEL_ID]
+                                             what a Toyota Entune 3.0 update file is for: Model ID, version, notes, parts,
+                                             and whether its contents look encrypted; --unit: whether it is for that unit
+                                             (one for another unit ends in an error). Only looked at, never unpacked
 
 Trouble codes:
   icarus dtc CODE... [--vehicle \"2017 Toyota Tacoma 3.5L V6\"] [--make toyota]
@@ -1179,9 +1183,44 @@ impl Args {
     }
 }
 
+/// `icarus headunit file FILE [--unit MODEL_ID]` (ICA-288): what an update file holds, and whether it is for the unit. One
+/// for another unit is an error, so a script stops there.
+fn headunit_file(rest: &[String]) -> Result<(), String> {
+    use icarus_obd::unitfile;
+    let a = parse_args(rest, &["unit"])?;
+    let [file] = a.pos.as_slice() else {
+        return Err("usage: icarus headunit file FILE.kwi [--unit MODEL_ID]".into());
+    };
+    let u = unitfile::read(std::path::Path::new(file))?;
+    println!("{file}");
+    for l in unitfile::lines(&u) {
+        println!("  {l}");
+    }
+    println!("Only looked at: nothing was decrypted, unpacked, changed or run.");
+    match a.opt("unit") {
+        None => println!(
+            "Before using it, compare {} with the Model ID on the unit's own Software Update screen (--unit does it).",
+            u.model
+        ),
+        Some(m) if unitfile::fits(&u, m)? => {
+            println!("It is for {}, the unit you named.", u.model)
+        }
+        Some(m) => {
+            return Err(format!(
+                "NOT FOR THIS UNIT: the file is for {}, the unit is {m}. Do not install it",
+                u.model
+            ))
+        }
+    }
+    Ok(())
+}
+
 /// `icarus headunit [TEXT] [--vehicle "2017 Toyota Tacoma"]` (ICA-287): which head unit it is and what is known of it.
 fn cmd_headunit(rest: &[String]) -> Result<(), String> {
     use icarus_obd::headunit;
+    if rest.first().is_some_and(|w| w == "file") {
+        return headunit_file(&rest[1..]);
+    }
     let a = parse_args(rest, &["vehicle"])?;
     let show = |name: &str, u: &headunit::Unit| {
         println!("{name}");

@@ -143,6 +143,11 @@ it does not know one. When a module read on the vehicle gives such a number, the
 unit beside it, from the identity read made anyway. Icarus never opens, changes or updates a head unit. Tried on typed IDs and
 the simulated BMW only.
 
+`icarus headunit file FILE.kwi --unit 17TDT0NA-EA12` looks at a Toyota Entune 3.0 update file before it goes near the car:
+the Model ID it is for, its version, notes and parts, whether its contents look encrypted, and whether it is for that unit (one
+owner was offered another model's file). A file cut short or damaged is refused. It is only looked at: nothing is decrypted,
+unpacked, changed or run. Tried on made-up files only; the other makers' files and Toyota's older ones (15T...) are not read.
+
 ## Health check
 
 `icarus obd health --adapter A` (or the Health check card on the Vehicle page) answers "how does everything look?" in one

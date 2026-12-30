@@ -117,6 +117,7 @@ pub mod systree;
 pub mod taskrun;
 pub mod timing;
 pub mod uds;
+pub mod unitfile;
 pub mod units;
 pub mod vehicledata;
 pub mod vehicles;
