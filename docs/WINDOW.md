@@ -8,9 +8,9 @@ On the simulated truck (`sim`) and a made-up demo engine; nothing from a real ve
 
 | | |
 |:--|:--|
-| ![Vehicle](screenshots/vehicle.png) **Vehicle**: identity, codes explained with look-up and parts links, freeze frame, readiness | ![Modules](screenshots/modules.png) **Modules**: every module's identity and codes, dealer-tool style |
+| ![Vehicle](screenshots/vehicle.png) **Vehicle**: Scan my vehicle, identity, battery and protocol; codes, freeze frame and readiness follow a scan | ![Modules](screenshots/modules.png) **Modules**: every module's identity and codes, dealer-tool style |
 | ![Live data](screenshots/live.png) **Live data**: a card for each value, with its last minutes and its limits | ![Tests](screenshots/tests.png) **Tests**: actuator tests, hold to run |
-| ![Bus](screenshots/bus.png) **Bus**: every ID and changing byte; another tool's tests learned | ![Maps](screenshots/maps.png) **Maps**: a fuel table, cells another image changed outlined |
+| ![Bus](screenshots/bus.png) **Bus**: every ID and changing byte, and what is asked and answered in words | ![Maps](screenshots/maps.png) **Maps**: a spark table, cells another image changed outlined |
 | ![Tools](screenshots/tools.png) **Tools**: tires and gears, speedometer check | ![Tuning](screenshots/tuning.png) **Tuning**: live values beside the map in use, its cell marked |
 
 Maps shows, compares and edits tables (fuel, spark, limits): click a cell, type a value or step it, and save the result as a

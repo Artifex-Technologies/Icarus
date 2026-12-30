@@ -17,7 +17,7 @@ icarus-obd = { path = "../icarus-obd" }
 # turns a dependency's defaults on when any crate asks for them (Yggdrasil docs/CONTRACTS.md)
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
 # Yggdrasil's shared look (palette, title bar), from its public repository at a fixed commit
-yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "db69fd6fbda5ce67f7a44e20cfd1cb1ed80e1a18" }
+yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "c2848f4a0828e1ed4962c0df7dab4672271ce60d" }
 
 # the named pipe a second start hands its arguments over (single.rs), and the session it is named by
 [target.'cfg(windows)'.dependencies]
