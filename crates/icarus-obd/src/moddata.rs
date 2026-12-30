@@ -4307,6 +4307,43 @@ mod tests {
         );
     }
 
+    /// ICA-223: GM's airbag module (247) and its theft-deterrent module (242) are fenced whatever a file says they are, and
+    /// BMW's module 47, whose answers share 647, is not.
+    #[test]
+    fn gms_airbag_and_theft_modules_are_fenced_by_address() {
+        let profiles = crate::vehicles::builtin();
+        let why = |make: Option<&str>, tx: u32| {
+            let m = module(
+                &format!("0x{tx:03X}"),
+                &format!("rx = 0x{:03X}\nkind = \"body\"", tx + 0x400),
+            );
+            Gates::for_vehicle(&profiles, std::slice::from_ref(&m), "gm", make).module_refused(&m)
+        };
+        let airbag = Some("airbag module: identity only".to_string());
+        assert_eq!(why(Some("gm"), 0x247), airbag);
+        assert_eq!(why(None, 0x247), airbag);
+        assert_eq!(
+            why(Some("gm"), 0x242).as_deref(),
+            Some("immobilizer module: identity only")
+        );
+        assert_eq!(why(Some("gm"), 0x243), None);
+        for make in [Some("gm"), None] {
+            assert_eq!(
+                Gates::write_caution(&profiles, make, 0x247, 0x647),
+                Some(Caution::Airbag)
+            );
+        }
+        // one nothing names keeps the caution: newer cars have the airbag module elsewhere
+        assert!(matches!(
+            Gates::write_caution(&profiles, Some("gm"), 0x24A, 0x64A),
+            Some(Caution::Unknown(_))
+        ));
+        let mut bmw = module("0x6F1", "rx = 0x647\next = 0x47\ntester = 0xF1");
+        bmw.module.kind = "body".into();
+        let gates = Gates::new(&profiles, std::slice::from_ref(&bmw), "bmw");
+        assert_eq!(gates.module_refused(&bmw), None);
+    }
+
     /// ICA-294: 744 is the airbag module on Dodge and Peugeot and another module on other makes (`actuator::SHARED_CAN`).
     #[test]
     fn the_airbag_module_at_a_shared_id_is_fenced_on_its_makes_and_where_the_make_is_not_known() {
@@ -5257,16 +5294,16 @@ mod tests {
    1.200       6F1  EF 03 22 40 03 00 00 00
    1.210       612  F1 04 62 40 03 07 00 00
 ";
-        // GM: 241 and 242 read, answered on 641 and 642
+        // GM: 241 and 24A read, answered on 641 and 64A
         let gm = "\
    0.100       241  03 22 00 0C 00 00 00 00
    0.110       641  05 62 00 0C 1A F8 00 00
-   0.200       242  03 22 19 40 00 00 00 00
-   0.210       642  04 62 19 40 05 00 00 00
+   0.200       24A  03 22 19 40 00 00 00 00
+   0.210       64A  04 62 19 40 05 00 00 00
 ";
         for (make, log, want) in [
             ("bmw", bmw, ["6F1.12", "6F1.18"]),
-            ("gm", gm, ["241", "242"]),
+            ("gm", gm, ["241", "24A"]),
         ] {
             let o = Options {
                 file_name: format!("{make}.log"),
@@ -5286,7 +5323,7 @@ mod tests {
                     imp.left_out
                 );
             }
-            // GM's profile names no airbag module, so a module of unknown kind gets no request: refused for that, and not for
+            // GM's profile names the airbag module of some models only, so a module of unknown kind gets no request: refused for that, and not for
             // its ID. BMW's names the engine and the transmission, which keep theirs (ICA-305)
             let mut gated = imp.clone();
             gate_imported(&mut gated, &profiles);

@@ -15,8 +15,8 @@
 //! A module behind a gateway shares the gateway's CAN IDs, so where Icarus cannot tell the modules behind it apart (a write
 //! path, the bus learner) the whole gateway ID is fenced.
 //!
-//! One maker's address is built in: BMW's body computer (6F1.40), which a public module list names as the one that holds the
-//! car access functions (ICA-305). Every other vehicle's are written down from its own identity reads once I have confirmed
+//! Two makers' addresses are built in: BMW's body computer (6F1.40), which a public module list names as the one that holds
+//! the car access functions (ICA-305), and GM's theft-deterrent module (242; ICA-223). Every other vehicle's are written down from its own identity reads once I have confirmed
 //! them, never guessed (an unconfirmed address could fence the wrong module, or miss the right one). Until then a module behind a
 //! gateway that nothing names gets its identity read and no module data (`moddata::Gates::unknown_kind`), since it could be
 //! one of these.
@@ -39,6 +39,15 @@ pub enum Kind {
     PowerSource,
     /// The steering lock, which frees the steering for a key it knows.
     SteeringLock,
+}
+
+/// GM's theft-deterrent module, by its request ID.
+const GM_THEFT: u32 = 0x242;
+
+/// Whether other makes' modules answer from this key module's answer ID (BMW's 640 is GM's too, GM's 642 Peugeot's): it is
+/// known by its request ID alone.
+fn answers_shared(f: &Fenced) -> bool {
+    f.tx == BMW_TESTER || f.tx == GM_THEFT
 }
 
 impl Kind {
@@ -279,7 +288,7 @@ impl Fence {
         // by its request ID, which is the tester's own and no other module's
         self.modules
             .iter()
-            .find(|f| f.tx == id || (f.rx == id && f.tx != BMW_TESTER))
+            .find(|f| f.tx == id || (f.rx == id && !answers_shared(f)))
     }
 
     /// The key module at this module address, if it is one: the same request ID and address byte (a key module named at a
@@ -287,7 +296,7 @@ impl Fence {
     pub fn at(&self, tx: u32, ext: Option<u8>, rx: u32) -> Option<&Fenced> {
         self.modules.iter().find(|f| {
             (f.tx == tx && (f.ext.is_none() || f.ext == ext))
-                || (ext.is_none() && f.ext.is_none() && f.rx == rx)
+                || (ext.is_none() && f.ext.is_none() && f.rx == rx && !answers_shared(f))
         })
     }
 
@@ -477,17 +486,22 @@ mod tests {
         assert!(f.refuses(0x750, 0x758).unwrap().contains("750.5C"));
         assert!(f.refuses(0x7D5, 0x7DD).unwrap().contains("smart-key"));
         assert!(f.refuses(0x7C0, 0x7C8).is_none());
-        // the built-in profiles name one: BMW's body computer. It is known by its request ID alone: GM's 240 answers from
-        // 640 as it does, and is not it
+        // the built-in profiles name two: BMW's body computer and GM's theft module. Each is known by its request ID alone:
+        // GM's 240 answers from 640 as BMW's does, a Peugeot's 742 from 642 as GM's does, and neither is it
         let f = Fence::builtin();
         assert_eq!(
             f.modules().iter().map(Fenced::describe).collect::<Vec<_>>(),
-            ["6F1.40 (the immobilizer module)"]
+            [
+                "242 (the immobilizer module)",
+                "6F1.40 (the immobilizer module)"
+            ]
         );
         assert!(f.at(0x6F1, Some(0x40), 0x640).is_some());
         assert!(f.at(0x6F1, Some(0x12), 0x612).is_none());
         assert!(f.refuses(0x6F1, 0x612).is_some(), "a write path");
         assert!(f.on_id(0x640).is_none() && f.refuses(0x240, 0x640).is_none());
+        assert!(f.at(0x242, None, 0x642).is_some() && f.refuses(0x242, 0x642).is_some());
+        assert!(f.at(0x742, None, 0x642).is_none() && f.refuses(0x742, 0x642).is_none());
     }
 
     /// ICA-101: a setting, a service routine and an actuator test aimed at a module of each key kind are refused by its
@@ -623,7 +637,7 @@ mod tests {
             f.modules()
                 .iter()
                 .map(|m| (m.tx, m.kind))
-                .filter(|m| m.0 != BMW_TESTER)
+                .filter(|m| m.0 != BMW_TESTER && m.0 != GM_THEFT)
                 .collect::<Vec<_>>(),
             [(0x7C0, Kind::SmartKey)]
         );

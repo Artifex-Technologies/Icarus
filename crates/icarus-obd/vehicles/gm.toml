@@ -3,7 +3,10 @@ wmi = ["1G", "2G", "3G", "KL"]
 makes = ["Chevrolet", "GMC", "Buick", "Cadillac", "Pontiac", "Oldsmobile", "Saturn", "Hummer", "Geo", "Holden"]
 notes = """GM's transmission answers at 7EA (request 7E2). Its body modules use request IDs in the 240s answering 400 higher
 (640s): a scan asks each ID of that range (unchecked addresses, named by number). Many GM modules answer GM's own
-diagnostic services rather than UDS for their codes, so a module may answer without giving them."""
+diagnostic services rather than UDS for their codes, so a module may answer without giving them. The airbag module is
+named where cars on 11-bit CAN have it; newer ones may keep it elsewhere, so a module whose kind is not known gets its
+identity read and nothing else."""
+airbag_elsewhere = true
 
 [[module]]
 tx = 0x7E0
@@ -20,6 +23,46 @@ from = 0x240
 to = 0x24F
 answer_offset = 0x400
 name = "body module"
+
+# Named from a public list, on 11-bit CAN. The body computer (241) also handles the keys on some models, so it keeps its
+# number and its identity read.
+[[module]]
+tx = 0x242
+rx = 0x642
+name = "theft deterrent (TDM)"
+kind = "immobilizer"
+source = "a public GMLAN header, github.com/mattatcha/gmlan, GMLAN_11bit.h; not yet seen by Icarus"
+
+[[module]]
+tx = 0x243
+rx = 0x643
+name = "brakes and stability control (EBCM)"
+source = "a public GMLAN header, github.com/mattatcha/gmlan, GMLAN_11bit.h; not yet seen by Icarus"
+
+[[module]]
+tx = 0x244
+rx = 0x644
+name = "radio"
+source = "a public GMLAN header, github.com/mattatcha/gmlan, GMLAN_11bit.h; not yet seen by Icarus"
+
+[[module]]
+tx = 0x247
+rx = 0x647
+name = "airbags (SDM)"
+kind = "airbag"
+source = "a public GMLAN header, github.com/mattatcha/gmlan, GMLAN_11bit.h; not yet seen by Icarus"
+
+[[module]]
+tx = 0x24C
+rx = 0x64C
+name = "instrument cluster (IPC)"
+source = "a public GMLAN header, github.com/mattatcha/gmlan, GMLAN_11bit.h; not yet seen by Icarus"
+
+[[module]]
+tx = 0x251
+rx = 0x651
+name = "climate control (HVAC)"
+source = "a public GMLAN header, github.com/mattatcha/gmlan, GMLAN_11bit.h; not yet seen by Icarus"
 
 [[module]]
 tx = 0x14DA11F1

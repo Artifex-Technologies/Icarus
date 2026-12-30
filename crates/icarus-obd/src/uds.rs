@@ -2282,14 +2282,11 @@ mod tests {
         let body = list.iter().find(|m| m.tx == 0x241).unwrap();
         assert_eq!((body.rx(), body.checked), (0x641, false));
         sent.lock().unwrap().clear();
-        let found = scan(&mut elm, &list);
-        assert_eq!(
-            found,
-            crate::sim::GM_MODULES
-                .iter()
-                .map(|m| m.0)
-                .collect::<Vec<_>>()
-        );
+        let mut found = scan(&mut elm, &list);
+        found.sort_unstable();
+        let mut want: Vec<u32> = crate::sim::GM_MODULES.iter().map(|m| m.0).collect();
+        want.sort_unstable();
+        assert_eq!(found, want);
         // the body range was asked on its request IDs only, never on an answer ID (64x) or the broadcast
         let on = sent_on(&sent.lock().unwrap());
         assert!((0x240..=0x24F).all(|id| on.contains(&id)), "{on:03X?}");
