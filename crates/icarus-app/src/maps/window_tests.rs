@@ -1266,3 +1266,88 @@ fn a_throttle_table_gets_no_live_cursor() {
     h.get_by_label_contains("No live value follows these axes");
     assert_eq!(h.query_all_by_label_contains("\u{2022} live").count(), 0);
 }
+
+/// ICA-280: Spark on stored columns (1000 and 2000 rpm at 0x2A), and another image where they are 2000 and 3000 rpm and
+/// its values 10 30 / 20 50 deg (mine takes 40 at most), read through the panel under the map. Every byte of the edit is
+/// checked: at my breakpoints the column below their range holds their first (marked), Copy it here is one edit and
+/// Ctrl+Z takes it back; with its axes the breakpoints come too and 50 is held at 40, both numbers shown; only the
+/// chosen cells; and a map in another unit is refused with the reason.
+#[test]
+fn a_map_is_copied_from_another_image_on_the_page() {
+    let home = TestHome::new("maps-copy");
+    let def = DEF.replacen(
+        r#"<XDFAXIS id="x" uniqueid="0x0"><indexcount>2</indexcount></XDFAXIS>"#,
+        r#"<XDFAXIS id="x">
+      <EMBEDDEDDATA mmedaddress="0x2A" mmedelementsizebits="8" mmedcolcount="2" />
+      <indexcount>2</indexcount><units>rpm</units><decimalpl>0</decimalpl>
+      <MATH equation="X*100"><VAR id="X" /></MATH></XDFAXIS>"#,
+        1,
+    );
+    let mut h = opened_with(&home, &def, &[(0x2A, &[10, 20])]);
+    let mut other = h.state().rom.as_ref().unwrap().bytes().to_vec();
+    other[0x2A..0x2C].copy_from_slice(&[20, 30]);
+    other[0x10..0x14].copy_from_slice(&[20, 60, 40, 100]);
+    let from = home.dir.join("other.bin");
+    std::fs::write(&from, &other).unwrap();
+    let bytes = |h: &Harness<'_, Maps>| -> ([u8; 4], [u8; 2]) {
+        let b = h.state().rom.as_ref().unwrap().bytes();
+        (
+            b[0x10..0x14].try_into().unwrap(),
+            b[0x2A..0x2C].try_into().unwrap(),
+        )
+    };
+    const STOCK: ([u8; 4], [u8; 2]) = ([20, 30, 40, 50], [10, 20]);
+
+    h.get_by_label("Spark").click();
+    h.run();
+    h.get_by_label("Copy this map from another image").click();
+    h.run();
+    h.get_by_label("Read it").click();
+    h.run();
+    h.get_by_label("Name the image to copy from.");
+    h.state_mut().copy.image = from.display().to_string();
+    h.get_by_label("Read it").click();
+    h.run();
+    h.get_by_label("Their map: Spark");
+    h.get_by_label_contains("2 outside their range, held at its edge");
+    assert_eq!(bytes(&h), STOCK, "a preview writes nothing");
+    h.get_by_label("Copy it here").click();
+    h.run();
+    assert_eq!(bytes(&h), ([20, 20, 40, 40], [10, 20]));
+    assert_eq!(h.state().history.entries().len(), 1);
+    h.get_by_label_contains("\"Spark\" copied from \"Spark\", read at my breakpoints");
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(bytes(&h), STOCK);
+
+    h.get_by_label("With its axes").click();
+    h.run();
+    h.get_by_label("40.0 (theirs 50.0)");
+    h.get_by_label("Copy it here").click();
+    h.run();
+    assert_eq!(bytes(&h), ([20, 60, 40, 80], [20, 30]));
+    assert_eq!(h.state().history.entries().len(), 1);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(bytes(&h), STOCK, "axes and values undone together");
+
+    // the map's own cell, not the preview's (Theirs has no 25.0)
+    h.get_by_label("At my breakpoints").click();
+    h.run();
+    h.get_by_label("Theirs").click();
+    h.run();
+    h.get_by_label("25.0").click();
+    h.run();
+    h.get_by_label("Only the chosen cells").click();
+    h.run();
+    h.get_by_label("Copy it here").click();
+    h.run();
+    assert_eq!(bytes(&h), ([20, 30, 40, 40], [10, 20]));
+
+    let search = h.get_by_role_and_label(Role::TextInput, "Search their maps");
+    search.focus();
+    search.type_text("fue");
+    h.run();
+    h.get_all_by_label("Fuel").last().unwrap().click();
+    h.run();
+    h.get_by_label("Their map: Fuel");
+    h.get_by_label_contains("not the same unit");
+}

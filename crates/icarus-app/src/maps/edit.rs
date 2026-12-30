@@ -19,6 +19,8 @@ pub(crate) enum MapEdit {
     Copy,
     /// Tab-separated text with axes pasted (Ctrl+V): its values go where its axes say.
     Paste(String),
+    /// A map copied from another image as it was worked out and shown (ICA-280), and what the history says of it.
+    CopyMap(Box<icarus_core::copymap::Plan>, String),
     /// This map's values back as they were read ("Undo this map"): an edit in the history, so it is undone in turn.
     MapToStock,
     /// Every byte back as it was read ("Undo all"), the same way.

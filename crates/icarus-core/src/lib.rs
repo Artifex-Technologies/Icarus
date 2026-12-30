@@ -4,6 +4,7 @@
 pub mod a2l;
 pub mod block;
 pub mod checksum;
+pub mod copymap;
 pub mod dbc;
 pub mod def;
 pub mod diag;

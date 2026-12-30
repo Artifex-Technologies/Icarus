@@ -201,7 +201,7 @@ impl Definition {
     }
 
     /// A cell by its axes ("the cell at 2000 / 40"), else by its row and column from 0.
-    fn cell_name(&self, rom: &Rom, table: Option<&Table>, r: usize, c: usize) -> String {
+    pub(crate) fn cell_name(&self, rom: &Rom, table: Option<&Table>, r: usize, c: usize) -> String {
         table
             .and_then(|t| self.table(rom, t).ok())
             .and_then(|v| Some(format!("the cell at {} / {}", v.y.get(r)?, v.x.get(c)?)))
@@ -351,7 +351,7 @@ impl Definition {
     /// breakpoint (`same_point`: 0.3 for a stored 0.30000000000000004), for stored or linked breakpoints, labels that are
     /// all numbers, positions 0, 1, 2..., with the numbers; labels that are not all numbers as they are written, with
     /// none. A list of numbers of another length than `count` is none.
-    fn axis_points(
+    pub(crate) fn axis_points(
         &self,
         rom: &Rom,
         axis: &Axis,
@@ -529,7 +529,7 @@ fn place(
 /// Whether two breakpoints are the same: equal to within a millionth of a millionth of their size, what a number loses
 /// written to fifteen digits (a spreadsheet's) and read back, so 0.3 is a stored 0.30000000000000004 and 0.3 is not a
 /// stored 1/3.
-fn same_point(a: f64, b: f64) -> bool {
+pub(crate) fn same_point(a: f64, b: f64) -> bool {
     a == b || (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
 }
 
