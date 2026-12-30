@@ -33,3 +33,26 @@ source = "public sources"
 tx = 0x7A1
 name = "electric power steering"
 source = "public sources"
+
+# Newer cars (opendbc's list runs from about 2013 on): the power steering answers at 746 there, where the entry above has 7A1.
+[[module]]
+tx = 0x746
+name = "electric power steering (newer cars)"
+source = "commaai/opendbc, its Subaru firmware queries; not yet seen by Icarus"
+
+[[module]]
+tx = 0x787
+name = "EyeSight camera"
+source = "commaai/opendbc, its Subaru firmware queries; not yet seen by Icarus"
+
+[[module]]
+tx = 0x7A2
+same_as = 0x7E0
+name = "engine (second address, newer cars)"
+source = "commaai/opendbc, its Subaru firmware queries; not yet seen by Icarus"
+
+[[module]]
+tx = 0x7A3
+same_as = 0x7E1
+name = "transmission (second address, newer cars)"
+source = "commaai/opendbc, its Subaru firmware queries; not yet seen by Icarus"

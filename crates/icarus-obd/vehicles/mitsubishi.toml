@@ -2,3 +2,24 @@ name = "Mitsubishi"
 wmi = ["JA", "4A", "JA4"]
 makes = ["Mitsubishi"]
 notes = "Only the OBD-II side is listed so far; --sweep finds the rest."
+
+# What owners saw the maker's own tool ask on the electric i-MiEV (ICA-309): names to show, nothing more. No airbag address
+# is known on this make, so a module whose kind is not known gets its identity read and nothing else. The answers come from
+# one ID up there (752, 762, 766).
+[[listed]]
+tx = 0x751
+name = "electric vehicle control"
+models = "Mitsubishi i-MiEV"
+source = "owners' posts at myimiev.com, thread 5244"
+
+[[listed]]
+tx = 0x761
+name = "traction battery"
+models = "Mitsubishi i-MiEV"
+source = "owners' posts at myimiev.com, thread 5244"
+
+[[listed]]
+tx = 0x765
+name = "on-board charger"
+models = "Mitsubishi i-MiEV"
+source = "owners' posts at myimiev.com, thread 5244"

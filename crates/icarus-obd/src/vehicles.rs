@@ -2576,6 +2576,19 @@ mod listed {
                 assert!(!fence.names_behind(l.tx, e), "{l:?}");
             }
         }
+        // an electric Mitsubishi's: names only, and the make keeps its caution (no airbag address is known on it)
+        let m = all.iter().find(|p| p.id == "mitsubishi").unwrap();
+        assert_eq!(m.listed_at(0x761, None).unwrap().name, "traction battery");
+        assert!(candidates(m).iter().all(|a| a.tx != 0x761));
+        let why = crate::moddata::Gates::write_caution(&all, Some("mitsubishi"), 0x761, 0x762);
+        assert!(why.is_some());
+        // Subaru's second engine and transmission addresses count as the modules they are (ICA-291)
+        let s = all.iter().find(|p| p.id == "subaru").unwrap();
+        let same = aliases(s);
+        assert!(
+            same.contains(&(0x7AA, 0x7E8)) && same.contains(&(0x7AB, 0x7E9)),
+            "{same:?}"
+        );
         // where the profile names the module itself, its name stands
         assert_eq!(p.listed_at(0x750, Some(0x40)), None);
         assert_eq!(
