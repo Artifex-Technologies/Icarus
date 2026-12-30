@@ -68,5 +68,17 @@ fn two_recordings_by_name_and_a_minimum_row_count() {
     assert!(!ok && err.contains("usage"), "{err}");
     let (ok, _, err) = run(&["logs", "compare", "a.csv", "missing.csv"]);
     assert!(!ok && err.contains("missing.csv"), "{err}");
+    // ICA-293: a recording as a MegaLogViewer log beside it, never over a file
+    let (ok, out, err) = run(&["logs", "mlg", "a.csv"]);
+    assert!(
+        ok && out.contains("12 readings of 8 value(s)"),
+        "{out}{err}"
+    );
+    let made = std::fs::read(logs.join("a.mlg")).unwrap();
+    assert!(made.starts_with(b"MLVLG\0\0\x02"));
+    assert!(!made.windows(7).any(|w| w == b"made-up"), "no # line in it");
+    let (ok, _, err) = run(&["logs", "mlg", "a.csv"]);
+    assert!(!ok && err.contains("a.mlg"), "{err}");
+    assert_eq!(std::fs::read(logs.join("a.mlg")).unwrap(), made);
     let _ = std::fs::remove_dir_all(&home);
 }

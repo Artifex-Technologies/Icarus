@@ -12,6 +12,7 @@ use icarus_obd::{calibration, derived};
 
 pub const WOT_USAGE: &str =
     "usage: icarus logs wot FILE [--vin VIN] [--pedal 90] [--throttle 70] [--margin 0.03]   (a recording's path, or its file name in the logs folders)";
+const MLG_USAGE: &str = "usage: icarus logs mlg FILE [--out OUT.mlg] [--with-gps]";
 pub const DERIVED_USAGE: &str = "usage: icarus logs derived FILE [--vin VIN]";
 pub const HISTOGRAM_USAGE: &str = "usage: icarus logs histogram FILE IMAGE.bin DEF.xdf|.a2l TABLE [--x COLUMN] [--y COLUMN] [--value COLUMN] [--min-hits 10] [--clamp]
    FILE: a recording's path, or its file name in the logs folders. TABLE: a map or a curve of the definition, by its title.
@@ -114,6 +115,40 @@ pub fn cmd_derived(args: &crate::Args) -> Result<(), String> {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     print!("{}", derived::words(&name, &s, drivetrain.as_ref()));
+    Ok(())
+}
+
+/// `icarus logs mlg FILE [--out OUT.mlg] [--with-gps]` (ICA-293): the recording as a log MegaLogViewer opens, in a new file.
+pub fn cmd_mlg(args: &crate::Args) -> Result<(), String> {
+    use std::io::Write;
+    let path = file(args, MLG_USAGE)?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let s = drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let made = drivelog::mlg::write(&s, args.opt("with-gps").is_some())?;
+    let out = args
+        .opt("out")
+        .map_or_else(|| path.with_extension("mlg"), std::path::PathBuf::from);
+    std::fs::File::create_new(&out)
+        .and_then(|mut f| f.write_all(&made.bytes))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    println!(
+        "Wrote {}: {} readings of {} value(s), in the units recorded.",
+        out.display(),
+        s.t.len(),
+        made.fields.len() - 1
+    );
+    if !made.place.is_empty() {
+        println!(
+            "Left out, since they say where the vehicle was: {} (--with-gps keeps them).",
+            made.place.join(", ")
+        );
+    }
+    if !made.empty.is_empty() {
+        println!(
+            "Left out, with no number in them: {}.",
+            made.empty.join(", ")
+        );
+    }
     Ok(())
 }
 

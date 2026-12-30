@@ -10,6 +10,7 @@ pub mod compare;
 pub mod events;
 pub mod experiment;
 pub mod limits;
+pub mod mlg;
 pub mod observed;
 pub mod onmap;
 pub mod preview;

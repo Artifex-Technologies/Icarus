@@ -116,6 +116,17 @@ the fuel delivered fell short of what the tables asked for.
 The numbers are general ones for a gasoline engine, not this vehicle's own limits. The Logs page lists the same under a
 recording's summary, a lean stretch in red.
 
+### A recording for MegaLogViewer
+
+```sh
+icarus logs mlg drive.csv                    # drive.mlg beside it; --out says where, and no file is written over
+icarus logs mlg drive.csv --with-gps         # with the positions and elevation too
+```
+
+The recording goes over with every value in the unit it was recorded in. Where I was (GPS position and elevation) is left out
+unless I ask for it, and so is everything on the recording's `#` lines. That format has no empty cells: a value not read in a
+row repeats its last reading. It is written from the format's own document; I have not yet opened one in MegaLogViewer.
+
 ### Derived values
 
 ```sh
