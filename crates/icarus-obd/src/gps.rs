@@ -357,7 +357,8 @@ impl Source {
         if let Some(hostport) = spec.strip_prefix("tcp:") {
             return open_tcp(hostport, PHONE_LIMIT).map(|s| (s, spec.to_string()));
         }
-        let full = if spec.starts_with('/') && !spec.contains('@') {
+        let port = spec.starts_with('/') || crate::port::com_port(spec).is_some();
+        let full = if port && !spec.contains('@') {
             format!("{spec}@9600")
         } else {
             spec.to_string()

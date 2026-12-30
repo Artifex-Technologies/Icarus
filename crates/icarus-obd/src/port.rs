@@ -186,7 +186,20 @@ fn device_of(s: &str) -> &str {
 /// Whether two adapters as written are one device by their text: the same port at another speed (`/dev/ttyUSB0` and
 /// `/dev/ttyUSB0@115200`), the same Bluetooth address on another channel.
 pub fn same_device(a: &str, b: &str) -> bool {
-    device_of(a) == device_of(b)
+    let (a, b) = (device_of(a), device_of(b));
+    a == b || com_port(a).is_some_and(|c| com_port(b) == Some(c))
+}
+
+/// The number of a Windows serial port written `COM3` (1 to 256, in any case); None for anything else.
+pub fn com_port(s: &str) -> Option<u16> {
+    let n = s
+        .get(..3)
+        .filter(|c| c.eq_ignore_ascii_case("com"))
+        .and(s.get(3..))?;
+    if n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok().filter(|n| (1..=256).contains(n))
 }
 
 /// Whether two adapters as written are one port, also through links (`follow`): `/dev/serial/by-id/...` leads to
@@ -301,7 +314,13 @@ fn tty_on_usb(sys: &Path, name: &str) -> bool {
 
 /// Whether `path` is a serial port on a USB cable: its symlinks followed, a tty in /dev (`/dev/ttyUSB0`, `/dev/ttyACM0`)
 /// that `tty_on_usb` puts on USB. A pty (in /dev/pts) is not one.
+///
+/// A Windows port (`COM3`) is never one: whether it is a cable or a Bluetooth adapter is not looked up yet, and what cannot
+/// be told is not wired (ICA-165). Nor is Windows asked where it leads, which could open it.
 fn usb_tty(pc: &dyn Computer, path: &str) -> bool {
+    if com_port(path).is_some() {
+        return false;
+    }
     let Some(real) = pc.resolve(Path::new(path)) else {
         return false;
     };
@@ -605,15 +624,22 @@ impl Target {
             }
             return Ok(Target::Ble { addr, unconfirmed });
         }
-        if s.starts_with('/') {
+        let com = com_port(device_of(s)).filter(|_| cfg!(windows));
+        if s.starts_with('/') || com.is_some() {
             let (path, baud) = s.split_once('@').unwrap_or((s, "38400"));
             let baud = baud
                 .parse::<u32>()
                 .map_err(|_| format!("bad baud rate {baud}"))?;
             return Ok(Target::Serial {
-                path: path.to_string(),
+                path: com.map_or(path.to_string(), |n| format!("COM{n}")),
                 baud,
             });
+        }
+        if cfg!(windows) {
+            return Err(format!(
+                "unknown adapter {s:?}: use sim, COM3[@baud] (Device Manager lists it under Ports), tcp:host:port, \
+                 doip:HOST or replay:FILE"
+            ));
         }
         Err(format!("unknown adapter {s:?}: use sim, /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel], ble:AA:BB:CC:DD:EE:FF, tcp:host:port, can:can0, slcan:/dev/ttyACM0, openport, mongoose:/dev/ttyACM0, doip:HOST or replay:FILE"))
     }
@@ -1168,22 +1194,159 @@ impl Port for TcpPort {
     }
 }
 
-/// Serial ports and Bluetooth are not opened on Windows yet (ICA-165): the same names as on Linux, each refusing in words.
-#[cfg(not(unix))]
+/// Windows' serial ports (ICA-165). A Bluetooth adapter is not opened by its address there yet.
+#[cfg(windows)]
 mod elsewhere {
     use super::*;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::time::Instant;
+    use windows_sys::Win32::Devices::Communication::{
+        GetCommState, PurgeComm, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, NOPARITY,
+        ONESTOPBIT, PURGE_RXCLEAR, PURGE_TXCLEAR,
+    };
 
-    /// A serial line or Bluetooth connection: none can be made here yet.
+    /// The longest one wait on the port, after which Ctrl+C is looked at (on Linux its signal ends the wait).
+    const SLICE: Duration = Duration::from_millis(250);
+    /// How long a write may take before the adapter counts as gone.
+    const WRITE_LIMIT_MS: u32 = 5000;
+    // the bits of a DCB's flags: binary, DTR and RTS on (as Linux has them on an open port), no flow control
+    const FLAGS: u32 = 1 | 1 << 4 | 1 << 12;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    /// A serial port, open for this program alone (Windows shares a COM port with nobody).
     #[derive(Debug)]
-    pub enum FdPort {}
+    pub struct FdPort {
+        port: std::fs::File,
+        speed: u32,
+        /// The wait the port is set to, in milliseconds.
+        wait: Option<u32>,
+    }
 
-    impl Port for FdPort {
-        fn send(&mut self, _: &[u8]) -> io::Result<()> {
-            match *self {}
+    fn done(ok: i32) -> io::Result<()> {
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    impl FdPort {
+        fn state(&self) -> io::Result<DCB> {
+            // SAFETY: the DCB is plain data, filled by the call; the handle is open as long as `port` is
+            unsafe {
+                let mut d: DCB = std::mem::zeroed();
+                d.DCBlength = std::mem::size_of::<DCB>() as u32;
+                done(GetCommState(self.port.as_raw_handle(), &mut d))?;
+                Ok(d)
+            }
         }
 
-        fn recv(&mut self, _: &mut [u8], _: Duration) -> io::Result<usize> {
-            match *self {}
+        /// Raw 8N1 at `baud`, no flow control.
+        fn set_line(&self, baud: u32) -> io::Result<()> {
+            let mut d = self.state()?;
+            d.BaudRate = baud;
+            d.ByteSize = 8;
+            d.Parity = NOPARITY;
+            d.StopBits = ONESTOPBIT;
+            d._bitfield = FLAGS;
+            // SAFETY: a whole DCB, read by the call alone
+            done(unsafe { SetCommState(self.port.as_raw_handle(), &d) })
+        }
+
+        /// Reads give what has come, else wait up to `ms` for the first byte (the meaning Windows gives these three).
+        fn set_wait(&mut self, ms: u32) -> io::Result<()> {
+            if self.wait == Some(ms) {
+                return Ok(());
+            }
+            let t = COMMTIMEOUTS {
+                ReadIntervalTimeout: u32::MAX,
+                ReadTotalTimeoutMultiplier: if ms == 0 { 0 } else { u32::MAX },
+                ReadTotalTimeoutConstant: ms,
+                WriteTotalTimeoutMultiplier: 0,
+                WriteTotalTimeoutConstant: WRITE_LIMIT_MS,
+            };
+            // SAFETY: a whole COMMTIMEOUTS, read by the call alone
+            done(unsafe { SetCommTimeouts(self.port.as_raw_handle(), &t) })?;
+            self.wait = Some(ms);
+            Ok(())
+        }
+    }
+
+    fn went_away(e: io::Error) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("the adapter went away ({e})"),
+        )
+    }
+
+    impl Port for FdPort {
+        fn send(&mut self, mut data: &[u8]) -> io::Result<()> {
+            while !data.is_empty() {
+                match self.port.write(data) {
+                    // the time limit passed with nothing taken
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the adapter did not take a write in time",
+                        ))
+                    }
+                    Ok(n) => data = &data[n..],
+                    Err(e) => return Err(went_away(e)),
+                }
+            }
+            Ok(())
+        }
+
+        fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let start = Instant::now();
+            loop {
+                let left = timeout.saturating_sub(start.elapsed()).min(SLICE);
+                // a wait under a millisecond is one, not none
+                let ms = left.as_nanos().div_ceil(1_000_000) as u32;
+                self.set_wait(ms).map_err(went_away)?;
+                let asked = Instant::now();
+                let n = self.port.read(buf).map_err(went_away)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                // some drivers answer a port pulled out with "nothing", at once: told by asking for its state
+                if asked.elapsed() < left / 2 {
+                    self.state().map_err(went_away)?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if start.elapsed() >= timeout || crate::actuator::interrupted() {
+                    return Ok(0);
+                }
+            }
+        }
+
+        fn speed(&self) -> Option<u32> {
+            Some(self.speed)
+        }
+
+        fn set_speed(&mut self, baud: u32) -> io::Result<()> {
+            known_speed(baud)?;
+            // what was sent goes out at the old speed first (FlushFileBuffers)
+            self.port.sync_all()?;
+            self.set_line(baud)?;
+            self.speed = baud;
+            Ok(())
+        }
+    }
+
+    /// The speeds Linux's side takes too (`baud_const`).
+    fn known_speed(baud: u32) -> io::Result<()> {
+        match baud {
+            9600 | 19200 | 38400 | 57600 | 115200 | 230400 | 460800 | 500000 | 921600 | 1000000
+            | 2000000 => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported baud rate {baud}"),
+            )),
         }
     }
 
@@ -1191,21 +1354,61 @@ mod elsewhere {
         io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "{what} cannot be opened on Windows yet: only a Wi-Fi adapter (tcp:ADDRESS:PORT), the simulated \
-                 vehicle and a replay work here so far"
+                "{what} cannot be opened by its address on Windows yet: pair it in Windows' Bluetooth settings and name \
+                 the COM port Windows gives it (COM5)"
             ),
         )
     }
 
-    pub fn open_serial(path: &str, _baud: u32) -> io::Result<FdPort> {
-        Err(not_yet(&format!("the serial port {path}")))
+    /// The serial port `COM3` at `baud`, raw 8N1 without flow control. A port another program has open is refused by
+    /// Windows, which does not say whose it is.
+    pub fn open_serial(path: &str, baud: u32) -> io::Result<FdPort> {
+        known_speed(baud)?;
+        let n = com_port(path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{path} is not a serial port of Windows (COM3)"),
+            )
+        })?;
+        // written the long way: only COM1 to COM9 open by their short name
+        let port = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(format!(r"\\.\COM{n}"))
+            .map_err(|e| match e.raw_os_error() {
+                Some(ERROR_FILE_NOT_FOUND) => io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "there is no COM{n} on this computer now: Device Manager lists the serial ports under Ports"
+                    ),
+                ),
+                Some(ERROR_ACCESS_DENIED) => io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "another program has COM{n} open: one program at a time speaks to an adapter, so close that \
+                         one first"
+                    ),
+                ),
+                _ => io::Error::new(e.kind(), format!("COM{n}: {e}")),
+            })?;
+        let mut port = FdPort {
+            port,
+            speed: baud,
+            wait: None,
+        };
+        port.set_line(baud)?;
+        port.set_wait(0)?;
+        // SAFETY: the handle is open as long as `port` is
+        done(unsafe { PurgeComm(port.port.as_raw_handle(), PURGE_RXCLEAR | PURGE_TXCLEAR) })?;
+        Ok(port)
     }
 
     pub fn open_rfcomm(_addr: [u8; 6], _channel: u8) -> io::Result<FdPort> {
         Err(not_yet("a Bluetooth adapter"))
     }
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub use elsewhere::{open_rfcomm, open_serial, FdPort};
 
 #[cfg(test)]
@@ -1852,6 +2055,59 @@ pub(crate) mod tests {
         // computer may be bridged to a real adapter
         assert!(is_simulated("sim:drive") && is_simulated("sim") && is_simulated("replay:x"));
         assert!(!is_simulated("tcp:127.0.0.1:35000") && !is_simulated("/dev/ttyUSB0"));
+    }
+
+    /// ICA-165: Windows' port names, in any case; a port is one device at any speed, and never counts as a cable.
+    #[test]
+    fn com_ports_are_named_as_windows_names_them() {
+        for (s, n) in [("COM1", 1), ("com3", 3), ("Com12", 12), ("COM256", 256)] {
+            assert_eq!(com_port(s), Some(n), "{s}");
+        }
+        for s in [
+            "",
+            "CO",
+            "COM",
+            "COM0",
+            "COM03",
+            "COM257",
+            "COM3x",
+            "COM-1",
+            "COM 3",
+            "é3",
+            "/dev/COM3",
+        ] {
+            assert_eq!(com_port(s), None, "{s}");
+        }
+        assert!(same_device("COM3", "com3@115200") && !same_device("COM3", "COM4"));
+        assert!(!Target::Serial {
+            path: "COM3".into(),
+            baud: 38_400
+        }
+        .wired());
+        assert_eq!(Target::parse("COM3").is_ok(), cfg!(windows));
+    }
+
+    /// ICA-165: a COM port that is not there is said so; a speed no adapter has is refused before anything is opened.
+    #[cfg(windows)]
+    #[test]
+    fn a_com_port_is_parsed_and_one_not_there_is_said() {
+        let serial = |path: &str, baud| Target::Serial {
+            path: path.into(),
+            baud,
+        };
+        assert_eq!(Target::parse("com7").unwrap(), serial("COM7", 38_400));
+        assert_eq!(
+            Target::parse("COM12@115200").unwrap(),
+            serial("COM12", 115_200)
+        );
+        assert!(Target::parse("COM7@fast").is_err() && Target::parse("/x").is_ok());
+        let e = open_serial("COM250", 38_400).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert!(e.to_string().contains("no COM250"), "{e}");
+        for (path, baud) in [("COM250", 12_345), ("/dev/ttyUSB0", 38_400)] {
+            let e = open_serial(path, baud).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{path}: {e}");
+        }
     }
 
     #[test]

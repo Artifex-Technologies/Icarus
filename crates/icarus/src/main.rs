@@ -746,7 +746,7 @@ Bench ECM (a spare engine computer on a bench harness; read-only by construction
   module (with --discover too) print is kept as COMMAND-<UTC>.txt under ~/Documents/Icarus/Bench/LABEL, every VIN in it
   masked; other obd commands' printed output is not kept there. Logs and a report saved without --out go there too
 
-  The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud], bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
+  The adapter A: sim (a simulated vehicle), /dev/ttyUSB0[@baud] (on Windows COM3[@baud]: icarus devices lists them), bt:AA:BB:CC:DD:EE:FF[#channel] (paired Bluetooth, such as
   an OBDLink MX+), tcp:host:port (Wi-Fi), can:can0 or can0 (a Linux CAN interface such as a CANable: Icarus speaks
   ISO-TP over it itself), doip:HOST[:PORT][#TARGET] (a vehicle over Ethernet, DoIP: read-only; port 13400 and the
   gateway's own logical address unless given; the tester's address is 0E80 unless ICARUS_DOIP_TESTER sets another).
@@ -6650,14 +6650,23 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
 /// adapters and maker-locked ones (`bluetoothctl devices Paired`), and which adapters are maker-locked; nothing is sent
 /// to any device.
 fn cmd_devices() -> Result<(), String> {
-    print!(
-        "{}",
-        icarus_obd::devices::listing_in(
-            &icarus_obd::systree::ThisSystem,
-            std::path::Path::new("/sys/bus/usb/devices")
-        )
-    );
-    Ok(())
+    #[cfg(windows)]
+    {
+        let ports = icarus_obd::winports::list().map_err(|e| format!("Windows' port list: {e}"))?;
+        print!("{}", icarus_obd::winports::listing(&ports));
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        print!(
+            "{}",
+            icarus_obd::devices::listing_in(
+                &icarus_obd::systree::ThisSystem,
+                std::path::Path::new("/sys/bus/usb/devices")
+            )
+        );
+        Ok(())
+    }
 }
 
 /// `icarus doctor [--adapter A]` (ICA-216): every setup check (`icarus_obd::doctor`), read from this computer through its

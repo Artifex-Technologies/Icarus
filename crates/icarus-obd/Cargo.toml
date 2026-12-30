@@ -26,9 +26,9 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 
-# Windows' own calls for Ctrl+C and a closed console (actuator.rs; MIT/Apache-2.0, Microsoft's)
+# Windows' own calls for Ctrl+C, a closed console (actuator.rs) and serial ports (port.rs, winports.rs; MIT/Apache-2.0, Microsoft's)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_Communication", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_System_Console"] }
 
 [features]
 # ICA-225: the window's and the command's tests keep out of the real home, as this crate's own tests do (lib.rs `env`):
