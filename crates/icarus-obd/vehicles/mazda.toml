@@ -22,3 +22,20 @@ name = "RCM (airbags)"
 [[module]]
 tx = 0x720
 name = "instrument cluster"
+
+[[module]]
+tx = 0x620
+rx = 0x6A0
+name = "engine (second address)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x621
+rx = 0x6A1
+name = "transmission (second address)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x7D2
+name = "hybrid control"
+source = "OBDb's sets for this make read the values of Toyota's hybrid computer there, on the models built with Toyota; not yet seen by Icarus"

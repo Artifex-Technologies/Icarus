@@ -1,6 +1,6 @@
 name = "GM (Chevrolet, GMC, Buick, Cadillac)"
 wmi = ["1G", "2G", "3G", "KL"]
-makes = ["Chevrolet", "GMC", "Buick", "Cadillac", "Pontiac", "Oldsmobile", "Saturn", "Hummer", "Geo"]
+makes = ["Chevrolet", "GMC", "Buick", "Cadillac", "Pontiac", "Oldsmobile", "Saturn", "Hummer", "Geo", "Holden"]
 notes = """GM's transmission answers at 7EA (request 7E2). Its body modules use request IDs in the 240s answering 400 higher
 (640s): a scan asks each ID of that range (unchecked addresses, named by number). Many GM modules answer GM's own
 diagnostic services rather than UDS for their codes, so a module may answer without giving them."""
@@ -20,3 +20,18 @@ from = 0x240
 to = 0x24F
 answer_offset = 0x400
 name = "body module"
+
+[[module]]
+tx = 0x14DA11F1
+name = "engine (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x14DA18F1
+name = "transmission (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x14DA28F1
+name = "brakes and stability control (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"

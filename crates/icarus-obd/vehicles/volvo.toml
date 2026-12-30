@@ -1,5 +1,138 @@
 name = "Volvo / Polestar"
 wmi = ["YV1", "YV4", "7JR", "7JD", "LYV", "LVY", "YSM", "YSR", "LPS"]
 makes = ["Volvo", "Polestar"]
-notes = """Only the OBD-II side is listed so far; --sweep finds the rest. No airbag module is named, so a module whose kind is not
-known gets its identity read and nothing else. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+answers_shared = true
+notes = """Newer cars (SPA, CMA) ask a module on 1DD0 and its number, and older ones on 11-bit IDs. The central electronic module
+(726, 1DD01A01) also handles the keys, so it is not named and gets its identity read and nothing else, as any module whose
+kind is not known. VIN codes: NHTSA's vPIC and Wikibooks' list of maker's codes."""
+
+[[module]]
+tx = 0x730
+name = "power steering"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x733
+name = "climate control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x736
+name = "parking aid"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x756
+name = "parking brake"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x760
+name = "brakes and stability control"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x720
+name = "instrument cluster"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x775
+name = "power tailgate"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x784
+name = "infotainment"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x795
+name = "all-wheel drive"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01001
+name = "vehicle connectivity (VCM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01201
+name = "infotainment (IHU)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01601
+name = "vehicle dynamics (VDDM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01612
+name = "power steering (PSCM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01614
+name = "suspension (SUM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01630
+name = "engine (ECM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01631
+name = "brakes (BCM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01632
+name = "transmission (TCM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01633
+name = "gear selector (EGSM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01634
+name = "on-board charger (OBC)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01635
+name = "traction battery (BECM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01636
+name = "inverter and generator (IGM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01637
+name = "inverter, rear motor (IEM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01638
+name = "differential (DEM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01801
+name = "instrument cluster (DIM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01A11
+name = "climate control (CCM)"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"
+
+[[module]]
+tx = 0x1DD01C01
+name = "airbags (SRS)"
+kind = "airbag"
+source = "a list of Volvo's module numbers, forums.spaycetech.com (thread 647); OBDb's Volvo sets read the same addresses; not yet seen by Icarus"

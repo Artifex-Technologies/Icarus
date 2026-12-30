@@ -47,3 +47,43 @@ source = "commaai/opendbc, its car fingerprints (which module answered at which 
 tx = 0x18DAB5F1
 name = "front camera"
 source = "commaai/opendbc, its car fingerprints (which module answered at which address on real cars); not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA10F1
+name = "engine"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA11F1
+name = "engine (second address)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA0EF1
+name = "engine (third address)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA1DF1
+name = "transmission (second address)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA01F1
+name = "traction battery"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA26F1
+name = "tire pressure"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA2AF1
+name = "brake pedal and pressure"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x18DA60F1
+name = "instrument cluster"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"

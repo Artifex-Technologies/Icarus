@@ -2196,12 +2196,18 @@ mod tests {
         let honda = for_vin(&all, &vin).unwrap();
         assert_eq!(honda.id, "honda");
         // the profile's scan: OBD-II's engine and transmission at their 29-bit addresses, not 7E0-7E7, and the stability
-        // control and power steering the profile names
+        // control, power steering and instrument cluster the profile names
         let list = candidates_on(honda, elm.protocol);
         assert!(list.iter().all(|m| m.is_29bit()), "{list:?}");
         assert_eq!(
             scan(&mut elm, &list),
-            vec![0x18DA_10F1, 0x18DA_18F1, 0x18DA_28F1, 0x18DA_30F1]
+            vec![
+                0x18DA_10F1,
+                0x18DA_18F1,
+                0x18DA_28F1,
+                0x18DA_30F1,
+                0x18DA_60F1
+            ]
         );
         // 11-bit IDs cannot reach these modules, and say why
         let toyota_like = crate::vehicles::candidates(honda);

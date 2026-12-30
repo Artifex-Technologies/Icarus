@@ -1,6 +1,6 @@
 name = "Volkswagen / Audi / Seat / Skoda"
 wmi = ["WVW", "WV1", "WV2", "3VW", "1VW", "WAU", "WA1", "WUA"]
-makes = ["Volkswagen", "Audi", "Bentley", "Lamborghini"]
+makes = ["Volkswagen", "Audi", "SEAT", "Cupra", "Skoda", "Bentley", "Lamborghini"]
 notes = "On VW group cars most modules answer 6A above their request ID (713 -> 77D), not 8."
 
 [[module]]
@@ -25,3 +25,23 @@ name = "instrument cluster (17)"
 tx = 0x715
 rx = 0x77F
 name = "airbags (15)"
+
+[[module]]
+tx = 0x17FC0076
+name = "engine or drive control (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x17FC0077
+name = "transmission (29-bit)"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x17FC007B
+name = "traction battery"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x17FC00B9
+name = "DC-DC converter"
+source = "OBDb's sets for this make: what they read there is this module's; not yet seen by Icarus"
