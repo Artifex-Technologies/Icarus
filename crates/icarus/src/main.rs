@@ -21,6 +21,7 @@ mod doip;
 mod dyno;
 mod ecu;
 mod fuel;
+mod garage_move;
 mod gps;
 mod hunt;
 mod image;
@@ -564,6 +565,15 @@ Vehicles:
                                              last seen (calibrations.toml in its folder)
   icarus garage history VIN                  when each trouble code came and went on this vehicle (every reading of its
                                              codes is kept in its folder, Logs/codes-history.tsv)
+  icarus garage export VIN FILE [--encrypt | --passphrase-file FILE]
+                                             the vehicle's folder (reports, recordings, tunes, services) and what I told
+                                             Icarus of it as one file for another computer; --encrypt asks for a
+                                             passphrase, without one the file holds the VIN for anyone to read. Module
+                                             backups are never in it
+  icarus garage import FILE [--passphrase-file FILE] [--keep-mine]
+                                             bring such a file into this computer's garage. Nothing of mine is written
+                                             over: a file here with other contents stops it, --keep-mine keeps mine and
+                                             brings only what is missing
   icarus garage read-only VIN on|off         a vehicle's Read-Only switch: on, Icarus clears, tests and changes nothing
                                              on it (the same switch as on the Garage page)
   icarus garage session-reads VIN on|off     on, icarus obd data reads the module data that needs the extended session
@@ -6136,6 +6146,8 @@ fn cmd_garage(a: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        [what, rest @ ..] if what == "export" => garage_move::cmd_export(rest),
+        [what, rest @ ..] if what == "import" => garage_move::cmd_import(rest),
         [what, rest @ ..] if what == "service" => maintenance::cmd_service(rest),
         [what, rest @ ..] if what == "gears" => tuning::cmd_gears(rest),
         [what, rest @ ..] if what == "pedal" => tuning::cmd_pedal(rest),

@@ -7,3 +7,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
 repository = "https://github.com/Artifex-Technologies/Icarus"
+
+# a passphrase is made slow to guess on purpose (Argon2id, ICA-217): unoptimized, its tests take many times as long
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
