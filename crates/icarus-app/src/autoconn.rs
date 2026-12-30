@@ -107,10 +107,7 @@ pub fn can_candidates(found: &[icarus_obd::devices::CanInterface]) -> Vec<Candid
 
 fn remembered_path() -> Option<PathBuf> {
     // through icarus-obd's `env`, so tests never write the real home's (ICA-225)
-    let base = icarus_obd::env("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| icarus_obd::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("icarus/adapter"))
+    Some(icarus_obd::folders::config()?.join("adapter"))
 }
 
 /// The adapter remembered (one line, as `--adapter` takes it), when there is one: the same file `icarus record --auto`

@@ -530,12 +530,12 @@ impl<'a> Vehicle<'a> {
                     .any(|a| a.tx == m.tx && a.ext == m.ext)
             });
             (!named).then(|| {
-                format!(
+                crate::folders::words(&format!(
                     "what {at} is, is not known: the {mk} profile names no module at {at}, and {set}; {how} (name it \
                      as a [[module]] in the {mk} file under ~/.config/icarus/vehicles, or give its file in the \
                      module-data set a kind, once you know what it is)",
                     at = label(m)
-                )
+                ))
             })
         })
     }

@@ -63,3 +63,18 @@ jobs:
       - name: Test the icarus command
         if: ${{ !cancelled() }}
         run: cargo +stable test -p icarus --no-fail-fast
+
+      # the tests keep out of the real folders, so the program itself is asked once where it keeps its files on Windows
+      # (ICA-165): the doctor only reads
+      - name: Look at the folders and units it uses
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo +stable build -q -p icarus
+          target/debug/icarus.exe doctor > doctor.txt || true
+          cat doctor.txt
+          grep -F 'settings: %USERPROFILE%\AppData\Roaming\icarus' doctor.txt
+          grep -F 'action log: %USERPROFILE%\AppData\Local\icarus\actions.log' doctor.txt
+          grep -F 'garage: %USERPROFILE%\Documents\Icarus\Vehicles' doctor.txt
+          grep -F 'en_US: mph' doctor.txt
+          target/debug/icarus.exe --help | grep -F '%USERPROFILE%\Documents\Icarus\logs'

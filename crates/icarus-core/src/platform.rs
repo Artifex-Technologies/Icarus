@@ -5,6 +5,36 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// The locale whose measurements are shown ("en_US.UTF-8"): LC_ALL, LC_MEASUREMENT or LANG, the first that is set, else
+/// on Windows the region format chosen in its settings, written the same way ("en_US"). Empty when nothing says.
+pub fn locale() -> String {
+    ["LC_ALL", "LC_MEASUREMENT", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(system_locale)
+}
+
+#[cfg(unix)]
+fn system_locale() -> String {
+    String::new()
+}
+
+#[cfg(windows)]
+fn system_locale() -> String {
+    // the longest name Windows gives, its closing zero included (LOCALE_NAME_MAX_LENGTH)
+    let mut name = [0u16; 85];
+    // SAFETY: the buffer is this function's own and its real length is given.
+    let n = unsafe {
+        windows_sys::Win32::Globalization::GetUserDefaultLocaleName(
+            name.as_mut_ptr(),
+            name.len() as i32,
+        )
+    };
+    let n = usize::try_from(n).unwrap_or(0).saturating_sub(1);
+    String::from_utf16_lossy(&name[..n]).replace('-', "_")
+}
+
 /// Which file something is, however its path is written: the disk and the file's number on it.
 pub type FileId = (u64, u64);
 

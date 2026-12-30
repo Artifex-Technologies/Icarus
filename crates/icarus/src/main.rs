@@ -10,8 +10,8 @@ use icarus_obd::j1979::{self, DtcKind};
 use icarus_obd::link::Link;
 use icarus_obd::port::Target;
 use icarus_obd::{
-    actuator, benchmake, bus, charging, clear, dtc, garage, lock, lookup, mode06, nhtsa, report,
-    settings, sim, slcan, socketcan, uds, vehicles, vin,
+    actuator, benchmake, bus, charging, clear, dtc, folders, garage, lock, lookup, mode06, nhtsa,
+    report, settings, sim, slcan, socketcan, uds, vehicles, vin,
 };
 mod accel;
 mod backup;
@@ -819,7 +819,7 @@ fn main() -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("icarus: {e}");
+            eprintln!("icarus: {}", folders::words(&e));
             ExitCode::FAILURE
         }
     }
@@ -1003,7 +1003,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("-h" | "--help" | "help") | None => {
-            println!("{HELP}");
+            println!("{}", folders::words(HELP));
             Ok(())
         }
         Some(other) => Err(format!("unknown command {other:?}\n\n{HELP}")),
@@ -4043,7 +4043,7 @@ fn cmd_vehicles() -> Result<(), String> {
     }
     println!(
         "\nAdd or correct a make: copy one of crates/icarus-obd/vehicles/*.toml into {}.",
-        vehicles::user_dir().map_or("~/.config/icarus/vehicles".into(), |d| d
+        vehicles::user_dir().map_or(folders::words("~/.config/icarus/vehicles"), |d| d
             .display()
             .to_string())
     );
@@ -4601,12 +4601,13 @@ fn obd_service(args: &Args) -> Result<(), String> {
     }
     let status = icarus_obd::service::run(&mut elm, s, wired)?;
     println!(
-        "Done{}. Every run is in ~/.local/state/icarus/actions.log.",
+        "Done{}. Every run is in {}.",
         if status.is_empty() {
             String::new()
         } else {
             format!(": the module answered {status}")
-        }
+        },
+        folders::words("~/.local/state/icarus/actions.log")
     );
     Ok(())
 }
@@ -5658,7 +5659,7 @@ fn bus_watch(
         }
     }
     if !an.learned.is_empty() {
-        println!("\nTests seen run by another tool (add them to the vehicle's file, ~/.config/icarus/vehicles/MAKE.toml, after checking what each drives):\n");
+        println!("\nTests seen run by another tool (add them to the vehicle's file, {}, after checking what each drives):\n", folders::words("~/.config/icarus/vehicles/MAKE.toml"));
         for t in &an.learned {
             println!("{}", bus::to_toml(t));
         }
@@ -5932,7 +5933,7 @@ fn learn_summary(an: &bus::Analyzer, saved: &std::path::Path) -> String {
     if !an.services.is_empty() {
         let _ = writeln!(t, "\nA learned routine runs only once it is in the vehicle's file: the Learning page names it and adds it (unchecked, engine off, parked, 30 s at most, over a cable), or add its entry to ~/.config/icarus/vehicles/MAKE.toml by hand once you know what it does.");
     }
-    t
+    folders::words(&t)
 }
 
 fn cmd_recalls(a: &[String]) -> Result<(), String> {

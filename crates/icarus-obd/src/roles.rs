@@ -43,11 +43,7 @@ impl Roles {
 
     /// `$XDG_CONFIG_HOME/icarus/devices.toml`, else `~/.config/icarus/devices.toml`.
     pub fn path() -> Option<PathBuf> {
-        let base = crate::env("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("icarus/devices.toml"))
+        Some(crate::folders::config()?.join("devices.toml"))
     }
 
     pub fn load() -> Roles {

@@ -119,11 +119,7 @@ pub fn find(
 /// Where OBDb's files are kept as they were downloaded, for reading without the internet: `~/.local/share/icarus/obdb`
 /// (`XDG_DATA_HOME`). They stay OBDb's files under their own license; nothing in them is of a vehicle I read.
 pub fn dir() -> Option<PathBuf> {
-    crate::env("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| Some(PathBuf::from(crate::env("HOME")?).join(".local/share")))
-        .map(|p| p.join("icarus").join("obdb"))
+    crate::folders::data().map(|p| p.join("obdb"))
 }
 
 /// The kept file of `repo`, its name matched without regard to letter case.

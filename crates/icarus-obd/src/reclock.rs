@@ -24,11 +24,7 @@ pub struct Held {
 /// `$XDG_STATE_HOME/icarus/recording.lock`, else `~/.local/state/icarus/recording.lock` (through `crate::env`, so a
 /// test's own home in tests).
 pub fn path() -> Option<PathBuf> {
-    crate::env("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .map(|d| d.join("icarus/recording.lock"))
+    crate::folders::state().map(|d| d.join("recording.lock"))
 }
 
 /// Why the lock was not taken: another recording holds it (or a look at it is in the way for a moment).
