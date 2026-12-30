@@ -1546,7 +1546,7 @@ impl Watch<'_> {
                     }
                     continue;
                 }
-                if let Some(why) = pacer.stopped() {
+                if let Some(why) = pacer.stopped().or_else(|| pacer.battery_stops(link)) {
                     stopped = Some(why);
                     break 'passes;
                 }
@@ -2208,6 +2208,7 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         return Ok(());
     }
     let chosen = chosen_modules(set, &args.pos)?;
+    let battery = super::battery_first(&mut elm, args, true)?;
     let us = units::us_customary();
     println!(
         "Module data: set {} ({}){}",
@@ -2300,7 +2301,7 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
     let stand_in = icarus_obd::link::Link::stand_in(&elm).is_some();
     let ran = watch.run(
         &mut elm,
-        &mut Pacer::real(stand_in),
+        &mut Pacer::real(stand_in).with_battery(battery),
         &mut state,
         &mut save,
         csv.as_mut().map(|f| f as &mut dyn Write),

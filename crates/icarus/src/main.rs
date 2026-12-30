@@ -596,9 +596,10 @@ Trouble codes:
                                              in the vehicle's folder; only voltage reads while cranking
   icarus obd clear --adapter A [--module ID] [--yes]
                                              clear codes (every OBD-II module, or one): saves a report first, engine off
-  icarus obd report --adapter A [--scan] [--out FILE]
+  icarus obd report --adapter A [--scan] [--out FILE] [--low-battery]
                                              everything in one Markdown report (~/Documents/Icarus/reports); --scan adds
-                                             every module
+                                             every module. With the engine off and the battery under 11 V no long read
+                                             starts (report, scan, data, live...); --low-battery reads anyway
   icarus obd health --adapter A              how everything looks, beside this vehicle's own earlier checks: failed
                                              codes (OBD-II and each module's), monitors not yet run, misfire counts
                                              (Mode 06, and the module data's), total fuel trim per bank at a warm idle
@@ -1058,6 +1059,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--raw",
             "--clamp",
             "--discover",
+            "--low-battery",
             "--low-byte-first",
             "--high-byte-first",
             "--unsigned",
@@ -2636,6 +2638,17 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
     };
     let with = |f: &dyn Fn(&mut dyn Link) -> Result<(), String>| {
         let mut link = connect_as(&args, &icarus_obd::roles::Roles::load(), search)?;
+        // the battery before anything else is asked (ICA-306); the battery's own tests and the writes have their checks,
+        // and the long reads that watch it ask for themselves
+        match a.first().map(String::as_str) {
+            Some("info" | "codes" | "pids" | "module" | "selftests" | "egr") => {
+                battery_first(&mut *link, &args, false)?;
+            }
+            Some("asbuilt" | "discover" | "find" | "health" | "ssm") => {
+                battery_first(&mut *link, &args, true)?;
+            }
+            _ => {}
+        }
         if bench {
             bench_make(&mut *link, &args)?;
         }
@@ -2705,6 +2718,33 @@ fn cmd_obd(a: &[String]) -> Result<(), String> {
         }
     }
     r
+}
+
+/// The battery before a read (ICA-306): a low one is said; a very low one refuses a `long` read unless `--low-battery`
+/// says to go on. The watch that stops a long read when it falls.
+fn battery_first(
+    elm: &mut dyn Link,
+    args: &Args,
+    long: bool,
+) -> Result<icarus_obd::lowbattery::Watch, String> {
+    use icarus_obd::lowbattery::{level, Level, Watch};
+    let now = level(elm);
+    let anyway = args.opt("low-battery").is_some();
+    match (now, now.words()) {
+        (Level::Flat(_), Some(why)) if long && !anyway => {
+            return Err(format!("{why} (--low-battery reads anyway)"))
+        }
+        (_, Some(why)) => eprintln!("{why}"),
+        (Level::Unmeasured, None) if long && elm.stand_in().is_none() => eprintln!(
+            "note: this adapter cannot measure the battery; with the engine off, keep the read short"
+        ),
+        _ => {}
+    }
+    Ok(if long && !anyway {
+        Watch::on(elm)
+    } else {
+        Watch::off()
+    })
 }
 
 /// `icarus obd bench` (ICA-118): the adapter's logging rate, measured on what a recording reads every sweep. With
@@ -2855,6 +2895,7 @@ fn obd_scan(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
 /// (ICA-178, `vincheck`): the modules flagged and the notes. An adapter error or Ctrl+C ends the scan with what was found
 /// printed, the check over it and "scan stopped: ...", and the error returned.
 fn scan_lines(elm: &mut dyn Link, args: &Args, out: &mut dyn FnMut(String)) -> Result<(), String> {
+    let mut battery = battery_first(elm, args, true)?;
     let all = profiles();
     // the VIN each module answering 09 02 gives: the first picks the profile, all count toward the VIN check; with
     // --make the scan goes on without them (a bench ECU, an older vehicle that does not answer)
@@ -2905,6 +2946,10 @@ fn scan_lines(elm: &mut dyn Link, args: &Args, out: &mut dyn FnMut(String)) -> R
     for m in &list {
         if icarus_obd::actuator::interrupted() {
             stopped = Some("stopped (Ctrl+C)".to_string());
+            break;
+        }
+        if let Some(why) = battery.stops(elm) {
+            stopped = Some(why);
             break;
         }
         if let Some(why) = m.unreachable(elm.reach()) {
@@ -4936,7 +4981,12 @@ fn obd_ssm(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
 }
 
 fn obd_report(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
-    let d = report::collect(elm, &profiles(), args.opt("scan").is_some()).map_err(e)?;
+    let mut battery = battery_first(elm, args, true)?;
+    let scan = args.opt("scan").is_some();
+    let d = report::collect_watched(elm, &profiles(), scan, &mut battery).map_err(e)?;
+    if let Some(why) = &d.stopped {
+        eprintln!("{why}; the report holds what was read until then");
+    }
     // a guest's report (ICA-172) is shown; it is saved only where --out says
     if icarus_obd::guest::on() && args.opt("out").is_none() {
         print!("{}", report::markdown(&d));
@@ -6167,6 +6217,7 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    let mut battery = battery_first(elm, args, true)?;
     let start = Instant::now();
     let mut n = 0u64;
     // the gear by ratio takes the readings before this one too (ICA-119)
@@ -6181,6 +6232,9 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         if actuator::interrupted() {
             eprintln!("stopped (Ctrl+C)");
             return Ok(());
+        }
+        if let Some(why) = battery.stops(elm) {
+            return Err(why);
         }
         let t0 = Instant::now();
         // up to six values a request on CAN; the engine's answer when it gives one, else the first module's

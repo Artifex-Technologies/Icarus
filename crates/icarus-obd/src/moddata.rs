@@ -2141,6 +2141,8 @@ pub struct Pacer {
     failed: HashMap<Key, u32>,
     dropped: HashMap<Key, String>,
     gone: HashMap<Place, String>,
+    /// The battery, measured between modules (ICA-306).
+    battery: crate::lowbattery::Watch,
     /// Requests sent so far.
     pub sent: u64,
 }
@@ -2161,6 +2163,7 @@ impl Pacer {
             failed: HashMap::new(),
             dropped: HashMap::new(),
             gone: HashMap::new(),
+            battery: crate::lowbattery::Watch::off(),
             sent: 0,
         }
     }
@@ -2191,6 +2194,17 @@ impl Pacer {
     pub fn with_gap(mut self, gap: Duration) -> Pacer {
         self.gap = gap.max(MIN_GAP);
         self
+    }
+
+    /// Stops when the battery falls too low (`battery_stops`).
+    pub fn with_battery(mut self, battery: crate::lowbattery::Watch) -> Pacer {
+        self.battery = battery;
+        self
+    }
+
+    /// Between two modules: why reading must stop for the battery, if it must.
+    pub fn battery_stops(&mut self, link: &mut dyn Link) -> Option<String> {
+        self.battery.stops(link)
     }
 
     pub fn gap(&self) -> Duration {

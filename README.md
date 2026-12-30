@@ -2361,11 +2361,22 @@ The adapter `A` is one of:
 | `sim:bench[:OPTION,...]` | a spare engine computer on a bench harness, simulated (see A simulated bench ECM) |
 | `sim:j1979-2` | the simulated vehicle on OBD over UDS (SAE J1979-2): no answer to `01 00`, `22 F400` instead (see Trouble codes) |
 | `sim:subaru` | the simulated vehicle as a turbo Subaru whose engine computer answers SSM, for `icarus obd ssm` |
+| `sim:battery=11.4[/10.8]` | the simulated vehicle with its engine off and the battery at that voltage, or falling to the second (see A low battery) |
 | `sim:diesel` | the simulated vehicle as a diesel with EGR: PIDs 2C, 2D, 69, 6B, Mode 06 MID 31 and P0401/P0404 (see EGR diagnosis) |
 | `doip:HOST[:PORT][#TARGET]` | a vehicle over Ethernet (DoIP, ISO 13400-2: newer VW and Audi, Volvo), read-only (see Vehicles over Ethernet) |
 
 `ICARUS_ADAPTER` sets a default; `--read-only` (or `ICARUS_READ_ONLY=1`) makes the run read-only on any adapter, and
 `--guest` makes it a guest session (read-only, and nothing of the vehicle kept).
+
+### A low battery
+
+With the engine off, the ignition and every module draw on the battery while Icarus reads. So the battery is measured first,
+at the OBD port. Under 11.8 V with the engine not running, Icarus says so at once: start the engine, or keep it short and
+switch off. Under 11.0 V a long read (a report, a scan, module data, live values) does not start; `--low-battery` reads
+anyway, and in the window a second press within a minute does. These four measure again about every ten seconds and
+stop when the battery falls under 11.0 V; a report keeps what was read until then and says at its top that it is not whole. A running
+engine charges the battery, so nothing is said then. An adapter that measures no voltage says so and reads. These limits are
+my own rules of thumb, and an adapter's reading can be off: a multimeter on the battery settles it.
 
 ### Vehicles over Ethernet (DoIP)
 
