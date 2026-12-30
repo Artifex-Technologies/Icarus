@@ -750,7 +750,11 @@ impl Gates {
             return None;
         }
         let named = match h.ids {
-            Ids::Can11 => h.tx <= 0x7FF && self.named.contains(&h.tx),
+            Ids::Can11 => {
+                (h.tx <= 0x7FF && self.named.contains(&h.tx))
+                    || h.ext
+                        .is_some_and(|e| self.named_behind.contains(&(h.tx, e)))
+            }
             Ids::Can29 => h.tx > 0x7FF && h.ext.is_none() && self.named.contains(&h.tx),
             Ids::Kline => false,
         };
@@ -1056,9 +1060,12 @@ pub fn reachable(m: &ModuleDef) -> Result<(), &'static str> {
         // whether this link and vehicle carry 29-bit IDs is asked when a request goes out (`fetch_request_in`)
         Ids::Can11 | Ids::Can29 => {}
     }
-    // behind a gateway: reached when the module answers with its own address byte first (Toyota's 750), not when the
-    // answers carry another one (BMW's tester address F1)
-    if h.ext.is_some() && h.tester.is_some_and(|t| Some(t) != h.ext) {
+    // behind a gateway: reached when the answers begin with the byte Icarus expects there: the module's own (Toyota's 750),
+    // or on BMW's 6F1 the tester's (F1)
+    if h.ext.is_some()
+        && h.tester
+            .is_some_and(|t| Some(t) != capture::answer_ext(h.tx, h.ext))
+    {
         return Err(
             "not reachable yet: a gateway whose answers carry another address byte than the request's",
         );
@@ -5208,10 +5215,14 @@ mod tests {
                     imp.left_out
                 );
             }
-            // neither profile names an airbag module, so a module of unknown kind gets no request: refused for that, and not
-            // for its ID
+            // GM's profile names no airbag module, so a module of unknown kind gets no request: refused for that, and not for
+            // its ID. BMW's names the engine and the transmission, which keep theirs (ICA-305)
             let mut gated = imp.clone();
             gate_imported(&mut gated, &profiles);
+            if make == "bmw" {
+                assert!(gated.modules.iter().all(|m| m.requests.len() == 1));
+                continue;
+            }
             assert!(gated.modules.iter().all(|m| m.requests.is_empty()));
             assert!(
                 gated
@@ -5730,5 +5741,42 @@ mod tests {
         assert!(!variants_path(&path).exists());
         assert!(State::load(&path).unwrap().variants.is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// ICA-305: a BMW's engine value is read on 6F1.12, its answer beginning with the tester's address; the airbag module, the
+    /// body computer with the key functions and a module nothing names get no data read, though each would answer it.
+    #[test]
+    fn a_bmw_gives_its_engine_values_and_no_more() {
+        let profiles = crate::vehicles::builtin();
+        let gates = Gates::new(&profiles, &[], "bmw");
+        let at = |ext: u8| {
+            let mut m = md::parse_module(
+                &format!(
+                    "format = 1\n[module]\nname = \"module (6F1.{ext:02X})\"\ntx = 0x6F1\nrx = 0x6{ext:02X}\next = 0x{ext:02X}\n\
+                     tester = 0xF1\n[[request]]\nservice = 0x22\nident = 0x4300\n[[request.value]]\nid = \"T\"\n\
+                     name = \"coolant\"\nbyte = 0\nbits = 16\ndiv = 10\nadd = -273.15\n"
+                ),
+                "t",
+            )
+            .unwrap();
+            let r = m.requests.remove(0);
+            (m, r)
+        };
+        let mut link = Elm::connect(Box::new(SimCar::bmw())).unwrap();
+        let mut read = |ext: u8| {
+            let (m, r) = at(ext);
+            let o = read_request(&mut link, &mut pacer(), &gates, &m, &r, &Scope::default());
+            (o, link.take_sent())
+        };
+        let (o, _) = read(0x12);
+        assert!(matches!(&o, Outcome::Values(v) if v.len() == 1), "{o:?}");
+        for (ext, why) in [(0x01, "airbag"), (0x40, "immobilizer"), (0x5D, "not known")] {
+            let (o, sent) = read(ext);
+            assert!(
+                matches!(&o, Outcome::Skipped(w) if w.contains(why)),
+                "{ext:02X}: {o:?}"
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+        }
     }
 }

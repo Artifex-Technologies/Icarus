@@ -2250,7 +2250,7 @@ actuator test: declined (my decision, 2026-11-27). The row's mention of a valve 
   tank, and a tank counts only where both fill-ups give the odometer.
 - The simulated vehicle gives the counters since a clear (PIDs 21, 30, 31, 4D, 4E) only when a test asks for them
   (`SimCar::since_clear`), so on `sim` the "codes recently cleared?" verdict reads "cannot tell".
-- Not supported yet: module data from BMW's gateway (its answers carry the tester's address, not the module's); clearing
+- Not supported yet: clearing
   the codes of one module behind a gateway (Toyota's give their identity, codes and module data, read only) or on 29-bit
   CAN; module data on 29-bit CAN (Honda), on Ford's medium-speed CAN and on K-line (DDT2000's modules among them): those
   modules give identity and codes at most.

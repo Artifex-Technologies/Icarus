@@ -15,12 +15,14 @@
 //! A module behind a gateway shares the gateway's CAN IDs, so where Icarus cannot tell the modules behind it apart (a write
 //! path, the bus learner) the whole gateway ID is fenced.
 //!
-//! No maker's addresses are built in: a vehicle's are written down from its own identity reads once I have confirmed them,
-//! never guessed (an unconfirmed address could fence the wrong module, or miss the right one). Until then a module behind a
+//! One maker's address is built in: BMW's body computer (6F1.40), which a public module list names as the one that holds the
+//! car access functions (ICA-305). Every other vehicle's are written down from its own identity reads once I have confirmed
+//! them, never guessed (an unconfirmed address could fence the wrong module, or miss the right one). Until then a module behind a
 //! gateway that nothing names gets its identity read and no module data (`moddata::Gates::unknown_kind`), since it could be
 //! one of these.
 
 use crate::vehicles::Profile;
+use icarus_core::moddata::capture::{answer_ext, BMW_TESTER};
 use icarus_core::moddata::ModuleHead;
 use std::collections::BTreeSet;
 
@@ -196,7 +198,7 @@ impl Fence {
         f
     }
 
-    /// The key modules the built-in profiles name (none yet: see the top of this file).
+    /// The key modules the built-in profiles name (BMW's body computer: see the top of this file).
     pub fn builtin() -> Fence {
         static BUILT_IN: std::sync::OnceLock<Fence> = std::sync::OnceLock::new();
         BUILT_IN
@@ -207,8 +209,8 @@ impl Fence {
     /// Adds the key modules among module-data files' modules (by their `kind`, or their name).
     pub fn add_modules<'a>(&mut self, heads: impl IntoIterator<Item = &'a ModuleHead>) {
         for h in heads {
-            // a gateway whose answers carry another byte than the module's own (BMW's tester address) is not read here
-            if h.tester.is_none_or(|t| Some(t) == h.ext) {
+            // (a gateway whose answers carry a byte Icarus does not expect is not read)
+            if h.tester.is_none_or(|t| Some(t) == answer_ext(h.tx, h.ext)) {
                 self.behind(h.tx, h.rx(), h.ext, &h.kind, &h.name);
             }
             if let Some(kind) = Kind::of(&h.kind, &h.name) {
@@ -273,7 +275,11 @@ impl Fence {
     /// The key module a CAN ID belongs to, if any: its request or its answer ID. A module behind a gateway counts for the
     /// gateway's IDs, whatever the address byte, since a frame's ID alone cannot say which module behind it is meant.
     pub fn on_id(&self, id: u32) -> Option<&Fenced> {
-        self.modules.iter().find(|f| f.tx == id || f.rx == id)
+        // BMW's answer IDs (600 + the address) are other makes' too (GM's 240 answers from 640): its key module is known
+        // by its request ID, which is the tester's own and no other module's
+        self.modules
+            .iter()
+            .find(|f| f.tx == id || (f.rx == id && f.tx != BMW_TESTER))
     }
 
     /// The key module at this module address, if it is one: the same request ID and address byte (a key module named at a
@@ -471,8 +477,17 @@ mod tests {
         assert!(f.refuses(0x750, 0x758).unwrap().contains("750.5C"));
         assert!(f.refuses(0x7D5, 0x7DD).unwrap().contains("smart-key"));
         assert!(f.refuses(0x7C0, 0x7C8).is_none());
-        // the built-in profiles name no key module yet
-        assert!(Fence::builtin().is_empty());
+        // the built-in profiles name one: BMW's body computer. It is known by its request ID alone: GM's 240 answers from
+        // 640 as it does, and is not it
+        let f = Fence::builtin();
+        assert_eq!(
+            f.modules().iter().map(Fenced::describe).collect::<Vec<_>>(),
+            ["6F1.40 (the immobilizer module)"]
+        );
+        assert!(f.at(0x6F1, Some(0x40), 0x640).is_some());
+        assert!(f.at(0x6F1, Some(0x12), 0x612).is_none());
+        assert!(f.refuses(0x6F1, 0x612).is_some(), "a write path");
+        assert!(f.on_id(0x640).is_none() && f.refuses(0x240, 0x640).is_none());
     }
 
     /// ICA-101: a setting, a service routine and an actuator test aimed at a module of each key kind are refused by its
@@ -600,11 +615,15 @@ mod tests {
         };
         write("kind = \"smart-key\"");
         let f = current_in(Some(vehicles.as_path()), Some(data.as_path()));
-        assert!(Fence::builtin().is_empty(), "no profile names it");
+        assert!(
+            Fence::builtin().on_id(0x7C0).is_none(),
+            "no profile names it"
+        );
         assert_eq!(
             f.modules()
                 .iter()
                 .map(|m| (m.tx, m.kind))
+                .filter(|m| m.0 != BMW_TESTER)
                 .collect::<Vec<_>>(),
             [(0x7C0, Kind::SmartKey)]
         );
@@ -648,7 +667,8 @@ mod tests {
         assert!(!log.exists(), "nothing logged as changed");
         // the same set, its module of no key kind
         write("kind = \"body\"");
-        assert!(current_in(Some(vehicles.as_path()), Some(data.as_path())).is_empty());
+        let f = current_in(Some(vehicles.as_path()), Some(data.as_path()));
+        assert!(f.on_id(0x7C0).is_none());
         fence_for_test(None);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -685,7 +705,10 @@ mod tests {
             .map(|m| m.kind.as_str())
             .collect();
         assert_eq!(kinds, ["smart-key", "immobilizer", "certification"]);
-        assert_eq!(Fence::of(&all).modules().len(), 3);
+        assert_eq!(
+            Fence::of(&all).modules().len(),
+            3 + Fence::builtin().modules().len()
+        );
         let kart = crate::vehicles::find(&all, "kart").unwrap();
         assert!(kart.settings.is_empty() && kart.services.is_empty());
         assert_eq!(

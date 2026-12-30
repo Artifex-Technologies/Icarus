@@ -9,6 +9,7 @@
 //! simulation, in each make's published form, and are in no vehicle profile.
 
 use crate::port::Port;
+use icarus_core::moddata::capture::{answer_ext, BMW_TESTER};
 use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
@@ -224,6 +225,13 @@ fn bus_frames(id: u32, payload: &[u8]) -> Vec<String> {
 }
 /// The Honda-like simulation's VIN (Honda's JHM prefix; the I makes it no real VIN).
 pub const HONDA_VIN: &str = "JHMICARUSSIM00002";
+/// The BMW-like simulation's VIN (made up).
+pub const BMW_VIN: &str = "WBAICARUSSIM00003";
+
+/// The simulation's own key for the module at address `a` behind the gateway `g`: above any 11-bit ID.
+fn behind(g: u32, a: u8) -> u32 {
+    g << 8 | u32::from(a)
+}
 /// The GM-like simulation's VIN (Chevrolet's 1G1 prefix; the I makes it no real VIN).
 pub const GM_VIN: &str = "1G1ICARUSSIM00003";
 /// The Ford-like simulation's VIN (Ford's 1FA prefix; the I makes it no real VIN).
@@ -242,6 +250,8 @@ pub enum Make {
     Gm,
     /// 11-bit CAN, and body modules on the medium-speed CAN (pins 3 and 11) that an OBDLink switches to.
     Ford,
+    /// 11-bit CAN: OBD-II as usual, and every module on the tester's 6F1 by its own address (`BMW_MODULES`, ICA-305).
+    Bmw,
     /// A heavy-duty vehicle on J1939 (ICA-94): its modules broadcast parameter groups on 29-bit IDs, watched on protocol A;
     /// only `bus_tick` is its own (OBD-II requests are answered as for the Toyota-like vehicle).
     Truck,
@@ -251,6 +261,9 @@ pub enum Make {
 /// control module and an audio module on the medium-speed one, each answering only on its own bus.
 pub const FORD_MODULES: &[(u32, bool)] =
     &[(0x7E0, false), (0x760, false), (0x726, true), (0x727, true)];
+
+/// The BMW-like simulation's modules, by their address on 6F1: engine, transmission, airbags, key and body, gauges.
+pub const BMW_MODULES: &[u8] = &[0x12, 0x18, 0x01, 0x40, 0x60];
 
 /// The Honda-like simulation's modules (29-bit request IDs): engine, transmission, stability assist (brakes), power
 /// steering, gauges. Only the engine's and the transmission's addresses (10, 18) are OBD-II's usual ones.
@@ -652,7 +665,7 @@ fn module_takes(tx: u32, engine: u32, sid: u8) -> Option<UdsService> {
 
 /// The simulated module that keeps no snapshot records: the main body module behind Toyota's gateway (750, address 40).
 /// It refuses `19 03`, `19 04` and `19 0A` with "sub-function not supported" (12), as a module without them does.
-pub const NO_SNAPSHOTS: u32 = 0x7540;
+pub const NO_SNAPSHOTS: u32 = 0x7_5040;
 
 /// The service 09 info types the simulated engine answers (`SimCar::broadcast`): what its answer to info type 00 lists
 /// (ICA-125).
@@ -1126,6 +1139,15 @@ impl SimCar {
         }
     }
 
+    /// The BMW-like vehicle: OBD-II on 11-bit CAN, and its modules on 6F1 (`BMW_MODULES`), the engine with P0171.
+    pub fn bmw() -> SimCar {
+        SimCar {
+            make: Make::Bmw,
+            vin: BMW_VIN.to_string(),
+            ..SimCar::new()
+        }
+    }
+
     /// A vehicle older than CAN on protocol `n` (1 and 2 J1850, 3 ISO 9141-2, 4 and 5 KWP2000 on the K-line; ICA-11): one
     /// engine computer answering OBD-II's services in the form that protocol has, found by the adapter's automatic search
     /// as an ELM327 finds one. Service 06 gives its test results in the form before CAN's (`legacy_06`).
@@ -1256,10 +1278,12 @@ impl SimCar {
         }
     }
 
-    /// Where the module asked at `to` answers from, the gateway's modules included (750 from 758).
-    pub(crate) fn answer_id_of(&self, to: u32) -> u32 {
-        match self.gateway() {
-            Some(g) if g == to => g + 8,
+    /// Where the module asked at `to` answers from, the gateway's modules included (750 from 758, BMW's 6F1 from 600 + the
+    /// module's address).
+    pub(crate) fn answer_id_of(&self, to: u32, ext: Option<u8>) -> u32 {
+        match (self.gateway(), ext) {
+            (Some(g), Some(a)) if g == to && self.make == Make::Bmw => 0x600 | u32::from(a),
+            (Some(g), _) if g == to => g + 8,
             _ => self.answer_id(to),
         }
     }
@@ -2075,23 +2099,25 @@ impl SimCar {
         {
             return vec!["BUFFER FULL".into()];
         }
-        if self.header == 0x750 && self.make == Make::Toyota {
+        if self.gateway() == Some(self.header) {
             // the gateway: only a frame with a module's address byte reaches a module behind it
             let Some(a) = self.cea else {
                 return vec!["NO DATA".into()];
             };
-            let Some(p) = self.module(0x7500 | a as u32, req) else {
+            let Some(p) = self.module(behind(self.header, a), req) else {
                 return vec!["NO DATA".into()];
             };
-            if self.filter.is_some_and(|f| f != 0x758) || !self.headers {
+            let from = self.answer_id_of(self.header, Some(a));
+            if self.filter.is_some_and(|f| f != from) || !self.headers {
                 return vec!["NO DATA".into()];
             }
             // as an OBDLink EX on my truck (2026-12-23): only frames with the tester address first come through, and the module
             // answers after up to 0.24 s, later than the adapter waits by itself
-            if self.tester != a || u32::from(self.wait) * 4 < GATEWAY_ANSWER_MS {
+            let first = answer_ext(self.header, Some(a)).unwrap_or(a);
+            if self.tester != first || u32::from(self.wait) * 4 < GATEWAY_ANSWER_MS {
                 return vec!["NO DATA".into()];
             }
-            let mut frames = self.ext_frames("758", a, &p);
+            let mut frames = self.ext_frames(&format!("{from:03X}"), first, &p);
             // a flow control without the module's address byte never reaches it: the rest of a long answer does not come
             if self.flow.1 && self.flow.0 != format!("{a:02X}300000") {
                 frames.truncate(1);
@@ -2181,9 +2207,13 @@ impl SimCar {
         self.legacy.map(|l| l.0)
     }
 
-    /// The gateway whose modules take an address byte first in each frame (Toyota's 750), on this layout.
+    /// The request ID whose modules take an address byte first in each frame (Toyota's 750, BMW's 6F1), on this layout.
     pub fn gateway(&self) -> Option<u32> {
-        (self.make == Make::Toyota).then_some(0x750)
+        match self.make {
+            Make::Toyota => Some(0x750),
+            Make::Bmw => Some(BMW_TESTER),
+            _ => None,
+        }
     }
 
     /// Every message a request sent on CAN ID `to` (with the address byte `ext` first, for a module behind the gateway)
@@ -2204,13 +2234,14 @@ impl SimCar {
                 .collect();
         }
         let (key, from) = match (self.gateway(), ext) {
-            (Some(g), Some(a)) if g == to => (0x7500 | a as u32, g + 8),
+            (Some(g), Some(a)) if g == to => (behind(g, a), self.answer_id_of(to, ext)),
             (_, None) => (to, self.answer_id(to)),
             _ => return vec![],
         };
         let Some(first) = self.module(key, req) else {
             return vec![];
         };
+        let ext = answer_ext(to, ext);
         let mut out = vec![(from, ext, first.clone())];
         if first.len() >= 3 && first[0] == 0x7F && first[2] == 0x78 {
             out.extend(self.module(key, req).map(|p| (from, ext, p)));
@@ -2297,8 +2328,14 @@ impl SimCar {
             (Make::Toyota, 0x7C0) => (b"83800-ICARUS", true, &[]),
             (Make::Toyota, 0x7C4) => (b"88650-ICARUS", false, &[0x94, 0x21]),
             // behind the gateway at 750 (keys above any 11-bit ID): the main body module (40), tire pressure (2A)
-            (Make::Toyota, 0x7540) => (b"89221-ICARUS", true, &[0x92, 0x34, 0x00, 0x09]),
-            (Make::Toyota, 0x752A) => (b"42607-ICARUS", true, &[]),
+            (Make::Toyota, 0x7_5040) => (b"89221-ICARUS", true, &[0x92, 0x34, 0x00, 0x09]),
+            (Make::Toyota, 0x7_502A) => (b"42607-ICARUS", true, &[]),
+            // the BMW-like layout (`BMW_MODULES`), OBD-II's own two computers beside it
+            (Make::Bmw, 0x7E0 | 0x6_F112) => (b"ICARUS-BMW-DME", true, &[0x01, 0x71, 0x00, 0x09]),
+            (Make::Bmw, 0x7E1 | 0x6_F118) => (b"ICARUS-BMW-EGS", true, &[]),
+            (Make::Bmw, 0x6_F101) => (b"ICARUS-BMW-ACSM", true, &[]),
+            (Make::Bmw, 0x6_F140) => (b"ICARUS-BMW-FEM", true, &[]),
+            (Make::Bmw, 0x6_F160) => (b"ICARUS-BMW-KOMBI", true, &[]),
             // the Honda-like layout (`HONDA_MODULES`): engine with P0171, stability assist with C0210
             (Make::Honda, 0x18DA_10F1) => (b"37820-ICARUS", true, &[0x01, 0x71, 0x00, 0x09]),
             (Make::Honda, 0x18DA_18F1) => (b"28100-ICARUS", true, &[]),
@@ -2458,6 +2495,14 @@ impl SimCar {
                 Some(vec![0x71, 0x01, 0x02, 0x03, 0x00])
             }
             ([0x31, ..], true) => refuse(0x31),
+            // the BMW-like engine's coolant (tenths of a kelvin: 354.1), and a value longer than one frame; the airbag
+            // module would answer the same read, so a test sees whether one was sent
+            ([0x22, 0x43, 0x00], true) if matches!(tx, 0x6_F112 | 0x6_F101 | 0x6_F140) => {
+                Some(vec![0x62, 0x43, 0x00, 0x0D, 0xD5])
+            }
+            ([0x22, 0x43, 0x01], true) if tx == 0x6_F112 => {
+                Some([&[0x62, 0x43, 0x01][..], &(1..=20).collect::<Vec<u8>>()].concat())
+            }
             ([0x3E, 0x00], true) => Some(vec![0x7E, 0x00]),
             ([0x3E, 0x00], false) => refuse(0x12),
             ([0x3E, 0x01], false) => Some(vec![0x7E]),
@@ -2672,7 +2717,7 @@ impl SimCar {
             ([0x21, ..], true) => refuse(0x31),
             ([0x22, 0xF1, 0x87], true) => Some([&[0x62, 0xF1, 0x87][..], part].concat()),
             // the tire pressure module behind the gateway: each tire's position (1-4), then pressures in 0.1 psi steps
-            ([0x22, 0x20, 0x21], true) if tx == 0x752A => {
+            ([0x22, 0x20, 0x21], true) if tx == 0x7_502A => {
                 Some(vec![0x62, 0x20, 0x21, 1, 2, 3, 4, 0x01, 0x5E, 0x01, 0x60])
             }
             ([0x22, 0xF1, 0x88], true) if tx == engine && self.reflashed => {
@@ -3589,6 +3634,27 @@ time_s,\"Engine speed [rpm]\",\"Vehicle speed [km/h]\",\"Coolant temperature [\u
     }
 }
 
+/// What every link's test asks the simulated BMW (`SimCar::bmw`, ICA-305): the engine's coolant, a value longer than one
+/// frame, another module, one that is not there, and OBD-II as on any vehicle.
+#[cfg(test)]
+pub(crate) fn reads_as_a_bmw(l: &mut dyn crate::link::Link) {
+    let mut read = |a: u8, req: &[u8]| {
+        crate::uds::at(l, Some(a), |l| {
+            l.request_to(BMW_TESTER, 0x600 | u32::from(a), req)
+        })
+    };
+    let coolant = read(0x12, &[0x22, 0x43, 0x00]).unwrap();
+    assert_eq!(coolant[0].data, [0x62, 0x43, 0x00, 0x0D, 0xD5]);
+    assert_eq!(coolant[0].from, "612");
+    let long = read(0x12, &[0x22, 0x43, 0x01]).unwrap();
+    assert_eq!(long[0].data.len(), 23, "whole: {long:?}");
+    assert_eq!(long[0].data[22], 20);
+    let other = read(0x18, &[0x22, 0xF1, 0x87]).unwrap();
+    assert!(other[0].data.ends_with(b"ICARUS-BMW-EGS"), "{other:?}");
+    assert!(read(0x5D, &[0x22, 0xF1, 0x87]).map_or(true, |a| a.is_empty()));
+    assert_eq!(crate::j1979::vin(l).unwrap().as_deref(), Some(BMW_VIN));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3772,7 +3838,7 @@ mod tests {
         let layouts: [(SimCar, &[u32]); 4] = [
             (
                 SimCar::new(),
-                &[0x7E0, 0x7E1, 0x700, 0x701, 0x780, 0x7C0, 0x7540, 0x752A],
+                &[0x7E0, 0x7E1, 0x700, 0x701, 0x780, 0x7C0, 0x7_5040, 0x7_502A],
             ),
             (
                 SimCar::honda(),

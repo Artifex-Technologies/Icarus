@@ -1,5 +1,125 @@
 name = "BMW / Mini"
 wmi = ["WBA", "WBS", "WBX", "WBY", "5UX", "5UJ", "5YM", "WMW", "WZ1"]
 makes = ["BMW", "MINI", "Rolls-Royce"]
-notes = """BMW modules are reached through the gateway with extended addressing (requests from 6F1 carrying the module's
-address byte, answers from 600 plus that address), which Icarus does not do yet: only the OBD-II side works here."""
+notes = """BMW's modules are asked on the tester's own ID, 6F1, with the module's address byte first, and answer from 600 plus that
+address with the tester's (F1) first: thesecretingredient.neocities.org/bmw shows both frames. The addresses are the
+F-series' and later; an older car can differ, so a module whose kind is not known gets its identity read and nothing else.
+The body computer (40) holds the car's key functions, so it gets that too."""
+airbag_elsewhere = true
+answers_shared = true
+
+[[module]]
+tx = 0x6F1
+ext = 0x12
+name = "engine (DME)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x18
+name = "transmission (EGS)"
+source = "OBDb's BMW set: what it reads there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x01
+name = "airbags (ACSM)"
+kind = "airbag"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x40
+name = "body and key functions (FEM/BDC, CAS)"
+kind = "immobilizer"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x10
+name = "gateway"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x29
+name = "ABS / stability control (DSC)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x30
+name = "power steering (EPS)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x60
+name = "instrument cluster"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x63
+name = "head unit"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x78
+name = "air conditioning"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x56
+name = "roof functions (FZD)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x17
+name = "fuel pump control (EKPS)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x1C
+name = "chassis management (ICM)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x72
+name = "rear electronics (REM)"
+source = "packetpilot/bmw-f, its readme (the F-series module list); not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x07
+name = "traction battery (SME)"
+source = "OBDb's BMW set: what it reads there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x14
+name = "charging interface (LIM)"
+source = "OBDb's BMW set: what it reads there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x15
+name = "charger"
+source = "OBDb's BMW set: what it reads there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x1A
+name = "electric motor control (EME)"
+source = "OBDb's BMW set: what it reads there is this module's; not yet seen by Icarus"
+
+[[module]]
+tx = 0x6F1
+ext = 0x19
+name = "transfer case"
+source = "OBDb's BMW set: what it reads there is this module's; not yet seen by Icarus"

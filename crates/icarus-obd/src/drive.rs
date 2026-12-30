@@ -5635,7 +5635,7 @@ mod tests {
                 .unwrap()
         };
         let (body, tires) = (at(&md, 0x40), at(&md, 0x2A));
-        let mut elm = Elm::connect(Box::new(SimCar::new().busy_module(0x7540))).unwrap();
+        let mut elm = Elm::connect(Box::new(SimCar::new().busy_module(0x7_5040))).unwrap();
         let mut notes = Vec::new();
         assert_eq!(
             md.ask(body, &mut elm, &mut notes),

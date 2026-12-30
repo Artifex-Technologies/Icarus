@@ -116,6 +116,8 @@ pub enum Target {
         diesel: bool,
         /// `sim:subaru`: a Subaru whose engine computer answers SSM's reads (`SimCar::subaru`, ICA-284).
         subaru: bool,
+        /// `sim:bmw`: a BMW, its modules on the tester's 6F1 by their own address (`SimCar::bmw`, ICA-305).
+        bmw: bool,
         /// `sim:battery=11.4` or `sim:battery=11.4/10.8`: the engine off and the battery at that many tenths of a volt, the
         /// second from the third measurement on (`SimCar::with_battery`, ICA-306).
         battery: Option<(u16, u16)>,
@@ -452,6 +454,7 @@ impl Target {
                 j1979_2,
                 diesel,
                 subaru,
+                bmw,
                 ..
             } = Target::parse("sim:off")?
             else {
@@ -467,6 +470,7 @@ impl Target {
                 j1979_2,
                 diesel,
                 subaru,
+                bmw,
                 battery,
             });
         }
@@ -482,6 +486,7 @@ impl Target {
                 | "sim:j1979-2"
                 | "sim:diesel"
                 | "sim:subaru"
+                | "sim:bmw"
         ) {
             return Ok(Target::Sim {
                 engine_on: s != "sim:off",
@@ -493,6 +498,7 @@ impl Target {
                 j1979_2: s == "sim:j1979-2",
                 diesel: s == "sim:diesel",
                 subaru: s == "sim:subaru",
+                bmw: s == "sim:bmw",
                 battery: None,
             });
         }
@@ -651,6 +657,7 @@ impl Target {
             }
             Target::Sim { j1979_2: true, .. } => Box::new(crate::sim::SimCar::on_uds_obd()),
             Target::Sim { subaru: true, .. } => Box::new(crate::sim::SimCar::subaru()),
+            Target::Sim { bmw: true, .. } => Box::new(crate::sim::SimCar::bmw()),
             Target::Sim { diesel: true, .. } => Box::new(crate::sim::SimCar::diesel()),
             Target::Sim { j1939: true, .. } => Box::new(crate::sim::SimCar::truck()),
             Target::Sim {
@@ -1749,6 +1756,7 @@ pub(crate) mod tests {
             "sim:j1939",
             "sim:diesel",
             "sim:subaru",
+            "sim:bmw",
             "sim:listen",
             "sim:j2534",
             "tcp:127.0.0.1:35000",
@@ -1784,6 +1792,7 @@ pub(crate) mod tests {
                 j1979_2: false,
                 diesel: false,
                 subaru: false,
+                bmw: false,
                 battery: None,
             }
         );
@@ -1799,6 +1808,7 @@ pub(crate) mod tests {
                 j1979_2: false,
                 diesel: false,
                 subaru: false,
+                bmw: false,
                 battery: None,
             }
         );
@@ -1815,6 +1825,7 @@ pub(crate) mod tests {
                 j1979_2: true,
                 diesel: false,
                 subaru: false,
+                bmw: false,
                 battery: None,
             }
         );

@@ -41,6 +41,7 @@
 use crate::elm::{Answer, ObdError, Protocol};
 use crate::link::{Bus, Link, Reach};
 use crate::port::Port;
+use icarus_core::moddata::capture::answer_ext;
 use icarus_core::moddata::capture::{self, Exchange, Reply};
 use icarus_core::moddata::Ids;
 use std::collections::{HashMap, VecDeque};
@@ -313,7 +314,7 @@ impl ReplayCar {
         } else {
             self.hex(&from.to_be_bytes())
         };
-        frames(self.cea, payload)
+        frames(answer_ext(self.header, self.cea), payload)
             .iter()
             .map(|f| format!("{header}{sep}{}", self.hex(f)))
             .collect()
@@ -703,7 +704,7 @@ impl Tape {
                     format!("{from:03X}")
                 };
                 answer.extend(
-                    frames(e.ext, &r.data)
+                    frames(answer_ext(tx, e.ext), &r.data)
                         .iter()
                         .map(|f| format!("{header} {}", hex(f))),
                 );

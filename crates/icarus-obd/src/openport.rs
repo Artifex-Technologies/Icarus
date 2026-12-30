@@ -57,6 +57,7 @@ use crate::connect::Watch;
 use crate::elm::ObdError;
 use crate::passthru::{config, FilterKind, J2534Protocol, PassThru, PassThruMsg, Unwrap, Versions};
 use crate::port::{FdPort, Port};
+use icarus_core::moddata::capture::answer_ext;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -593,7 +594,7 @@ impl<P: Port> PassThru for OpenPort<P> {
         out.extend_from_slice(&[0xFF; 4]); // the mask: the whole ID
         out.extend_from_slice(&x.iter().map(|_| 0xFF).collect::<Vec<u8>>()); // and the whole address byte
         out.extend_from_slice(&rx.to_be_bytes()); // the pattern: answers from rx
-        out.extend_from_slice(&x); // (with the address byte)
+        out.extend(answer_ext(tx, ext)); // (with the address byte answers begin with)
         out.extend_from_slice(&tx.to_be_bytes()); // flow control goes to tx
         out.extend_from_slice(&x);
         self.send(&out)?;
@@ -2094,5 +2095,16 @@ mod tests {
         assert!(log.contains(&"atf6 3 192 5".to_string()), "{log:?}");
         assert!(log.contains(&"att6 8 192".to_string()), "{log:?}");
         l.set_ext(None).unwrap();
+    }
+
+    /// ICA-305: a BMW's engine computer (6F1.12), a value in one frame and one in several, over the OpenPort, by its own ISO-TP and by Icarus's.
+    #[test]
+    fn a_bmw_engine_is_read_over_the_openport() {
+        let (cable, _) = Cable::new(SimCar::bmw());
+        let mut l = PassThruLink::connect(OpenPort::open(cable).unwrap()).unwrap();
+        crate::sim::reads_as_a_bmw(&mut l);
+        let (cable, _) = Cable::on_bus(SimCar::bmw());
+        let mut l = can_link(OpenPort::open(cable).unwrap(), "/dev/ttyACM0", 500_000).unwrap();
+        crate::sim::reads_as_a_bmw(&mut l);
     }
 }
