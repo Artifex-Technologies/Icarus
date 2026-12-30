@@ -288,6 +288,9 @@ pub struct Gates {
     named: BTreeSet<u32>,
     /// The modules behind a gateway the make's profile names: (request ID, address byte).
     named_behind: BTreeSet<(u32, u8)>,
+    /// What a public list says of modules behind a gateway (`vehicles::Listed`), for the reason a refusal gives: it opens
+    /// nothing.
+    listed_behind: BTreeMap<(u32, u8), String>,
     /// An import keeps the reads of a module behind a gateway that nothing names (`gate_imported`): they stay in its file,
     /// refused each time the set is loaded, until its file says what it is (`unnamed_behind_gateway`).
     importing: bool,
@@ -615,6 +618,11 @@ impl Gates {
                         .collect()
                 })
                 .unwrap_or_default(),
+            listed_behind: profile
+                .iter()
+                .flat_map(|p| &p.listed)
+                .filter_map(|l| Some(((l.tx, l.ext?), l.says())))
+                .collect(),
             named_behind: profile
                 .map(|p| {
                     p.modules
@@ -664,6 +672,8 @@ impl Gates {
                     .intersection(&other.named_behind)
                     .copied()
                     .collect();
+                // the list is of the vehicle's make, whatever make the set is for
+                g.listed_behind = other.listed_behind;
                 for (k, v) in other.chassis_at {
                     g.chassis_at.entry(k).or_insert(v);
                 }
@@ -679,6 +689,7 @@ impl Gates {
                 g.elsewhere.clear();
                 g.named.clear();
                 g.named_behind.clear();
+                g.listed_behind.clear();
                 for (k, v) in chassis_named(profiles) {
                     g.chassis_at.entry(k).or_insert(v);
                 }
@@ -839,9 +850,14 @@ impl Gates {
         {
             return None;
         }
+        let listed = self
+            .listed_behind
+            .get(&(h.tx, ext))
+            .map(|l| format!("; {l}, which this vehicle has not confirmed"))
+            .unwrap_or_default();
         Some(format!(
             "refused: what {} is, is not known, and a module behind a gateway could be a key module (the smart key, the \
-             immobilizer): identity only (give it a kind in its file, e.g. kind = \"body\", once you know what it is)",
+             immobilizer): identity only (give it a kind in its file, e.g. kind = \"body\", once you know what it is{listed})",
             h.label()
         ))
     }
@@ -4156,6 +4172,20 @@ mod tests {
             let set = std::slice::from_ref(&body);
             let gates = Gates::for_vehicle(&profiles, set, "toyota", make);
             assert!(gates.module_refused(&body).is_some(), "{make:?}");
+        }
+        // what a public list says of one is told, and opens nothing (ICA-292)
+        let radar = behind(0x0F, "module (750.0F)", "");
+        let why = toyota(&radar).module_refused(&radar).unwrap();
+        assert!(
+            why.contains("could be a key module") && why.contains("listed as front radar"),
+            "{why}"
+        );
+        for make in [None, Some("subaru")] {
+            let set = std::slice::from_ref(&radar);
+            let why = Gates::for_vehicle(&profiles, set, "toyota", make)
+                .module_refused(&radar)
+                .unwrap();
+            assert!(!why.contains("listed as"), "{make:?}: {why}");
         }
         // a kind that says a key module fences it as one
         let power = behind(0xE9, "module (750.E9)", "power-source");

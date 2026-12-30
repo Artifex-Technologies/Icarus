@@ -84,6 +84,198 @@ source = "public sources"
 # is listed here: their addresses go in from my own truck's identity reads once I have confirmed them, never guessed. Until
 # then such a module is written down in ~/.config/icarus/vehicles/toyota.toml as a [[module]] with its tx, name and kind.
 
+# What a public list says is at an address on some models (ICA-292): names to show, nothing more. A scan does not ask these
+# addresses, and a module behind 750 stays at its identity read until its own file says what it is; the smart key (B5) and
+# the power source control (E9) are never more than that. The names are in my own words.
+[[listed]]
+tx = 0x705
+name = "rear motor"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x724
+name = "front motor"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x745
+name = "plug-in charging"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x747
+name = "drive battery"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x792
+name = "front camera"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x7B3
+name = "steering angle sensor"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x7D0
+name = "navigation (head unit)"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x0F
+name = "front radar"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x1E
+name = "headlights, second module"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x29
+name = "brake booster"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x2A
+name = "tire pressure monitor"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x41
+name = "blind spot monitor B"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x42
+name = "blind spot monitor A"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x4A
+name = "power integration"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x4D
+name = "power distribution box"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x5F
+name = "central gateway"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x67
+name = "parking sonar"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x70
+name = "headlights"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x7B
+name = "surround-view camera"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x81
+name = "front side radar A"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x82
+name = "front side radar B"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0x96
+name = "driver monitor camera"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0xB5
+name = "smart key"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0xB8
+name = "power back door"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0xC7
+name = "telematics"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0xD3
+name = "pedestrian warning sound"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0xE9
+name = "power source control"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
+[[listed]]
+tx = 0x750
+ext = 0xEC
+name = "master switch"
+models = "Toyota bZ4X, Subaru Solterra, Lexus RZ"
+source = "github.com/kezarjg/etnga-obd"
+
 # The maker's own trouble codes Icarus can explain, each with its source. Mine go in ~/.config/icarus/vehicles/toyota.toml
 # as text (`P1234 = "meaning"`), and with fits or a source in toyota.more beside it, which an older Icarus never reads.
 [codes.C1241]

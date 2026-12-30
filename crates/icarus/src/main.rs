@@ -3519,6 +3519,17 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     for line in module_lines(&read, &identity, vins.flag((read.addr.rx(), read.addr.ext))) {
         say!("{line}");
     }
+    // a public list's name for it (ICA-292): shown, never acted on
+    if let Some(l) = profile
+        .as_ref()
+        .and_then(|p| p.listed_at(read.addr.tx, read.addr.ext))
+    {
+        say!(
+            "     {:<17} {}, not confirmed on this vehicle",
+            "maybe",
+            l.says()
+        );
+    }
     for n in &vins.notes {
         say!("VINs: {n}.");
     }

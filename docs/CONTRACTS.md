@@ -67,6 +67,8 @@ built-in profiles and in a user's `MAKE.more`: in a user's `MAKE.toml` it is lef
 since an older Icarus would refuse the whole file for it (and lose the key modules it fences). `[bus]` names IDs the modules send unasked, by
 their hex ID (three digits, or eight for 29-bit): `"0AA" = "wheel speeds"`; the Bus page shows them, with each module's
 request and answer IDs, in its "what" column (a user file adds to the built-in table).
+A built-in profile's `[[listed]]` (`tx`, `ext`, `name`, `models`, `source`) is what a public list says is at an address on
+some models (ICA-292): `icarus obd module` and a refusal show it as listed, no scan asks it, and it opens no gate.
 A `[[test]]`, `[[setting]]` or `[[service]]` for a module behind a gateway has `ext`, its address byte (`module = 0x750`,
 `ext = 0x40`; ICA-274). A learning session writes such entries; nothing is sent to one yet, and Icarus does not add one to
 a make's file, since an older Icarus refuses the whole file for the field.
