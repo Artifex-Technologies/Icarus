@@ -1,7 +1,7 @@
 //! Each vehicle's maintenance log (ICA-185): the services done (oil and filter, spark plugs, a sensor, a fuel change...),
 //! each with its date and the odometer then; the interval I set for each kind (miles, months or both); and what is due by
 //! miles or by months. Kept in the vehicle's folder as `maintenance.toml`, a plain file meant to be read and edited by hand
-//! as well (its format is written at its top, and in the README):
+//! as well (its format is written at its top, and in docs/GARAGE.md):
 //!
 //! ```toml
 //! [intervals.oil]
