@@ -77,4 +77,5 @@ jobs:
           grep -F 'action log: %USERPROFILE%\AppData\Local\icarus\actions.log' doctor.txt
           grep -F 'garage: %USERPROFILE%\Documents\Icarus\Vehicles' doctor.txt
           grep -F 'en_US: mph' doctor.txt
+          if grep -iE 'sudo|pacman|udev|/proc' doctor.txt; then exit 1; fi
           target/debug/icarus.exe --help | grep -F '%USERPROFILE%\Documents\Icarus\logs'

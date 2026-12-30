@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::winports::ComPort;
+
 /// A file's owner, group and permission bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -46,6 +48,11 @@ pub trait SystemTree {
     fn output(&self, program: &str, args: &[&str]) -> Option<String>;
     /// An environment variable.
     fn var(&self, name: &str) -> Option<String>;
+    /// Windows' list of serial ports (`winports::list`), or why it could not be read; None on a computer that is not
+    /// Windows, where the ports are files.
+    fn com_ports(&self) -> Option<Result<Vec<ComPort>, String>> {
+        None
+    }
 }
 
 /// Whether `program args` only reads: the commands the doctor may ask, all of them. Listing Bluetooth devices and asking
@@ -75,6 +82,11 @@ pub struct ThisSystem;
 const COMMAND_LIMIT: Duration = Duration::from_secs(4);
 
 impl SystemTree for ThisSystem {
+    #[cfg(windows)]
+    fn com_ports(&self) -> Option<Result<Vec<ComPort>, String>> {
+        Some(crate::winports::list().map_err(|e| e.to_string()))
+    }
+
     fn read(&self, path: &Path) -> Option<String> {
         std::fs::read(path)
             .ok()
@@ -199,6 +211,7 @@ pub struct MadeUp {
     programs: BTreeMap<String, PathBuf>,
     answers: BTreeMap<String, String>,
     vars: BTreeMap<String, String>,
+    com_ports: Option<Result<Vec<ComPort>, String>>,
     asked: RefCell<Vec<String>>,
     writes: RefCell<Vec<String>>,
 }
@@ -219,6 +232,12 @@ fn tidy(path: &Path) -> PathBuf {
 }
 
 impl MadeUp {
+    /// Makes it a Windows computer with these serial ports.
+    pub fn set_com_ports(&mut self, ports: Result<Vec<ComPort>, String>) -> &mut Self {
+        self.com_ports = Some(ports);
+        self
+    }
+
     pub fn new() -> MadeUp {
         MadeUp::default()
     }
@@ -360,6 +379,10 @@ impl MadeUp {
 }
 
 impl SystemTree for MadeUp {
+    fn com_ports(&self) -> Option<Result<Vec<ComPort>, String>> {
+        self.com_ports.clone()
+    }
+
     fn read(&self, path: &Path) -> Option<String> {
         let p = self.follow(path, true)?;
         self.files.get(&p).cloned()
