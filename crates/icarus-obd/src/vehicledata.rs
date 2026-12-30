@@ -3,6 +3,7 @@
 //! guess), each module's values read through moddata's gates (services 21 and 22 only, paced, airbag modules identity
 //! only), and what each request did kept in the vehicle's state, as the command line keeps it. Read-only.
 
+use crate::doubt::Facts;
 use crate::link::Link;
 use crate::lowbattery::Watch;
 use crate::moddata::{
@@ -117,6 +118,8 @@ pub struct NumberRead {
     /// Not known to be right on this vehicle: its set marks it unverified (as it does a guess named by hand), and I have not
     /// marked it checked.
     pub unverified: bool,
+    /// It cannot be right on this vehicle (`doubt`).
+    pub doubted: bool,
 }
 
 /// One module's values as read.
@@ -193,6 +196,8 @@ pub struct Chosen {
     pub notes: Vec<String>,
     /// The modules with several files in the set (variants) none of which was picked (`Loaded::pick_variants`).
     pub asks: Vec<VariantAsk>,
+    /// The VIN as read.
+    pub vin: Option<String>,
 }
 
 /// Chooses the vehicle's module-data set (`Chosen`): one VIN read, the user's sets and the vehicle's state read, and of
@@ -284,6 +289,7 @@ fn chosen_set(link: &mut dyn Link, profiles: &[Profile]) -> Result<Chosen, Strin
         new_set,
         notes,
         asks: Vec::new(),
+        vin: vin_s,
     })
 }
 
@@ -383,6 +389,7 @@ fn read_with(
         new_set,
         mut notes,
         asks,
+        vin,
     } = choose_for_with(link, profiles, run)?;
     let today = report::now()[..10].to_string();
     let wanted = |m: &icarus_core::moddata::ModuleDef| match module {
@@ -396,6 +403,11 @@ fn read_with(
         }
     };
     let mut pacer = Pacer::real(link.stand_in().is_some()).with_battery(battery);
+    // a few values picked out (the health check's counts) are not held against anything: no request is added
+    let facts = match only {
+        None => Facts::read(link, vin.as_deref()),
+        Some(_) => Facts::default(),
+    };
     let mut changed = new_set;
     let mut modules = Vec::new();
     for m in set.modules.iter().filter(|m| wanted(m)) {
@@ -422,12 +434,15 @@ fn read_with(
         {
             mv.notes.push(why);
         }
-        for (r, o) in moddata::read_module(link, &mut pacer, &set.gates, m, &scope, only) {
+        for (r, mut o) in moddata::read_module(link, &mut pacer, &set.gates, m, &scope, only) {
             changed |= state.record(moddata::key(m, r), &o, &today);
+            facts.mark(r, &mut o);
             match o {
                 Outcome::Values(vs) => {
-                    for v in vs {
+                    for mut v in vs {
                         let checked = state.checked(moddata::place(m), r, &v.id).is_some();
+                        // my own check on the vehicle comes before what it is held against
+                        v.doubt = v.doubt.filter(|_| !checked);
                         mv.values.push((v.name.clone(), v.text(us), checked));
                         if let icarus_core::moddata::Shown::Number(x) = v.shown {
                             mv.numbers.push(NumberRead {
@@ -435,6 +450,7 @@ fn read_with(
                                 value: x,
                                 unit: v.unit.clone(),
                                 unverified: v.unverified && !checked,
+                                doubted: v.doubt.is_some(),
                             });
                         }
                     }

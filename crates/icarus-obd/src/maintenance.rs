@@ -840,6 +840,13 @@ pub fn offers_in(
             if !name.to_lowercase().contains("odometer") {
                 continue;
             }
+            if n.doubted {
+                notes.push(format!(
+                    "{name} ({}) read {v} {unit}: it cannot be right on this vehicle, so it is not offered",
+                    mv.label
+                ));
+                continue;
+            }
             match miles_of(v, unit) {
                 Some(miles) => offers.push(Offer {
                     miles,

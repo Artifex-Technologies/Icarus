@@ -1415,6 +1415,8 @@ struct Watch<'a> {
     every: Option<Duration>,
     count: Option<u64>,
     show_refused: bool,
+    /// What the vehicle says of itself: a value that cannot be true of it is marked (ICA-307).
+    facts: icarus_obd::doubt::Facts,
     today: String,
     /// The set was chosen for this vehicle just now: the state is saved even if nothing else changes.
     new_set: bool,
@@ -1592,7 +1594,11 @@ impl Watch<'_> {
                         );
                     }
                 }
-                for (r, o) in &got {
+                for (r, o) in &mut got {
+                    if first {
+                        self.facts.mark(r, o);
+                    }
+                    let (r, o) = (*r, &*o);
                     gave |= matches!(o, Outcome::Values(_));
                     asked |= !matches!(o, Outcome::NotDue);
                     changed |= state.record(moddata::key(m, r), o, &self.today);
@@ -1600,12 +1606,12 @@ impl Watch<'_> {
                     match o {
                         Outcome::Values(vs) if first => {
                             for v in vs {
-                                let checked =
-                                    if state.checked(moddata::place(m), r, &v.id).is_some() {
-                                        "  (checked)"
-                                    } else {
-                                        ""
-                                    };
+                                let mut v = v.clone();
+                                let mut checked = "";
+                                if state.checked(moddata::place(m), r, &v.id).is_some() {
+                                    // my own check comes before what the value is held against
+                                    (checked, v.doubt) = ("  (checked)", None);
+                                }
                                 println!("   {:<44} {}{checked}", v.name, v.text(us));
                             }
                         }
@@ -1613,6 +1619,10 @@ impl Watch<'_> {
                         Outcome::Skipped(_) if first && !self.show_refused => {}
                         other if first => println!("   {}: {}", r.label(), other.describe()),
                         _ => {}
+                    }
+                    if let Some(b) = pacer.bytes(moddata::key(m, r)).filter(|_| first) {
+                        let hex: Vec<String> = b.iter().map(|b| format!("{b:02X}")).collect();
+                        println!("   {} bytes: {}", r.label(), hex.join(" "));
                     }
                 }
                 for n in &notes {
@@ -2293,6 +2303,7 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
         every,
         count,
         show_refused: args.opt("refused").is_some(),
+        facts: icarus_obd::doubt::Facts::read(&mut elm, vin.as_deref()),
         today: today(),
         new_set,
         session_reads,
@@ -2301,7 +2312,9 @@ pub fn obd_data(args: &Args) -> Result<(), String> {
     let stand_in = icarus_obd::link::Link::stand_in(&elm).is_some();
     let ran = watch.run(
         &mut elm,
-        &mut Pacer::real(stand_in).with_battery(battery),
+        &mut Pacer::real(stand_in)
+            .with_battery(battery)
+            .keeping_bytes(args.opt("raw").is_some()),
         &mut state,
         &mut save,
         csv.as_mut().map(|f| f as &mut dyn Write),
@@ -2704,6 +2717,7 @@ mod tests {
             every,
             count,
             show_refused: false,
+            facts: Default::default(),
             today: "2026-11-14".into(),
             new_set: true,
             session_reads: false,
