@@ -34,6 +34,22 @@ pub trait Look: Send + 'static {
 pub struct ThisComputer;
 
 impl Look for ThisComputer {
+    /// Windows' own list of serial ports, Bluetooth's included: offered, and opened only when picked (ICA-164).
+    #[cfg(windows)]
+    fn usb(&mut self) -> Vec<Candidate> {
+        let ports = icarus_obd::winports::list().unwrap_or_default();
+        icarus_obd::winports::offered(&ports)
+            .into_iter()
+            .map(|(spec, label)| Candidate {
+                port: spec.split('@').next().map(str::to_string),
+                spec,
+                label,
+                sure: false,
+            })
+            .collect()
+    }
+
+    #[cfg(not(windows))]
     fn usb(&mut self) -> Vec<Candidate> {
         // each port's stable name: the /dev/serial/by-id link that leads to it (udev's, with its maker, product and
         // serial number), so an adapter is remembered as that device and not as whatever takes its port after a replug

@@ -998,6 +998,20 @@ pub fn may_open_by_itself_in(
             "{spec} is a CAN interface: Icarus opens one only when picked or named"
         ));
     }
+    // Windows (ICA-164): its port list does not give the name the device on a port gives itself, and a COM number can be
+    // another device's after a replug, so none is opened by itself
+    if tree.com_ports().is_some() {
+        let port = ["openport:", "mongoose:", "slcan:"]
+            .iter()
+            .find_map(|p| spec.strip_prefix(p))
+            .unwrap_or(spec);
+        let port = port.split(['@', '#']).next().unwrap_or(port);
+        if crate::port::com_port(port).is_some() {
+            return Err(format!(
+                "{port} may be another device since it was last used: Icarus opens a COM port only when picked or named"
+            ));
+        }
+    }
     // a J2534 cable or an SLCAN adapter on a port (`openport:`, `mongoose:`, `slcan:`): the device there must be that
     // driver's own, by its USB IDs (`openport` alone finds its cable by them itself)
     for (prefix, ids, what) in [
@@ -2025,5 +2039,26 @@ mod tests {
         assert!(
             matches(0x0403, 0x6015, "OBDLink EX") && !matches(0x0403, 0x6015, "FT231X USB UART")
         );
+    }
+
+    /// ICA-164: on Windows no COM port is opened by itself, whatever driver it is written for; the rest are as elsewhere.
+    #[test]
+    fn a_com_port_waits_to_be_picked() {
+        let mut windows = crate::systree::MadeUp::new();
+        windows.set_com_ports(Ok(vec![]));
+        let may = |spec: &str| may_open_by_itself_in(&windows, Path::new("/none"), spec);
+        for spec in [
+            "COM3",
+            "com3@115200",
+            " COM12 ",
+            "slcan:COM4#500000",
+            "openport:COM5",
+            "mongoose:COM6",
+        ] {
+            assert!(may(spec).is_err(), "{spec}");
+        }
+        for spec in ["sim", "tcp:192.168.0.10:35000", "bt:00:04:3E:12:34:56"] {
+            assert!(may(spec).is_ok(), "{spec}");
+        }
     }
 }

@@ -738,6 +738,13 @@ mod tests {
             "bt:AA:BB:CC:DD:EE:01#2",
             "bt:AA:BB:CC:DD:EE:01"
         ));
+        // Windows has no such links to a port
+        #[cfg(unix)]
+        by_a_link();
+    }
+
+    #[cfg(unix)]
+    fn by_a_link() {
         let dir = icarus_obd::TestDir::new("app-port");
         let port = dir.join("ttyUSB9");
         std::fs::write(&port, "").unwrap();
