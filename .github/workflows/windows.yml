@@ -23,7 +23,7 @@ env:
 
 jobs:
   windows:
-    name: Build and test
+    name: Build and test (all but the window)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
