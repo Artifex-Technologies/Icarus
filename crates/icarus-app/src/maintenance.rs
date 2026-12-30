@@ -522,6 +522,7 @@ mod tests {
             value,
             unit: unit.into(),
             unverified: true,
+            doubted: false,
         };
         // from the reading's number and unit, whatever marks its text carries
         let vv = icarus_obd::vehicledata::VehicleValues {
@@ -552,6 +553,9 @@ mod tests {
             None,
             "no unit: never offered"
         );
+        let mut doubted = vv.clone();
+        doubted.modules[0].numbers[1].doubted = true;
+        assert_eq!(live_offer(None, Some(&doubted)), None, "it looks wrong");
         let (_, notes) = mt::offers_in(&unchecked, "");
         assert!(notes[0].contains("not offered"), "{notes:?}");
         assert_eq!(number(" 84,213 "), Ok(Some(84_213)));

@@ -1763,10 +1763,12 @@ pub struct Reading {
     /// The source marks this value not yet verified for the vehicle's model year.
     pub unverified: bool,
     pub at_limit: bool,
+    /// Why it cannot be right on this vehicle (`doubt`), when it was held against what the vehicle says and is not.
+    pub doubt: Option<crate::doubt::Doubt>,
 }
 
 impl Reading {
-    /// The value as text: US units when `us`, then the marks ("at limit", "unverified").
+    /// The value as text: US units when `us`, then the marks ("at limit", "unverified", why it looks wrong).
     pub fn text(&self, us: bool) -> String {
         let mut t = match &self.shown {
             Shown::Number(x) => {
@@ -1786,6 +1788,8 @@ impl Reading {
                 };
                 if u.is_empty() {
                     n
+                } else if u == "min" && v >= 600.0 {
+                    format!("{n} {u}, {} h", crate::j1979::thousands((v / 60.0) as u64))
                 } else {
                     format!("{n} {u}")
                 }
@@ -1798,6 +1802,9 @@ impl Reading {
         }
         if self.unverified {
             t += " (unverified)";
+        }
+        if let Some(d) = &self.doubt {
+            t += &format!(" (looks wrong: {})", d.why(us));
         }
         t
     }
@@ -1975,6 +1982,9 @@ pub(crate) fn fetch_request_in(
         pacer.again(k);
         out = ask(link);
     }
+    if let (Some(kept), Ok(d)) = (pacer.bytes.as_mut(), &out) {
+        kept.insert(k, d.clone());
+    }
     // an answer is paced as any answer with data is, whether or not its values decode
     let data = Outcome::Values(Vec::new());
     pacer.after(
@@ -2069,6 +2079,7 @@ pub fn decode_all(r: &RequestDef, data: &[u8], year: Option<u16>) -> Outcome {
                 shown: d.shown,
                 unverified: unv,
                 at_limit: d.at_limit,
+                doubt: None,
             }),
             Err(_) => return Outcome::Short(data.len()),
         }
@@ -2143,6 +2154,8 @@ pub struct Pacer {
     gone: HashMap<Place, String>,
     /// The battery, measured between modules (ICA-306).
     battery: crate::lowbattery::Watch,
+    /// The last data each request gave, bytes as they came, when kept (`keeping_bytes`).
+    bytes: Option<HashMap<Key, Vec<u8>>>,
     /// Requests sent so far.
     pub sent: u64,
 }
@@ -2164,6 +2177,7 @@ impl Pacer {
             dropped: HashMap::new(),
             gone: HashMap::new(),
             battery: crate::lowbattery::Watch::off(),
+            bytes: None,
             sent: 0,
         }
     }
@@ -2200,6 +2214,17 @@ impl Pacer {
     pub fn with_battery(mut self, battery: crate::lowbattery::Watch) -> Pacer {
         self.battery = battery;
         self
+    }
+
+    /// Keeps the bytes of each answer when `on` (`bytes`).
+    pub fn keeping_bytes(mut self, on: bool) -> Pacer {
+        self.bytes = on.then(HashMap::new);
+        self
+    }
+
+    /// What request `k` last answered (after the echo), when bytes are kept.
+    pub fn bytes(&self, k: Key) -> Option<&[u8]> {
+        self.bytes.as_ref()?.get(&k).map(Vec::as_slice)
     }
 
     /// Between two modules: why reading must stop for the battery, if it must.
@@ -3000,6 +3025,7 @@ mod tests {
                 shown: Shown::Number(30.0),
                 unverified: false,
                 at_limit: false,
+                doubt: None,
             }]
         );
         // the refused request is dropped for the session

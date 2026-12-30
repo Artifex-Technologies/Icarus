@@ -225,13 +225,16 @@ Vehicle, through an OBD adapter (read-only: nothing is cleared or written):
                                              read only by what its file in the set lists. --make names the make where
                                              the VIN does not; beside a VIN that says another, both makes' gates hold
   icarus obd data [MODULE...] --adapter A [--set SET] [--year YYYY] [--find TEXT] [--every MS --count N] [--csv FILE]
-                  [--all-years] [--all] [--refused] [--variant MODULE=FILE]
+                  [--all-years] [--all] [--refused] [--raw] [--variant MODULE=FILE]
                                              each module's own values (a dealer tool's data list: transmission fluid
                                              temperature, knock correction...) from a module-data set (icarus data), in
                                              US units where those are the custom (ICARUS_UNITS=us|metric). Read-only:
                                              services 21 and 22 only, paced, never 7DF or an answer ID, airbag modules
                                              identity only; requests that need a session are listed, never sent. --all
-                                             asks again what the vehicle refused before. The set is chosen by the
+                                             asks again what the vehicle refused before. --raw adds each answer's
+                                             bytes (they can hold a serial number). A value that cannot be true of
+                                             this vehicle (its fuel, its distance, its temperatures) says why. The
+                                             set is chosen by the
                                              VIN's make, the model year and the model (icarus garage); with one of them
                                              unknown, none is guessed: --set. Ctrl+C ends --every, keeping what was
                                              learned. A module with several files in the set (variants) is read by

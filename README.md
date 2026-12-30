@@ -1414,8 +1414,16 @@ icarus import abrp ~/Downloads/ev-obd-pids/hkmc/Ioniq5.json --model "Ioniq 5"  #
 icarus data                                     # the sets you have; icarus data SET --module 701 lists one module's values
 icarus obd data 701 --adapter A                 # the transmission's values now (US units where those are the custom)
 icarus obd data 700 701 --adapter A --every 1000 --csv drive.csv   # watch them, paced, into a CSV
+icarus obd data --raw --adapter A                # each answer's bytes too, to work out an odd value later
 icarus obd data --check 701 VALUE_ID --note "matched the gauge" --adapter A   # mark a value as right on this vehicle
 ```
+
+A downloaded set often covers several engines and years, so a value can be read with another engine's layout and still look
+like any other number. Icarus holds each against what the vehicle itself says by standard requests: the fuel it burns, the
+distance since its codes were cleared, the engine computer's odometer where it gives one, and its coldest standard
+temperature. One that cannot be true is still shown, with `looks wrong` and the reason, and an odometer marked so is not
+offered to the maintenance log. A value without the mark is not thereby right; `--check` is for that, and a value I have
+checked is not marked.
 
 An import goes to `~/.config/icarus/data/SET/` (a `set.toml` and one TOML file per module, which can also be written by hand
 and checked with `icarus data check FILE.toml`). The set is chosen by the VIN's make, the model year and the model (the

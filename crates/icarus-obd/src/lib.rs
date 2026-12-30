@@ -34,6 +34,7 @@ pub mod devices;
 pub mod discover;
 pub mod doctor;
 pub mod doip;
+pub mod doubt;
 pub mod drive;
 pub mod drivelog;
 pub mod dtc;

@@ -1121,6 +1121,7 @@ mod tests {
                 value,
                 unit: unit.into(),
                 unverified,
+                doubted: false,
             };
         let values = crate::vehicledata::VehicleValues {
             set: "t".into(),
