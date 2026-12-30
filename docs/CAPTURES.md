@@ -191,8 +191,8 @@ after the gates gets no file in the set (it is listed with the reasons).
 
 ## Playing a capture back
 
-`--adapter replay:FILE` answers Icarus's requests from a capture in any of these forms (README, "Playing a capture
-back"): each request by the module it went to and its bytes, in recorded order, starting over at the end, `NO DATA`
+`--adapter replay:FILE` answers Icarus's requests from a capture in any of these forms ([Playing a capture
+back](COMMANDS.md#playing-a-capture-back)): each request by the module it went to and its bytes, in recorded order, starting over at the end, `NO DATA`
 for what the capture does not hold. The privacy rules above hold with no way around them: the VIN and the modules'
 serial numbers are masked as the file loads (there is no `--keep-vin` for a replay), adapter commands are followed and
 never shown, and of a Bluetooth log only the adapter's conversation is read. "Response pending" (`7F xx 78`) is counted

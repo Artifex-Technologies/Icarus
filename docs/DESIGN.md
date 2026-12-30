@@ -491,7 +491,7 @@ A module is bricked when a write stops halfway or puts the wrong thing in. Icaru
     on stops one being written (and says so, and where it is), and the listener asks `guest::on` at every frame as well
     (`listen.rs`). The VIN is not sent to NHTSA in one (`guest::sends`, in `nhtsa::decode_vin`; the window's button is
     off, with the reason).
-    Three things it does not do, each said beside the switch and in the README: it is the whole session's and not one
+    Three things it does not do, each said beside the switch and in [GARAGE.md](GARAGE.md#guest-mode-a-friends-vehicle): it is the whole session's and not one
     vehicle's, so nothing is saved for my own vehicles either while it is on (`guest::writes` says "mine included");
     it is one process's (the `icarus-record` service, an `icarus mcp` or a terminal's `icarus` without `--guest` keep
     what they keep: no cross-process marker yet); and it does not undo what was kept before it was on (the window

@@ -33,7 +33,7 @@ Nothing from an immobilizer, smart-key or certification module reaches a model: 
 adapter comes from `--adapter` (`icarus mcp --adapter can:can0`, ICA-67), else `ICARUS_ADAPTER` in the server's
 environment (`sim` for the simulated vehicle): an OBD adapter or a Linux CAN interface; `ICARUS_READ_ONLY=1` there
 holds the session's Read-Only floor as for any command. The definition file for an
-assistant and the tools in full: [README.md](../README.md), "Sarina (or another assistant)".
+assistant and the tools in full: [ASSISTANTS.md](ASSISTANTS.md).
 Used by: Sarina (through a definition file named by `SARINA_MCP_FILE`, opt-in).
 
 No flash or restore tool is offered either (ICA-157): nothing that writes a module's memory, writes a calibration, restores a

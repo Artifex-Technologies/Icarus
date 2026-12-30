@@ -28,7 +28,7 @@ pub const HELD_VOLTS: f64 = 13.5;
 pub const FLOOR_VOLTS: f64 = 11.8;
 pub const CEILING_VOLTS: f64 = 16.0;
 /// How far from the held level the window's average may sit before the flash-rated supply is called off (volts):
-/// Icarus's own figure (stated in the README); Toyota gives none.
+/// Icarus's own figure (stated in docs/COMMANDS.md); Toyota gives none.
 pub const HELD_TOLERANCE: f64 = 0.5;
 
 /// Said under every report: what this is not.
