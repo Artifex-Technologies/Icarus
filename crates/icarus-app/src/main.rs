@@ -4,6 +4,7 @@
 
 mod autoconn;
 mod cards;
+mod channels;
 mod codecheck;
 mod confirm;
 mod conn;
@@ -543,6 +544,8 @@ struct App {
     /// The connected vehicle's drivetrain for the gear by ratio (ICA-119: the ratios entered for it, its saved tires), or
     /// why no gear is worked out; None with no VIN.
     drivetrain: Option<Result<icarus_obd::derived::Drivetrain, String>>,
+    /// Values of my own, by formula (ICA-293).
+    own_values: channels::Own,
     /// The Tools page's transmission ratios field ("3.54 2.06 1.40 1.00 0.71"), and what is saved for the vehicle.
     t_ratios: String,
     gearing: Option<String>,
@@ -876,6 +879,7 @@ impl App {
             t_at_transmission: false,
             tires: None,
             drivetrain: None,
+            own_values: channels::Own::default(),
             t_ratios: String::new(),
             gearing: None,
             s_gauge: String::new(),
@@ -3953,6 +3957,11 @@ impl App {
             });
         }
         self.derived_card(ui, pal);
+        let history = &self.history;
+        let latest = |p: u8| history.get(&p).and_then(|h| h.back()).map(|x| x.1);
+        if self.own_values.card(ui, pal, &latest) {
+            self.logs.read_again();
+        }
         let shown = self.chosen.clone();
         if shown.is_empty() {
             ui.label(

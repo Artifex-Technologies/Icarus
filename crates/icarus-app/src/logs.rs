@@ -813,7 +813,23 @@ impl Logs {
                 Some((_, Ok(s))) => drivelog::notes(s),
                 _ => Vec::new(),
             };
+            // my own values (ICA-293) come last, for the charts alone: a column I named is never taken for the vehicle's
+            if let Some((_, Ok(s))) = &mut self.loaded {
+                match icarus_obd::channels::mine() {
+                    Ok(own) => {
+                        let (with, said) = icarus_obd::channels::extended(std::mem::take(s), &own);
+                        *s = with;
+                        self.notes.extend(said);
+                    }
+                    Err(e) => self.notes.push(format!("My own values: {e}")),
+                }
+            }
         }
+    }
+
+    /// The recording shown is read again when the page is next drawn (my own values changed).
+    pub(crate) fn read_again(&mut self) {
+        self.loaded = None;
     }
 
     pub fn page(&mut self, ui: &mut egui::Ui, pal: &theme::Palette) {

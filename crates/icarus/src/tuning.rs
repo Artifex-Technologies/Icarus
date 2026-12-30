@@ -8,7 +8,7 @@
 
 use crate::parse_args;
 use icarus_obd::drivelog::{self, compare, onmap, preview, wot};
-use icarus_obd::{calibration, derived};
+use icarus_obd::{calibration, channels, derived};
 
 pub const WOT_USAGE: &str =
     "usage: icarus logs wot FILE [--vin VIN] [--pedal 90] [--throttle 70] [--margin 0.03]   (a recording's path, or its file name in the logs folders)";
@@ -115,6 +115,55 @@ pub fn cmd_derived(args: &crate::Args) -> Result<(), String> {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     print!("{}", derived::words(&name, &s, drivetrain.as_ref()));
+    let own = channels::mine()?;
+    if !own.is_empty() {
+        let all = derived::extended(s, drivetrain.as_ref().and_then(|d| d.as_ref().ok()));
+        print!("\n{}", channels::words(&all, &own));
+    }
+    Ok(())
+}
+
+/// A recording with my own channels as columns (ICA-293); one that cannot be worked out is said.
+fn with_channels(s: drivelog::Series) -> Result<drivelog::Series, String> {
+    let (s, said) = channels::extended(s, &channels::mine()?);
+    for l in said {
+        eprintln!("note: {l}");
+    }
+    Ok(s)
+}
+
+const CHANNELS_USAGE: &str =
+    "usage: icarus channels [add NAME UNIT FORMULA | remove NAME]   (add Boost psi \"({0B} - {33}) * 0.1450377\")";
+
+/// `icarus channels`: values of my own, worked out by formula (ICA-293), listed, added and removed.
+pub fn cmd_channels(a: &[String]) -> Result<(), String> {
+    let path = channels::file().ok_or("no home folder")?;
+    let words: Vec<&str> = a.iter().map(String::as_str).collect();
+    let list = match words.as_slice() {
+        [] => channels::load(&path)?,
+        ["add", name, unit, formula] => channels::update(&path, |l| {
+            l.push(channels::Channel {
+                name: name.trim().into(),
+                unit: unit.trim().into(),
+                formula: formula.trim().into(),
+            });
+            Ok(())
+        })?,
+        ["remove", name] => channels::update(&path, |l| channels::remove(l, name))?,
+        _ => return Err(CHANNELS_USAGE.into()),
+    };
+    if list.is_empty() {
+        println!("No channels of my own.\n{CHANNELS_USAGE}");
+    }
+    for c in &list {
+        let takes: Vec<String> = c.inputs.iter().map(channels::Input::words).collect();
+        println!(
+            "{} = {}   (takes {})",
+            c.channel.column(),
+            c.channel.formula,
+            takes.join(", ")
+        );
+    }
     Ok(())
 }
 
@@ -124,6 +173,7 @@ pub fn cmd_mlg(args: &crate::Args) -> Result<(), String> {
     let path = file(args, MLG_USAGE)?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let s = drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let s = with_channels(s)?;
     let made = drivelog::mlg::write(&s, args.opt("with-gps").is_some())?;
     let out = args
         .opt("out")
@@ -194,6 +244,7 @@ pub fn cmd_histogram(args: &crate::Args) -> Result<(), String> {
         drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?,
         None,
     );
+    let s = with_channels(s)?;
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -298,6 +349,7 @@ fn replay_text(args: &crate::Args) -> Result<String, String> {
         drivelog::series(&text).map_err(|e| format!("{}: {e}", path.display()))?,
         None,
     );
+    let s = with_channels(s)?;
     let ask = preview::Ask {
         x: args.opt("x"),
         y: args.opt("y"),
