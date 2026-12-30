@@ -116,6 +116,22 @@ the fuel delivered fell short of what the tables asked for.
 The numbers are general ones for a gasoline engine, not this vehicle's own limits. The Logs page lists the same under a
 recording's summary, a lean stretch in red.
 
+### Values of my own
+
+```sh
+icarus channels add Boost psi "({0B} - {33}) * 0.1450377"     # manifold less barometric pressure, kPa to psi
+icarus channels                                               # the list; icarus channels remove Boost
+```
+
+A value the vehicle does not give, worked out by a formula from ones it does. In braces goes a standard value's number in hex
+(in metric units, as the vehicle gives it), or a recording's column by its name (`{Oil pressure}`), a derived value or an
+earlier channel included. The rest is numbers and `+ - * / ^ ( )`. They are kept in `~/.config/icarus/channels.toml` for every
+vehicle, and show on the Live data page ("My own values", where they can be added too), in the charts, `logs derived`,
+`logs mlg` and `obd live --derived`.
+
+A recording reads its values in turn, so each one is used for two seconds after it was read (barometric pressure for two
+minutes). When a value is missing, the channel says which one and shows nothing; it never fills in a number.
+
 ### A recording for MegaLogViewer
 
 ```sh

@@ -24,6 +24,7 @@ pub mod cables;
 pub mod calibration;
 pub mod canlink;
 pub mod canlog;
+pub mod channels;
 pub mod charging;
 pub mod clear;
 pub mod cleared;

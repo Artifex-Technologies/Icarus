@@ -380,6 +380,12 @@ Recorded drives (~/Documents/Icarus/logs and each vehicle's Logs folder; only th
                                              (half a second or longer) is flagged LEAN, a stretch with fewer rows says
                                              too few to judge; a limiter's fuel cut and the rows a second either side of
                                              it are left out; a drive with no such stretch says so
+  icarus channels [add NAME UNIT FORMULA | remove NAME]
+                                             values of my own from a formula, for every vehicle, as
+                                             icarus channels add Boost psi '({0B} - {33}) * 0.1450377': in braces a
+                                             standard value's number in hex (metric), or a recording's column by its
+                                             name. They show in the charts, logs derived, logs mlg, Live data and obd
+                                             live --derived; one with an input missing says which
   icarus logs mlg FILE [--out OUT.mlg] [--with-gps]
                                              a recording as a MegaLogViewer log (.mlg), beside it unless --out says
                                              where, never over a file; where the vehicle was (GPS) is left out unless
@@ -952,6 +958,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("logs") => cmd_logs(&args[1..]),
         Some("replay") => cmd_replay(&args[1..]),
         Some("fuel") => fuel::cmd_fuel(&args[1..]),
+        Some("channels") => tuning::cmd_channels(&args[1..]),
         Some("dyno") => dyno::cmd_dyno(&args[1..]),
         Some("realdash") => realdash::cmd_realdash(&args[1..]),
         Some("gps") => gps::cmd_gps(&args[1..]),
@@ -6307,6 +6314,7 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     }
     // --derived (ICA-119): what the values asked for give, in columns of their own; the gear only with the vehicle's
     // ratios entered (icarus garage gears), and why not is said once
+    let mut own: Vec<icarus_obd::channels::Ready> = Vec::new();
     let (derived_cols, drivetrain) = if args.opt("derived").is_some() {
         let d = if pids.contains(&0x0C) && pids.contains(&0x0D) {
             match j1979::vin(elm)
@@ -6325,7 +6333,22 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             None
         };
         let cols = icarus_obd::derived::available(&pids, d.is_some());
-        if cols.is_empty() {
+        // values of my own (ICA-293), each with all its inputs asked for; the others say what they lack
+        for ch in icarus_obd::channels::mine()? {
+            let missing: Vec<String> = (ch.inputs.iter())
+                .filter(|i| !matches!(i, icarus_obd::channels::Input::Pid(p) if pids.contains(p)))
+                .map(|i| i.words())
+                .collect();
+            if missing.is_empty() {
+                own.push(ch);
+            } else {
+                eprintln!(
+                    "note: {}",
+                    icarus_obd::channels::not_worked_out(&ch.channel.name, &missing)
+                );
+            }
+        }
+        if cols.is_empty() && own.is_empty() {
             eprintln!(
                 "note: --derived adds nothing to these values (it needs 33 and 0B, 44, 24 or 34, 06 and 07, or 0C and 0D)"
             );
@@ -6356,6 +6379,7 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
             .iter()
             .map(|k| icarus_obd::derived::NAMES[*k].to_string()),
     );
+    names.extend(own.iter().map(|c| c.channel.column()));
     // --gps SOURCE: position and speed from a receiver in columns of their own (only in this file, never sent)
     let gps = args
         .opt("gps")
@@ -6454,6 +6478,15 @@ fn obd_live(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
                     .map(|k| d[*k].map(|v| format!("{v:.2}")).unwrap_or_default()),
             );
         }
+        row.extend(own.iter().map(|c| {
+            let read = |i: &icarus_obd::channels::Input| match i {
+                icarus_obd::channels::Input::Pid(p) => value(*p),
+                icarus_obd::channels::Input::Named(_) => None,
+            };
+            (c.value(&read).ok().flatten())
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_default()
+        }));
         if let Some(g) = &gps {
             row.extend(g.cells().iter().enumerate().map(|(i, c)| {
                 c.map(|v| icarus_obd::gps::cell_text(i, v))

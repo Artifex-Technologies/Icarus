@@ -80,5 +80,31 @@ fn two_recordings_by_name_and_a_minimum_row_count() {
     let (ok, _, err) = run(&["logs", "mlg", "a.csv"]);
     assert!(!ok && err.contains("a.mlg"), "{err}");
     assert_eq!(std::fs::read(logs.join("a.mlg")).unwrap(), made);
+    // ICA-293: values of my own, in the summary and in the exported log; one that lacks a value says which
+    let (ok, out, err) = run(&[
+        "channels",
+        "add",
+        "Grams a turn",
+        "g/rev",
+        "{10} * 60 / {0C}",
+    ]);
+    assert!(ok && out.contains("Grams a turn [g/rev]"), "{out}{err}");
+    let (ok, _, err) = run(&["channels", "add", "Boost", "kPa", "{0B} - {33}"]);
+    assert!(ok, "{err}");
+    let (ok, out, _) = run(&["logs", "derived", "a.csv"]);
+    // 20 g/s at 2200 rpm: 20 x 60 / 2200 = 0.545 g a turn
+    assert!(
+        ok && out.contains("Grams a turn: 0.55 to 0.55 g/rev"),
+        "{out}"
+    );
+    assert!(out.contains("Boost: not worked out:"), "{out}");
+    let to = home.join("b.mlg");
+    let (ok, out, err) = run(&["logs", "mlg", "a.csv", "--out", to.to_str().unwrap()]);
+    assert!(ok && out.contains("of 9 value(s)"), "{out}");
+    assert!(err.contains("note: Boost: not worked out"), "{err}");
+    let (ok, _, _) = run(&["channels", "remove", "boost"]);
+    assert!(ok);
+    let (ok, _, err) = run(&["channels", "add", "Bad", "", "{0B} +"]);
+    assert!(!ok && err.contains("does not read"), "{err}");
     let _ = std::fs::remove_dir_all(&home);
 }
