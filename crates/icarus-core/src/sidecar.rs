@@ -583,7 +583,7 @@ pub fn save(definition: &Path, config: &Path, f: &File) -> Result<PathBuf, Strin
     match read_checked(&near, f.kind, &sha)? {
         There::Other(why) if writable(folder_of(definition)) => return Err(why),
         There::Other(_) => {}
-        There::Mine(_) | There::Nothing => match write_whole(&near, &text) {
+        There::Mine(_) | There::Nothing => match crate::platform::replace(&near, &text) {
             Ok(()) => return Ok(near),
             Err(e)
                 if matches!(
@@ -609,43 +609,8 @@ pub fn save(definition: &Path, config: &Path, f: &File) -> Result<PathBuf, Strin
     if let Some(dir) = far.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    write_whole(&far, &text).map_err(|e| format!("{}: {e}", far.display()))?;
+    crate::platform::replace(&far, &text).map_err(|e| format!("{}: {e}", far.display()))?;
     Ok(far)
-}
-
-/// Writes `text` to `path` whole or not at all: into a new file of this process in the same folder, flushed to the
-/// disk, the folder flushed too, then renamed over `path` and the folder flushed again, so a crash or a full disk
-/// midway leaves the file there before as it was. The new file is taken away on any error, a write cut short included.
-pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.new-{}", std::process::id()));
-    let sync_folder = || match path.parent().map(std::fs::File::open) {
-        Some(Ok(d)) => d.sync_all(),
-        _ => Ok(()),
-    };
-    let written = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        sync_folder()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if let Err(e) = written {
-        // nothing of ours is left: a new file made before the error is taken away (one that could not be made is not
-        // there, and another program's of the same name is not ours: create_new would have refused it)
-        if e.kind() != ErrorKind::AlreadyExists {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        return Err(e);
-    }
-    sync_folder()
 }
 
 #[cfg(test)]

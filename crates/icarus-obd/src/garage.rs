@@ -199,12 +199,7 @@ pub fn set_details_in(file: &Path, vin: &str, d: &Details) -> Result<(), String>
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let tmp = file.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        format!("# Icarus: what you told it about each vehicle (its own name, sub-model, drivetrain, transmission, miles), by VIN. On this computer only.\n{body}"),
-    )
-    .and_then(|_| std::fs::rename(&tmp, file))
+    icarus_core::platform::replace(file, format!("# Icarus: what you told it about each vehicle (its own name, sub-model, drivetrain, transmission, miles), by VIN. On this computer only.\n{body}"))
     .map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -566,9 +561,7 @@ pub fn set(vin: &str, name: &str) -> Result<(), String> {
     let old_name = load().get(&vin_key).cloned();
     let body = toml::to_string(&all).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, format!("# Icarus's names for the vehicles it has met (VIN = \"year make model engine\"); on this computer only.\n{body}"))
-        .and_then(|_| std::fs::rename(&tmp, &p))
+    icarus_core::platform::replace(&p, format!("# Icarus's names for the vehicles it has met (VIN = \"year make model engine\"); on this computer only.\n{body}"))
         .map_err(|e| format!("{}: {e}", p.display()))?;
     // the vehicle's folder follows its name
     let lib = library();
@@ -688,12 +681,7 @@ pub fn set_tires_in(file: &Path, vin: &str, t: Option<TireSetting>) -> Result<()
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    let tmp = file.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        format!("# Icarus: each vehicle's tires against stock, by VIN, for its corrected speed. On this computer only.\n{body}"),
-    )
-    .and_then(|_| std::fs::rename(&tmp, file))
+    icarus_core::platform::replace(file, format!("# Icarus: each vehicle's tires against stock, by VIN, for its corrected speed. On this computer only.\n{body}"))
     .map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -736,12 +724,7 @@ pub fn set_cards_in(file: &Path, vin: &str, pids: &[u8]) -> Result<(), String> {
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    let tmp = file.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        format!("# Icarus: the live values shown for each vehicle, by VIN, in their order (standard value numbers).\n{body}"),
-    )
-    .and_then(|_| std::fs::rename(&tmp, file))
+    icarus_core::platform::replace(file, format!("# Icarus: the live values shown for each vehicle, by VIN, in their order (standard value numbers).\n{body}"))
     .map_err(|e| format!("{}: {e}", file.display()))
 }
 

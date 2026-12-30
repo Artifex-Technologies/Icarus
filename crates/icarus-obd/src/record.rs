@@ -348,9 +348,7 @@ pub fn merge_in(
 /// Writes `r` to `file` through a file beside it, renamed over.
 fn save_in(file: &Path, r: &Record) -> Result<(), String> {
     let text = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+    icarus_core::platform::replace(file, text).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// Whether `vin`'s record is kept at all: not for a guest's vehicle (ICA-172), a replayed capture, a VIN that names
@@ -425,9 +423,7 @@ fn note_last_used_in(file: &Path, vin: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let text = serde_json::json!({ "vin": vin }).to_string();
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+    icarus_core::platform::replace(file, text).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// What the last-used vehicle's record says of its protocol (`Record::hint`), for the connection about to be made. With

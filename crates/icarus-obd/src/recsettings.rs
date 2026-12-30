@@ -319,12 +319,7 @@ impl RecSettings {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let tmp = p.with_extension(format!("toml.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, p).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {e}", p.display())
-        })
+        icarus_core::platform::replace(p, text).map_err(|e| format!("{}: {e}", p.display()))
     }
 
     /// The GPS every recording follows: the source, when "record GPS" is on and a source is set.

@@ -102,16 +102,11 @@ pub fn save(dir: &Path, name: &str, e: &Experiment) -> Result<std::path::PathBuf
     let body = toml::to_string(&all).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let f = dir.join(FILE);
-    let tmp = dir.join(format!("{FILE}.tmp"));
-    std::fs::write(
-        &tmp,
-        format!(
+    icarus_core::platform::replace(&f, format!(
             "# Icarus: A/B experiments on this vehicle (icarus logs experiment NAME A B). Each side is a fuel tag\n\
              # (\"87 E10\", matched on a recording's estimated blend) or a list of recordings' file names; min_seconds is\n\
              # what each side needs in an engine speed and load group. Run one again: icarus logs experiment NAME\n{body}"
-        ),
-    )
-    .and_then(|_| std::fs::rename(&tmp, &f))
+        ))
     .map_err(|e| format!("{}: {e}", f.display()))?;
     Ok(f)
 }

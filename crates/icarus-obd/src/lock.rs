@@ -191,10 +191,7 @@ pub fn set_in(file: &Path, vin: &str, on: bool) -> Result<(), String> {
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, body)
-        .and_then(|_| std::fs::rename(&tmp, file))
-        .map_err(|e| format!("{}: {e}", file.display()))
+    icarus_core::platform::replace(file, body).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 pub fn set(vin: &str, on: bool) -> Result<(), String> {

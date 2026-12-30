@@ -1516,26 +1516,9 @@ fn name_taken(new: &Profile, have: &Profile, source: &str) -> Result<(), String>
 /// then renamed over `p` and the folder synced, so a crash or a full disk midway leaves the old file as it was. Shared by
 /// the files Icarus rewrites (a vehicle profile here, a vehicle's maintenance log in maintenance.rs).
 pub(crate) fn write_replacing(p: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
     // a vehicle profile, a fuel log, a maintenance log: none is written in a guest session (ICA-172)
     crate::guest::writes(p.file_name().and_then(|n| n.to_str()).unwrap_or("the file"))?;
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = p.with_file_name(format!(".{name}.new-{}", std::process::id()));
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, p)
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{}: {e}", p.display()));
-    }
-    // the rename itself, on the disk
-    if let Some(d) = p.parent().and_then(|d| std::fs::File::open(d).ok()) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    icarus_core::platform::replace(p, text).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// `s` as a TOML basic string, with TOML's own escapes (not Rust's `{:?}`, whose `\0` and `\u{200b}` TOML rejects): a
