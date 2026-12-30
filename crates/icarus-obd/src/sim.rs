@@ -422,6 +422,8 @@ pub struct SimCar {
     ssm_set: Vec<String>,
     /// The engine keeps no misfire tests among its on-board test results (`without_misfire_tests`): no MID A1-A7.
     no_misfire_tests: bool,
+    /// The voltages the battery pin reads, one a measurement, the last one from then on (`with_battery`); empty: 12.6 V.
+    battery: std::collections::VecDeque<f64>,
     /// Only the engine answers OBD-II's broadcasts (`engine_only`); by default the transmission answers some too.
     engine_only: bool,
     /// A clone that does not know the response-count digit after a request (`not_counting`) and answers it `?`.
@@ -873,6 +875,7 @@ impl SimCar {
             ssm: false,
             ssm_kline_only: false,
             ssm_set: Vec::new(),
+            battery: Default::default(),
             engine_only: false,
             no_count: false,
             replay: None,
@@ -952,7 +955,8 @@ impl SimCar {
     pub(crate) fn battery_volts(&mut self) -> Option<f64> {
         match self.bench.as_mut() {
             Some(b) => b.measure(),
-            None => Some(12.6),
+            None if self.battery.len() > 1 => self.battery.pop_front(),
+            None => Some(self.battery.front().copied().unwrap_or(12.6)),
         }
     }
 
@@ -1526,6 +1530,14 @@ impl SimCar {
         SimCar {
             engine_on: false,
             ..SimCar::new()
+        }
+    }
+
+    /// The same vehicle with its battery at `volts`: one a measurement, the last one from then on (ICA-306).
+    pub fn with_battery(self, volts: &[f64]) -> SimCar {
+        SimCar {
+            battery: volts.iter().copied().collect(),
+            ..self
         }
     }
 

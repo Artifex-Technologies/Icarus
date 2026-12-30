@@ -71,6 +71,7 @@ pub mod learning;
 pub mod link;
 pub mod lock;
 pub mod lookup;
+pub mod lowbattery;
 pub mod maintenance;
 pub mod memread;
 pub mod misfire;

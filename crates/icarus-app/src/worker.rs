@@ -10,6 +10,7 @@ use icarus_obd::elm::ObdError;
 use icarus_obd::garage::{self, Described};
 use icarus_obd::j1979::{self, DtcKind, FreezeFrame, Monitors};
 use icarus_obd::link::Link;
+use icarus_obd::lowbattery::{self, Level, Watch};
 use icarus_obd::port::Target;
 use icarus_obd::settings::{self, SettingDef};
 use icarus_obd::uds::{self, Dialect};
@@ -368,6 +369,9 @@ pub enum Event {
     /// The vehicle is parked (true: no module answered for `PARKED_AFTER`, so nothing is asked but the battery) or read
     /// again (false: the battery showed the engine running). ICA-180.
     Parked(bool),
+    /// The battery is low with the engine off, in words, or no longer is (None): measured when a vehicle is connected and
+    /// before each long read (ICA-306).
+    LowBattery(Option<String>),
     /// A cranking test's result and where it was kept (or why not), or why it did not run.
     Crank(CrankResult),
     Bus(Box<BusView>),
@@ -690,6 +694,9 @@ pub(crate) fn run_paced(
     // it parked (one more ends the parking), and the battery fitted (its charging level ends it too)
     let mut answered = now();
     let mut parked = false;
+    // ICA-306: when a long read was last refused for a very low battery, and the watch on live values
+    let mut told: Option<Instant> = None;
+    let mut live_battery = Watch::off();
     let mut looked = now();
     let mut probed = now();
     let mut look_failures = 0u32;
@@ -1001,6 +1008,10 @@ pub(crate) fn run_paced(
                             icarus_obd::audit::guest_session("a connection in the window");
                         }
                         send(Event::Connected(Box::new(info)));
+                        told = None;
+                        if let Some(e) = elm.as_mut() {
+                            send(Event::LowBattery(lowbattery::level(e).words()));
+                        }
                         if let Some(c) = read.said {
                             send(Event::Status(c));
                         }
@@ -1026,11 +1037,22 @@ pub(crate) fn run_paced(
             Some(Cmd::Scan { profile, sweep }) => {
                 let Some(e) = elm.as_mut() else { continue };
                 live.clear();
+                let mut battery = match battery_first(e, &mut told, &send) {
+                    Ok(w) => w,
+                    Err(why) => {
+                        send(Event::Failed(why));
+                        continue;
+                    }
+                };
                 if sweep {
                     // every request ID: everything is asked again, the record's refusals too
                     e.remember(&icarus_obd::record::Record::default());
                 }
-                if let Err(m) = scan(e, &profiles, profile.as_deref(), sweep, &fence(), &send) {
+                let asked = Asked {
+                    wanted: profile.as_deref(),
+                    sweep,
+                };
+                if let Err(m) = scan(e, &profiles, asked, &fence(), &mut battery, &send) {
                     send(Event::Failed(m));
                 }
             }
@@ -1041,6 +1063,18 @@ pub(crate) fn run_paced(
                     answered = now();
                     if std::mem::take(&mut parked) {
                         send(Event::Parked(false));
+                    }
+                }
+                if !pids.is_empty() && live.is_empty() && recorder.is_none() {
+                    if let Some(e) = elm.as_mut() {
+                        live_battery = match battery_first(e, &mut told, &send) {
+                            Ok(w) if w.watches() => Watch::paced(),
+                            Ok(w) => w,
+                            Err(why) => {
+                                send(Event::Failed(why));
+                                continue;
+                            }
+                        };
                     }
                 }
                 live = pids;
@@ -1118,8 +1152,16 @@ pub(crate) fn run_paced(
             Some(Cmd::Report(scan)) => {
                 let Some(e) = elm.as_mut() else { continue };
                 live.clear();
+                let mut battery = match battery_first(e, &mut told, &send) {
+                    Ok(w) => w,
+                    Err(why) => {
+                        send(Event::Failed(why));
+                        continue;
+                    }
+                };
                 send(Event::Status("Reading everything for the report...".into()));
-                let read = report::collect(e, &profiles, scan).map_err(|x| x.to_string());
+                let read = report::collect_watched(e, &profiles, scan, &mut battery)
+                    .map_err(|x| x.to_string());
                 // a guest's report is shown, not saved (ICA-172)
                 if icarus_obd::guest::on() {
                     match read {
@@ -1157,11 +1199,19 @@ pub(crate) fn run_paced(
                     ));
                 }
                 live.clear();
+                let battery = match battery_first(e, &mut told, &send) {
+                    Ok(w) => w,
+                    Err(why) => {
+                        send(Event::ModuleData(Err(why)));
+                        continue;
+                    }
+                };
                 send(Event::Status("Reading each module's own values...".into()));
                 let us = icarus_core::moddata::units::us_customary();
                 let run = run_choices(&mut run_variants, number);
                 send(Event::ModuleData(
-                    icarus_obd::vehicledata::read_choosing(e, &profiles, &run, us).map(Box::new),
+                    icarus_obd::vehicledata::read_choosing(e, &profiles, &run, us, battery)
+                        .map(Box::new),
                 ));
             }
             Some(Cmd::Clear { target, on }) => {
@@ -2094,6 +2144,12 @@ pub(crate) fn run_paced(
             }
             None => {
                 let Some(e) = elm.as_mut() else { continue };
+                if let Some(why) = live_battery.stops(e) {
+                    live.clear();
+                    send(Event::LowBattery(lowbattery::level(e).words()));
+                    send(Event::Failed(format!("Live values {why}.")));
+                    continue;
+                }
                 // up to six values a request on CAN (j1979::read_many); a vehicle that answers none (asleep: every
                 // request NO DATA, which read_many gives as no readings) is not asked at full speed
                 let mut others = Vec::new();
@@ -2682,12 +2738,42 @@ fn run_choices(
 /// A scan: each module of the profile (or of the sweep) with its identity, its codes and, beside the codes it shows, the
 /// snapshot records it keeps with them (ICA-176: read only where module data's gates allow, `fence` the key modules'
 /// fence as it stands); then the misfire summary (ICA-175). Reads only.
+/// What a scan was asked to look for: a make's profile by name (else the VIN's), or every request ID.
+struct Asked<'a> {
+    wanted: Option<&'a str>,
+    sweep: bool,
+}
+
+/// The battery before a long read (ICA-306): said when it is low, and when it is very low the read is refused once, and
+/// goes ahead unwatched when it is asked for again within `AGAIN`.
+fn battery_first(
+    link: &mut dyn Link,
+    told: &mut Option<Instant>,
+    send: &impl Fn(Event),
+) -> Result<Watch, String> {
+    /// How long a second press counts as reading anyway.
+    const AGAIN: Duration = Duration::from_secs(60);
+    let level = lowbattery::level(link);
+    send(Event::LowBattery(level.words()));
+    let Some(why) = level.words().filter(|_| matches!(level, Level::Flat(_))) else {
+        *told = None;
+        return Ok(Watch::on(link));
+    };
+    if told.is_some_and(|t| t.elapsed() < AGAIN) {
+        return Ok(Watch::off());
+    }
+    *told = Some(Instant::now());
+    Err(format!(
+        "Not read. {why} To read anyway, press it again within a minute."
+    ))
+}
+
 fn scan(
     elm: &mut dyn Link,
     profiles: &[Profile],
-    wanted: Option<&str>,
-    sweep: bool,
+    Asked { wanted, sweep }: Asked,
     fence: &icarus_obd::fence::Fence,
+    battery: &mut Watch,
     send: &impl Fn(Event),
 ) -> Result<(), String> {
     let e = |x: ObdError| x.to_string();
@@ -2714,6 +2800,11 @@ fn scan(
         if let Some(why) = m.unreachable(elm.reach()) {
             unreachable.push(format!("{:03X}  {}: {why}", m.tx, m.name));
             continue;
+        }
+        if let Some(why) = battery.stops(elm) {
+            return Err(format!(
+                "The scan {why}. What was found until then is shown."
+            ));
         }
         send(Event::Status(format!(
             "Looking at {:03X} ({} of {})...",
@@ -2764,6 +2855,65 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// ICA-306: a low battery is said on connecting; a very low one refuses a long read once, and reads when it is asked
+    /// again; a healthy one says nothing.
+    #[test]
+    fn a_low_battery_is_said_first_and_a_very_low_one_refuses_a_long_read_once() {
+        let _home = crate::TestHome::new("worker-low-battery");
+        for (adapter, volts, refuses) in [
+            ("sim:off", None, false),
+            ("sim:battery=11.4", Some("11.4 V"), false),
+            ("sim:battery=5.6", Some("5.6 V"), true),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let (etx, erx) = mpsc::channel();
+            let worker =
+                std::thread::spawn(move || run(rx, etx, icarus_obd::fence::Fence::default, || {}));
+            let next = |what: &str, ok: &dyn Fn(&Event) -> bool| {
+                let end = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < end {
+                    if let Ok(e) = erx.recv_timeout(Duration::from_millis(200)) {
+                        if ok(&e) {
+                            return e;
+                        }
+                    }
+                }
+                panic!("{adapter}: no {what}");
+            };
+            tx.send(Cmd::Connect(adapter.into())).unwrap();
+            let Event::LowBattery(words) = next("word of the battery", &|e| {
+                matches!(e, Event::LowBattery(_))
+            }) else {
+                unreachable!()
+            };
+            assert_eq!(words.is_some(), volts.is_some(), "{adapter}: {words:?}");
+            assert!(words
+                .unwrap_or_default()
+                .contains(volts.unwrap_or_default()));
+            let scan = || Cmd::Scan {
+                profile: None,
+                sweep: false,
+            };
+            if refuses {
+                tx.send(scan()).unwrap();
+                let Event::Failed(why) = next("refusal", &|e| {
+                    assert!(!matches!(e, Event::ScanStarted(..)), "read anyway");
+                    matches!(e, Event::Failed(_))
+                }) else {
+                    unreachable!()
+                };
+                assert!(why.contains("Not read") && why.contains("again"), "{why}");
+            }
+            tx.send(scan()).unwrap();
+            next("scan", &|e| {
+                assert!(!matches!(e, Event::Failed(_)), "{adapter}: refused");
+                matches!(e, Event::ScanDone { .. })
+            });
+            tx.send(Cmd::Quit).unwrap();
+            worker.join().unwrap();
+        }
+    }
 
     /// ICA-184: the variant files chosen in the window hold for the connection they were chosen on only: a later
     /// connection (maybe another vehicle) starts with none, and its own choices are kept for it.
@@ -2818,9 +2968,12 @@ pub(crate) mod tests {
         scan(
             &mut elm,
             &vehicles::builtin(),
-            None,
-            false,
+            Asked {
+                wanted: None,
+                sweep: false,
+            },
             &icarus_obd::fence::Fence::default(),
+            &mut Watch::off(),
             &|e| match e {
                 Event::Module(m) => got.lock().unwrap().push(m),
                 Event::Misfire(m) => *misfire.lock().unwrap() = Some(*m),

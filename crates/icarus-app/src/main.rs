@@ -473,6 +473,8 @@ struct App {
     crank: CrankCard,
     /// The worker has parked the vehicle (ICA-180): no module answered, so only the battery is read until the engine runs.
     parked: bool,
+    /// The battery is low with the engine off, in words (ICA-306): shown over every page until it no longer is.
+    low_battery: Option<String>,
     /// The battery fitted as last told to the worker (`Cmd::BatteryKind`), so a change of the card's choice is sent.
     battery_told: Option<bool>,
     /// The bus monitor: the source (adapter or a Linux CAN interface), its last view.
@@ -830,6 +832,7 @@ impl App {
             charging: None,
             crank: CrankCard::default(),
             parked: false,
+            low_battery: None,
             battery_told: None,
             bus_can: false,
             bus_ifname: "can0".into(),
@@ -1528,6 +1531,7 @@ impl App {
                     self.link = Link::Off;
                     self.info = None;
                     self.parked = false;
+                    self.low_battery = None;
                     // a guest's report goes with its connection (ICA-172)
                     self.shown_report = None;
                     // a bench make belongs to the connection it was named for (ICA-222): gone with it
@@ -1684,6 +1688,7 @@ impl App {
                 }
                 Event::Recording(r) => self.on_recording(r),
                 Event::Parked(p) => self.parked = p,
+                Event::LowBattery(words) => self.low_battery = words,
                 Event::Others(pid, values) => {
                     self.others.insert(pid, values);
                 }
@@ -7275,6 +7280,9 @@ impl eframe::App for App {
                     chrome::window_controls(ui, &pal);
                 });
                 ui.label(RichText::new(&self.status).weak());
+                if let Some(words) = &self.low_battery {
+                    ui.colored_label(pal.amber, words);
+                }
                 for n in &self.dropped {
                     ui.colored_label(pal.amber, n);
                 }

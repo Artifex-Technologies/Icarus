@@ -4,6 +4,7 @@
 //! only), and what each request did kept in the vehicle's state, as the command line keeps it. Read-only.
 
 use crate::link::Link;
+use crate::lowbattery::Watch;
 use crate::moddata::{
     self, Loaded, Outcome, Pacer, Place, Scope, State, VariantAsk, VariantChoice,
 };
@@ -339,17 +340,19 @@ pub fn read(
     module: Option<&str>,
     us: bool,
 ) -> Result<VehicleValues, String> {
-    read_with(link, profiles, module, None, &[], us)
+    read_with(link, profiles, module, None, &[], us, Watch::off())
 }
 
-/// `read`, with choices of variant files made for this run (`choose_for_with`).
+/// `read`, with choices of variant files made for this run (`choose_for_with`), stopped when the battery falls too low
+/// (ICA-306): what was read until then is given, with a note.
 pub fn read_choosing(
     link: &mut dyn Link,
     profiles: &[Profile],
     run: &[VariantChoice],
     us: bool,
+    battery: Watch,
 ) -> Result<VehicleValues, String> {
-    read_with(link, profiles, None, None, run, us)
+    read_with(link, profiles, None, None, run, us, battery)
 }
 
 /// `read`, of only the values `only` takes (the health check's misfire counts, ICA-214): a request none of whose values
@@ -360,7 +363,7 @@ pub fn read_values(
     only: &dyn Fn(&icarus_core::moddata::ValueDef) -> bool,
     us: bool,
 ) -> Result<VehicleValues, String> {
-    read_with(link, profiles, None, Some(only), &[], us)
+    read_with(link, profiles, None, Some(only), &[], us, Watch::off())
 }
 
 fn read_with(
@@ -370,6 +373,7 @@ fn read_with(
     only: Option<&dyn Fn(&icarus_core::moddata::ValueDef) -> bool>,
     run: &[VariantChoice],
     us: bool,
+    battery: Watch,
 ) -> Result<VehicleValues, String> {
     let Chosen {
         set,
@@ -377,7 +381,7 @@ fn read_with(
         mut state,
         state_path,
         new_set,
-        notes,
+        mut notes,
         asks,
     } = choose_for_with(link, profiles, run)?;
     let today = report::now()[..10].to_string();
@@ -391,10 +395,14 @@ fn read_with(
                 || u32::from_str_radix(want.trim_start_matches("0x"), 16).ok() == Some(m.module.tx)
         }
     };
-    let mut pacer = Pacer::real(link.stand_in().is_some());
+    let mut pacer = Pacer::real(link.stand_in().is_some()).with_battery(battery);
     let mut changed = new_set;
     let mut modules = Vec::new();
     for m in set.modules.iter().filter(|m| wanted(m)) {
+        if let Some(why) = pacer.battery_stops(link) {
+            notes.push(why);
+            break;
+        }
         let mut mv = ModuleValues {
             label: m.module.label(),
             name: m.module.name.clone(),

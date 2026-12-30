@@ -36,6 +36,8 @@ pub struct Diagnosis {
     pub adapter: String,
     pub protocol: String,
     pub voltage: Option<f64>,
+    /// Why the read stopped before it was whole (a battery that fell, `lowbattery`), if it did.
+    pub stopped: Option<String>,
     pub monitors: Vec<(String, Monitors)>,
     /// This drive cycle's monitors (01 PID 41), per module as `monitors` names it; none from a vehicle without it.
     pub cycle: Vec<(String, j1979::CycleMonitors)>,
@@ -92,6 +94,16 @@ pub fn collect(
     elm: &mut dyn Link,
     profiles: &[Profile],
     scan: bool,
+) -> Result<Diagnosis, ObdError> {
+    collect_watched(elm, profiles, scan, &mut crate::lowbattery::Watch::off())
+}
+
+/// `collect`, stopped when the battery falls too low (ICA-306): what was read until then is given, with why it stopped.
+pub fn collect_watched(
+    elm: &mut dyn Link,
+    profiles: &[Profile],
+    scan: bool,
+    battery: &mut crate::lowbattery::Watch,
 ) -> Result<Diagnosis, ObdError> {
     let mut d = Diagnosis {
         when: now(),
@@ -159,6 +171,10 @@ pub fn collect(
         }
     }
     d.freeze = j1979::freeze_frame(elm)?;
+    d.stopped = battery.stops(elm);
+    if d.stopped.is_some() {
+        return Ok(d);
+    }
     (d.selftests, d.selftests_unread) = selftests(elm);
     for p in [0x05, 0x0C, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0F, 0x42, 0x44] {
         if let Ok(r) = j1979::read(elm, p) {
@@ -200,6 +216,10 @@ pub fn collect(
         {
             if m.unreachable(elm.reach()).is_some() {
                 continue;
+            }
+            d.stopped = battery.stops(elm);
+            if d.stopped.is_some() {
+                break;
             }
             let (tx, rx) = (m.tx, m.rx());
             let found = match uds::at_module(elm, &m, |l| {
@@ -367,6 +387,9 @@ pub fn markdown(d: &Diagnosis) -> String {
         d.when,
         name.as_ref().map(|n| format!(", {n}")).unwrap_or_default()
     );
+    if let Some(why) = &d.stopped {
+        let _ = writeln!(o, "**This report is not whole: {why}.**\n");
+    }
     let _ = writeln!(o, "## Vehicle\n");
     let _ = writeln!(o, "| | |\n| --- | --- |");
     // which VIN the modules keep (ICA-178): the vehicle's is the one most modules keep, a module keeping another is

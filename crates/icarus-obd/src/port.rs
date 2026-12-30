@@ -116,6 +116,9 @@ pub enum Target {
         diesel: bool,
         /// `sim:subaru`: a Subaru whose engine computer answers SSM's reads (`SimCar::subaru`, ICA-284).
         subaru: bool,
+        /// `sim:battery=11.4` or `sim:battery=11.4/10.8`: the engine off and the battery at that many tenths of a volt, the
+        /// second from the third measurement on (`SimCar::with_battery`, ICA-306).
+        battery: Option<(u16, u16)>,
     },
     Serial {
         path: String,
@@ -429,6 +432,44 @@ impl Target {
         }) {
             return crate::simecu::Bench::parse(options).map(Target::SimBench);
         }
+        if let Some(volts) = s.strip_prefix("sim:battery=") {
+            let tenths = |v: &str| {
+                match v.parse::<f64>() {
+                Ok(v) if (0.0..=30.0).contains(&v) => Ok((v * 10.0).round() as u16),
+                _ => Err(format!(
+                    "{v:?} is not a battery voltage (sim:battery=11.4, or 11.4/10.8 for one that falls)"
+                )),
+            }
+            };
+            let (first, then) = volts.split_once('/').unwrap_or((volts, volts));
+            let battery = Some((tenths(first)?, tenths(then)?));
+            let Target::Sim {
+                listen,
+                j1939,
+                drive,
+                engine_only,
+                revving,
+                j1979_2,
+                diesel,
+                subaru,
+                ..
+            } = Target::parse("sim:off")?
+            else {
+                unreachable!("sim:off is the simulated vehicle")
+            };
+            return Ok(Target::Sim {
+                engine_on: false,
+                listen,
+                j1939,
+                drive,
+                engine_only,
+                revving,
+                j1979_2,
+                diesel,
+                subaru,
+                battery,
+            });
+        }
         if matches!(
             s,
             "sim"
@@ -452,6 +493,7 @@ impl Target {
                 j1979_2: s == "sim:j1979-2",
                 diesel: s == "sim:diesel",
                 subaru: s == "sim:subaru",
+                battery: None,
             });
         }
         if let Some(rest) = s.strip_prefix("slcan:") {
@@ -598,6 +640,14 @@ impl Target {
                     io::ErrorKind::InvalidInput,
                     "a J2534 cable is reached through Icarus's own driver for it: the commands that ask the vehicle (icarus obd, scan, module, live...) take it; the window and bus watching need an ELM327 adapter or a CAN interface for now",
                 ))
+            }
+            Target::Sim {
+                battery: Some((first, then)),
+                ..
+            } => {
+                let v = |t: &u16| f64::from(*t) / 10.0;
+                let volts = [v(first), v(first), v(then)];
+                Box::new(crate::sim::SimCar::engine_off().with_battery(&volts))
             }
             Target::Sim { j1979_2: true, .. } => Box::new(crate::sim::SimCar::on_uds_obd()),
             Target::Sim { subaru: true, .. } => Box::new(crate::sim::SimCar::subaru()),
@@ -1692,6 +1742,7 @@ pub(crate) mod tests {
         // ICA-233 review: every simulated vehicle and an emulator on this computer, never a real adapter
         for spec in [
             "sim:off",
+            "sim:battery=5.6",
             "sim:drive",
             "sim:engine",
             "sim:revving",
@@ -1733,6 +1784,7 @@ pub(crate) mod tests {
                 j1979_2: false,
                 diesel: false,
                 subaru: false,
+                battery: None,
             }
         );
         assert_eq!(
@@ -1747,6 +1799,7 @@ pub(crate) mod tests {
                 j1979_2: false,
                 diesel: false,
                 subaru: false,
+                battery: None,
             }
         );
         // ICA-188: the simulated vehicle on OBD over UDS, a stand-in like every `sim:` form
@@ -1762,6 +1815,7 @@ pub(crate) mod tests {
                 j1979_2: true,
                 diesel: false,
                 subaru: false,
+                battery: None,
             }
         );
         assert!(stands_in("sim:j1979-2") && is_simulated("sim:j1979-2"));
