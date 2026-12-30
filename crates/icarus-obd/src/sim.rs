@@ -262,8 +262,8 @@ pub enum Make {
 pub const FORD_MODULES: &[(u32, bool)] =
     &[(0x7E0, false), (0x760, false), (0x726, true), (0x727, true)];
 
-/// The BMW-like simulation's modules, by their address on 6F1: engine, transmission, airbags, key and body, gauges.
-pub const BMW_MODULES: &[u8] = &[0x12, 0x18, 0x01, 0x40, 0x60];
+/// The BMW-like simulation's modules, by their address on 6F1: engine, transmission, airbags, key and body, gauges, head unit.
+pub const BMW_MODULES: &[u8] = &[0x12, 0x18, 0x01, 0x40, 0x60, 0x63];
 
 /// The Honda-like simulation's modules (29-bit request IDs): engine, transmission, stability assist (brakes), power
 /// steering, gauges. Only the engine's and the transmission's addresses (10, 18) are OBD-II's usual ones.
@@ -2336,6 +2336,7 @@ impl SimCar {
             (Make::Bmw, 0x6_F101) => (b"ICARUS-BMW-ACSM", true, &[]),
             (Make::Bmw, 0x6_F140) => (b"ICARUS-BMW-FEM", true, &[]),
             (Make::Bmw, 0x6_F160) => (b"ICARUS-BMW-KOMBI", true, &[]),
+            (Make::Bmw, 0x6_F163) => (b"ICARUS-NBTEVO", true, &[]),
             // the Honda-like layout (`HONDA_MODULES`): engine with P0171, stability assist with C0210
             (Make::Honda, 0x18DA_10F1) => (b"37820-ICARUS", true, &[0x01, 0x71, 0x00, 0x09]),
             (Make::Honda, 0x18DA_18F1) => (b"28100-ICARUS", true, &[]),

@@ -132,6 +132,17 @@ CAN first; a computer that does not answer there is asked on the K-line (pin 7, 
 or OBDLink adapter, and the adapter is set back after. Tested on the simulated Subaru (`--adapter sim:subaru`), not yet on a
 real one, and the K-line commands not yet on a real adapter.
 
+## Head units
+
+`icarus headunit "17TDT0NA-EA00"` says which head unit a model ID, software version, part number or update file's name tells
+of: who made it, how its maker updates it, whether owners have a tool of their own for it and what that tool or the maker
+warns of, each with its source. `icarus headunit --vehicle "2017 Toyota Tacoma"` gives the units the maker lists for a vehicle,
+which may have another one; `icarus headunit` alone lists all it knows and where each says what it is. It knows Toyota's Entune
+of 2016 to 2019 and Entune 3.0, Hyundai's, Kia's and Genesis's Gen5W and ccNC, and BMW's NBT Evo and Entry Evo; it says so when
+it does not know one. When a module read on the vehicle gives such a number, the Modules page and `icarus obd module` name the
+unit beside it, from the identity read made anyway. Icarus never opens, changes or updates a head unit. Tried on typed IDs and
+the simulated BMW only.
+
 ## Health check
 
 `icarus obd health --adapter A` (or the Health check card on the Vehicle page) answers "how does everything look?" in one

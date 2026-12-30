@@ -1,0 +1,170 @@
+# Head units (ICA-287): how each is told, and what its maker and its owners say of it. Facts only, each entry with its
+# sources; part numbers and model IDs are the makers', never a vehicle's data.
+#
+# Everything is compared as letters and digits in upper case ("17TDT0NA-EA00" is 17TDT0NAEA00). In a pattern `?` is any
+# letter or digit and `#` a digit. `begins`: how a model ID, a part number or an update file's name begins; `holds`:
+# what a name or version contains; `versions`: a whole version number. The longest pattern that fits names the unit.
+# `level`: the trim, by how the text begins. `fits`: vehicles its maker lists, which may still have another unit.
+
+[[unit]]
+name = "Toyota Entune (2016 to 2019), made by Panasonic"
+# the software numbers and the part numbers of T-SB-0003-20
+versions = ["0101??", "013A??"]
+begins = [
+  "8610035440", "8610035441", "8610035450", "8610035451", "8610035460", "8610035470", "8610035480", "8610035490",
+  "8610035500", "8610035501", "8610035510", "8610035520", "8610035570",
+  "8614007100", "8680407110", "8680407120",
+  "868040E270", "868040E280", "868040E290", "868040E300", "868040E291", "868040E301",
+  "8614047270", "8680447340", "8680447330", "8680447331", "8614047450", "8680447290", "8680447300", "8680447310",
+  "861400C150", "861400C160", "861400C220", "861400C221", "861400C231", "868040C160", "868040C170", "868040C180",
+  "868040C190", "868040C230", "868040C231", "868040C241",
+  "8680408030", "8680408040",
+  "8614004100", "8614004101", "8614004160", "8614004161", "8614004170", "8614004171", "8614004180", "8614004181",
+  "8680404090", "8680404120", "8680404130",
+]
+fits = [
+  { make = "Toyota", from = 2016, to = 2019, models = ["4Runner", "Highlander", "Prius", "Sequoia", "Tacoma", "Tundra"] },
+  { make = "Toyota", from = 2016, to = 2018, models = ["Avalon"] },
+  { make = "Toyota", from = 2017, to = 2018, models = ["Prius Prime", "Prius V"] },
+  { make = "Toyota", from = 2016, to = 2017, models = ["Sienna"] },
+  { make = "Toyota", from = 2018, to = 2018, models = ["Yaris"] },
+]
+where = "its software version is on its own Software Update screen"
+update = "Toyota's update file on a USB drive, for the exact unit; toyota.com/firmware-updates looks one up by VIN"
+owners = "none known"
+sources = ["Toyota T-SB-0003-20 Rev1 (NHTSA MC-10184553)"]
+
+[[unit]]
+name = "Toyota Entune (2016 to 2019), made by Denso-Ten"
+begins = ["15TBDANACA", "15TDDANACA", "15TDANNACA"]
+versions = ["UU####", "EU####", "CU####"]
+level = [
+  { begins = "15TBDANA", name = "Entune Audio" }, { begins = "UU", name = "Entune Audio" },
+  { begins = "15TDDANA", name = "Entune Audio Plus" }, { begins = "EU", name = "Entune Audio Plus" },
+  { begins = "15TDANNA", name = "Entune Premium Audio" }, { begins = "CU", name = "Entune Premium Audio" },
+]
+fits = [
+  { make = "Toyota", from = 2016, to = 2017, models = ["Camry"] },
+  { make = "Toyota", from = 2016, to = 2019, models = ["Corolla", "Prius C"] },
+  { make = "Toyota", from = 2016, to = 2018, models = ["RAV4"] },
+]
+where = "a six-digit panel ID is printed above the screen's top right or bottom right corner; the version is under Setup"
+update = "Toyota's update file on a USB drive, for the exact unit; toyota.com/firmware-updates looks one up by VIN"
+owners = "none known"
+sources = ["Toyota T-SB-0003-19 Rev2 (NHTSA MC-10169441)"]
+
+[[unit]]
+name = "Toyota Entune 3.0, made by Pioneer"
+begins = ["17TDT?NAEA"]
+level = [
+  { begins = "17TDT0NA", name = "Entune 3.0 Audio" },
+  { begins = "17TDT1NA", name = "Entune 3.0 Audio Plus" },
+  { begins = "17TDT2NA", name = "Entune 3.0 Premium Audio" },
+]
+fits = [
+  { make = "Toyota", from = 2018, to = 2019, models = ["Camry", "Sienna"] },
+  { make = "Toyota", from = 2019, to = 2019, models = ["Avalon", "C-HR", "Corolla Hatchback", "RAV4"] },
+  { make = "Toyota", from = 2020, to = 2020, models = ["Corolla"] },
+]
+where = "Menu, Setup, General, Software Update: the Model ID is in the corner"
+update = "Toyota's update file on a USB drive; toyota.com/firmware-updates looks one up by VIN"
+owners = "none known: nobody is known to have opened one, and most of its update file looks encrypted"
+warnings = ["check the Model ID in an update file's name before using it: one owner was offered another model's file"]
+sources = [
+  "Toyota T-SB-0143-18 Rev1 (NHTSA MC-10162252)", "Toyota T-SB-0055-19 (NHTSA MC-10161516)",
+  "github.com/CassieFox23/entune3-headunits",
+]
+
+[[unit]]
+name = "Toyota Entune 3.0, made by Panasonic"
+begins = ["17TDT?NADA", "17TMT?NADA"]
+level = [
+  { begins = "17TDT1NA", name = "Entune 3.0 Audio Plus" },
+  { begins = "17TDT2NA", name = "Entune 3.0 Premium Audio" },
+  { begins = "17TMT2NA", name = "Entune 3.0 Premium Audio" },
+]
+fits = [{ make = "Toyota", from = 2018, to = 2018, models = ["Camry", "Sienna"] }]
+where = "Menu, Setup, General, Software Update: the Model ID is in the corner"
+update = "Toyota's update file on a USB drive; toyota.com/firmware-updates looks one up by VIN"
+owners = "none known"
+warnings = ["Toyota's file is for the exact Model ID: DA00 and DA01 do not take the same one"]
+sources = ["Toyota T-SB-0057-19 (NHTSA MC-10161517)"]
+
+[[unit]]
+name = "Toyota Entune 3.0, made by Denso-Ten"
+begins = ["17TDT?NACA"]
+level = [
+  { begins = "17TDT1NA", name = "Entune 3.0 Audio Plus" },
+]
+fits = [
+  { make = "Toyota", from = 2018, to = 2018, models = ["Sienna"] },
+  { make = "Toyota", from = 2020, to = 2020, models = ["Tundra"] },
+]
+where = "Menu, Setup, General, Software Update: the Model ID is in the corner"
+update = "Toyota's update file on a USB drive; toyota.com/firmware-updates looks one up by VIN"
+owners = "none known"
+sources = ["Toyota T-SB-0074-18 Rev1 (NHTSA MC-10152167)", "Toyota T-SB-0146-19 (NHTSA MC-10168522)"]
+
+[[unit]]
+name = "Toyota Entune 3.0, its maker not known to Icarus"
+begins = ["17TDT", "17TMT"]
+where = "Menu, Setup, General, Software Update: the Model ID is in the corner"
+update = "Toyota's update file on a USB drive; toyota.com/firmware-updates looks one up by VIN"
+owners = "none known"
+sources = ["github.com/CassieFox23/entune3-headunits"]
+
+[[unit]]
+name = "Hyundai, Kia and Genesis Gen5W, Android (S5W_M)"
+holds = ["S5WM"]
+where = "Settings, General, SW Info: the version holds S5W_M"
+update = "the maker's Navigation Updater writes a USB drive (update.hyundai.com, update.kia.com); some update by themselves"
+owners = "NEMESIS (github.com/xwtk/hmg_nemesis) gives full access to the unit; its own page says it can ruin the unit"
+warnings = ["an update cannot be taken back, says Hyundai", "keep the engine running and the USB drive in until it is done"]
+sources = ["Hyundai 26-GI-002H (NHTSA MC-11033710)", "github.com/xwtk/hmg_nemesis"]
+
+[[unit]]
+name = "Hyundai, Kia and Genesis Gen5W, Linux (S5W_L)"
+holds = ["S5WL"]
+where = "Settings, General, Version Info: the version holds S5W_L"
+update = "the maker's Navigation Updater writes a USB drive (update.hyundai.com, update.kia.com); some update by themselves"
+owners = "ioniqApp (github.com/LocalPaperAI/ioniqApp), for two software versions only; it stops on any other"
+warnings = ["an update cannot be taken back, says Hyundai", "keep the engine running and the USB drive in until it is done"]
+sources = ["Hyundai 26-GI-002H (NHTSA MC-11033710)", "github.com/LocalPaperAI/ioniqApp"]
+
+[[unit]]
+name = "Hyundai, Kia and Genesis Gen5W, which kind not known"
+holds = ["GEN5W"]
+fits = [{ make = "Hyundai", from = 2020, to = 2026, models = [] }]
+where = "Settings, General, SW Info: S5W_M in the version is the Android kind, S5W_L the Linux one"
+update = "the maker's Navigation Updater writes a USB drive (update.hyundai.com, update.kia.com); some update by themselves"
+owners = "a tool for one kind does not fit the other"
+warnings = ["an update cannot be taken back, says Hyundai", "keep the engine running and the USB drive in until it is done"]
+sources = ["Hyundai 26-GI-002H (NHTSA MC-11033710)"]
+
+[[unit]]
+name = "Hyundai, Kia and Genesis ccNC"
+holds = ["CCNC"]
+fits = [{ make = "Hyundai", from = 2024, to = 2026, models = [] }]
+where = "Settings, General, SW Info"
+update = "the maker's Navigation Updater writes a USB drive (update.hyundai.com); some update by themselves"
+owners = "none known: the tools for Gen5W do not fit it"
+warnings = ["an update cannot be taken back, says Hyundai", "keep the engine running and the USB drive in until it is done"]
+sources = ["Hyundai 26-GI-002H (NHTSA MC-11033710)"]
+
+[[unit]]
+name = "BMW, Mini and Toyota Supra NBT Evo (HU-H2)"
+holds = ["NBTEVO", "HUH2"]
+where = "its iDrive menu is iDrive 5 or 6"
+update = "BMW's workshop program, with the whole car"
+owners = "NBT-AAD (github.com/Sq00ky/Supra-iDrive6-Android-Auto), Android Auto on iDrive 6; it needs a unit already opened"
+warnings = ["it locks itself in another car (component protection), and BMW has to release it: a used one is not a plain swap"]
+sources = ["BMW SI M65 06 17 (NHTSA MC-10145312)", "github.com/Sq00ky/Supra-iDrive6-Android-Auto"]
+
+[[unit]]
+name = "BMW and Mini Entry Evo (HU-B)"
+holds = ["ENTRYNAVEVO", "ENTRYEVO", "ENTRYMEDIAEVO"]
+where = "Mini's Navigation, Media and Radio Visual Boost units of 2018"
+update = "BMW's workshop program, with the whole car"
+owners = "none known"
+warnings = ["it locks itself in another car (component protection), and BMW has to release it: a used one is not a plain swap"]
+sources = ["BMW SI M65 06 17 (NHTSA MC-10145312)"]

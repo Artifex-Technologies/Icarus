@@ -1053,7 +1053,7 @@ fn on_bus<T>(
 /// on the tester ID 6F1 with their own address first (not DF or EF, which every module hears) and GM's body modules on
 /// 240-24F (answered 400 higher), which bus logs bring in (ICA-60). Reads only: this gate lets nothing but 21 and 22 through,
 /// and the tests, settings, services and clearing keep 700-7F7 (`actuator::not_one_module`).
-fn data_request_id_refused(tx: u32, ext: Option<u8>, profiles: &[Profile]) -> Option<String> {
+pub fn data_request_id_refused(tx: u32, ext: Option<u8>, profiles: &[Profile]) -> Option<String> {
     let bmw = tx == capture::BMW_TESTER && ext.is_some();
     match ext {
         Some(e) if bmw && capture::bmw_every_module(e) => {
