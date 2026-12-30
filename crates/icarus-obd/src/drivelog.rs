@@ -923,8 +923,7 @@ fn trims_words(s: &Summary) -> String {
 
 /// Where recordings are kept: ~/Documents/Icarus/logs and each vehicle's Logs folder.
 pub fn folders() -> Vec<PathBuf> {
-    let home = crate::env("HOME").map(PathBuf::from).unwrap_or_default();
-    let docs = home.join("Documents/Icarus");
+    let docs = crate::folders::documents();
     let mut v = vec![docs.join("logs")];
     if let Ok(rd) = std::fs::read_dir(docs.join("Vehicles")) {
         v.extend(rd.flatten().map(|e| e.path().join("Logs")));

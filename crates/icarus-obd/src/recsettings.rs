@@ -273,11 +273,7 @@ impl RecSettings {
     /// `$XDG_CONFIG_HOME/icarus/recording.toml`, else `~/.config/icarus/recording.toml` (through `crate::env`, so a
     /// test's own home in tests).
     pub fn path() -> Option<PathBuf> {
-        let base = crate::env("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("icarus/recording.toml"))
+        Some(crate::folders::config()?.join("recording.toml"))
     }
 
     /// The settings kept on this computer: the defaults when there is no file; why not when the file does not read.

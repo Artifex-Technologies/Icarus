@@ -165,10 +165,7 @@ pub struct Manifest {
 
 /// Where backups are kept: `~/Documents/Icarus/Backups` (through `crate::env`, so a test's own home in tests).
 pub fn library() -> PathBuf {
-    crate::env("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Documents/Icarus/Backups")
+    crate::folders::documents().join("Backups")
 }
 
 /// The git working tree `p` is in or would be in: the nearest existing folder above it (or itself) with a `.git`. A

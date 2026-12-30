@@ -120,10 +120,10 @@ pub fn refused_on(
              its codes (a dealer or an airbag specialist does, after the repair)",
             id_text(tx)
         )),
-        Caution::Unknown(why) => Some(format!(
+        Caution::Unknown(why) => Some(crate::folders::words(&format!(
             "{why}; Icarus clears the codes of a module of unknown kind only once the vehicle profile names it \
              (a [[module]] in ~/.config/icarus/vehicles/)"
-        )),
+        ))),
     }
 }
 

@@ -6,11 +6,7 @@
 /// `$XDG_STATE_HOME/icarus/actions.log`, else `~/.local/state/icarus/actions.log` (through `crate::env`, so a test's own
 /// home in tests).
 pub fn path() -> Option<std::path::PathBuf> {
-    crate::env("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| crate::env("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
-        .map(|d| d.join("icarus/actions.log"))
+    crate::folders::state().map(|d| d.join("actions.log"))
 }
 
 pub fn log(line: &str) {

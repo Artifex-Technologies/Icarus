@@ -26,11 +26,7 @@ use yggdrasil_ui::theme;
 pub fn us_units() -> bool {
     static US: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *US.get_or_init(|| {
-        let loc = ["LC_ALL", "LC_MEASUREMENT", "LANG"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .find(|v| !v.is_empty())
-            .unwrap_or_default();
+        let loc = icarus_core::platform::locale();
         ["en_US", "es_US", "en_LR", "my_MM"]
             .iter()
             .any(|p| loc.starts_with(p))

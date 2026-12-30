@@ -49,6 +49,7 @@ pub mod fence;
 // default build turns on.
 #[cfg(any(test, feature = "flash-sim"))]
 pub mod flash;
+pub mod folders;
 // The virtual bench's programming ECU (ICA-151), under the same rule.
 #[cfg(any(test, feature = "flash-sim"))]
 pub mod progecu;
@@ -144,7 +145,10 @@ pub fn env(name: &str) -> Option<std::ffi::OsString> {
     return std::env::var_os(name)
         .filter(|v| in_test_area(std::path::Path::new(v)))
         .or_else(|| (name == "HOME").then(|| test_home().into_os_string()));
-    #[cfg(not(any(test, feature = "test-home")))]
+    // Windows has folders of its own for each (ICA-165)
+    #[cfg(all(windows, not(any(test, feature = "test-home"))))]
+    return folders::windows_env(name, |n| std::env::var_os(n));
+    #[cfg(not(any(windows, test, feature = "test-home")))]
     std::env::var_os(name)
 }
 

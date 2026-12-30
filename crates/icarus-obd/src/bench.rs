@@ -1070,10 +1070,7 @@ pub fn on() -> bool {
 
 /// Where bench results go: `~/Documents/Icarus/Bench` (through `crate::env`, so a test's own home in tests).
 pub fn library() -> PathBuf {
-    crate::env("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Documents/Icarus/Bench")
+    crate::folders::documents().join("Bench")
 }
 
 /// The folder of this run's bench session (`library` and its label), made if needed; None when this is no bench

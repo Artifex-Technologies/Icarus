@@ -209,10 +209,7 @@ pub fn set_details(vin: &str, d: &Details) -> Result<(), String> {
 
 /// The vehicle library: `~/Documents/Icarus/Vehicles`, a folder per vehicle.
 pub fn library() -> PathBuf {
-    crate::env("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Documents/Icarus/Vehicles")
+    crate::folders::documents().join("Vehicles")
 }
 
 /// The folders inside a vehicle's folder.

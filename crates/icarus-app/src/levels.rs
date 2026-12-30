@@ -172,11 +172,7 @@ impl Levels {
     /// `$XDG_CONFIG_HOME/icarus/window.toml`, else `~/.config/icarus/window.toml`.
     pub fn path() -> Option<PathBuf> {
         // through icarus-obd's `env`, so tests never find the real home's (ICA-225)
-        let base = icarus_obd::env("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| icarus_obd::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("icarus/window.toml"))
+        Some(icarus_obd::folders::config()?.join("window.toml"))
     }
 
     pub fn load() -> Levels {

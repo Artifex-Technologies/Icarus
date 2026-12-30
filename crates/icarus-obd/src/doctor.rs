@@ -1194,9 +1194,9 @@ fn tidy_home(tree: &dyn SystemTree, path: &Path) -> String {
         Some(h) if path.starts_with(&h) && h.is_absolute() && h != Path::new("/") => {
             let rest = path.strip_prefix(&h).unwrap_or(path);
             if rest.as_os_str().is_empty() {
-                "~".into()
+                if cfg!(windows) { "%USERPROFILE%" } else { "~" }.into()
             } else {
-                format!("~/{}", rest.display())
+                crate::folders::words(&format!("~/{}", rest.display()))
             }
         }
         _ => path.display().to_string(),
@@ -1317,7 +1317,7 @@ fn files(tree: &dyn SystemTree) -> Check {
         )
         .fix("start Icarus from a normal login (HOME set)");
     };
-    let docs = home.join("Documents/Icarus");
+    let docs = crate::folders::documents_in(&home);
     let config = config_dir(tree).unwrap_or_else(|| home.join(".config/icarus"));
     let state = state_dir(tree).unwrap_or_else(|| home.join(".local/state/icarus"));
     let garage = docs.join("Vehicles");

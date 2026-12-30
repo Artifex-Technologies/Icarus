@@ -180,6 +180,9 @@ impl SystemTree for ThisSystem {
         };
         v.map(|v| v.to_string_lossy().into_owned())
             .filter(|v| !v.is_empty())
+            // Windows sets no LANG: the doctor is told what the units follow there
+            .or_else(|| (name == "LANG").then(icarus_core::platform::locale))
+            .filter(|v| !v.is_empty())
     }
 }
 

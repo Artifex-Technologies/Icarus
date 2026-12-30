@@ -744,11 +744,7 @@ pub fn builtin() -> Vec<Profile> {
 
 /// `$XDG_CONFIG_HOME/icarus/vehicles` (or `~/.config/...`).
 pub fn user_dir() -> Option<PathBuf> {
-    crate::env("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|c| c.join("icarus/vehicles"))
+    crate::folders::config().map(|c| c.join("vehicles"))
 }
 
 /// The built-in profiles plus the user's files (a user file replaces the built-in one of the same name). A broken user file
@@ -925,10 +921,10 @@ pub fn caution_words(
             "refused: a vehicle profile names {at} as an airbag or occupant-detection module, and Icarus never \
              tests it, changes its settings or runs a routine in it"
         )),
-        Caution::Unknown(why) => Some(format!(
+        Caution::Unknown(why) => Some(crate::folders::words(&format!(
             "{why}; Icarus tests, changes settings of and runs routines in a module of unknown kind only once the \
              vehicle profile names it (a [[module]] in ~/.config/icarus/vehicles/)"
-        )),
+        ))),
     }
 }
 

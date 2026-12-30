@@ -38,13 +38,8 @@ pub fn folder() -> Option<PathBuf> {
     crate::env("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| {
-            crate::env("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        })
-        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .map(|d| d.join("icarus"))
+        .or_else(crate::folders::state)
 }
 
 /// The file's name for an interface: anything but letters, digits, `-` and `_` becomes `_`.

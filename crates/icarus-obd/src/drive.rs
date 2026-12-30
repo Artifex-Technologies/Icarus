@@ -2872,11 +2872,7 @@ pub fn catch_stop_signals() {
 /// The adapter remembered (`~/.config/icarus/adapter`, kept by the window), when there is one: `icarus record --auto`'s
 /// known adapter when none is named.
 pub fn remembered_adapter() -> Option<String> {
-    let base = crate::env("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    remembered_in(&base.join("icarus/adapter"))
+    remembered_in(&crate::folders::config()?.join("adapter"))
 }
 
 /// The adapter remembered in the file at `p`: its first line, never a stand-in (ICA-233 review: a simulated vehicle or an
@@ -2892,11 +2888,7 @@ fn remembered_in(p: &Path) -> Option<String> {
 /// `$XDG_CONFIG_HOME/icarus/record-watch`, else `~/.config/icarus/record-watch`. Read only, into `recsettings::MY_LIST`
 /// while no watch list is kept (`RecSettings::load`).
 pub fn watch_path() -> Option<PathBuf> {
-    let base = crate::env("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("icarus/record-watch"))
+    Some(crate::folders::config()?.join("record-watch"))
 }
 
 /// The watched names a `record-watch` file gives: one a line, a line beginning with `#` a comment (a `#` within a name is

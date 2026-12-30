@@ -324,10 +324,10 @@ impl Published {
 
     /// The list at `~/.config/icarus/ecm-calibrations.toml`, none when there is no file.
     pub fn load() -> Result<Published, String> {
-        let Some(home) = crate::env("HOME") else {
+        let Some(dir) = crate::folders::config() else {
             return Ok(Published::default());
         };
-        let p = PathBuf::from(home).join(".config/icarus/ecm-calibrations.toml");
+        let p = dir.join("ecm-calibrations.toml");
         match std::fs::read_to_string(&p) {
             Ok(t) => Published::parse(&t).map_err(|e| format!("{}: {e}", p.display())),
             Err(_) => Ok(Published::default()),
@@ -757,8 +757,8 @@ pub fn check_calibrations<'a>(
     if published.ids.is_empty() {
         return vec![Finding::new(
             Level::Warn,
-            "no list of Toyota's published calibration IDs (~/.config/icarus/ecm-calibrations.toml): the calibration IDs \
-             were not checked, so a modified or read-locked donor would not show",
+            crate::folders::words("no list of Toyota's published calibration IDs (~/.config/icarus/ecm-calibrations.toml): the calibration IDs \
+             were not checked, so a modified or read-locked donor would not show"),
         )];
     }
     let mut f = Vec::new();
@@ -932,10 +932,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Finding> {
 
 /// Where swap records go: `~/Documents/Icarus/Swaps` (through `crate::env`, so a test's own home in tests).
 pub fn library() -> PathBuf {
-    crate::env("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Documents/Icarus/Swaps")
+    crate::folders::documents().join("Swaps")
 }
 
 /// Writes `text` as a new file `<stem>-<UTC>.<ext>` in `lib/label` (a folder of mode 0700, files 0600, never over

@@ -921,11 +921,7 @@ pub fn propose(place: &str, f: &Features, guesses: &[ScalingGuess]) -> Vec<Propo
 /// Where proposals are kept: `$XDG_STATE_HOME/icarus/proposals`, else `~/.local/state/icarus/proposals` (through
 /// `crate::env`). Never the repository.
 pub fn proposals_dir() -> Option<PathBuf> {
-    crate::env("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| crate::env("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .map(|d| d.join("icarus/proposals"))
+    crate::folders::state().map(|d| d.join("proposals"))
 }
 
 /// A file with anything else in it is not one Icarus wrote, and is left as it is.

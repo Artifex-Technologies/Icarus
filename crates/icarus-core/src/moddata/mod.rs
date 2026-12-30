@@ -1120,11 +1120,7 @@ pub mod units {
                 Some("metric") => return false,
                 _ => {}
             }
-            let loc = ["LC_ALL", "LC_MEASUREMENT", "LANG"]
-                .iter()
-                .filter_map(|k| std::env::var(k).ok())
-                .find(|v| !v.is_empty())
-                .unwrap_or_default();
+            let loc = crate::platform::locale();
             ["en_US", "es_US", "en_LR", "my_MM"]
                 .iter()
                 .any(|p| loc.starts_with(p))

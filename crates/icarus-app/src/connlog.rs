@@ -12,11 +12,7 @@ pub const KEEP: u64 = 64 * 1024;
 
 /// Where the log is (through icarus-obd's `env`, so a test's own home in tests).
 pub fn path() -> Option<PathBuf> {
-    icarus_obd::env("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| icarus_obd::env("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .map(|d| d.join("icarus/connections.log"))
+    icarus_obd::folders::state().map(|d| d.join("connections.log"))
 }
 
 /// One line of the log: the time, then `what` on one line with every run of VIN characters masked.
