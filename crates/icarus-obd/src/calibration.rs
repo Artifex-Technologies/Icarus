@@ -666,7 +666,6 @@ fn request_id(answer: &str) -> Option<u32> {
 /// read (it was kept from a read in part); else a new set. Only a set other than the one last seen is a change. A
 /// history that does not read is refused, not replaced.
 pub fn keep_in(dir: &Path, read: &Reading, at: &str) -> Result<Kept, String> {
-    use std::os::unix::io::AsRawFd;
     // a guest's vehicle leaves nothing (ICA-172): asked before the folder is even made
     crate::guest::writes("the calibration history")?;
     let modules = sorted(&read.modules);
@@ -675,14 +674,8 @@ pub fn keep_in(dir: &Path, read: &Reading, at: &str) -> Result<Kept, String> {
         return Err("the vehicle gave no calibration".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let held = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "{}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    let held =
+        icarus_core::platform::lock_folder(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut h = load(dir)?;
     let latest = h.latest_at();
     let before = latest.map(|i| h.seen[i].clone());

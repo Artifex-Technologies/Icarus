@@ -232,18 +232,11 @@ pub fn update(
     dir: &Path,
     change: impl FnOnce(&mut Gearing) -> Result<(), String>,
 ) -> Result<(Gearing, PathBuf), String> {
-    use std::os::unix::io::AsRawFd;
     // a guest's vehicle leaves nothing (ICA-172): asked before the folder is even made
     crate::guest::writes("the vehicle's gearing")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let held = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "{}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    let held =
+        icarus_core::platform::lock_folder(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut g = load(dir)?;
     change(&mut g)?;
     g.check()?;

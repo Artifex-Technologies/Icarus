@@ -506,20 +506,13 @@ pub fn load(dir: &Path) -> Result<History, String> {
 /// Adds `c`, tested at `when`, to the history in the vehicle folder `dir`: the folder locked (flock) from reading the
 /// file to writing it, the file written whole or not at all; a file that does not read is refused, never replaced.
 pub fn keep_in(dir: &Path, c: &Crank, when: &str) -> Result<PathBuf, String> {
-    use std::os::unix::io::AsRawFd;
     crate::guest::writes("the cranking history")?;
     if c.verdict == Verdict::NoStart {
         return Err("no start came, so there is nothing to keep".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let held = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "{}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    let held =
+        icarus_core::platform::lock_folder(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut h = load(dir)?;
     h.tests.push(Entry::of(c, when));
     let body = toml::to_string(&h).map_err(|e| e.to_string())?;

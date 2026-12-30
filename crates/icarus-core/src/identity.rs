@@ -501,7 +501,7 @@ mod tests {
             assert!(why.contains("not a regular file"), "{why}");
         }
         #[cfg(windows)]
-        for device in ["NUL", "COM250", r"\\.\COM250"] {
+        for device in ["NUL", "COM9", r"\\.\COM250"] {
             let why = read(Path::new(device)).unwrap_err();
             assert!(why.contains("not a"), "{why}");
         }

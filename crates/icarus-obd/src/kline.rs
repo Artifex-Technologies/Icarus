@@ -716,17 +716,20 @@ impl<S: Serial> Transport for FtdiKline<S> {
 }
 
 /// The speed bits of a termios c_cflag (linux's CBAUD).
+#[cfg(unix)]
 const CBAUD: libc::tcflag_t = 0o010017;
 
 /// A serial port of this computer for `FtdiKline`, on a file descriptor the caller opened (and locked: `port::open_serial`'s
 /// care applies): termios2's arbitrary baud rate (BOTHER), TIOCSBRK for the break, tcdrain for a write's end, the USB
 /// serial driver's latency timer through sysfs. Nothing in the tests opens one.
+#[cfg(unix)]
 pub struct LinuxSerial {
     fd: std::os::fd::OwnedFd,
     name: String,
     start: Instant,
 }
 
+#[cfg(unix)]
 impl LinuxSerial {
     /// The port `name` ("ttyUSB0") on `fd`, raw 8N1.
     pub fn new(fd: std::os::fd::OwnedFd, name: &str) -> io::Result<Self> {
@@ -750,6 +753,7 @@ impl LinuxSerial {
     }
 }
 
+#[cfg(unix)]
 impl Serial for LinuxSerial {
     fn set_baud(&mut self, baud: u32) -> io::Result<()> {
         use std::os::fd::AsRawFd;

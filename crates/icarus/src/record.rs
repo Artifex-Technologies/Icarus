@@ -481,6 +481,7 @@ mod tests {
     /// ICA-233's third review: `icarus record` never talks through a listen-only device, also when it is named by a
     /// link to the port set to listen only, or the reverse (a port and a link made up in the temporary folder, the roles
     /// in this test run's own home).
+    #[cfg(unix)]
     #[test]
     fn a_listen_only_device_is_not_recorded_through_by_its_link() {
         let d = icarus_obd::TestDir::new("cli-listen");

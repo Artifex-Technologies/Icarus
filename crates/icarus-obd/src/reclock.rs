@@ -13,7 +13,6 @@
 //! lets go of it when the program ends, however it ends, so a lock file left by a program that died holds nothing.
 
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// The lock while it is held: let go when dropped (or when the program ends).
@@ -70,7 +69,7 @@ fn try_take_in(p: &Path) -> Result<Held, String> {
         .truncate(false)
         .open(p)
         .map_err(|e| format!("{}: {e}", p.display()))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if f.try_lock().is_err() {
         return Err(BUSY.into());
     }
     Ok(Held { _file: f })
@@ -82,7 +81,7 @@ pub fn held_in(p: &Path) -> bool {
         return false;
     };
     // a shared lock is refused only while a recording holds it; taken, it goes with `f`
-    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
+    f.try_lock_shared().is_err()
 }
 
 /// Whether a drive is being recorded in the background now (the lock at `path()` is held).
@@ -121,10 +120,7 @@ mod tests {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, "").unwrap();
         let look = File::open(&p).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(look.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
-            0
-        );
+        assert!(look.try_lock_shared().is_ok());
         assert_eq!(
             try_take_in(&p).err().as_deref(),
             Some(BUSY),

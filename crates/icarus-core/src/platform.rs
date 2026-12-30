@@ -263,6 +263,103 @@ pub fn local_now() -> Civil {
     local(unsafe { libc::time(std::ptr::null_mut()) } as i64)
 }
 
+/// Now, in UTC.
+pub fn utc_now() -> Civil {
+    // SAFETY: tm is plain data, filled by the call; the pointers live through it
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
+        libc::gmtime_r(&t, &mut tm);
+        #[cfg(windows)]
+        libc::gmtime_s(&mut tm, &t);
+        Civil::of(&tm)
+    }
+}
+
+/// When the file was last changed, in seconds after 1970 (0: not known, or before it).
+pub fn modified(m: &std::fs::Metadata) -> i64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Fills `buf` from `at` bytes into the file. (On Windows this moves the file's own place too: seek before reading on.)
+pub fn read_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(f, buf, at);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let n =
+                std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], at + done as u64)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// The terminal as it was before `hide_typing`.
+pub struct Hidden(#[cfg(unix)] libc::termios, #[cfg(windows)] u32);
+
+impl Hidden {
+    /// Shows what is typed again.
+    pub fn show(&self) {
+        // SAFETY: standard input's own settings, as `hide_typing` read them
+        #[cfg(unix)]
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.0)
+        };
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE,
+            };
+            SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), self.0)
+        };
+    }
+}
+
+/// Stops the terminal showing what is typed, until `Hidden::show`. None when standard input is no terminal; an error when
+/// it is one and would go on showing it.
+pub fn hide_typing() -> io::Result<Option<Hidden>> {
+    // SAFETY: termios is plain data, filled by tcgetattr before it is used
+    #[cfg(unix)]
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
+            return Ok(None);
+        }
+        let was = Hidden(t);
+        t.c_lflag &= !libc::ECHO;
+        if libc::tcsetattr(0, libc::TCSAFLUSH, &t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(was))
+    }
+    // SAFETY: the handle is this process's own standard input; the mode is a number the call fills
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0;
+        if GetConsoleMode(input, &mut mode) == 0 {
+            return Ok(None);
+        }
+        if SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Hidden(mode)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

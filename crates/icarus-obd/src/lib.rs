@@ -186,7 +186,11 @@ pub(crate) fn test_home() -> std::path::PathBuf {
 /// `icarus-obd-test-home-` and digits, that is a folder (not a symlink, which is never followed), owned by this user,
 /// and whose process is no longer running (no `proc/PID`). This run's own is kept. Errors are ignored; with no
 /// `proc/self` (no process list to ask) nothing is removed.
-#[cfg(any(test, feature = "test-home"))]
+/// Linux only: Windows has no `/proc` to ask which runs are over.
+#[cfg(all(any(test, feature = "test-home"), not(unix)))]
+fn sweep_old_test_homes(_: &std::path::Path, _: &std::path::Path) {}
+
+#[cfg(all(any(test, feature = "test-home"), unix))]
 fn sweep_old_test_homes(tmp: &std::path::Path, proc: &std::path::Path) {
     use std::os::unix::fs::MetadataExt;
     if !proc.join("self").exists() {
@@ -282,6 +286,7 @@ mod tests {
 
     /// ICA-240: the sweep, on a fake temporary folder: a dead run's home goes; a running one's (this process's) stays; a
     /// symlink with a matching name is neither followed nor removed; other names stay.
+    #[cfg(unix)]
     #[test]
     fn the_sweep_removes_only_dead_runs_homes() {
         let fake = super::TestDir::new("obd-sweep");

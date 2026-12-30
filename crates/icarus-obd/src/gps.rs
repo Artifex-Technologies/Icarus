@@ -1085,6 +1085,7 @@ mod tests {
     }
 
     /// ICA-234: an interface's driver read from a made-up sysfs tree in the temporary folder (its `device/driver` link).
+    #[cfg(unix)]
     #[test]
     fn a_network_interface_is_known_by_its_driver() {
         let root = crate::TestDir::new("gps-net");

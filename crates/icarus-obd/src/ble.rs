@@ -532,18 +532,27 @@ fn no_switch() -> io::Error {
 
 // ---- the real socket -------------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
 const AF_BLUETOOTH: libc::c_int = 31;
+#[cfg(unix)]
 const BTPROTO_L2CAP: libc::c_int = 0;
 /// The fixed L2CAP channel of the Attribute Protocol.
+#[cfg(unix)]
 const CID_ATT: u16 = 4;
+#[cfg(unix)]
 const BDADDR_LE_PUBLIC: u8 = 1;
+#[cfg(unix)]
 const BDADDR_LE_RANDOM: u8 = 2;
 
+#[cfg(unix)]
 const SOL_BLUETOOTH: libc::c_int = 274;
+#[cfg(unix)]
 const BT_SECURITY: libc::c_int = 4;
+#[cfg(unix)]
 const BT_SECURITY_LOW: u8 = 1;
 
 /// The kernel's struct bt_security.
+#[cfg(unix)]
 #[repr(C)]
 struct BtSecurity {
     level: u8,
@@ -551,6 +560,7 @@ struct BtSecurity {
 }
 
 /// Why a Bluetooth LE connection failed, in words (not RFCOMM's: LE adapters are not paired the RFCOMM way).
+#[cfg(unix)]
 pub fn ble_refusal(e: io::Error) -> io::Error {
     match e.raw_os_error() {
         Some(libc::EBUSY) | Some(libc::ECONNREFUSED) => io::Error::new(
@@ -579,6 +589,7 @@ pub fn ble_refusal(e: io::Error) -> io::Error {
     }
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct SockaddrL2 {
     family: libc::sa_family_t,
@@ -590,10 +601,12 @@ struct SockaddrL2 {
 }
 
 /// The ATT channel of a connected LE device: a SEQPACKET socket, one PDU per read.
+#[cfg(unix)]
 pub struct L2capAtt {
     fd: std::os::fd::OwnedFd,
 }
 
+#[cfg(unix)]
 impl L2capAtt {
     /// Connects to the LE device at `addr`, trying a public then a random address type (the kernel has to be told which
     /// the adapter advertises). The first try is short (about 3 s) so the second still fits in `limit` in all.
@@ -692,6 +705,7 @@ impl L2capAtt {
     }
 }
 
+#[cfg(unix)]
 impl AttChannel for L2capAtt {
     fn send(&mut self, pdu: &[u8]) -> io::Result<()> {
         use std::os::fd::AsRawFd;
@@ -767,9 +781,20 @@ impl AttChannel for L2capAtt {
 }
 
 /// Opens the LE adapter at `addr` as a byte stream.
+#[cfg(unix)]
 pub fn open(addr: [u8; 6], unconfirmed: bool) -> io::Result<BlePort<L2capAtt>> {
     let ch = L2capAtt::connect(addr, Duration::from_secs(10))?;
     BlePort::open(ch, unconfirmed)
+}
+
+/// Bluetooth LE is not opened on Windows yet (ICA-165).
+#[cfg(not(unix))]
+pub fn open(_addr: [u8; 6], _unconfirmed: bool) -> io::Result<crate::port::FdPort> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a Bluetooth LE adapter cannot be opened on Windows yet: only a Wi-Fi adapter (tcp:ADDRESS:PORT), the simulated \
+         vehicle and a replay work here so far",
+    ))
 }
 
 #[cfg(test)]
@@ -1483,6 +1508,7 @@ mod tests {
     }
 
     /// The refusal wording is BLE's own: busy, wants bonding, or not there; never RFCOMM or pairing instructions.
+    #[cfg(unix)]
     #[test]
     fn ble_refusals_are_worded_for_ble() {
         let busy = ble_refusal(io::Error::from_raw_os_error(libc::ECONNREFUSED));

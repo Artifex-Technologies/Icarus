@@ -1089,11 +1089,9 @@ pub fn session_folder() -> Option<Result<PathBuf, String>> {
 
 /// Now in UTC: (for a file's name, `20261202T101112Z`; for reading, `2026-12-02 10:11:12 UTC`).
 pub fn utc_now() -> (String, String) {
-    let t = unsafe { libc::time(std::ptr::null_mut()) };
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::gmtime_r(&t, &mut tm) };
-    let (y, mo, d) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-    let (h, mi, s) = (tm.tm_hour, tm.tm_min, tm.tm_sec);
+    let t = icarus_core::platform::utc_now();
+    let (y, mo, d) = (t.year, t.month, t.day);
+    let (h, mi, s) = (t.hour, t.minute, t.second);
     (
         format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z"),
         format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC"),
@@ -1720,6 +1718,7 @@ mod tests {
     /// built-in port, and every link that is not an ELM327 adapter are refused before anything is opened, read from a
     /// made-up computer; a cable on USB and the simulated bench are taken. A real pty given in their place is refused
     /// before anything reaches it.
+    #[cfg(unix)]
     #[test]
     fn only_a_named_cable_is_taken_before_anything_is_sent() {
         let pc = crate::port::tests::laptop();

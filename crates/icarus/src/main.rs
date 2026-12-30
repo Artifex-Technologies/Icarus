@@ -8205,6 +8205,7 @@ mod tests {
     /// ICA-233's fourth review: `icarus obd ...` never talks through a device set to listen only, also by a link to its
     /// port, and says so before anything is opened (the port and its link made up in the temporary folder, the roles
     /// this test's own).
+    #[cfg(unix)]
     #[test]
     fn obd_commands_never_talk_through_a_listening_device() {
         let d = icarus_obd::TestDir::new("cli-obd-listen");

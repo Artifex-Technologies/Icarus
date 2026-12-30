@@ -1297,6 +1297,14 @@ pub fn can_interfaces_in(tree: &dyn SystemTree, net: &Path) -> Vec<CanInterface>
 }
 
 /// Whether this user may read and write `p` (access(2): permissions and ACLs, such as udev's uaccess). Opens nothing.
+/// Not asked on Windows, where no device is found by a path.
+#[cfg(not(unix))]
+pub fn can_open(_: &Path) -> bool {
+    false
+}
+
+/// Whether this user may read and write `p` (access(2): permissions and ACLs, such as udev's uaccess). Opens nothing.
+#[cfg(unix)]
 pub fn can_open(p: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
@@ -1698,6 +1706,7 @@ mod tests {
     /// through a `/dev/serial/by-id/...` link; a bare chip or an unknown device at the remembered port is not; a port
     /// with nothing at it, Bluetooth and a stand-in are let through. A made-up sysfs tree and /dev in the temporary
     /// folder.
+    #[cfg(unix)]
     #[test]
     fn only_an_obd_adapter_is_opened_by_itself() {
         let root = crate::TestDir::new("usb-gate");

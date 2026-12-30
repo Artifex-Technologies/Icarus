@@ -28,6 +28,7 @@ use super::{net_driver_in, tether_in, Tether, PHONE_LIMIT, PHONE_PORT};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -187,6 +188,7 @@ pub fn here_in(t: &Tether, addrs: &[(Ipv4Addr, u8)]) -> Result<Here, String> {
 }
 
 /// The IPv4 addresses of network interface `iface` and their prefixes, from the system (`getifaddrs`).
+#[cfg(unix)]
 pub fn iface_v4(iface: &str) -> Vec<(Ipv4Addr, u8)> {
     let mut out = Vec::new();
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -222,6 +224,7 @@ pub fn iface_v4(iface: &str) -> Vec<(Ipv4Addr, u8)> {
 
 /// This laptop on the iPhone's USB tether now, from the routing table, sysfs and the interface's addresses; with no
 /// tether, why.
+#[cfg(unix)]
 pub fn tether_here() -> Result<Here, String> {
     let route = std::fs::read_to_string("/proc/net/route")
         .map_err(|e| format!("the routing table could not be read ({e})"))?;
@@ -264,6 +267,7 @@ pub struct Missing {
 /// (EPERM) the socket is bound to the address only. Any other error is an error. Only the TCP socket gets SO_REUSEADDR
 /// (so a port left in TIME_WAIT binds again at once; a TCP port another socket listens on still refuses): on a UDP
 /// socket it would let a second listener share the port and split the phone's datagrams between them.
+#[cfg(unix)]
 fn bind_on(
     iface: &str,
     addr: Ipv4Addr,
@@ -352,6 +356,7 @@ fn bind_on(
 }
 
 /// A listening TCP socket at `addr:port` on `iface` (`bind_on`), not blocking.
+#[cfg(unix)]
 fn bind_tcp(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(TcpListener, bool)> {
     let (fd, tied) = bind_on(iface, addr, port, Proto::Tcp)?;
     let l = TcpListener::from(fd);
@@ -360,6 +365,7 @@ fn bind_tcp(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(TcpListe
 }
 
 /// A UDP socket at `addr:port` on `iface` (`bind_on`), not blocking. Only ever received on, never sent from.
+#[cfg(unix)]
 fn bind_udp(iface: &str, addr: Ipv4Addr, port: u16) -> std::io::Result<(UdpSocket, bool)> {
     let (fd, tied) = bind_on(iface, addr, port, Proto::Udp)?;
     let s = UdpSocket::from(fd);
@@ -1062,7 +1068,14 @@ impl Listener {
         }
     }
 
+    /// Waits a moment, at most `step`: the sockets are looked at again after it.
+    #[cfg(not(unix))]
+    fn wait(&self, step: Duration) {
+        std::thread::sleep(step.min(Duration::from_millis(20)));
+    }
+
     /// Waits up to `step` for anything to read or accept on the sockets held (or simply `step`, with none).
+    #[cfg(unix)]
     fn wait(&self, step: Duration) {
         let mut fds: Vec<libc::pollfd> = [
             self.sock.as_ref().map(|s| s.as_raw_fd()),
@@ -1116,6 +1129,46 @@ impl Listener {
         self.udp_from.map(|(p, _)| p)
     }
 }
+
+/// The iPhone's USB tether is found on Linux alone so far (ICA-165).
+#[cfg(not(unix))]
+mod elsewhere {
+    use super::*;
+
+    pub fn iface_v4(_iface: &str) -> Vec<(Ipv4Addr, u8)> {
+        Vec::new()
+    }
+
+    pub fn tether_here() -> Result<Here, String> {
+        Err("a phone's USB tether is not looked for on this system yet".into())
+    }
+
+    /// Bound to the tether's own address; tied to its interface only on Linux (`false`).
+    pub(super) fn bind_tcp(
+        _iface: &str,
+        addr: Ipv4Addr,
+        port: u16,
+    ) -> std::io::Result<(TcpListener, bool)> {
+        let l = TcpListener::bind((addr, port))?;
+        l.set_nonblocking(true)?;
+        Ok((l, false))
+    }
+
+    /// As `bind_tcp`.
+    pub(super) fn bind_udp(
+        _iface: &str,
+        addr: Ipv4Addr,
+        port: u16,
+    ) -> std::io::Result<(UdpSocket, bool)> {
+        let s = UdpSocket::bind((addr, port))?;
+        s.set_nonblocking(true)?;
+        Ok((s, false))
+    }
+}
+#[cfg(not(unix))]
+use elsewhere::{bind_tcp, bind_udp};
+#[cfg(not(unix))]
+pub use elsewhere::{iface_v4, tether_here};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1635,6 +1688,7 @@ pub(crate) mod tests {
 
     /// The socket is tied to the interface where the kernel allows it (an older one wants CAP_NET_RAW): asked back from
     /// the socket.
+    #[cfg(unix)]
     #[test]
     fn the_socket_is_tied_to_the_interface() {
         let (l, _) = bound(Ipv4Addr::LOCALHOST);

@@ -745,7 +745,7 @@ impl Tape {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(appeared()),
                 // a folder that takes no hard links: a rename that replaces nothing
-                Err(_) => match rename_new(&to.temp, &to.path) {
+                Err(_) => match icarus_core::platform::rename_new(&to.temp, &to.path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(appeared()),
                     Err(e) => return Err(format!("{shown}: {e}")),
@@ -761,31 +761,6 @@ impl Tape {
             let _ = d.sync_all();
         }
         Ok(self.len())
-    }
-}
-
-/// `from` renamed to `to` only if nothing is at `to` (Linux's `renameat2` with `RENAME_NOREPLACE`).
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let c = |p: &Path| {
-        std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))
-    };
-    let (from, to) = (c(from)?, c(to)?);
-    // SAFETY: both are NUL-terminated strings that live through the call; AT_FDCWD reads them against the current folder
-    let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 
@@ -824,7 +799,6 @@ impl Destination {
     /// committed by accident (it is masked, not anonymous). The file made beside it has a name nobody can guess, is
     /// made only if no file of that name is there, and is readable by me alone (mode 0600), as the recording is.
     pub fn reserve(path: &Path, replace: bool) -> Result<Destination, String> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         crate::guest::writes("a session recording")?;
         let shown = path.display();
         if path.is_dir() {
@@ -863,11 +837,11 @@ impl Destination {
         let mut last = None;
         for _ in 0..8 {
             let temp = dir.join(format!(".{name}.{:016x}.new", unguessable()));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
+            match icarus_core::platform::mode(
+                std::fs::OpenOptions::new().write(true).create_new(true),
+                0o600,
+            )
+            .open(&temp)
             {
                 Ok(file) => {
                     return Ok(Destination {
@@ -1488,6 +1462,7 @@ OK
     /// there and a place inside a git repository are refused in words, and so is everything in a guest session. The
     /// file the session is written into is beside it, named so nobody can guess it, readable by me alone, and gone
     /// if the session is never saved. The recording is written whole, readable by me alone, and loads back.
+    #[cfg(unix)]
     #[test]
     fn a_recording_is_reserved_before_the_session_and_written_whole() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1579,9 +1554,9 @@ OK
         // the rename that replaces nothing, which stands in where a folder takes no hard links
         let other = dir.join("other.txt");
         std::fs::write(&other, "x").unwrap();
-        let e = rename_new(&other, &file).unwrap_err();
+        let e = icarus_core::platform::rename_new(&other, &file).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
-        rename_new(&other, &dir.join("free.txt")).unwrap();
+        icarus_core::platform::rename_new(&other, &dir.join("free.txt")).unwrap();
         assert!(!other.exists() && dir.join("free.txt").exists());
         let reserved = Destination::reserve(&file, true).unwrap();
         std::fs::write(&file, "written meanwhile\n").unwrap();

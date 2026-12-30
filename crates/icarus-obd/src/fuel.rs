@@ -139,23 +139,15 @@ pub fn normal_date(s: &str) -> Result<String, String> {
 
 /// Now, local time, as the log writes it ("2026-11-28 09:41"), or with seconds for a recording's start.
 pub fn now(seconds: bool) -> String {
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        let mut s = format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min
-        );
-        if seconds {
-            s.push_str(&format!(":{:02}", tm.tm_sec));
-        }
-        s
+    let t = icarus_core::platform::local_now();
+    let mut s = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute
+    );
+    if seconds {
+        s.push_str(&format!(":{:02}", t.second));
     }
+    s
 }
 
 impl FuelLog {
@@ -235,17 +227,10 @@ impl FuelLog {
         dir: &Path,
         change: impl FnOnce(&mut FuelLog) -> Result<T, String>,
     ) -> Result<(T, FuelLog, PathBuf), String> {
-        use std::os::unix::io::AsRawFd;
         crate::guest::writes("the fuel log")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let held = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(format!(
-                "{}: {}",
-                dir.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
+        let held = icarus_core::platform::lock_folder(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut log = FuelLog::load(dir)?;
         let out = change(&mut log)?;
         let path = log.save(dir)?;

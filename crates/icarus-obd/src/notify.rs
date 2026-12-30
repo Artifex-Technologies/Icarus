@@ -63,10 +63,7 @@ impl Desktop for System {
         std::env::var_os("PATH").is_some_and(|p| {
             std::env::split_paths(&p).any(|d| {
                 let f = d.join(program);
-                std::fs::metadata(&f).is_ok_and(|m| {
-                    use std::os::unix::fs::PermissionsExt;
-                    m.is_file() && m.permissions().mode() & 0o111 != 0
-                })
+                std::fs::metadata(&f).is_ok_and(|m| icarus_core::platform::runs(&m))
             })
         })
     }
