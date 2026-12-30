@@ -137,14 +137,16 @@ impl std::fmt::Display for At {
     }
 }
 
-/// Why a test, setting or routine for a module behind a gateway is not sent, when it is for one (ICA-274): the write paths
-/// address a module by its CAN ID alone, so what they sent would carry no address byte.
-pub fn not_sent_behind(at: At) -> Option<String> {
-    at.ext.map(|_| {
-        format!(
-            "refused: {at} is behind a gateway: Icarus learns what another tool does there and keeps it, but sends no \
-             test, setting or routine there yet"
-        )
+/// Sends one request of a test, a setting or a routine to the module at `at` (ICA-275): behind a gateway it carries the
+/// module's address byte, set for this request alone, so the conditions read in between go to the engine as ever.
+pub fn request_at(
+    link: &mut dyn crate::link::Link,
+    at: At,
+    rx: u16,
+    data: &[u8],
+) -> Result<Vec<crate::elm::Answer>, crate::elm::ObdError> {
+    crate::uds::at(link, at.ext, |l| {
+        l.request_to(at.id.into(), rx.into(), data)
     })
 }
 
@@ -748,28 +750,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ICA-274: a setting, test or routine for a module behind a gateway is refused before anything is sent, a key
-    /// module's as one; and none goes into the make's file, which an older Icarus must still read.
+    /// A setting, a test and a routine for the module at address byte `ext` behind 750, as the simulated body module has
+    /// them (ICA-275).
+    fn behind_750(
+        ext: &str,
+    ) -> (
+        crate::settings::SettingDef,
+        crate::actuator::TestDef,
+        crate::service::ServiceDef,
+    ) {
+        let p = crate::vehicles::parse(
+            "x",
+            "a test",
+            &format!(
+                "name = \"x\"\n\
+                 [[setting]]\nname = \"Dome light\"\nmodule = 0x750\n{ext}protocol = \"uds\"\nid = 0xA101\n\
+                 extended = true\nvalues = {{ off = [0], on = [1] }}\n\
+                 [[test]]\nname = \"Beeper\"\nmodule = 0x750\n{ext}protocol = \"uds\"\nid = 0xF101\n\
+                 [[service]]\nname = \"Window relearn\"\nmodule = 0x750\n{ext}routine = 0x0405\nextended = true\n"
+            ),
+        )
+        .unwrap();
+        (
+            p.settings[0].clone(),
+            p.tests[0].clone(),
+            p.services[0].clone(),
+        )
+    }
+
+    /// ICA-275: a setting, a test and a routine reach the module they name behind the gateway, each request with its address
+    /// byte, and the ones to the engine in between without; the change log names the byte, and undo finds its way back.
     #[test]
-    fn nothing_is_sent_to_a_module_behind_a_gateway() {
-        let entries = |ext: u8| {
-            let p = crate::vehicles::parse(
-                "x",
-                "a test",
-                &format!(
-                    "name = \"x\"\n\
-                     [[setting]]\nname = \"s\"\nmodule = 0x750\next = {ext}\nprotocol = \"uds\"\nid = 0x1001\nvalues = {{ on = [1] }}\n\
-                     [[test]]\nname = \"t\"\nmodule = 0x750\next = {ext}\nprotocol = \"uds\"\nid = 0x2001\n\
-                     [[service]]\nname = \"r\"\nmodule = 0x750\next = {ext}\nroutine = 0x1234\n"
-                ),
-            )
+    fn what_is_sent_behind_a_gateway_carries_the_address_byte() {
+        use crate::sim::recording::Recorder;
+        let (port, sent) = Recorder::new(crate::sim::SimCar::engine_off());
+        let mut link = crate::elm::Elm::connect(Box::new(port)).unwrap();
+        let (mut s, t, r) = behind_750("ext = 0x40\n");
+        s.conditions = vec![crate::actuator::Condition::EngineOff];
+        let dir = std::env::temp_dir().join(format!("icarus-behind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("settings-changes.tsv");
+        let c = crate::settings::change(&mut link, &s, &[0], &log)
+            .unwrap()
             .unwrap();
-            (
-                p.settings[0].clone(),
-                p.tests[0].clone(),
-                p.services[0].clone(),
-            )
-        };
+        assert_eq!(
+            (c.at.to_string().as_str(), &c.before[..]),
+            ("750.40", &[1][..])
+        );
+        let line = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            line.contains("\tDome light\t750.40\tA101\t01\t00"),
+            "{line}"
+        );
+        assert_eq!(crate::settings::read(&mut link, &s).unwrap().0, [0]);
+        // the same setting on a module of its own ID, or at another byte, has no change in that log
+        for ext in [None, Some(0x2A)] {
+            let other = crate::settings::SettingDef { ext, ..s.clone() };
+            assert!(
+                crate::settings::last_change(&log, &other).is_none(),
+                "{ext:?}"
+            );
+        }
+        crate::settings::undo(&mut link, &s, &log).unwrap().unwrap();
+        assert_eq!(crate::settings::read(&mut link, &s).unwrap().0, [1]);
+        let mut run = crate::actuator::start(&mut link, &t, 1.0).unwrap();
+        crate::actuator::keep(&mut link, &mut run).unwrap();
+        crate::actuator::stop(&mut link, &mut run, "done").unwrap();
+        assert_eq!(crate::service::run(&mut link, &r, true).unwrap(), "00");
+        // engine speed still reads, and every request to 750 went with byte 40
+        assert!(crate::j1979::read(&mut link, 0x0C).is_ok());
+        let (mut id, mut cea) = (String::new(), String::new());
+        let mut asked = 0;
+        for c in sent.lock().unwrap().iter() {
+            let c = c.trim();
+            if let Some(h) = c.strip_prefix("ATSH") {
+                id = h.to_string();
+            } else if let Some(a) = c.strip_prefix("ATCEA") {
+                cea = a.to_string();
+            } else if !c.starts_with("AT") && !c.starts_with("ST") {
+                assert_eq!(cea, if id == "750" { "40" } else { "" }, "{c} on {id}");
+                asked += usize::from(id == "750");
+            }
+        }
+        assert!(asked > 12, "{asked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ICA-275: nothing goes to a key module behind the gateway, to one the make's profile does not name (it could be one),
+    /// or to the gateway with no address byte; once my file names the module, its entries go.
+    #[test]
+    fn only_a_named_module_behind_a_gateway_is_written_to() {
+        use crate::sim::recording::Recorder;
         let mut key = Fence::builtin();
         key.push(Fenced {
             tx: 0x750,
@@ -778,12 +849,17 @@ mod tests {
             kind: Kind::SmartKey,
             name: "module (750.B5)".into(),
         });
-        fence_for_test(Some(key));
-        for (ext, why) in [(0x40, "750.40 is behind a gateway"), (0xB5, "is fenced")] {
-            let (s, t, r) = entries(ext);
-            let mut link =
-                crate::elm::Elm::connect(Box::new(crate::sim::SimCar::engine_off())).unwrap();
-            let log = std::env::temp_dir().join("icarus-never-written.tsv");
+        let log = std::env::temp_dir().join("icarus-never-written.tsv");
+        for (ext, why) in [
+            ("ext = 0xB5\n", "is fenced"),
+            ("ext = 0x2A\n", "could be a key module"),
+            ("", "does not say which"),
+        ] {
+            // (with a key module there, the whole gateway is fenced to an entry without a byte: that is asked without one)
+            fence_for_test((!ext.is_empty()).then(|| key.clone()));
+            let (s, t, r) = behind_750(ext);
+            let (port, sent) = Recorder::new(crate::sim::SimCar::engine_off());
+            let mut link = crate::elm::Elm::connect(Box::new(port)).unwrap();
             for said in [
                 crate::settings::read(&mut link, &s)
                     .map(|_| ())
@@ -796,15 +872,36 @@ mod tests {
                     .unwrap_err(),
                 crate::service::run(&mut link, &r, true).unwrap_err(),
             ] {
-                assert!(said.contains(why), "{said}");
+                assert!(said.contains(why), "{ext}: {said}");
             }
             assert!(!log.exists());
+            assert!(
+                !sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.starts_with("ATSH750")),
+                "{ext}"
+            );
         }
-        let (s, ..) = entries(0x40);
-        let said =
-            crate::vehicles::add_setting_to_user_file("toyota", &crate::settings::to_toml(&s))
-                .unwrap_err();
-        assert!(said.contains("stays in its learning session"), "{said}");
         fence_for_test(None);
+        // my file names the tire module: the request goes, and the module itself says it has no such setting
+        let mut mine = crate::vehicles::builtin();
+        let toyota = mine.iter_mut().find(|p| p.id == "toyota").unwrap();
+        toyota.modules.extend(
+            crate::vehicles::parse(
+                "x",
+                "a test",
+                "name = \"x\"\n[[module]]\ntx = 0x750\next = 0x2A\nname = \"tire pressure\"\n",
+            )
+            .unwrap()
+            .modules,
+        );
+        crate::vehicles::profiles_for_test(Some(mine));
+        let mut link =
+            crate::elm::Elm::connect(Box::new(crate::sim::SimCar::engine_off())).unwrap();
+        let why = crate::settings::read(&mut link, &behind_750("ext = 0x2A\n").0).unwrap_err();
+        assert!(why.contains("the module refused"), "{why}");
+        crate::vehicles::profiles_for_test(None);
     }
 }

@@ -650,8 +650,8 @@ fn module_takes(tx: u32, engine: u32, sid: u8) -> Option<UdsService> {
     let (min_len, extended_only, subs): (usize, bool, &'static [u8]) = match sid {
         0x01 if tx == engine => (2, false, &[]),
         0x21 if tx == 0x7E0 => (2, false, &[]),
-        0x2F if tx == 0x7E0 => (4, false, &[]),
-        0x2E if tx == 0x7C0 => (4, true, &[]),
+        0x2F if tx == 0x7E0 || tx == NO_SNAPSHOTS => (4, false, &[]),
+        0x2E if tx == 0x7C0 || tx == NO_SNAPSHOTS => (4, true, &[]),
         0x19 if tx == NO_SNAPSHOTS => (2, false, &[0x02]),
         _ => return None,
     };
@@ -848,6 +848,8 @@ impl SimCar {
                 ((0x7C0, 0xA003), vec![0x00, 0x64]),
                 ((0x7C0, 0xA004), vec![42]),
                 ((0x7B0, 0x20), vec![0x00]),
+                // the main body module's, behind the gateway (ICA-275): the dome light with the doors
+                ((NO_SNAPSHOTS, 0xA101), vec![0x01]),
             ]
             .into_iter()
             .collect(),
@@ -2439,9 +2441,15 @@ impl SimCar {
                 self.routines.retain(|k| k.0 != tx);
                 Some(vec![0x51, *r])
             }
-            ([0x2F, hi, lo, param, state @ ..], true) if tx == 0x7E0 => {
+            // (the engine's outputs, and the main body module's horn relay behind the gateway: F101)
+            ([0x2F, hi, lo, param, state @ ..], true) if tx == 0x7E0 || tx == NO_SNAPSHOTS => {
                 let id = u16::from_be_bytes([*hi, *lo]);
-                if !(0xF001..=0xF004).contains(&id) {
+                let own = if tx == 0x7E0 {
+                    0xF001..=0xF004
+                } else {
+                    0xF101..=0xF101
+                };
+                if !own.contains(&id) {
                     return refuse(0x31);
                 }
                 if !self.extended.contains(&tx) {
@@ -2491,6 +2499,10 @@ impl SimCar {
                 } else {
                     refuse(0x24)
                 }
+            }
+            // the main body module's window relearn
+            ([0x31, 0x01, 0x04, 0x05], true) if tx == NO_SNAPSHOTS => {
+                Some(vec![0x71, 0x01, 0x04, 0x05, 0x00])
             }
             ([0x31, 0x01, 0x02, 0x03], true) if tx == 0x7C0 => {
                 Some(vec![0x71, 0x01, 0x02, 0x03, 0x00])
@@ -2605,6 +2617,16 @@ impl SimCar {
             ([0x22, 0xA0, lo @ 0x01..=0x04], true) if tx == 0x7C0 => {
                 let id = u16::from_be_bytes([0xA0, *lo]);
                 Some([&[0x62, 0xA0, *lo][..], &self.settings[&(tx, id)]].concat())
+            }
+            ([0x22, 0xA1, 0x01], true) if tx == NO_SNAPSHOTS => {
+                Some([&[0x62, 0xA1, 0x01][..], &self.settings[&(tx, 0xA101)]].concat())
+            }
+            ([0x2E, 0xA1, 0x01, v @ ..], true) if tx == NO_SNAPSHOTS => {
+                if v.len() != 1 {
+                    return refuse(0x13);
+                }
+                self.settings.insert((tx, 0xA101), v.to_vec());
+                Some(vec![0x6E, 0xA1, 0x01])
             }
             // A001 takes 00 or 01; A002 any byte (three settings share it); A003 two bytes, 30-180 km/h; A004 one
             // byte, 16-32 °C in half degrees

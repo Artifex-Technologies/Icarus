@@ -25,7 +25,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     /// Required for a make of its own; a user file that adds to a built-in profile may leave it out.
@@ -588,6 +588,12 @@ pub struct More {
     /// `values`. Added to the make's profile (in place of one of the same name), fenced and checked as any setting.
     #[serde(default, rename = "setting")]
     pub settings: Vec<crate::settings::SettingDef>,
+    /// Tests and service routines for a module behind a gateway (`ext`, ICA-275), as its settings above: an Icarus from
+    /// before ICA-274 refuses a file that holds one.
+    #[serde(default, rename = "test")]
+    pub tests: Vec<crate::actuator::TestDef>,
+    #[serde(default, rename = "service")]
+    pub services: Vec<crate::service::ServiceDef>,
 }
 
 /// One `[[source]]` of a `MAKE.more`: the entry (`of` "module" by its `tx` and `ext`, or "test", "setting" or "service"
@@ -639,6 +645,16 @@ pub fn parse_more(source: &str, text: &str) -> Result<More, String> {
             return Err(format!("{source}: setting {:?}: {why}", s.name));
         }
     }
+    let rest = (m.tests.iter().map(|t| ("test", &t.name, t.refused())))
+        .chain((m.services.iter()).map(|s| ("service", &s.name, s.refused())));
+    for (what, name, refused) in rest {
+        if let Some(why) = refused {
+            return Err(format!("{source}: {what} \"{name}\" refused: {why}"));
+        }
+        if let Some(why) = name_refused(name) {
+            return Err(format!("{source}: {what} {name:?}: {why}"));
+        }
+    }
     check_codes(source, &m.codes)?;
     m.codes = std::mem::take(&mut m.codes)
         .into_iter()
@@ -651,11 +667,23 @@ pub fn parse_more(source: &str, text: &str) -> Result<More, String> {
 /// said), each code in place of the profile's.
 fn apply_more(p: &mut Profile, more: More, file: &str) -> Vec<String> {
     let mut problems = Vec::new();
-    // its settings first, so a source in the same file can name one
+    // its entries first, so a source in the same file can name one
     for s in more.settings {
         match p.settings.iter_mut().find(|b| b.name == s.name) {
             Some(b) => *b = s,
             None => p.settings.push(s),
+        }
+    }
+    for t in more.tests {
+        match p.tests.iter_mut().find(|b| b.name == t.name) {
+            Some(b) => *b = t,
+            None => p.tests.push(t),
+        }
+    }
+    for s in more.services {
+        match p.services.iter_mut().find(|b| b.name == s.name) {
+            Some(b) => *b = s,
+            None => p.services.push(s),
         }
     }
     for s in more.sources {
@@ -849,31 +877,52 @@ type Cautioned = (&'static str, String, String);
 /// Each test, setting and service routine of `p` that the airbag caution keeps off on its make (ICA-200,
 /// `moddata::Gates::write_caution` with `all` the profiles): (what, its name, why).
 fn cautioned_entries(p: &Profile, all: &[Profile]) -> Vec<Cautioned> {
-    let tests = p.tests.iter().map(|t| ("test", &t.name, t.module, t.rx()));
+    let tests = p.tests.iter().map(|t| ("test", &t.name, t.at(), t.rx()));
     let settings = p
         .settings
         .iter()
-        .map(|s| ("setting", &s.name, s.module, s.rx()));
+        .map(|s| ("setting", &s.name, s.at(), s.rx()));
     let services = p
         .services
         .iter()
-        .map(|s| ("service", &s.name, s.module, s.rx()));
+        .map(|s| ("service", &s.name, s.at(), s.rx()));
     tests
         .chain(settings)
         .chain(services)
-        .filter_map(|(what, name, tx, rx)| {
-            caution_words(all, Some(&p.id), tx, rx).map(|why| (what, name.clone(), why))
+        .filter_map(|(what, name, at, rx)| {
+            caution_words(all, Some(&p.id), at, rx).map(|why| (what, name.clone(), why))
         })
         .collect()
 }
 
-/// Why a test, setting or routine aimed at the module at `tx`/`rx` on a vehicle of `make` is refused by what the profiles
-/// say (ICA-200: `moddata::Gates::write_caution`), if it is.
-pub fn caution_words(profiles: &[Profile], make: Option<&str>, tx: u16, rx: u16) -> Option<String> {
+/// Why a test, setting or routine aimed at the module at `at`, answering from `rx`, on a vehicle of `make` is refused by
+/// what the profiles say (ICA-200: `moddata::Gates::write_caution_at`), if it is. An entry at a gateway's ID that names no
+/// address byte is refused too (ICA-275): it names none of the modules there.
+pub fn caution_words(
+    profiles: &[Profile],
+    make: Option<&str>,
+    at: crate::fence::At,
+    rx: u16,
+) -> Option<String> {
     use crate::moddata::Caution;
-    match crate::moddata::Gates::write_caution(profiles, make, tx.into(), rx.into())? {
+    let tx = u32::from(at.id);
+    let own = make.and_then(|m| profiles.iter().find(|p| p.id.eq_ignore_ascii_case(m)));
+    if let (None, Some(p)) = (at.ext, own) {
+        let here = |ext: bool| {
+            p.modules
+                .iter()
+                .any(|m| m.tx == tx && m.ext.is_some() == ext)
+        };
+        if here(true) && !here(false) {
+            return Some(format!(
+                "refused: {at} is a gateway with several modules behind it, and the entry does not say which (ext, the \
+                 module's address byte)"
+            ));
+        }
+    }
+    match crate::moddata::Gates::write_caution_at(profiles, make, (tx, at.ext), rx.into())? {
         Caution::Airbag => Some(format!(
-            "refused: a vehicle profile names {tx:03X} as an airbag or occupant-detection module, and Icarus never \
+            "refused: a vehicle profile names {at} as an airbag or occupant-detection module, and Icarus never \
              tests it, changes its settings or runs a routine in it"
         )),
         Caution::Unknown(why) => Some(format!(
@@ -884,20 +933,20 @@ pub fn caution_words(profiles: &[Profile], make: Option<&str>, tx: u16, rx: u16)
 }
 
 /// The airbag caution at the moment of a write (ICA-200), for an actuator test, a setting or a service routine aimed at
-/// the module at `tx`/`rx` (`what` says which, for the action log): the vehicle's make is the one its VIN, read now,
+/// the module at `at`, answering from `rx` (`what` says which, for the action log): the vehicle's make is the one its VIN, read now,
 /// picks from the profiles as they stand (`current`); where the VIN reads blank (or unreadable, on a connection that
 /// read blank), the bench make kept on this connection (ICA-222, `benchmake`), which must agree with a VIN that names
 /// one; with neither the make is not known, so a module of unknown kind is refused. Only the VIN is read; nothing is
 /// sent to the module.
 pub fn caution_holds(
     link: &mut dyn crate::link::Link,
-    tx: u16,
+    at: crate::fence::At,
     rx: u16,
     what: &str,
 ) -> Result<(), String> {
     let profiles = current();
-    let make = crate::benchmake::for_write(link, &profiles, &format!("{what} on {tx:03X}"))?;
-    match caution_words(&profiles, make.make.as_deref(), tx, rx) {
+    let make = crate::benchmake::for_write(link, &profiles, &format!("{what} on {at}"))?;
+    match caution_words(&profiles, make.make.as_deref(), at, rx) {
         None => Ok(()),
         Some(why) => {
             let why = if make.make.is_none() {
@@ -906,7 +955,7 @@ pub fn caution_holds(
                 why
             };
             crate::audit::log(&format!(
-                "{what} on {tx:03X} refused: it could be the airbag module"
+                "{what} on {at} refused: what the module is, is not known, or it is the airbag module"
             ));
             Err(why)
         }
@@ -1308,20 +1357,14 @@ fn add_entry_in(
         "the new entry",
         &format!("name = \"check\"\n{entry}"),
     )?;
-    // an entry for a module behind a gateway stays in its session (ICA-274): nothing is sent to it yet, and an older
-    // Icarus would refuse the whole file for its address byte
-    let behind = (new.tests.iter().map(|t| (&t.name, t.at())))
-        .chain(new.settings.iter().map(|s| (&s.name, s.at())))
-        .chain(new.services.iter().map(|s| (&s.name, s.at())))
-        .find(|(_, at)| at.ext.is_some());
-    if let Some((name, at)) = behind {
-        return Err(format!(
-            "the new entry: \"{name}\" is for {at}, a module behind a gateway: it stays in its learning session, since \
-             Icarus sends no test, setting or routine there yet"
-        ));
-    }
+    // an entry for a module behind a gateway goes in the side file (ICA-275): an older Icarus would refuse the whole
+    // MAKE.toml for its address byte, and lose the key modules it fences
+    let behind = (new.tests.iter().map(|t| t.at()))
+        .chain(new.settings.iter().map(|s| s.at()))
+        .chain(new.services.iter().map(|s| s.at()))
+        .any(|at| at.ext.is_some());
     // nothing an older Icarus would refuse goes into my file (ICA-177): a source, or a code with fits, goes in MAKE.more
-    if let Some(what) = old_shape(entry) {
+    if let Some(what) = old_shape(entry).filter(|_| !behind) {
         return Err(format!(
             "the new entry: {what} goes in {profile_id}.more beside {profile_id}.toml (or not at all), which an older \
              Icarus must still read"
@@ -1355,11 +1398,20 @@ fn add_entry_in(
     }
     let dir = dir().ok_or("no config folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let p = dir.join(format!("{profile_id}.toml"));
+    let own = dir.join(format!("{profile_id}.toml"));
+    let p = if behind {
+        more_path(&dir, profile_id)
+    } else {
+        own.clone()
+    };
     // only a file that is not there yet starts from the header: one that cannot be read (not UTF-8, no permission) is
     // left as it is, never overwritten
     let mut text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && behind => format!(
+            "# What {profile_id}.toml cannot hold, since an older Icarus must still read it: entries for modules behind a \
+             gateway, numeric settings, where entries came from.\n"
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!(
             "# My additions to Icarus's {profile_id} profile (merged into the built-in one).\n"
         ),
@@ -1370,15 +1422,34 @@ fn add_entry_in(
             ))
         }
     };
-    // the file as it is now (the profiles above may be a few seconds old)
+    // the files as they are now (the profiles above may be a few seconds old)
     let source = p.display().to_string();
-    name_taken(&new, &parse(profile_id, &source, &text)?, &source)?;
+    if behind {
+        let more = parse_more(&source, &text)?;
+        let have = Profile {
+            tests: more.tests,
+            settings: more.settings,
+            services: more.services,
+            ..Default::default()
+        };
+        name_taken(&new, &have, &source)?;
+        if let Ok(t) = std::fs::read_to_string(&own) {
+            let shown = own.display().to_string();
+            name_taken(&new, &parse(profile_id, &shown, &t)?, &shown)?;
+        }
+    } else {
+        name_taken(&new, &parse(profile_id, &source, &text)?, &source)?;
+    }
     if !text.ends_with('\n') {
         text.push('\n');
     }
     text.push('\n');
     text.push_str(entry);
-    parse(profile_id, &source, &text)?;
+    if behind {
+        parse_more(&source, &text)?;
+    } else {
+        parse(profile_id, &source, &text)?;
+    }
     write_replacing(&p, &text)?;
     Ok(p)
 }
@@ -2548,6 +2619,72 @@ mod tests {
             let e = parse("x", "test", &format!("name = \"X\"\n[bus]\n{bad}\n")).unwrap_err();
             assert!(e.contains("[bus]"), "{bad}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod behind {
+    use super::*;
+
+    /// ICA-275: an entry for a module behind a gateway goes in MAKE.more, never in MAKE.toml, loads from there with its
+    /// source, and is held to the same checks as any other.
+    #[test]
+    fn an_entry_behind_a_gateway_goes_in_the_side_file() {
+        let dir = std::env::temp_dir().join(format!("icarus-more-behind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let test = |name: &str, ext: &str| {
+            format!("[[test]]\nname = \"{name}\"\nmodule = 0x750\n{ext}protocol = \"uds\"\nid = 0xF101\n")
+        };
+        let add = |e: &str| add_entry_in("toyota", e, || Some(dir.clone()));
+        let added = add_learned_in(
+            "toyota",
+            &test("Beeper", "ext = 0x40\n"),
+            ("test", "Beeper", "session one"),
+            || Some(dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            (added.path, added.warning),
+            (more_path(&dir, "toyota"), None)
+        );
+        assert!(!dir.join("toyota.toml").exists());
+        add("[[service]]\nname = \"Window relearn\"\nmodule = 0x750\next = 0x40\nroutine = 0x0405\n").unwrap();
+        add("[[setting]]\nname = \"Dome light\"\nmodule = 0x750\next = 0x40\nprotocol = \"uds\"\nid = 0xA101\nvalues = { on = [1] }\n").unwrap();
+        let (all, problems) = load(Some(&dir));
+        assert!(problems.is_empty(), "{problems:?}");
+        let p = all.iter().find(|p| p.id == "toyota").unwrap();
+        let t = p.tests.iter().find(|t| t.name == "Beeper").unwrap();
+        assert_eq!((t.ext, t.source.as_str()), (Some(0x40), "session one"));
+        assert!(p.services.iter().any(|s| s.name == "Window relearn"));
+        assert!(p.settings.iter().any(|s| s.name == "Dome light"));
+        // the same name again, a module nothing names, and the gateway itself: refused, the file as it was
+        let before = std::fs::read_to_string(more_path(&dir, "toyota")).unwrap();
+        for (entry, why) in [
+            (test("beeper", "ext = 0x40\n"), "is taken"),
+            (test("Fan", "ext = 0x2A\n"), "could be a key module"),
+            (test("Fan", ""), "does not say which"),
+        ] {
+            let said = add(&entry).unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(more_path(&dir, "toyota")).unwrap(),
+            before
+        );
+        // one written in by hand for a module nothing names is left out when the files load, and said
+        std::fs::write(
+            more_path(&dir, "toyota"),
+            format!("{before}\n{}", test("Fan", "ext = 0x2A\n")),
+        )
+        .unwrap();
+        let (all, problems) = load(Some(&dir));
+        assert!(problems
+            .iter()
+            .any(|p| p.contains("\"Fan\"") && p.contains("left out")));
+        let p = all.iter().find(|p| p.id == "toyota").unwrap();
+        assert!(p.tests.iter().all(|t| t.name != "Fan"));
+        assert!(p.tests.iter().any(|t| t.name == "Beeper"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

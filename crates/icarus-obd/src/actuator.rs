@@ -87,8 +87,8 @@ pub struct TestDef {
     pub module: u16,
     #[serde(default)]
     pub rx: Option<u16>,
-    /// The address byte of a module behind a gateway (Toyota's body modules at 750). Such an entry is learned and shown;
-    /// nothing is sent to it yet (`fence::not_sent_behind`, ICA-274).
+    /// The address byte of a module behind a gateway (Toyota's body modules at 750). What is sent there carries
+    /// it (`fence::request_at`, ICA-275).
     #[serde(default)]
     pub ext: Option<u8>,
     pub protocol: Protocol,
@@ -333,13 +333,8 @@ pub fn check(data: &[u8]) -> Result<(), String> {
 
 fn send(elm: &mut dyn Link, t: &TestDef, data: &[u8]) -> Result<Answer, String> {
     check(data)?;
-    if let Some(why) = crate::fence::not_sent_behind(t.at()) {
-        return Err(why);
-    }
     for _ in 0..4 {
-        let a = elm
-            .request_to(t.module.into(), t.rx().into(), data)
-            .map_err(|e| e.to_string())?;
+        let a = crate::fence::request_at(elm, t.at(), t.rx(), data).map_err(|e| e.to_string())?;
         let Some(a) = a.into_iter().last() else {
             return Err("no answer".into());
         };
@@ -536,14 +531,11 @@ pub fn start(elm: &mut dyn Link, def: &TestDef, value: f64) -> Result<Running, S
         ));
         return Err(why);
     }
-    if let Some(why) = crate::fence::not_sent_behind(def.at()) {
-        return Err(why);
-    }
     crate::lock::writes_allowed(elm)?;
     battery_holds(elm, MIN_VOLTS, "an actuator test")?;
     conditions_hold(elm, &def.conditions)?;
     // where the vehicle's profile names no airbag module, not on a module it does not name (ICA-200)
-    crate::vehicles::caution_holds(elm, def.module, def.rx(), "an actuator test")?;
+    crate::vehicles::caution_holds(elm, def.at(), def.rx(), "an actuator test")?;
     let session = def.protocol == Protocol::Uds;
     if session {
         send(elm, def, &[0x10, 0x03])?;
@@ -563,8 +555,9 @@ pub fn start(elm: &mut dyn Link, def: &TestDef, value: f64) -> Result<Running, S
         return Err(e);
     }
     log(&format!(
-        "start {:03X} \"{}\" value {value}",
-        def.module, def.name
+        "start {} \"{}\" value {value}",
+        def.at(),
+        def.name
     ));
     Ok(run)
 }
@@ -596,8 +589,8 @@ pub fn stop(elm: &mut dyn Link, run: &mut Running, why: &str) -> Result<(), Stri
     };
     run.session = false;
     log(&format!(
-        "stop {:03X} \"{}\" after {:.1} s: {why}{}",
-        run.def.module,
+        "stop {} \"{}\" after {:.1} s: {why}{}",
+        run.def.at(),
         run.def.name,
         run.elapsed().as_secs_f64(),
         r1.as_ref()

@@ -884,13 +884,24 @@ impl Gates {
         tx: u32,
         rx: u32,
     ) -> Option<Caution> {
+        Gates::write_caution_at(profiles, make, (tx, None), rx)
+    }
+
+    /// `write_caution` for a module that may be behind a gateway, at its (request ID, address byte) (ICA-275): there the
+    /// make's profile has to name the module at that very byte, since one nothing names could be a key module.
+    pub fn write_caution_at(
+        profiles: &[Profile],
+        make: Option<&str>,
+        (tx, ext): (u32, Option<u8>),
+        rx: u32,
+    ) -> Option<Caution> {
         let profile = make.and_then(|m| profiles.iter().find(|p| p.id.eq_ignore_ascii_case(m)));
-        let named = profile.and_then(|p| p.modules.iter().find(|a| a.tx == tx && a.ext.is_none()));
+        let named = profile.and_then(|p| p.modules.iter().find(|a| a.tx == tx && a.ext == ext));
         let head = ModuleHead {
             name: named.map(|a| a.name.clone()).unwrap_or_default(),
             tx,
             rx: Some(rx),
-            ext: None,
+            ext,
             tester: None,
             ids: if tx > 0x7FF { Ids::Can29 } else { Ids::Can11 },
             bus: None,

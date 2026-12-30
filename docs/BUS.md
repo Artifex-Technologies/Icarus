@@ -82,8 +82,10 @@ Or the **Learning** page: Start learning, type what you are about to do and pres
   own (`750.40` is the main body) and its entries carry the byte (`ext = 0x40`). The key modules' fence goes by that byte
   too: the main body is learned while the smart key beside it is not. A module there that neither the make's profile nor a
   module-data file names could be a key module, so one note says so and nothing else of it is kept; give its module-data
-  file a `kind` once you know what it is. Such entries stay in the saved session: Icarus sends no test, setting or routine
-  to a module behind a gateway yet, and adding one to the make's file is refused. On a make with an ordinary module at the
+  file a `kind` once you know what it is. Such an entry is added to the make's side file
+  (`toyota.more`), and what it sends carries the module's byte, under the same rules as anywhere: only to a module the
+  make's profile names at that byte (a `[[module]]` with its `tx`, `ext` and `name`), never to a key module. Tried on the
+  simulated vehicle only. On a make with an ordinary module at the
   same ID, its frames read without the byte and it is learned as before.
 - **What is not learned, but noted.** Only these are noted, each in words: security access (the tool unlocking a module), a routine's stop (`31 02`) and its results (`31 03`), a
   routine start on an airbag module, a routine start with more than 8 bytes of parameters (too long to learn), writes of

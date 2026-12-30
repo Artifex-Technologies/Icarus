@@ -337,8 +337,9 @@ mod tests {
             crate::fence::Kind::SmartKey,
         )));
         let ps = crate::vehicles::builtin();
-        let hold =
-            |e: &mut Elm, tx: u16| crate::vehicles::caution_holds(e, tx, tx + 8, "a setting");
+        let hold = |e: &mut Elm, tx: u16| {
+            crate::vehicles::caution_holds(e, tx.into(), tx + 8, "a setting")
+        };
         // without a make: refused, nothing sent but the VIN read
         let mut e = bench("");
         let why = hold(&mut e, 0x7E0).unwrap_err();

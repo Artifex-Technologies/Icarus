@@ -52,8 +52,8 @@ pub struct SettingDef {
     pub module: u16,
     #[serde(default)]
     pub rx: Option<u16>,
-    /// The address byte of a module behind a gateway (Toyota's body modules at 750). Such an entry is learned and shown;
-    /// nothing is sent to it yet (`fence::not_sent_behind`, ICA-274).
+    /// The address byte of a module behind a gateway (Toyota's body modules at 750). What is sent there carries
+    /// it (`fence::request_at`, ICA-275).
     #[serde(default)]
     pub ext: Option<u8>,
     pub protocol: Protocol,
@@ -505,10 +505,7 @@ impl SettingDef {
         if let Some(why) = self.refused() {
             return Err(why);
         }
-        match crate::fence::current()
-            .refuses_at(self.at(), self.rx().into())
-            .or_else(|| crate::fence::not_sent_behind(self.at()))
-        {
+        match crate::fence::current().refuses_at(self.at(), self.rx().into()) {
             Some(why) => Err(why),
             None => Ok(()),
         }
@@ -640,12 +637,8 @@ fn send(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer, Stri
 /// that stayed busy (false), after which the module may have done what was asked all the same.
 fn send_told(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer, (bool, String)> {
     check(data).map_err(|e| (false, e))?;
-    if let Some(why) = crate::fence::not_sent_behind(s.at()) {
-        return Err((false, why));
-    }
     for _ in 0..4 {
-        let a = link
-            .request_to(s.module.into(), s.rx().into(), data)
+        let a = crate::fence::request_at(link, s.at(), s.rx(), data)
             .map_err(|e| (false, e.to_string()))?;
         let Some(a) = a.into_iter().last() else {
             return Err((false, "no answer".into()));
@@ -676,14 +669,15 @@ fn send_told(link: &mut dyn Link, s: &SettingDef, data: &[u8]) -> Result<Answer,
 /// itself (as `sessionread` says it).
 fn not_back(s: &SettingDef, why: &str) -> String {
     let w = format!(
-        "WARNING: module {:03X} did not go back to its default session (10 01: {why}). It leaves the extended session \
+        "WARNING: module {} did not go back to its default session (10 01: {why}). It leaves the extended session \
          by itself a few seconds after the last request (its S3 timer, about 5 s); if in doubt, switch the ignition off \
          and on",
-        s.module
+        s.at()
     );
     crate::audit::log(&format!(
-        "setting {:?} on {:03X}: 10 01 failed ({why})",
-        s.name, s.module
+        "setting {:?} on {}: 10 01 failed ({why})",
+        s.name,
+        s.at()
     ));
     w
 }
@@ -693,7 +687,7 @@ fn not_back(s: &SettingDef, why: &str) -> String {
 /// ICA-200): module data reads nothing there either.
 pub fn read(link: &mut dyn Link, s: &SettingDef) -> Result<(Vec<u8>, Option<String>), String> {
     s.allowed()?;
-    crate::vehicles::caution_holds(link, s.module, s.rx(), "reading a setting")?;
+    crate::vehicles::caution_holds(link, s.at(), s.rx(), "reading a setting")?;
     read_value(link, s)
 }
 
@@ -713,7 +707,8 @@ fn read_value(link: &mut dyn Link, s: &SettingDef) -> Result<(Vec<u8>, Option<St
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub setting: String,
-    pub module: u16,
+    /// Where the module is: "7C0" in the log, "750.40" for one behind a gateway (ICA-275), a line an older Icarus skips.
+    pub at: crate::fence::At,
     pub id: u16,
     pub before: Vec<u8>,
     pub after: Vec<u8>,
@@ -723,9 +718,9 @@ pub struct Change {
 impl Change {
     fn line(&self, when: &str) -> String {
         let mut l = format!(
-            "{when}\t{}\t{:03X}\t{:04X}\t{}\t{}",
+            "{when}\t{}\t{}\t{:04X}\t{}\t{}",
             log_name(&self.setting),
-            self.module,
+            self.at,
             self.id,
             hexs(&self.before),
             hexs(&self.after)
@@ -814,10 +809,6 @@ fn append(log: &Path, c: &Change) -> Result<(), String> {
 /// same bits under another name, or a whole-value setting beside it) is never taken for it, and an undo puts back only the
 /// setting it names (ICA-201). A setting renamed since its change has no change under its new name.
 pub fn last_change(log: &Path, s: &SettingDef) -> Option<Change> {
-    // the log's lines hold no address byte, and nothing behind a gateway is changed: no line there is this setting's
-    if s.ext.is_some() {
-        return None;
-    }
     let text = std::fs::read_to_string(log).ok()?;
     text.lines().rev().find_map(|l| {
         let f: Vec<&str> = l.split('\t').collect();
@@ -828,16 +819,17 @@ pub fn last_change(log: &Path, s: &SettingDef) -> Option<Change> {
             }
             _ => return None,
         };
-        let (module, id) = (
-            u16::from_str_radix(module, 16).ok()?,
-            u16::from_str_radix(id, 16).ok()?,
-        );
-        if *name != log_name(&s.name) || module != s.module || id != s.id || mask != s.mask {
+        let id = u16::from_str_radix(id, 16).ok()?;
+        if *name != log_name(&s.name)
+            || *module != s.at().to_string()
+            || id != s.id
+            || mask != s.mask
+        {
             return None;
         }
         Some(Change {
             setting: name.to_string(),
-            module,
+            at: s.at(),
             id,
             before: unhex(before)?,
             after: unhex(after)?,
@@ -905,7 +897,7 @@ fn change_to(
     }
     ready(link, s)?;
     // where the vehicle's profile names no airbag module, not on a module it does not name (ICA-200)
-    crate::vehicles::caution_holds(link, s.module, s.rx(), "changing a setting")?;
+    crate::vehicles::caution_holds(link, s.at(), s.rx(), "changing a setting")?;
     let session = s.extended && s.protocol == Protocol::Uds;
     if session {
         match send_told(link, s, &[0x10, 0x03]) {
@@ -941,7 +933,7 @@ fn change_to(
         }
         let c = Change {
             setting: s.name.clone(),
-            module: s.module,
+            at: s.at(),
             id: s.id,
             before: before.clone(),
             after: target.clone(),
@@ -968,9 +960,9 @@ fn change_to(
             ));
         }
         crate::audit::log(&format!(
-            "setting {:?} on {:03X} {:04X}: {} -> {}{}",
+            "setting {:?} on {} {:04X}: {} -> {}{}",
             s.name,
-            s.module,
+            s.at(),
             s.id,
             hexs(&before),
             hexs(&target),
