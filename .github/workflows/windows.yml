@@ -1,0 +1,63 @@
+# Builds Icarus on Windows and runs its tests there (ICA-164), one crate at a time in the order they need each other, so a
+# run shows how far Windows gets: a crate that fails does not hide the next one. It only reads the repository: no secrets,
+# nothing published, no vehicle.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a newer push to the same branch ends the run before it
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: Build and test
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # the files as they are in the repository: Git on Windows would give them Windows line endings
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable --version
+
+      - name: Build icarus-core
+        run: cargo +stable build --locked -p icarus-core
+      - name: Test icarus-core
+        if: ${{ !cancelled() }}
+        run: cargo +stable test --locked -p icarus-core --no-fail-fast
+
+      - name: Build icarus-obd
+        if: ${{ !cancelled() }}
+        run: cargo +stable build --locked -p icarus-obd
+      - name: Test icarus-obd
+        if: ${{ !cancelled() }}
+        run: cargo +stable test --locked -p icarus-obd --no-fail-fast
+
+      - name: Build the icarus command
+        if: ${{ !cancelled() }}
+        run: cargo +stable build --locked -p icarus
+      - name: Test the icarus command
+        if: ${{ !cancelled() }}
+        run: cargo +stable test --locked -p icarus --no-fail-fast
+
+      - name: Build the window
+        if: ${{ !cancelled() }}
+        run: cargo +stable build --locked -p icarus-app
+      - name: Test the window
+        if: ${{ !cancelled() }}
+        run: cargo +stable test --locked -p icarus-app --no-fail-fast
