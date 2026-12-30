@@ -13,7 +13,6 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// The longest header read; the files known have under 1 KiB.
@@ -142,7 +141,7 @@ fn looks(f: &File, from: u64, to: u64) -> std::io::Result<Looks> {
     let mut buf = vec![0u8; BLOCK];
     let mut plain = 0;
     for i in 0..n {
-        f.read_exact_at(&mut buf, from + i * blocks / n * BLOCK as u64)?;
+        icarus_core::platform::read_at(f, &mut buf, from + i * blocks / n * BLOCK as u64)?;
         plain += usize::from(entropy(&buf) < RANDOM);
     }
     Ok(match plain {

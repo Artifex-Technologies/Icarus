@@ -444,52 +444,127 @@ fn log(line: &str) {
 
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-extern "C" fn on_interrupt(_: libc::c_int) {
-    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
-}
+/// The stop signals, by what each system has.
+#[cfg(unix)]
+mod signals {
+    extern "C" fn on_interrupt(_: libc::c_int) {
+        super::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 
-/// From now on Ctrl+C (SIGINT) only marks the process interrupted, so a running test can hand control back before exiting.
-pub fn catch_interrupt() {
-    unsafe {
-        libc::signal(
-            libc::SIGINT,
-            on_interrupt as *const () as libc::sighandler_t,
-        );
+    /// From now on Ctrl+C (SIGINT) only marks the process interrupted, so a running test can hand control back before exiting.
+    pub fn catch_interrupt() {
+        unsafe {
+            libc::signal(
+                libc::SIGINT,
+                on_interrupt as *const () as libc::sighandler_t,
+            );
+        }
+    }
+
+    /// Ctrl+C marks the process interrupted the first time, and ends it as usual the second: for a command that should
+    /// get to finish what it holds (a session recording to write) but must still stop for certain if it does not look.
+    pub fn catch_interrupt_once() {
+        // SAFETY: the handler only stores to an atomic flag; SA_RESETHAND puts the default action back after it ran once
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = on_interrupt as *const () as libc::sighandler_t;
+            act.sa_flags = libc::SA_RESETHAND;
+            libc::sigemptyset(&mut act.sa_mask);
+            libc::sigaction(libc::SIGINT, &act, std::ptr::null_mut());
+        }
+    }
+
+    /// The same for SIGTERM (what `systemctl stop` and a shutdown send): a recording closes its file before the program ends.
+    pub fn catch_terminate() {
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                on_interrupt as *const () as libc::sighandler_t,
+            );
+        }
+    }
+
+    /// The same for SIGHUP (the terminal a recording runs in closed).
+    pub fn catch_hangup() {
+        unsafe {
+            libc::signal(
+                libc::SIGHUP,
+                on_interrupt as *const () as libc::sighandler_t,
+            );
+        }
     }
 }
 
-/// Ctrl+C marks the process interrupted the first time, and ends it as usual the second: for a command that should
-/// get to finish what it holds (a session recording to write) but must still stop for certain if it does not look.
-pub fn catch_interrupt_once() {
-    // SAFETY: the handler only stores to an atomic flag; SA_RESETHAND puts the default action back after it ran once
-    unsafe {
-        let mut act: libc::sigaction = std::mem::zeroed();
-        act.sa_sigaction = on_interrupt as *const () as libc::sighandler_t;
-        act.sa_flags = libc::SA_RESETHAND;
-        libc::sigemptyset(&mut act.sa_mask);
-        libc::sigaction(libc::SIGINT, &act, std::ptr::null_mut());
-    }
-}
+/// Windows' console tells a program of Ctrl+C, Ctrl+Break and its own closing (a shutdown too) on a thread of its own.
+#[cfg(windows)]
+mod signals {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    use windows_sys::Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+        CTRL_SHUTDOWN_EVENT,
+    };
 
-/// The same for SIGTERM (what `systemctl stop` and a shutdown send): a recording closes its file before the program ends.
-pub fn catch_terminate() {
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            on_interrupt as *const () as libc::sighandler_t,
-        );
-    }
-}
+    /// Ctrl+C: 0 ends the program as usual, 1 always marks it interrupted, 2 marks it once.
+    static CTRL_C: AtomicU8 = AtomicU8::new(0);
+    static CLOSING: AtomicBool = AtomicBool::new(false);
 
-/// The same for SIGHUP (the terminal a recording runs in closed).
-pub fn catch_hangup() {
-    unsafe {
-        libc::signal(
-            libc::SIGHUP,
-            on_interrupt as *const () as libc::sighandler_t,
-        );
+    /// 1 when what happened was taken, 0 for Windows' own way (the program ends).
+    unsafe extern "system" fn on_event(kind: u32) -> i32 {
+        match kind {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                let was = CTRL_C.load(SeqCst);
+                if was == 0 {
+                    return 0;
+                }
+                if was == 2 {
+                    CTRL_C.store(0, SeqCst);
+                }
+                super::INTERRUPTED.store(true, SeqCst);
+                1
+            }
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT if CLOSING.load(SeqCst) => {
+                super::INTERRUPTED.store(true, SeqCst);
+                // Windows ends the program as soon as this returns, or about 5 s after the window was closed: the time
+                // a recording has to close its file
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    fn listen() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the handler only touches atomics and sleeps, on a thread Windows makes for it
+        ONCE.call_once(|| unsafe {
+            SetConsoleCtrlHandler(Some(on_event), 1);
+        });
+    }
+
+    /// From now on Ctrl+C only marks the process interrupted, so a running test can hand control back before exiting.
+    pub fn catch_interrupt() {
+        CTRL_C.store(1, SeqCst);
+        listen();
+    }
+
+    /// Ctrl+C marks the process interrupted the first time, and ends it as usual the second.
+    pub fn catch_interrupt_once() {
+        CTRL_C.store(2, SeqCst);
+        listen();
+    }
+
+    /// The same when the console's window is closed or Windows shuts down: a recording closes its file first.
+    pub fn catch_terminate() {
+        CLOSING.store(true, SeqCst);
+        listen();
+    }
+
+    /// On Windows the same as `catch_terminate`.
+    pub fn catch_hangup() {
+        catch_terminate();
     }
 }
+pub use signals::{catch_hangup, catch_interrupt, catch_interrupt_once, catch_terminate};
 
 pub fn interrupted() -> bool {
     INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)

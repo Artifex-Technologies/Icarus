@@ -403,18 +403,11 @@ pub fn corrections_in(dir: &Path) -> Corrections {
 /// the one kept before; a tank of fill-ups no longer in a row goes. Nothing is written when there is nothing to keep and
 /// no file yet. A file that does not read is refused, not replaced. The history as kept, and its file.
 pub fn keep_in(dir: &Path, found: &[Tank]) -> Result<(History, PathBuf), String> {
-    use std::os::unix::io::AsRawFd;
     crate::guest::writes("the fuel correction")?;
     let path = dir.join(FILE);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let held = std::fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "{}: {}",
-            dir.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    let held =
+        icarus_core::platform::lock_folder(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let before = load(dir)?;
     let log = FuelLog::load(dir)?;
     let old = before.clone().unwrap_or_default();
@@ -857,7 +850,11 @@ mod tests {
         assert_eq!(air(&corrections_in(&dir)), None);
         assert!(keep_in(&dir, &[]).unwrap().0.tanks.is_empty());
         // only the two files, no temporary one left
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let left = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != icarus_core::platform::FOLDER_LOCK);
+        assert_eq!(left.count(), 2);
         // a file that does not read is refused and left as it is, and said by the corrections
         std::fs::write(&path, "[[tank]]\nratio = \"high\"\n").unwrap();
         assert!(keep_in(&dir, &found).is_err());

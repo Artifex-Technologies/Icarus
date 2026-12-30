@@ -1297,6 +1297,14 @@ pub fn can_interfaces_in(tree: &dyn SystemTree, net: &Path) -> Vec<CanInterface>
 }
 
 /// Whether this user may read and write `p` (access(2): permissions and ACLs, such as udev's uaccess). Opens nothing.
+/// Not asked on Windows, where no device is found by a path.
+#[cfg(not(unix))]
+pub fn can_open(_: &Path) -> bool {
+    false
+}
+
+/// Whether this user may read and write `p` (access(2): permissions and ACLs, such as udev's uaccess). Opens nothing.
+#[cfg(unix)]
 pub fn can_open(p: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
@@ -1371,6 +1379,7 @@ mod tests {
     /// recognized only (no driver: never opened as an ELM327 adapter) with no CAN; the CH340/CH341 and PL2303 IDs (the
     /// ch341 and pl2303 drivers' tables) are generic USB-serial chips an OBD cable can be on, with the --adapter hint, and
     /// a port of theirs that cannot be opened gets the uucp group, not the udev rule.
+    #[cfg(unix)]
     #[test]
     fn more_cables_are_known_by_the_kernels_ids() {
         for (product, kind) in [
@@ -1498,6 +1507,7 @@ mod tests {
     /// ICA-130: `icarus devices` lists the OpenPort 1.3 with its /dev/ttyUSB port, the CH340 cable with the uucp group's
     /// advice, a paired OBD adapter by its address, a DBScar's serial-number name as maker-locked, an iPhone-only name
     /// as one Icarus does not speak, and the maker-locked adapters in words; a headset is not listed.
+    #[cfg(unix)]
     #[test]
     fn devices_lists_the_cables_ports_and_the_maker_locked_adapters() {
         let tree = desk();
@@ -1660,6 +1670,7 @@ mod tests {
         assert!(identify(0x046d, 0xc52b).is_none(), "a mouse is not a tuner");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_scan_finds_tuners_and_their_ports() {
         let root = crate::TestDir::new("usb");
@@ -1698,6 +1709,7 @@ mod tests {
     /// through a `/dev/serial/by-id/...` link; a bare chip or an unknown device at the remembered port is not; a port
     /// with nothing at it, Bluetooth and a stand-in are let through. A made-up sysfs tree and /dev in the temporary
     /// folder.
+    #[cfg(unix)]
     #[test]
     fn only_an_obd_adapter_is_opened_by_itself() {
         let root = crate::TestDir::new("usb-gate");
@@ -1894,6 +1906,7 @@ mod tests {
 
     /// ICA-203: a serial cable that cannot be opened gets the udev rule's advice only when the rule covers it (an OBDLink
     /// EX, a CP210x), and the uucp group's otherwise (an FT232R cable, a 0403:6015 that is not OBDLink's).
+    #[cfg(unix)]
     #[test]
     fn a_cable_the_rule_does_not_cover_gets_the_uucp_group() {
         let root = crate::TestDir::new("usb-uucp");

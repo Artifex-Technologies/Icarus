@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -313,6 +314,7 @@ fn usb_tty(pc: &dyn Computer, path: &str) -> bool {
 /// Whether the character device numbered `major:minor` is a tty on a USB cable: sysfs's `dev/char/MAJ:MIN` leads to its
 /// folder, which must be a tty's own (`class/tty/NAME`), and `tty_on_usb` must put that tty on USB. A raw USB device
 /// node, or anything else that is not a tty, is not one.
+#[cfg(unix)]
 fn usb_char(sys: &Path, major: u32, minor: u32) -> bool {
     let Ok(dir) = std::fs::canonicalize(sys.join(format!("dev/char/{major}:{minor}"))) else {
         return false;
@@ -724,6 +726,7 @@ pub fn connect_tcp(hostport: &str, limit: Duration) -> io::Result<TcpStream> {
 }
 
 /// A file descriptor (serial line or Bluetooth socket), read with poll so a silent adapter never hangs Icarus.
+#[cfg(unix)]
 pub struct FdPort {
     fd: OwnedFd,
     /// The serial line's speed (`open_serial`), which `set_speed` changes; None for a Bluetooth socket or anything else.
@@ -733,6 +736,7 @@ pub struct FdPort {
     exclusive: bool,
 }
 
+#[cfg(unix)]
 impl Drop for FdPort {
     fn drop(&mut self) {
         // a tty can outlive the last close (a pty while its other end is open: socat's stand-in for a Wi-Fi adapter), and
@@ -747,6 +751,7 @@ impl Drop for FdPort {
 /// whether this call made the mark. It did not when the tty was marked already: another program's mark, which only
 /// root's open gets past (gpsd marks its receiver so, without a lock). Nor when the kernel cannot say (TIOCGEXCL is
 /// Linux 3.8 and later): only a mark this program is sure it made is taken off when it lets go.
+#[cfg(unix)]
 fn mark_exclusive(fd: &OwnedFd, path: &str) -> io::Result<bool> {
     let mut was: libc::c_int = 0;
     let known = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGEXCL, &mut was) } == 0;
@@ -760,6 +765,7 @@ fn mark_exclusive(fd: &OwnedFd, path: &str) -> io::Result<bool> {
     Ok(known && was == 0)
 }
 
+#[cfg(unix)]
 impl FdPort {
     /// Whether this open port is a serial port on a USB cable, judged by the open file itself: its device number
     /// (`st_rdev`) leads to its folder in sysfs (`usb_char`), so a symlink moved since it was opened cannot change the
@@ -774,6 +780,7 @@ impl FdPort {
     }
 }
 
+#[cfg(unix)]
 impl Port for FdPort {
     fn send(&mut self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
@@ -863,6 +870,7 @@ impl Port for FdPort {
     }
 }
 
+#[cfg(unix)]
 fn baud_const(baud: u32) -> io::Result<libc::speed_t> {
     Ok(match baud {
         9600 => libc::B9600,
@@ -944,6 +952,7 @@ pub fn holding_in(
 
 /// The refusal of a port that is open already: named by `holders` (from `Procs::holding`) when they could be seen, this
 /// program (`me`) told apart from the others.
+#[cfg(unix)]
 fn in_use(path: &str, holders: &[(u32, String)], me: u32) -> io::Error {
     let others: Vec<String> = holders
         .iter()
@@ -973,11 +982,13 @@ fn in_use(path: &str, holders: &[(u32, String)], me: u32) -> io::Error {
 /// too) and marked exclusive (TIOCEXCL: the kernel refuses any other open of it but root's), so a second program is
 /// refused; and a port another program had open before, locking nothing (a terminal program, `cat`), is refused when
 /// /proc shows that program. Either refusal names the program when this user may see it.
+#[cfg(unix)]
 pub fn open_serial(path: &str, baud: u32) -> io::Result<FdPort> {
     open_serial_with(path, baud, &Procs::this(), std::process::id())
 }
 
 /// `open_serial`, seeing the other programs through `procs`, this one being process `me`.
+#[cfg(unix)]
 fn open_serial_with(path: &str, baud: u32, procs: &Procs, me: u32) -> io::Result<FdPort> {
     let speed = baud_const(baud)?;
     let c = std::ffi::CString::new(path)
@@ -1044,9 +1055,12 @@ fn open_serial_with(path: &str, baud: u32, procs: &Procs, me: u32) -> io::Result
     Ok(port)
 }
 
+#[cfg(unix)]
 const AF_BLUETOOTH: libc::c_int = 31;
+#[cfg(unix)]
 const BTPROTO_RFCOMM: libc::c_int = 3;
 
+#[cfg(unix)]
 #[repr(C)]
 struct SockaddrRc {
     family: libc::sa_family_t,
@@ -1059,6 +1073,7 @@ struct SockaddrRc {
 /// has another connection already, another program's or a phone app's: said as one program per adapter says it (rule 11),
 /// so the window takes it as in use, not as asleep, and takes no other adapter in its place (ICA-233 review). Anything
 /// else (down, out of reach, no answer) is the adapter not there.
+#[cfg(unix)]
 pub fn rfcomm_refusal(e: io::Error) -> io::Error {
     match e.raw_os_error() {
         Some(libc::EBUSY) | Some(libc::ECONNREFUSED) => io::Error::new(
@@ -1078,6 +1093,7 @@ pub fn rfcomm_refusal(e: io::Error) -> io::Error {
 }
 
 /// An RFCOMM (Bluetooth serial) connection to a paired adapter, without the old `rfcomm bind` tool.
+#[cfg(unix)]
 pub fn open_rfcomm(addr: [u8; 6], channel: u8) -> io::Result<FdPort> {
     let fd = unsafe {
         libc::socket(
@@ -1152,8 +1168,49 @@ impl Port for TcpPort {
     }
 }
 
+/// Serial ports and Bluetooth are not opened on Windows yet (ICA-165): the same names as on Linux, each refusing in words.
+#[cfg(not(unix))]
+mod elsewhere {
+    use super::*;
+
+    /// A serial line or Bluetooth connection: none can be made here yet.
+    #[derive(Debug)]
+    pub enum FdPort {}
+
+    impl Port for FdPort {
+        fn send(&mut self, _: &[u8]) -> io::Result<()> {
+            match *self {}
+        }
+
+        fn recv(&mut self, _: &mut [u8], _: Duration) -> io::Result<usize> {
+            match *self {}
+        }
+    }
+
+    fn not_yet(what: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{what} cannot be opened on Windows yet: only a Wi-Fi adapter (tcp:ADDRESS:PORT), the simulated \
+                 vehicle and a replay work here so far"
+            ),
+        )
+    }
+
+    pub fn open_serial(path: &str, _baud: u32) -> io::Result<FdPort> {
+        Err(not_yet(&format!("the serial port {path}")))
+    }
+
+    pub fn open_rfcomm(_addr: [u8; 6], _channel: u8) -> io::Result<FdPort> {
+        Err(not_yet("a Bluetooth adapter"))
+    }
+}
+#[cfg(not(unix))]
+pub use elsewhere::{open_rfcomm, open_serial, FdPort};
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(unix)]
     #[test]
     fn a_signal_while_waiting_is_nothing_yet_not_an_error() {
         // a pipe stands in for the serial port; SIGUSR1 (handled, not restarted) interrupts the wait as Ctrl+C does
@@ -1202,6 +1259,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Made {
         /// A new one, in a folder of its own: tests run side by side, and each makes its own computer.
         fn new(name: &str) -> Made {
@@ -1283,6 +1341,7 @@ pub(crate) mod tests {
     /// controller, which is on USB; with a udev symlink to it), an FTDI cable plugged into another computer and attached
     /// here over USB/IP (ttyUSB1), a socat pty standing in for a Wi-Fi adapter, the built-in serial port, a CANable (gs_usb
     /// can0) and a vcan. Each tty also by its device number (`dev/char`), as an open port is judged.
+    #[cfg(unix)]
     pub(crate) fn laptop() -> Made {
         let m = Made::new("laptop");
         let ftdi = format!("{HUB}/1-1/1-1:1.0/ttyUSB0");
@@ -1325,6 +1384,7 @@ pub(crate) mod tests {
 
     /// What is wired is told by sysfs, not by a name, and anything that cannot be told is not wired. Read from a made-up
     /// computer, so the test passes on any machine.
+    #[cfg(unix)]
     #[test]
     fn only_a_cable_is_wired() {
         let pc = laptop();
@@ -1360,6 +1420,7 @@ pub(crate) mod tests {
 
     /// A connected rfcomm port sits under the Bluetooth controller, which is on USB: where it sits refuses it, not only
     /// its name.
+    #[cfg(unix)]
     #[test]
     fn a_connected_bluetooth_port_is_not_on_usb_whatever_its_name() {
         let pc = laptop();
@@ -1384,6 +1445,7 @@ pub(crate) mod tests {
 
     /// An open port is judged by the open file: whatever a path leads to later, a pipe (here standing in for anything that
     /// is not a character device: a Bluetooth socket, a pty's other end) is never wired.
+    #[cfg(unix)]
     #[test]
     fn an_open_port_that_is_not_a_character_device_is_not_wired() {
         let pc = laptop();
@@ -1401,6 +1463,7 @@ pub(crate) mod tests {
 
     /// ICA-233 review: a Bluetooth adapter that is busy or refuses the connection is in use (said as one program per
     /// adapter says it); one that is down is not there. Made-up errors, no device.
+    #[cfg(unix)]
     #[test]
     fn a_busy_bluetooth_adapter_is_in_use() {
         for errno in [libc::EBUSY, libc::ECONNREFUSED] {
@@ -1422,6 +1485,7 @@ pub(crate) mod tests {
 
     /// Who has a port open, read from a made-up /proc: the processes whose open files lead to it, by name, also when it is
     /// asked for by a symlink; other processes, and entries that are not processes, left out.
+    #[cfg(unix)]
     #[test]
     fn the_programs_holding_a_port_are_named_from_proc() {
         let m = Made::new("proc");
@@ -1454,6 +1518,7 @@ pub(crate) mod tests {
         assert!(Procs(m.root.join("none")).holding(&port).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_port_in_use_is_refused_in_words() {
         let e = in_use("/dev/ttyUSB0", &[(4242, "icarus-app".into())], 1);
@@ -1474,6 +1539,7 @@ pub(crate) mod tests {
 
     /// A pseudo-terminal made for a test, standing in for a cable's serial port, its other end kept open as socat keeps
     /// one: (that other end, the port's path).
+    #[cfg(unix)]
     pub(crate) fn pty() -> (OwnedFd, String) {
         let m = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         assert!(m >= 0, "{}", io::Error::last_os_error());
@@ -1493,6 +1559,7 @@ pub(crate) mod tests {
     }
 
     /// The pty at `path` opened as any program would, with no lock and no mark: Ok, or the error number open gave.
+    #[cfg(unix)]
     fn raw_open(path: &str) -> Result<OwnedFd, i32> {
         let c = std::ffi::CString::new(path).unwrap();
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
@@ -1503,6 +1570,7 @@ pub(crate) mod tests {
     }
 
     /// Whether the tty open at `fd` is marked exclusive (TIOCGEXCL).
+    #[cfg(unix)]
     fn marked(fd: &OwnedFd) -> bool {
         let mut on: libc::c_int = 0;
         assert_eq!(
@@ -1516,6 +1584,7 @@ pub(crate) mod tests {
 
     /// ICA-104: one program at a time on an adapter. A pty stands in for the cable. The made-up /proc is empty at first,
     /// so only the kernel's locks (flock and TIOCEXCL) can refuse the second program; then it names the window.
+    #[cfg(unix)]
     #[test]
     fn a_port_another_program_has_open_is_refused_with_its_name() {
         let (_other_end, path) = pty();
@@ -1588,6 +1657,7 @@ pub(crate) mod tests {
 
     /// ICA-104: a program that locked the port (flock) without marking it is refused by the lock alone, and the refused
     /// open leaves no mark behind.
+    #[cfg(unix)]
     #[test]
     fn a_port_another_program_locked_is_refused() {
         let (_other_end, path) = pty();
@@ -1615,6 +1685,7 @@ pub(crate) mod tests {
 
     /// ICA-104: a mark another program made (gpsd marks its receiver so, without a lock) is never taken off by Icarus.
     /// Root's open gets past it, and taking it off when letting go would leave that program's port open to everyone.
+    #[cfg(unix)]
     #[test]
     fn another_programs_exclusive_mark_is_left_on() {
         let (_other_end, path) = pty();
@@ -1672,6 +1743,7 @@ pub(crate) mod tests {
 
     /// An slcan interface (here over Bluetooth, through rfcomm0) has no device in sysfs, so it is not wired even
     /// named can0, or vcan0; and with no OpenPort plugged in, `openport` is not wired.
+    #[cfg(unix)]
     #[test]
     fn a_can_interface_over_bluetooth_is_not_wired_whatever_its_name() {
         let pc = Made::new("slcan");
@@ -1739,7 +1811,11 @@ pub(crate) mod tests {
             assert!(t.wired());
             let why = t.open().err().unwrap().to_string();
             assert!(
-                why.contains("No such file") && !why.contains("/nowhere"),
+                why.contains(if cfg!(windows) {
+                    "cannot find"
+                } else {
+                    "No such file"
+                }) && !why.contains("/nowhere"),
                 "{why}"
             );
             assert!(crate::elm::connect_target(&t).is_err());
@@ -1908,6 +1984,7 @@ pub(crate) mod tests {
         ] {
             assert!(Target::parse(bad).is_err(), "{bad}");
         }
+        #[cfg(unix)]
         assert_eq!(
             std::mem::size_of::<SockaddrRc>(),
             10,
@@ -1960,6 +2037,7 @@ pub(crate) mod tests {
     /// A listening socket on loopback that never takes a connection, its queue of connections not yet taken full
     /// (`listen` with a backlog of 0, one connection in it): Linux drops a new connection's first packet, so connecting
     /// to it waits as connecting to an address nothing answers on does. The socket and the connection filling its queue.
+    #[cfg(unix)]
     fn unanswering() -> (OwnedFd, std::net::SocketAddr, Vec<TcpStream>) {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         assert!(fd >= 0, "{}", io::Error::last_os_error());
@@ -2005,6 +2083,7 @@ pub(crate) mod tests {
 
     /// ICA-110: a connection nobody answers ends at the limit, not after the kernel's two minutes, and says what usually
     /// causes it.
+    #[cfg(unix)]
     #[test]
     fn a_tcp_adapter_that_does_not_answer_is_given_up_in_time() {
         let (_listening, addr, _held) = unanswering();
@@ -2042,6 +2121,7 @@ pub(crate) mod tests {
     /// ICA-206: a connection is judged by the port it opened. A pseudo-terminal stands in for each adapter's port, its
     /// device number leading in a made-up sysfs to the EX's cable (ttyUSB0) or to the MX+ over Bluetooth (rfcomm0); a udev
     /// symlink (`/dev/obd`) moved to the other one after connecting changes what the path is, not what the link is.
+    #[cfg(unix)]
     #[test]
     fn a_link_is_judged_by_the_port_it_opened_not_where_its_path_leads_now() {
         use crate::link::Link;

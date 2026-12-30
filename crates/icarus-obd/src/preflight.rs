@@ -1165,6 +1165,7 @@ mod tests {
         assert!(!reports[0].passed());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bluetooth_pty_or_symlinked_rfcomm_target_fails_the_wired_gate() {
         let pc = crate::port::tests::laptop();

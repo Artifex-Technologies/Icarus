@@ -109,20 +109,11 @@ pub const MIN_SWEEP: Duration = Duration::from_millis(20);
 
 /// Now, local time, for a file's name: 2026-11-27_183005.
 pub fn stamp() -> String {
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        format!(
-            "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        )
-    }
+    let t = icarus_core::platform::local_now();
+    format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
 }
 
 /// Today, local time: 2026-11-27.
@@ -148,20 +139,11 @@ fn by_module(of: &[(String, Vec<String>)]) -> String {
 
 /// Now, local time, for a part's `# began:` line: 2026-11-27 18:30:05.
 pub fn began_now() -> String {
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        )
-    }
+    let t = icarus_core::platform::local_now();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -4590,6 +4572,7 @@ mod tests {
     /// folder not writable) is a file error, not an adapter's, and is made at the next row once it can be; a part that
     /// cannot be closed for a stop stays the one written, with the error said, and the stop is not taken as done; the
     /// computer is kept awake through a part closed for a stop; and a part begun when the adapter came back says so.
+    #[cfg(unix)]
     #[test]
     fn a_part_is_never_lost_to_its_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -5339,6 +5322,7 @@ mod tests {
     }
 
     /// One program per adapter: a recording that cannot have the port says so, naming it in use, and keeps waiting.
+    #[cfg(unix)]
     #[test]
     fn a_port_in_use_is_said() {
         let (_master, path) = crate::port::tests::pty();

@@ -440,7 +440,6 @@ pub fn load(dir: &Path) -> Result<Log, String> {
 /// Runs `f` holding the log's lock (an flock on `.maintenance.lock` in the vehicle's folder), so the window and the
 /// command line changing the log at once do not lose one another's change.
 fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    use std::os::fd::AsRawFd;
     // every change of the log takes this lock: none in a guest session (ICA-172)
     crate::guest::writes("the maintenance log")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -451,15 +450,9 @@ fn locked<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, Str
         .write(true)
         .open(&lp)
         .map_err(|e| format!("{}: {e}", lp.display()))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "{}: {}",
-            lp.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
+    lock.lock().map_err(|e| format!("{}: {e}", lp.display()))?;
     let r = f();
-    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    let _ = lock.unlock();
     r
 }
 
@@ -1002,19 +995,10 @@ pub fn recordings_for(lib: &Path, dir: &Path, shared: &Path) -> Recordings {
 
 /// Local time `secs` seconds after 1970 as a `When`.
 fn local(secs: i64) -> When {
-    let t = secs as libc::time_t;
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm
-    };
+    let t = icarus_core::platform::local(secs);
     When {
-        day: days_from_civil(
-            tm.tm_year as i64 + 1900,
-            (tm.tm_mon + 1) as u32,
-            tm.tm_mday as u32,
-        ),
-        minute: Some((tm.tm_hour * 60 + tm.tm_min) as u32),
+        day: days_from_civil(t.year, t.month, t.day),
+        minute: Some(t.hour * 60 + t.minute),
     }
 }
 

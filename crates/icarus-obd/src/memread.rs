@@ -370,6 +370,25 @@ pub fn read(
     })
 }
 
+/// Where `p` really is, links followed as far as it exists: a folder not made yet is told by the nearest one above it that
+/// is there. An error when what is not there yet has a `..` in it, which nothing can say the end of.
+fn real(p: &Path) -> std::io::Result<std::path::PathBuf> {
+    let p = std::path::absolute(p)?;
+    for a in p.ancestors() {
+        if let Ok(there) = a.canonicalize() {
+            let rest = p.strip_prefix(a).unwrap_or(Path::new(""));
+            if rest
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                break;
+            }
+            return Ok(there.join(rest));
+        }
+    }
+    Err(std::io::Error::other("no telling where it is"))
+}
+
 /// Keeps both reads in the vault at `lib` under `label`. My own vault (`backup::library`) is refused: what was read is the
 /// simulated vehicle's (`allowed`), and it holds real engine computers' backups.
 pub fn keep(
@@ -378,8 +397,7 @@ pub fn keep(
     plan: &Plan,
     got: &Got,
 ) -> Result<crate::backup::Status, String> {
-    let full = |p: &Path| p.canonicalize().or_else(|_| std::path::absolute(p));
-    let (to, own) = (full(lib), full(&crate::backup::library()));
+    let (to, own) = (real(lib), real(&crate::backup::library()));
     match (to, own) {
         (Ok(a), Ok(b)) if !a.starts_with(&b) => {}
         _ => {

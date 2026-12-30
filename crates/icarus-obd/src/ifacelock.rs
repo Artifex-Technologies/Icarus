@@ -8,7 +8,6 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -74,7 +73,7 @@ pub fn take_in(dir: &Path, ifn: &str, what: &str) -> Result<Held, String> {
         .truncate(false)
         .open(&p)
         .map_err(|e| format!("{}: {e}", p.display()))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if f.try_lock().is_err() {
         let mut said = String::new();
         let _ = f.read_to_string(&mut said);
         let holder = said.lines().next().unwrap_or("").trim();
@@ -110,6 +109,7 @@ mod tests {
 
     /// One sender per interface (another open of the file, as another program's would be, is refused naming the
     /// holder's purpose), another interface is free, and it is let go when dropped.
+    #[cfg(unix)]
     #[test]
     fn one_sender_per_interface_and_the_refusal_names_the_holder() {
         let d = crate::TestDir::new("ifacelock");

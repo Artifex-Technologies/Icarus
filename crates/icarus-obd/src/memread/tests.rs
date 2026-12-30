@@ -282,3 +282,27 @@ fn both_reads_are_kept_as_a_verified_backup() {
     assert!(keep(&crate::backup::library(), "spare", &p, &got).is_err());
     assert!(keep(&crate::backup::library().join("x"), "spare", &p, &got).is_err());
 }
+
+/// ICA-164: the same with my vault reached through a link: a folder in it that is not made yet was taken for one
+/// elsewhere (found on Windows, whose real paths are always written another way).
+#[cfg(unix)]
+#[test]
+fn a_link_does_not_lead_into_my_own_vault() {
+    let dir = TestDir::new("memread-link");
+    let own = crate::backup::library();
+    std::fs::create_dir_all(&own).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&own, &link).unwrap();
+    let got = run(&mut elm(bench(ReadFault::None)), Module::Engine).unwrap();
+    let p = plan(Module::Engine);
+    for at in [
+        link.clone(),
+        link.join("x"),
+        link.join("x/y"),
+        dir.join("no/../link/x"),
+    ] {
+        let why = keep(&at, "spare", &p, &got).unwrap_err();
+        assert!(why.contains("vault of real backups"), "{at:?}: {why}");
+        assert!(!own.join("x").exists());
+    }
+}

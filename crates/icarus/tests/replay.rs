@@ -61,7 +61,12 @@ impl Home {
                 if p.is_dir() {
                     walk(&p, root, out);
                 } else {
-                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                    out.push(
+                        p.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
                 }
             }
         }
@@ -420,7 +425,14 @@ fn a_file_that_is_no_capture_is_refused_by_the_command() {
     let notes = home.file("notes.txt", "a shopping list\n");
     for (file, why) in [
         (notes.as_str(), "not a capture Icarus replays"),
-        ("capture.txt", "No such file"),
+        (
+            "capture.txt",
+            if cfg!(windows) {
+                "cannot find"
+            } else {
+                "No such file"
+            },
+        ),
         ("", "needs the file"),
     ] {
         let o = home.icarus(&["obd", "info", "--adapter", &format!("replay:{file}")]);
@@ -478,14 +490,13 @@ fn the_live_view_runs_on_a_replayed_drive_recording() {
 /// Nothing is asked of the vehicle, and nothing is left behind.
 #[test]
 fn a_recording_with_nowhere_to_go_is_refused_before_the_adapter_opens() {
-    use std::os::unix::fs::PermissionsExt as _;
     let home = Home::new("nowhere");
     let repo = home.path().join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(repo.join("notes")).unwrap();
     let locked = home.path().join("locked");
     std::fs::create_dir_all(&locked).unwrap();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    icarus_core::platform::set_mode(&locked, 0o555).unwrap();
     let at = |p: &Path| p.to_string_lossy().into_owned();
     for (file, why) in [
         (
@@ -498,6 +509,10 @@ fn a_recording_with_nowhere_to_go_is_refused_before_the_adapter_opens() {
         ),
         (at(&locked.join("session.txt")), "cannot be written to"),
     ] {
+        // Windows' read-only mark on a folder stops nobody
+        if cfg!(windows) && why == "cannot be written to" {
+            continue;
+        }
         let o = home.icarus(&["obd", "info", "--adapter", "sim", "--record", &file]);
         let said = text(&o.stderr);
         assert!(!o.status.success() && said.contains(why), "{file}: {said}");
@@ -507,7 +522,7 @@ fn a_recording_with_nowhere_to_go_is_refused_before_the_adapter_opens() {
         );
         assert!(!Path::new(&file).exists());
     }
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    icarus_core::platform::set_mode(&locked, 0o755).unwrap();
     assert_eq!(std::fs::read_dir(repo.join("notes")).unwrap().count(), 0);
     assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0);
 }
@@ -515,6 +530,7 @@ fn a_recording_with_nowhere_to_go_is_refused_before_the_adapter_opens() {
 /// Ctrl+C on a recorded live view ends the view, and the session up to it is written and said (it was lost: the
 /// program was killed with the tape in memory). The view is waited for by its first row, and then by its end; no
 /// time is measured.
+#[cfg(unix)]
 #[test]
 fn ctrl_c_ends_a_recorded_live_view_and_the_session_is_written() {
     use std::io::{BufRead as _, BufReader, Read as _};

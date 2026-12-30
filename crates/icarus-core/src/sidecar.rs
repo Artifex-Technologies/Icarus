@@ -853,13 +853,12 @@ mod tests {
     }
 
     /// `shelf` made read-only (0555); false, with the reason said, when this user can write there anyway
-    /// (root), so the test has nothing to show.
+    /// (root, or Windows, where a folder's read-only mark stops nobody), so the test has nothing to show.
     fn read_only(shelf: &Path) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(shelf, std::fs::Permissions::from_mode(0o555)).unwrap();
+        crate::platform::set_mode(shelf, 0o555).unwrap();
         if writable(shelf) {
             eprintln!(
-                "skipped: {} can be written to though it is 0555 (root?)",
+                "skipped: {} can be written to though it is 0555 (root, or Windows)",
                 shelf.display()
             );
             return false;
@@ -868,8 +867,7 @@ mod tests {
     }
 
     fn writable_again(shelf: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(shelf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::set_mode(shelf, 0o755).unwrap();
     }
 
     /// A definition in a folder that cannot be written to: the file goes to the config folder's

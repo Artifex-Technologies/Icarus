@@ -102,6 +102,7 @@ fn healthy() -> MadeUp {
     t
 }
 
+#[cfg(unix)]
 #[test]
 fn a_healthy_computer_passes_every_check() {
     let t = healthy();
@@ -385,6 +386,7 @@ fn each_broken_setup_is_named_with_what_to_do() {
 }
 
 /// The holder is named as the Icarus program it is.
+#[cfg(unix)]
 #[test]
 fn a_held_port_names_the_icarus_program() {
     let mut t = healthy();

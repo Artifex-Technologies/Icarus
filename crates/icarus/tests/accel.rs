@@ -85,6 +85,7 @@ fn the_resting_check_says_right_and_catches_a_wrong_mounting() {
     assert!(!ok && said.contains("does not fit"), "{said}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_recorded_drive_has_its_acceleration_beside_it() {
     let h = Home::new("drive");

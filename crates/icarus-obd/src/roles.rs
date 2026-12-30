@@ -152,6 +152,7 @@ mod tests {
     /// ICA-233's third review: a listen-only device is known by its port through a link, both ways: a by-id adapter
     /// whose link leads to a port set to listen only, and a port adapter whose by-id link is set to listen only (a port
     /// and a link made up in the temporary folder).
+    #[cfg(unix)]
     #[test]
     fn a_listening_device_is_known_through_its_link() {
         let d = crate::TestDir::new("roles-link");

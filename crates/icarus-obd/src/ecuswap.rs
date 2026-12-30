@@ -948,14 +948,10 @@ pub fn save_in(
     text: &str,
 ) -> Result<PathBuf, String> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     crate::bench::label_ok(label).map_err(|e| e.replace("bench label", "swap label"))?;
     crate::backup::outside_repo(lib, "the swap folder")?;
     let dir = lib.join(label);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
+    icarus_core::platform::private_folder(&dir, true)
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stamp, _) = crate::bench::utc_now();
     for n in 1..1000 {
@@ -964,11 +960,11 @@ pub fn save_in(
             n => format!("{stem}-{stamp}-{n}.{ext}"),
         };
         let p = dir.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)
+        match icarus_core::platform::mode(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            0o600,
+        )
+        .open(&p)
         {
             Ok(mut f) => {
                 return f
@@ -1309,6 +1305,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn records_are_kept_outside_the_repository_and_read_back() {
         let lib = crate::env("HOME")

@@ -16,18 +16,25 @@
 
 use crate::bus::Frame;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 const AF_CAN: libc::c_int = 29;
+#[cfg(unix)]
 const CAN_RAW: libc::c_int = 1;
 const CAN_EFF_FLAG: u32 = 0x8000_0000;
 const CAN_RTR_FLAG: u32 = 0x4000_0000;
 const CAN_ERR_FLAG: u32 = 0x2000_0000;
 
 // linux/can/raw.h and linux/can/error.h: the error frames a raw socket may ask for, by class (in the frame's ID)
+#[cfg(unix)]
 const SOL_CAN_RAW: libc::c_int = 101;
+#[cfg(unix)]
 const CAN_RAW_ERR_FILTER: libc::c_int = 2;
+#[cfg(unix)]
 const CAN_RAW_FD_FRAMES: libc::c_int = 5;
 /// A CAN FD frame's flags byte: bit rate switch.
 const CANFD_BRS: u8 = 0x01;
@@ -43,6 +50,7 @@ const CAN_ERR_CRTL_PASSIVE: u8 = 0x10 | 0x20;
 /// The controller is back to error-active.
 const CAN_ERR_CRTL_ACTIVE: u8 = 0x40;
 
+#[cfg(unix)]
 #[repr(C)]
 struct SockaddrCan {
     family: libc::sa_family_t,
@@ -51,6 +59,7 @@ struct SockaddrCan {
     addr: [u64; 2],
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct CanSocket {
     fd: OwnedFd,
@@ -90,6 +99,7 @@ pub fn trouble_in(raw: &[u8; 16]) -> Option<crate::canlink::BusTrouble> {
 }
 
 /// Opens a raw CAN socket on an interface (`can0`, `vcan0`...), taking CAN FD frames as well when the interface carries them.
+#[cfg(unix)]
 pub fn open(ifname: &str) -> io::Result<CanSocket> {
     let name = std::ffi::CString::new(ifname)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad interface name"))?;
@@ -205,6 +215,7 @@ pub fn encode_fd(f: &Frame) -> io::Result<[u8; crate::isotpfd::FD_MTU]> {
 }
 
 /// The MTU of the interface `ifname` (SIOCGIFMTU): 16 for a classic CAN interface, 72 for one that carries CAN FD frames.
+#[cfg(unix)]
 pub fn mtu(ifname: &str) -> io::Result<usize> {
     #[repr(C)]
     struct IfReqMtu {
@@ -238,6 +249,7 @@ pub fn mtu(ifname: &str) -> io::Result<usize> {
     Ok(req.mtu as usize)
 }
 
+#[cfg(unix)]
 impl CanSocket {
     /// Takes CAN FD frames too (CAN_RAW_FD_FRAMES, ICA-190), when the interface carries them (its MTU is 72: a `vcan` set
     /// up with `ip link set vcan0 mtu 72`, or a CAN FD controller). False, and the socket stays classic, on an interface
@@ -294,6 +306,7 @@ impl CanSocket {
 }
 
 /// A CAN interface carries the diagnostic link's frames (`canlink`): every frame written is one `struct can_frame`.
+#[cfg(unix)]
 impl crate::canlink::Frames for CanSocket {
     fn send(&mut self, f: &Frame) -> io::Result<()> {
         let raw = if f.data.len() > 8 {
@@ -386,6 +399,7 @@ impl crate::canlink::Frames for CanSocket {
     }
 }
 
+#[cfg(unix)]
 impl CanSocket {
     /// The address this socket is bound to, as getsockname gives it.
     fn sockname(&self) -> Option<SockaddrCan> {
@@ -414,6 +428,7 @@ impl CanSocket {
 }
 
 /// The interface numbered `index` now, by its name (if_indextoname).
+#[cfg(unix)]
 fn name_of(index: libc::c_uint) -> Option<String> {
     let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
     if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
@@ -426,6 +441,7 @@ fn name_of(index: libc::c_uint) -> Option<String> {
 /// Whether a CAN socket bound as getsockname says (`family`, `ifindex`) is on a CAN adapter on USB: a CAN socket's
 /// address, an interface bound (index above 0), whose name now (`name_of`) is a CAN interface `pc`'s sysfs puts on USB
 /// (`Target::Can(..).wired_on`).
+#[cfg(unix)]
 fn bound_on_usb(
     pc: &dyn crate::port::Computer,
     family: libc::sa_family_t,
@@ -440,7 +456,9 @@ fn bound_on_usb(
 
 // rtnetlink (linux/rtnetlink.h, if_link.h, can/netlink.h): the link's CAN bit timing
 const RTM_NEWLINK: u16 = 16;
+#[cfg(unix)]
 const RTM_GETLINK: u16 = 18;
+#[cfg(unix)]
 const NLM_F_REQUEST: u16 = 1;
 const NLMSG_HDR: usize = 16;
 const IFINFOMSG: usize = 16;
@@ -553,6 +571,7 @@ pub fn link_state(ifname: &str) -> Option<LinkState> {
 }
 
 /// The kernel's answer to RTM_GETLINK for one interface (read only: nothing is sent on the interface).
+#[cfg(unix)]
 fn getlink(ifname: &str) -> Option<Vec<u8>> {
     let name = std::ffi::CString::new(ifname).ok()?;
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
@@ -563,6 +582,7 @@ fn getlink(ifname: &str) -> Option<Vec<u8>> {
 }
 
 /// `getlink` for the interface numbered `index`.
+#[cfg(unix)]
 fn getlink_index(index: libc::c_uint) -> Option<Vec<u8>> {
     let fd = unsafe {
         libc::socket(
@@ -668,6 +688,54 @@ pub fn link_state_in(answer: &[u8]) -> Option<LinkState> {
     })
 }
 
+/// SocketCAN is Linux's own: no other system has these interfaces, so none is opened and the kernel says nothing of one.
+#[cfg(not(unix))]
+mod elsewhere {
+    use super::*;
+
+    #[derive(Debug)]
+    pub enum CanSocket {}
+
+    impl CanSocket {
+        pub fn read(&self, _: std::time::Duration, _: f64) -> io::Result<Option<Frame>> {
+            match *self {}
+        }
+    }
+
+    impl crate::canlink::Frames for CanSocket {
+        fn send(&mut self, _: &Frame) -> io::Result<()> {
+            match *self {}
+        }
+
+        fn recv(&mut self, _: std::time::Duration) -> io::Result<Option<Frame>> {
+            match *self {}
+        }
+    }
+
+    fn linux_only() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CAN interfaces (SocketCAN) are Linux's: on this system use an OBD adapter",
+        )
+    }
+
+    pub fn open(_ifname: &str) -> io::Result<CanSocket> {
+        Err(linux_only())
+    }
+
+    pub fn mtu(_ifname: &str) -> io::Result<usize> {
+        Err(linux_only())
+    }
+
+    pub(super) fn getlink(_ifname: &str) -> Option<Vec<u8>> {
+        None
+    }
+}
+#[cfg(not(unix))]
+use elsewhere::getlink;
+#[cfg(not(unix))]
+pub use elsewhere::{mtu, open, CanSocket};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +743,7 @@ mod tests {
     /// ICA-206: a CAN socket is judged by the interface it is bound to, by its index, read on a made-up laptop whose
     /// CANable (on USB) is can0 and whose vcan0 is virtual: bound to the CANable it is wired; to the vcan, to no
     /// interface, to one gone, or not a CAN socket at all, it is not.
+    #[cfg(unix)]
     #[test]
     fn a_can_socket_is_judged_by_the_interface_it_is_bound_to() {
         let pc = crate::port::tests::laptop();
@@ -953,6 +1022,7 @@ mod tests {
 
     /// The request is one the kernel answers: the loopback interface's link (read only, nothing sent on any network) comes
     /// back as RTM_NEWLINK with its name, and has no CAN bit timing; an interface that does not exist gives none.
+    #[cfg(unix)]
     #[test]
     fn the_kernel_answers_the_request() {
         let a = getlink("lo").expect("an answer for lo");
@@ -1014,6 +1084,7 @@ mod tests {
             .is_err()
         };
         assert!(bad(0x800, false, 1) && bad(0x2000_0000, true, 1) && bad(0x7E0, false, 9));
+        #[cfg(unix)]
         assert_eq!(
             std::mem::size_of::<SockaddrCan>(),
             24,
@@ -1022,6 +1093,10 @@ mod tests {
         assert!(open("no-such-can9")
             .unwrap_err()
             .to_string()
-            .contains("no network interface"));
+            .contains(if cfg!(unix) {
+                "no network interface"
+            } else {
+                "Linux's"
+            }));
     }
 }

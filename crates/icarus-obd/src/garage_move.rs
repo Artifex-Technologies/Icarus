@@ -18,7 +18,6 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAGIC: &[u8] = b"ICARUS-GARAGE-1\n";
@@ -84,6 +83,10 @@ fn walk(
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let (kind, path) = (e.file_type().map_err(said)?, e.path());
+        // Windows' lock on the folder (`platform::lock_folder`) is this computer's, never part of the vehicle's data
+        if e.file_name() == icarus_core::platform::FOLDER_LOCK {
+            continue;
+        }
         let rel = path.strip_prefix(from).unwrap_or(&path).to_path_buf();
         if kind.is_dir() {
             walk(&path, from, out, left_out)?;
@@ -153,7 +156,11 @@ fn pack(
             return Err("the vehicle's folder is over 2 GiB, more than one file holds here".into());
         }
         tar.append_data(
-            &mut header(bytes.len() as u64, m.permissions().mode() & 0o777, mtime),
+            &mut header(
+                bytes.len() as u64,
+                icarus_core::platform::mode_of(&m) & 0o777,
+                mtime,
+            ),
             Path::new(FOLDER).join(&rel),
             &bytes[..],
         )
@@ -234,12 +241,12 @@ fn export_from(
         None => archive,
     };
     let said = |e: std::io::Error| format!("{}: {e}", out.display());
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(out)
-        .map_err(said)?;
+    let mut f = icarus_core::platform::mode(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(out)
+    .map_err(said)?;
     if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
         let _ = std::fs::remove_file(out);
         return Err(said(e));
@@ -338,8 +345,8 @@ fn unpack(archive: &[u8], to: &Path) -> Result<(About, Vec<PathBuf>), String> {
         let _ = f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime));
         // a stock tune stays read-only; nothing becomes a program or readable by more than an ordinary file is
         let mode = if mode & 0o200 == 0 { 0o444 } else { 0o644 };
-        f.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(said)?;
+        drop(f);
+        icarus_core::platform::set_mode(&target, mode).map_err(said)?;
         files.push(rel);
     }
     Ok((
@@ -422,29 +429,17 @@ fn import_into(
 /// A line from the terminal that is not shown as it is typed; from a pipe, its next line.
 pub fn ask_unseen(prompt: &str) -> Result<String, String> {
     /// Puts the terminal back as it was, whatever happens.
-    struct Back(libc::termios);
+    struct Back(icarus_core::platform::Hidden);
     impl Drop for Back {
         fn drop(&mut self) {
-            // SAFETY: standard input's own settings, read below
-            unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) };
+            self.0.show();
             eprintln!();
         }
     }
     eprint!("{prompt}");
-    // SAFETY: termios is plain data, filled by tcgetattr before it is used
-    let _back = unsafe {
-        let mut t: libc::termios = std::mem::zeroed();
-        if libc::isatty(0) == 1 && libc::tcgetattr(0, &mut t) == 0 {
-            let back = Back(t);
-            t.c_lflag &= !libc::ECHO;
-            if libc::tcsetattr(0, libc::TCSAFLUSH, &t) != 0 {
-                return Err("the terminal would show the passphrase: nothing was done".into());
-            }
-            Some(back)
-        } else {
-            None
-        }
-    };
+    let _back = icarus_core::platform::hide_typing()
+        .map_err(|_| "the terminal would show the passphrase: nothing was done")?
+        .map(Back);
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
@@ -510,11 +505,7 @@ mod tests {
     fn folder(lib: &Path) -> PathBuf {
         let dir = garage::ensure_in(lib, VIN, Some("1989 Test Coach")).unwrap();
         std::fs::write(dir.join("OEM tunes/stock.bin"), [0u8, 255, 10, 13, 0]).unwrap();
-        std::fs::set_permissions(
-            dir.join("OEM tunes/stock.bin"),
-            std::fs::Permissions::from_mode(0o444),
-        )
-        .unwrap();
+        icarus_core::platform::set_mode(&dir.join("OEM tunes/stock.bin"), 0o444).unwrap();
         std::fs::create_dir_all(dir.join("Logs/2026")).unwrap();
         std::fs::write(dir.join("Logs/2026/drive é.csv"), "time_s\n0.0\n").unwrap();
         std::fs::write(dir.join("Reports/empty.md"), "").unwrap();
@@ -532,7 +523,7 @@ mod tests {
                 let t = m.modified().unwrap();
                 let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
                 let bytes = std::fs::read(&p).unwrap();
-                (f, bytes, m.permissions().mode() & 0o222, secs)
+                (f, bytes, icarus_core::platform::mode_of(&m) & 0o222, secs)
             })
             .collect()
     }
@@ -560,8 +551,8 @@ mod tests {
             let done = export_from(&dir, &about(), &out, pass, &|_| false).unwrap();
             assert_eq!((done.files, done.left_out.len()), (4, 0));
             assert_eq!(
-                std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
-                0o600
+                icarus_core::platform::mode_of(&std::fs::metadata(&out).unwrap()),
+                if cfg!(unix) { 0o600 } else { 0o644 }
             );
             let lib = t.join(format!("there{n}"));
             let got = bring(&lib, &out, pass, false).unwrap();
@@ -633,6 +624,7 @@ mod tests {
     }
 
     /// A backup's secret part and a link in the folder are left out, and named.
+    #[cfg(unix)]
     #[test]
     fn a_secret_part_and_a_link_are_left_out() {
         let t = crate::TestDir::new("garage-move-secret");

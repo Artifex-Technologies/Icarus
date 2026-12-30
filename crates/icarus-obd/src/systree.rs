@@ -103,6 +103,12 @@ impl SystemTree for ThisSystem {
         std::fs::symlink_metadata(path).is_ok()
     }
 
+    #[cfg(not(unix))]
+    fn owner(&self, _: &Path) -> Option<Owner> {
+        None
+    }
+
+    #[cfg(unix)]
     fn owner(&self, path: &Path) -> Option<Owner> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path).ok().map(|m| Owner {
@@ -123,12 +129,7 @@ impl SystemTree for ThisSystem {
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path)
             .map(|d| d.join(program))
-            .find(|f| {
-                std::fs::metadata(f).is_ok_and(|m| {
-                    use std::os::unix::fs::PermissionsExt;
-                    m.is_file() && m.permissions().mode() & 0o111 != 0
-                })
-            })
+            .find(|f| std::fs::metadata(f).is_ok_and(|m| icarus_core::platform::runs(&m)))
     }
 
     fn output(&self, program: &str, args: &[&str]) -> Option<String> {

@@ -494,7 +494,6 @@ pub fn files(dir: &Path, sub: &str) -> Vec<(String, u64)> {
 /// Copies a tune into the vehicle's folder: into "OEM tunes" read-only (a stock image must never be changed or replaced by
 /// accident: it is the way back), or into "Custom tunes". Never over an existing file: a second copy gets " (2)".
 pub fn import(dir: &Path, src: &Path, oem: bool) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     crate::guest::writes_io("a tune in a vehicle's folder")?;
     let sub = dir.join(if oem { "OEM tunes" } else { "Custom tunes" });
     std::fs::create_dir_all(&sub)?;
@@ -513,7 +512,7 @@ pub fn import(dir: &Path, src: &Path, oem: bool) -> std::io::Result<PathBuf> {
         .unwrap();
     std::fs::copy(src, &target)?;
     let mode = if oem { 0o444 } else { 0o644 };
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+    icarus_core::platform::set_mode(&target, mode)?;
     Ok(target)
 }
 
@@ -916,6 +915,7 @@ mod tests {
         assert_eq!(Described::parse("").name(), "");
     }
 
+    #[cfg(unix)]
     #[test]
     fn vehicle_folders() {
         use std::os::unix::fs::PermissionsExt;

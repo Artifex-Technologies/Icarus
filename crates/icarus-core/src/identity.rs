@@ -86,7 +86,6 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
     if let Some(g) = OPEN_GUARD.get() {
         g(path)?;
     }
-    use std::os::unix::fs::MetadataExt;
     let named = |e: std::io::Error| format!("{}: {e}", path.display());
     let regular = |m: &std::fs::Metadata| -> Result<(), String> {
         if !m.file_type().is_file() {
@@ -106,20 +105,21 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
         }
         Ok(())
     };
+    // Windows: even asking about a device's name can open it
+    if cfg!(windows) && crate::platform::device_name(path) {
+        return Err(format!(
+            "{}: a device's name, not a regular file: only an image file is read",
+            path.display()
+        ));
+    }
     // before opening: a device or a pipe is never opened (opening one can block, or change what it drives)
     let before = std::fs::metadata(path).map_err(named)?;
     regular(&before)?;
-    let f = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)
-            .map_err(named)?
-    };
+    let id = crate::platform::path_id(path).map_err(named)?;
+    let f = crate::platform::open_quietly(path).map_err(named)?;
     let opened = f.metadata().map_err(named)?;
     regular(&opened)?;
-    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+    if crate::platform::file_id(&f).map_err(named)? != id {
         return Err(format!(
             "{}: the file changed while it was opened; try again",
             path.display()
@@ -493,10 +493,18 @@ mod tests {
         let why = read(&d).unwrap_err();
         assert!(why.contains("not a regular file"), "{why}");
         // not a regular file: refused on what it is, never opened
-        let socket = d.join("made-up.sock");
-        let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let why = read(&socket).unwrap_err();
-        assert!(why.contains("not a regular file"), "{why}");
+        #[cfg(unix)]
+        {
+            let socket = d.join("made-up.sock");
+            let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let why = read(&socket).unwrap_err();
+            assert!(why.contains("not a regular file"), "{why}");
+        }
+        #[cfg(windows)]
+        for device in ["NUL", "COM9", r"\\.\COM250"] {
+            let why = read(Path::new(device)).unwrap_err();
+            assert!(why.contains("not a"), "{why}");
+        }
         let big = d.join("too-big.bin");
         let f = std::fs::File::create(&big).unwrap();
         f.set_len(MAX_BYTES + 1).unwrap();

@@ -22,7 +22,6 @@
 use icarus_core::moddata::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// The most one dump may be: a flash is a few MiB; a larger file is not one.
@@ -210,11 +209,7 @@ fn read_file(p: &Path) -> Result<Vec<u8>, String> {
     if meta.is_dir() {
         return Err(format!("{shown}: a folder, not a dump"));
     }
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(p)
-        .map_err(|e| format!("{shown}: {e}"))?;
+    let f = icarus_core::platform::open_quietly(p).map_err(|e| format!("{shown}: {e}"))?;
     let m = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
     if !m.is_file() {
         return Err(format!("{shown}: not a regular file"));
@@ -240,14 +235,19 @@ fn read_file(p: &Path) -> Result<Vec<u8>, String> {
 
 /// A new file holding `bytes`, never over another, with `mode`.
 fn put(p: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(p)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut f = icarus_core::platform::mode(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        mode,
+    )
+    .open(p)
+    .map_err(|e| format!("{}: {e}", p.display()))?;
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
+        // (Linux made it with its mode)
+        .and_then(|_| match mode & 0o222 {
+            0 if cfg!(windows) => icarus_core::platform::set_mode(p, mode),
+            _ => Ok(()),
+        })
         .map_err(|e| format!("{}: {e}", p.display()))
 }
 
@@ -303,17 +303,13 @@ pub(crate) fn keep_reads(
     reads: &[Vec<u8>],
     identity: &Identity,
 ) -> Result<Status, String> {
-    use std::os::unix::fs::DirBuilderExt as _;
     crate::guest::writes("a backup")?;
     label_ok(label)?;
     outside_repo(lib, "the backup folder")?;
     let e = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     std::fs::create_dir_all(lib).map_err(|x| e(lib, x))?;
     let tmp = lib.join(format!(".reading-{}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&tmp)
-        .map_err(|x| e(&tmp, x))?;
+    icarus_core::platform::private_folder(&tmp, false).map_err(|x| e(&tmp, x))?;
     let kept = (|| {
         let mut parts = Vec::new();
         for (n, bytes) in reads.iter().enumerate() {
@@ -423,8 +419,7 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
     std::fs::create_dir_all(lib).map_err(|e| format!("{}: {e}", lib.display()))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for d in [lib, dir.as_path()] {
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("{}: {e}", d.display()))?;
+        icarus_core::platform::set_mode(d, 0o700).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     // one file at a time: read, hash, write (never every dump in memory at once); a failure removes what this call made
     let mut made = Vec::new();
@@ -440,7 +435,8 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let meta = std::fs::metadata(&canon).map_err(|e| format!("{}: {e}", path.display()))?;
-            let id = (meta.dev(), meta.ino());
+            let id = icarus_core::platform::path_id(&canon)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             if seen.iter().any(|s| s.0 == id || s.1 == canon) {
                 return Err(format!(
                     "{}: given twice (the same file, or a hard link to it): two reads of a part must be two files, or \
@@ -449,11 +445,12 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
                 ));
             }
             seen.push((id, canon));
+            let mtime = icarus_core::platform::modified(&meta);
             let bytes = read_file(path)?;
             let sha = sha256_hex(&bytes);
             if given
                 .iter()
-                .any(|g| g.0 == *part && g.1 == sha && g.2 == meta.mtime())
+                .any(|g| g.0 == *part && g.1 == sha && g.2 == mtime)
             {
                 warnings.push(format!(
                     "{}: the same bytes and the same modification time as another {} file in this import: if it is a \
@@ -462,7 +459,7 @@ pub fn import_in(lib: &Path, req: &Import) -> Result<Status, String> {
                     part.name()
                 ));
             }
-            given.push((*part, sha.clone(), meta.mtime()));
+            given.push((*part, sha.clone(), mtime));
             let n = manifest
                 .reads
                 .iter()
@@ -871,9 +868,16 @@ mod tests {
         let i = &backup.manifest.identity;
         assert_eq!(i.main_calibration_id.as_deref(), Some("TESTCAL000001"));
         assert_eq!(i.sub_calibration_id.as_deref(), Some("TESTSUB000002"));
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&backup.dir.join("main-1.bin")), 0o400);
-        assert_eq!(mode(&backup.dir), 0o700);
+        let mode =
+            |p: &Path| icarus_core::platform::mode_of(&std::fs::metadata(p).unwrap()) & 0o777;
+        // (Windows knows only read-only or not)
+        let (file, folder) = if cfg!(unix) {
+            (0o400, 0o700)
+        } else {
+            (0o444, 0o644)
+        };
+        assert_eq!(mode(&backup.dir.join("main-1.bin")), file);
+        assert_eq!(mode(&backup.dir), folder);
         let out = d.0.join("out.bin");
         let sha = export_in(&lib, "spare-1", Part::Main, &out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), main);
@@ -960,7 +964,7 @@ mod tests {
         )
         .unwrap();
         let kept = lib.join("y/main-2.bin");
-        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        icarus_core::platform::set_mode(&kept, 0o600).unwrap();
         std::fs::write(&kept, flash(9, 1025)).unwrap();
         let st = load_in(&lib, "y").unwrap().status();
         assert!(!st.verified && st.why.unwrap().contains("damaged"));
@@ -1186,7 +1190,7 @@ mod tests {
         eeprom_import(&d, &lib, "k", &flash(11, 512));
         let man = lib.join("k/backup.toml");
         let before = std::fs::read(&man).unwrap();
-        std::fs::set_permissions(&man, std::fs::Permissions::from_mode(0o000)).unwrap();
+        icarus_core::platform::set_mode(&man, 0o000).unwrap();
         if std::fs::read(&man).is_ok() {
             return; // running with powers that ignore the mode: nothing to show
         }
@@ -1194,7 +1198,7 @@ mod tests {
             &lib,
             &req("k", vec![(Part::Main, d.file("m2.bin", &flash(3, 256)))]),
         );
-        std::fs::set_permissions(&man, std::fs::Permissions::from_mode(0o600)).unwrap();
+        icarus_core::platform::set_mode(&man, 0o600).unwrap();
         assert!(r.is_err());
         assert_eq!(std::fs::read(&man).unwrap(), before);
         assert!(!lib.join("k/main-3.bin").exists());

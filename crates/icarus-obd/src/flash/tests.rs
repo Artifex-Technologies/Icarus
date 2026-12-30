@@ -1110,6 +1110,7 @@ fn a_restore_onto_a_vehicle_needs_the_garage_vehicle_the_same_hardware_and_my_co
     assert!(why(restore_gate(&g, &yes)).contains("garage"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_backup_that_is_not_verified_or_not_whole_is_never_restored() {
     let v = vault("spare-1", Some("spare-1"), DONOR, PART, MCU);
