@@ -1,7 +1,7 @@
 //! A definition: what the numbers in a ROM mean. Each element names a place in the image (a table, a single value, or a flag
 //! bit), how its numbers are stored, and the formula from stored number to real unit. The same model is filled from a TunerPro
-//! `.xdf` (see `xdf`), an ASAM `.a2l` (see `a2l`) and an EcuFlash or RomRaider ROM definition (see `romxml`); `load`
-//! reads any of them.
+//! `.xdf` (see `xdf`), an ASAM `.a2l` (see `a2l`), an EcuFlash or RomRaider ROM definition (see `romxml`) and WinOLS's
+//! map list or script (see `winols`); `load` reads any of them.
 
 use crate::expr::{Expr, ExprError};
 use crate::rom::{Cell, Rom, RomError};
@@ -72,9 +72,13 @@ fn parse_in(
         Ok((crate::xdf::parse(t)?, vec![]))
     } else if crate::a2l::looks_like(t) {
         Ok((crate::a2l::parse(t)?, vec![]))
+    } else if crate::winols::looks_like(t) {
+        Ok((crate::winols::parse(t)?, vec![]))
     } else {
         Err(DefError::Bad(
-            "neither a TunerPro definition (.xdf), an ASAM one (.a2l) nor an EcuFlash or RomRaider one (.xml)"
+            "neither a TunerPro definition (.xdf), an ASAM one (.a2l), an EcuFlash or RomRaider one (.xml) nor a \
+             WinOLS map list (.csv, .json) or script. A WinOLS map pack (.kp) or a DAMOS file is not read: open it \
+             in WinOLS and use Project, Export CSV/JSON map list, with all columns"
                 .into(),
         ))
     }
@@ -129,17 +133,21 @@ pub enum Unchecked {
     /// An EcuFlash or RomRaider 3D table's order of values (a row at a time, or a column at a time with `swapxy`), read
     /// as public descriptions of the format give it.
     RomTableOrder,
+    /// A map from a WinOLS script or map list: the order of its values, and an exported list's column names, are not in
+    /// WinOLS's manual.
+    WinOls,
 }
 
 impl Unchecked {
     /// Every kind, for reading a name back (`from_name`).
-    pub const ALL: [Unchecked; 6] = [
+    pub const ALL: [Unchecked; 7] = [
         Unchecked::LinkedFormula,
         Unchecked::ValueOrder,
         Unchecked::FixedAxis,
         Unchecked::ImageBase,
         Unchecked::ImageStart,
         Unchecked::RomTableOrder,
+        Unchecked::WinOls,
     ];
 
     /// Its name in a file Icarus writes (an exported XDF keeps what an element rests on, ICA-148).
@@ -151,6 +159,7 @@ impl Unchecked {
             Unchecked::ImageBase => "ImageBase",
             Unchecked::ImageStart => "ImageStart",
             Unchecked::RomTableOrder => "RomTableOrder",
+            Unchecked::WinOls => "WinOls",
         }
     }
 
@@ -170,6 +179,8 @@ impl Unchecked {
             // checked against EcuFlash or RomRaider with a real image and its definition (ICA-147 built the reader;
             // the check is still mine to make)
             Unchecked::RomTableOrder => "ICA-147",
+            // one real map list compared with what WinOLS shows of it
+            Unchecked::WinOls => "ICA-311",
         }
     }
 
@@ -198,6 +209,10 @@ impl Unchecked {
             Unchecked::RomTableOrder => {
                 "the order of its values (a row at a time, or a column at a time with swapxy) is read as public \
                  descriptions of the EcuFlash and RomRaider format give it, not yet checked against either program"
+            }
+            Unchecked::WinOls => {
+                "it is read from a WinOLS map list or script as its maker's manual describes them, not yet compared \
+                 with what WinOLS shows"
             }
         }
     }

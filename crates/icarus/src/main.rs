@@ -65,8 +65,9 @@ macro_rules! say {
 
 const HELP: &str = "icarus: vehicle tuning, learning and diagnostics
 
-Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf, an ASAM .a2l or an EcuFlash or RomRaider .xml
-definition, whose bases are read from the same folder; a regular file of at most 256 MiB, so not a pipe such as
+Files (nothing is sent to a vehicle; DEF is a TunerPro .xdf, an ASAM .a2l, an EcuFlash or RomRaider .xml
+definition, whose bases are read from the same folder, or WinOLS's map list (Project, Export CSV/JSON map list, all
+columns) or script; a regular file of at most 256 MiB, so not a pipe such as
 <(...) or /dev/stdin):
   icarus def DEF [--find TEXT]               what a definition describes (with --find: the matching maps)
   icarus def export DEF --xdf OUT.xdf [--partial] [--force]
@@ -1169,7 +1170,7 @@ impl Args {
     }
 }
 
-/// A TunerPro (.xdf), ASAM (.a2l) or EcuFlash or RomRaider (.xml) definition.
+/// A TunerPro (.xdf), ASAM (.a2l), EcuFlash or RomRaider (.xml) or WinOLS (.csv, .json, script) definition.
 fn load_def(path: &str) -> Result<Definition, String> {
     let p =
         icarus_core::def::load(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;

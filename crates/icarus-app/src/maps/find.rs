@@ -290,7 +290,7 @@ pub(crate) enum Pick {
 }
 
 /// The files of the garage `lib`'s vehicle folders that fit a box: definitions (`.xdf`, `.a2l`, EcuFlash and RomRaider
-/// `.xml`) from each folder's Definitions, images from its OEM tunes and Custom tunes (the `.toml` files beside them left
+/// `.xml`, WinOLS's map list as `.csv` or `.json`) from each folder's Definitions, images from its OEM tunes and Custom tunes (the `.toml` files beside them left
 /// out), and for the box to compare with, images and versions (`.version.toml`). Each as "vehicle / folder / file" and
 /// its path, the vehicles in the garage's order.
 pub(crate) fn vehicle_files(lib: &Path, pick: Pick) -> Vec<(String, PathBuf)> {
@@ -309,6 +309,8 @@ pub(crate) fn vehicle_files(lib: &Path, pick: Pick) -> Vec<(String, PathBuf)> {
                         lower.ends_with(".xdf")
                             || lower.ends_with(".a2l")
                             || lower.ends_with(".xml")
+                            || lower.ends_with(".csv")
+                            || lower.ends_with(".json")
                     }
                     Pick::Image => !lower.ends_with(".toml"),
                     Pick::Compare => !lower.ends_with(".toml") || lower.ends_with(".version.toml"),
