@@ -577,7 +577,7 @@ const DATA_OPTIONS: [&str; 14] = [
 ];
 
 const GET_USAGE: &str =
-    "usage: icarus data get MAKE [MODEL] | --adapter A | --all [--dry-run] [--replace] (Subaru Forester; the make alone gets a set for the whole make; --all keeps every set of OBDb's for use without the internet)";
+    "usage: icarus data get MAKE [MODEL] [--dry-run] [--replace] | --adapter A [--dry-run] [--replace] | --all (Subaru Forester; the make alone gets a set for the whole make; --all keeps every set of OBDb's for use without the internet)";
 
 /// `icarus data get MAKE [MODEL]` or `icarus data get --adapter A`: OBDb's set for a make and model, or for the vehicle
 /// connected, from the internet (ICA-298, `obdb_get`), then imported as `icarus import obdb` does. Only the make and model

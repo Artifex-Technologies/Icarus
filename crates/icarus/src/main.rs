@@ -922,6 +922,7 @@ fn not_recorded(what: &str) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    dry_run_known(args)?;
     match args.first().map(String::as_str) {
         Some("def") => cmd_def(&args[1..]),
         Some("show") => cmd_show(&args[1..]),
@@ -972,6 +973,27 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some(other) => Err(format!("unknown command {other:?}\n\n{HELP}")),
     }
+}
+
+/// Refuses `--dry-run` with a command that has none (ICA-310), before it does anything: every command's options are read
+/// by one reader (`parse_args`), which took the flag anywhere, and a command that
+/// ignored it did the real thing.
+fn dry_run_known(args: &[String]) -> Result<(), String> {
+    let word = |i: usize| args.get(i).map_or("", String::as_str);
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let known = match (word(0), word(1)) {
+        ("set" | "import", _) => true,
+        // getting every set imports nothing: there is nothing to try
+        ("data", "get") => !has("--all"),
+        _ => false,
+    };
+    if !has("--dry-run") || known {
+        return Ok(());
+    }
+    Err(format!(
+        "icarus {} has no --dry-run: nothing was done",
+        word(0)
+    ))
 }
 
 /// What a guest run is said to have gone through in the action log (ICA-172), when its command reaches a vehicle: the
@@ -7305,6 +7327,35 @@ mod tests {
     <XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x20" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="3" /><MATH equation="X"><VAR id="X" /></MATH></XDFAXIS>
   </XDFTABLE>
 </XDFFORMAT>"#;
+
+    /// ICA-310: --dry-run is refused before anything runs where the command has none, and taken where it has.
+    #[test]
+    fn a_dry_run_is_never_ignored() {
+        let ask = |line: &str| {
+            let a: Vec<String> = line.split(' ').map(String::from).collect();
+            dry_run_known(&a)
+        };
+        for line in [
+            "obd clear --dry-run",
+            "version delete IMAGE.bin tune --dry-run",
+            "data remove subaru --dry-run",
+            "data get --all --dry-run",
+            "--dry-run",
+        ] {
+            assert!(
+                ask(line).is_err_and(|e| e.contains("nothing was done")),
+                "{line}"
+            );
+        }
+        for line in [
+            "set IMAGE.bin DEF NAME 5 --dry-run",
+            "import obdb FILE.json --dry-run",
+            "data get subaru --dry-run",
+            "obd clear",
+        ] {
+            assert!(ask(line).is_ok(), "{line}");
+        }
+    }
 
     /// ICA-146: `icarus set ... --axis x --col N` writes a shared stored axis once; a breakpoint that is not rising is
     /// refused and nothing is written.
