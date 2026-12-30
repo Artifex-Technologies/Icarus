@@ -3592,6 +3592,9 @@ impl App {
                         for (what, v) in &identity {
                             row(ui, what, v);
                         }
+                        if let Some(unit) = icarus_obd::headunit::of_identity(&identity) {
+                            row(ui, "head unit", &unit);
+                        }
                     });
                 // Advanced: what it did not give, each with the request and why (a refusal's words)
                 if adv && !m.notes.is_empty() {

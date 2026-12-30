@@ -59,6 +59,7 @@ pub mod garage;
 pub mod garage_move;
 pub mod gps;
 pub mod guest;
+pub mod headunit;
 pub mod health;
 pub mod history;
 pub mod ifacelock;

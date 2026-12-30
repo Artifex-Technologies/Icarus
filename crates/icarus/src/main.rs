@@ -595,6 +595,14 @@ Vehicles:
                                              odometer readings to confirm (a recording's; the vehicle's own with
                                              --adapter: A6 or its module-data set's). Read only, never changed
 
+Head units (nothing is sent to a vehicle):
+  icarus headunit [TEXT] [--vehicle \"2017 Toyota Tacoma 3.5L V6\"]
+                                             which head unit a model ID, software version, part number or update file's
+                                             name tells of, as its own version screen shows it: who made it, how it is
+                                             updated, whether owners have a tool for it, what to be careful of, each
+                                             with its source. --vehicle: the units its maker lists for it. Alone: every
+                                             unit Icarus knows. It is only named, never opened or changed
+
 Trouble codes:
   icarus dtc CODE... [--vehicle \"2017 Toyota Tacoma 3.5L V6\"] [--make toyota]
                                              what a code means, where to start, the parts usually involved, links to look
@@ -961,6 +969,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("doip") => doip::cmd_doip(&args[1..]),
         Some("vin") => cmd_vin(&args[1..]),
         Some("vehicles") => cmd_vehicles(),
+        Some("headunit") => cmd_headunit(&args[1..]),
         Some("dtc") => cmd_dtc(&args[1..]),
         Some("garage") => cmd_garage(&args[1..]),
         Some("bus") => cmd_bus(&args[1..]),
@@ -1168,6 +1177,55 @@ impl Args {
             .find(|o| o.0 == name)
             .map(|o| o.1.as_str())
     }
+}
+
+/// `icarus headunit [TEXT] [--vehicle "2017 Toyota Tacoma"]` (ICA-287): which head unit it is and what is known of it.
+fn cmd_headunit(rest: &[String]) -> Result<(), String> {
+    use icarus_obd::headunit;
+    let a = parse_args(rest, &["vehicle"])?;
+    let show = |name: &str, u: &headunit::Unit| {
+        println!("{name}");
+        for l in headunit::lines(u) {
+            println!("  {l}");
+        }
+        println!();
+    };
+    if a.pos.is_empty() && a.opt("vehicle").is_none() {
+        for u in headunit::units() {
+            println!("{}\n  {}", u.name, u.place);
+        }
+        println!("\nicarus headunit TEXT names one from what its screen says.");
+        return Ok(());
+    }
+    if !a.pos.is_empty() {
+        let text = a.pos.join(" ");
+        match headunit::identify(&text) {
+            Some(n) => show(
+                &match &n.level {
+                    Some(l) => format!("{} ({l})", n.unit.name),
+                    None => n.unit.name.clone(),
+                },
+                &n.unit,
+            ),
+            None => println!(
+                "\"{text}\" is not a head unit Icarus knows. icarus headunit alone lists those it does, and where each says \
+                 what it is.\n"
+            ),
+        }
+    }
+    if let Some(v) = a.opt("vehicle") {
+        let units = headunit::of_vehicle(v);
+        if units.is_empty() {
+            println!("Icarus knows of no head unit listed for \"{v}\" (year, make and model are needed).\n");
+        } else {
+            println!("Listed for \"{v}\" by its maker; it may have another one. Its own screen says which:\n");
+        }
+        for u in &units {
+            show(&u.name, u);
+        }
+    }
+    println!("{}", headunit::NEVER);
+    Ok(())
 }
 
 /// A TunerPro (.xdf), ASAM (.a2l), EcuFlash or RomRaider (.xml) or WinOLS (.csv, .json, script) definition.
@@ -3014,6 +3072,9 @@ fn module_lines(
     for (what, value) in identity {
         out.push(format!("     {what:<17} {value}"));
     }
+    if let Some(unit) = icarus_obd::headunit::of_identity(identity) {
+        out.push(format!("     {:<17} {unit}", "head unit"));
+    }
     // what it refused or did not answer, and why: as useful as what it gave when finding out what a vehicle speaks
     for (i, note) in s.notes.iter().enumerate() {
         out.push(format!(
@@ -3350,8 +3411,8 @@ fn asbuilt_set(
 fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     let [id] = args.pos.as_slice() else {
         return Err(
-            "usage: icarus obd module ID[.ADDRESS][/ANSWER_ID] [--discover] --adapter A (hex, e.g. 7B0, 713/77D, 750.40 or \
-             18DA30F1)"
+            "usage: icarus obd module ID[.ADDRESS][/ANSWER_ID] [--discover] --adapter A (hex, e.g. 7B0, 713/77D, 750.40, \
+             6F1.12 or 18DA30F1)"
                 .into(),
         );
     };
@@ -3382,9 +3443,9 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
         if let Some(why) = icarus_obd::doip::target_refused(tx as u16) {
             return Err(why);
         }
-    } else if let Some(why) = vehicles::request_id_refused(tx, &profiles()) {
+    } else if let Some(why) = icarus_obd::moddata::data_request_id_refused(tx, ext, &profiles()) {
         return Err(format!(
-            "{why} (module request IDs are 700-7F7, or 18DAxxF1 on 29-bit CAN)"
+            "{why} (module request IDs are 700-7F7, 18DAxxF1 on 29-bit CAN, or 6F1.12 with a BMW module's address)"
         ));
     }
     let m = vehicles::ModuleAddr {
