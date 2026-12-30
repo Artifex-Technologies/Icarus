@@ -153,6 +153,7 @@ impl Maps {
             );
             m.only_last_log &= m.last_log.is_some();
             m.look.def_gen += 1;
+            m.copy = super::copy::CopyFrom::offering(m.cmp_path.trim());
             m.def = Some(p.definition);
             m.rom = Some(Rom::new(bin));
             m.load_guard();

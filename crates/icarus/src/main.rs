@@ -101,6 +101,14 @@ definition, whose bases are read from the same folder; a regular file of at most
                                              the values in a tab-separated file with axes (as show --tsv writes it), put
                                              where its axes say; axes that are not the table's are refused, and so is a
                                              file whose first field (its unit) is empty for a map shown in mph, °F...
+  icarus set IMAGE.bin DEF NAME --from-image OTHER.bin [--from-def DEF2] [--from-map NAME2] [--rows A-B --cols C-D]
+                                             the same map copied from another image or a .version.toml: another tune, or
+                                             another version of the computer (--from-def when its addresses differ,
+                                             --from-map when the map has another name there). Same breakpoints: cell for
+                                             cell; others: theirs read at mine, or with --with-axes their breakpoints
+                                             written too. Held at the edge outside their range and at the limit past what
+                                             a cell takes, each marked with both numbers; other units are refused.
+                                             --dry-run (with any set) shows it and writes nothing
   icarus find IMAGE.bin VALUES... [--cell u8|u16|u32] [--be|--le] [--tolerance N]
                                              where a run of numbers (decimal or 0x hex) sits in an image, as cells of
                                              that size (u16 and u32 in both byte orders unless one is asked for), each
@@ -1083,6 +1091,7 @@ fn parse_args_with(a: &[String], with_value: &[&str], flags: &[&str]) -> Result<
             "--charger",
             "--stand",
             "--emissions-ok",
+            "--with-axes",
         ]
         .contains(&a[i].as_str())
             || flags.contains(&a[i].as_str())
@@ -1574,6 +1583,9 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
             "scale",
             "interpolate",
             "from",
+            "from-image",
+            "from-def",
+            "from-map",
             "axis",
             "reason",
         ],
@@ -1581,7 +1593,7 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
     let (image, defp, name, value) = match args.pos.as_slice() {
         [image, defp, name] => (image, defp, name, None),
         [image, defp, name, value] => (image, defp, name, Some(value)),
-        _ => return Err("usage: icarus set IMAGE.bin DEF.xdf|.a2l NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]\n       icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane\n       icarus set IMAGE.bin DEF NAME --from FILE.tsv\n       icarus set IMAGE.bin DEF NAME VALUE --axis x|y --col N [--out NEW.bin | --version NAME]   (a table's stored breakpoint)".into()),
+        _ => return Err("usage: icarus set IMAGE.bin DEF.xdf|.a2l NAME VALUE [--row R --col C] [--out NEW.bin | --version NAME [--note TEXT]] [--checksums FILE]\n       icarus set IMAGE.bin DEF NAME [VALUE] [--rows A-B --cols C-D] --add N | --scale P% | --smooth | --interpolate h|v|plane\n       icarus set IMAGE.bin DEF NAME --from FILE.tsv\n       icarus set IMAGE.bin DEF NAME --from-image OTHER.bin [--from-def DEF2] [--from-map NAME2] [--with-axes] [--dry-run]\n       icarus set IMAGE.bin DEF NAME VALUE --axis x|y --col N [--out NEW.bin | --version NAME]   (a table's stored breakpoint)".into()),
     };
     if args.opt("version").is_some() && args.opt("out").is_some() {
         return Err("--version keeps the change as a version (stock stays as it is); --out writes an image: one or the other".into());
@@ -1605,6 +1617,20 @@ fn cmd_set(a: &[String]) -> Result<(), String> {
         icarus_core::moddata::units::us_customary(),
     );
     let op = block_op(&args, value, &sh, data)?;
+    if let Some(other) = args.opt("from-image") {
+        if value.is_some() || op.is_some() || args.opt("from").is_some() {
+            return Err("--from-image copies the other image's map: no VALUE, --from or other operation with it".into());
+        }
+        if !copy_from_image(&def, &mut rom, e, &args, other, &sh)? {
+            return Ok(());
+        }
+        return keep_edit(&rom, &def, defp, &specs, image, &args);
+    }
+    for k in ["from-def", "from-map", "with-axes"] {
+        if args.opt(k).is_some() {
+            return Err(format!("--{k} goes with --from-image OTHER.bin"));
+        }
+    }
     if args.opt("from").is_some() && value.is_some() {
         return Err("--from puts the file's values where its axes say: no VALUE with it".into());
     }
@@ -1790,6 +1816,111 @@ fn set_block(
         println!("Nothing changed: no file written.");
     }
     Ok(!changes.is_empty())
+}
+
+/// `icarus set --from-image` (ICA-280): the map `e` copied from the image (or version) `other`, read with my definition
+/// or its own (`--from-def`), under its own name there (`--from-map`). Every cell that changes or is marked is said.
+/// False when nothing changes.
+fn copy_from_image(
+    def: &Definition,
+    rom: &mut Rom,
+    e: &icarus_core::def::Element,
+    args: &Args,
+    other: &str,
+    sh: &Shown,
+) -> Result<bool, String> {
+    let (Kind::Table(icarus_core::def::Table { z: d, .. }), true) = (
+        &e.kind,
+        args.opt("row").is_none() && args.opt("col").is_none(),
+    ) else {
+        return Err(
+            "--from-image copies a table, or the block of it --rows A-B and --cols C-D choose"
+                .into(),
+        );
+    };
+    let path = std::path::Path::new(other);
+    icarus_obd::backup::refuse_secret(path)?;
+    let own = args.opt("from-def").map(load_def).transpose()?;
+    let their_def = own.as_ref().unwrap_or(def);
+    let theirs = Rom::new(if icarus_core::version::is_version_file(path) {
+        icarus_core::version::load(path)?.apply(rom.original())?
+    } else {
+        load_image(other, Some(their_def))?
+    });
+    let element = their_def
+        .element(args.opt("from-map").unwrap_or(&e.title))
+        .map_err(|x| format!("in the other image: {x}"))?;
+    let some = args.opt("rows").is_some() || args.opt("cols").is_some();
+    let block = some.then(|| block_arg(args, d)).transpose()?;
+    let from = icarus_core::copymap::From {
+        def: their_def,
+        rom: &theirs,
+        element,
+    };
+    let plan = def
+        .copy_plan(rom, e, from, block, args.opt("with-axes").is_some())
+        .map_err(|x| format!("not copied: {x}"))?;
+    println!(
+        "{}, from \"{}\" in {other}: {}",
+        e.title,
+        element.title,
+        plan.summary()
+    );
+    for a in &plan.axes {
+        let list = |v: &[f64]| {
+            v.iter()
+                .map(|n| icarus_core::def::said_num(*n, 0))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        println!(
+            "  {} breakpoints: {} -> {}",
+            a.side.name(),
+            list(&a.mine),
+            list(&a.result)
+        );
+    }
+    let said = |v: f64| {
+        if sh.converts() {
+            sh.both(v, d.decimals)
+        } else {
+            format!("{} {}", fmt_num(v, d.decimals), d.units)
+                .trim_end()
+                .to_string()
+        }
+    };
+    for (r, row) in plan.cells.iter().enumerate() {
+        for (c, x) in row.iter().enumerate() {
+            if x.result == x.mine && !x.held && !x.limited {
+                continue;
+            }
+            let mut marks = String::new();
+            if x.held {
+                marks += "  (outside their range: the value at its edge)";
+            }
+            if x.limited {
+                marks += &format!(
+                    "  (theirs is {}: past what this table takes, held at {})",
+                    said(x.theirs),
+                    said(x.result)
+                );
+            }
+            println!(
+                "  [{}, {}]: {} -> {}{marks}",
+                plan.block.top + r,
+                plan.block.left + c,
+                said(x.mine),
+                said(x.result)
+            );
+        }
+    }
+    def.copy_map(rom, e, &plan)
+        .map_err(|x| format!("not copied: {x}"))?;
+    let changed = rom.bytes() != rom.original();
+    if !changed {
+        println!("Nothing changed: no file written.");
+    }
+    Ok(changed)
 }
 
 /// What a save from the command found about the guard rails (`guard_report`).
@@ -1996,6 +2127,10 @@ fn keep_edit(
     image: &str,
     args: &Args,
 ) -> Result<(), String> {
+    if args.opt("dry-run").is_some() {
+        println!("Dry run: nothing written.");
+        return Ok(());
+    }
     // ICA-58: the change kept as a version of the image (a small file of what changed against stock), not as an image
     if let Some(vname) = args.opt("version") {
         let g = guard_report(rom, Some(def), Some(defp), args, "a version")?;

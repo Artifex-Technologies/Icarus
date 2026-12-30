@@ -234,3 +234,93 @@ fn a_single_cell_is_refused_what_it_cannot_hold() {
         0.85f32.to_be_bytes()
     );
 }
+
+/// ICA-280: Spark copied from another image whose columns are at 2000, 4000 and 6000 rpm (mine 1000, 2000, 4000), its
+/// values 20 30 40 / 30 40 50 / 40 50 120 deg. Read at mine: 1000 is below theirs and takes the value at 2000, marked;
+/// 2000 and 4000 read exactly theirs. With its axes: theirs as they are. A dry run writes nothing, for a copy and for a
+/// plain value.
+#[test]
+fn a_map_is_copied_from_another_image() {
+    let h = Home::new("copy");
+    let mut other = std::fs::read(h.path("stock.bin")).unwrap();
+    other[..3].copy_from_slice(&[20, 40, 60]);
+    other[0x10..0x19].copy_from_slice(&[40, 60, 80, 60, 80, 100, 80, 100, 240]);
+    let from = h.path("other.bin");
+    std::fs::write(&from, &other).unwrap();
+
+    assert_eq!(
+        h.set("at-mine.bin", &["--from-image", &from]),
+        [40, 40, 60, 60, 60, 80, 80, 80, 100]
+    );
+    assert_eq!(
+        h.set(
+            "some.bin",
+            &["--from-image", &from, "--rows", "0", "--cols", "1-2"]
+        ),
+        [20, 40, 60, 30, 50, 70, 40, 60, 100]
+    );
+    let all = h.set("axes.bin", &["--from-image", &from, "--with-axes"]);
+    assert_eq!(all[..], other[0x10..0x19]);
+    assert_eq!(std::fs::read(h.path("axes.bin")).unwrap(), other);
+
+    let (img, def, out) = (h.path("stock.bin"), h.path("test.xdf"), h.path("dry.bin"));
+    for ask in [&["--from-image", from.as_str()][..], &["--add", "1"]] {
+        let mut a = vec!["set", &img, &def, "Spark", "--out", &out, "--dry-run"];
+        a.extend(ask);
+        let (ok, said, err) = h.run(&a);
+        assert!(
+            ok && said.contains("Dry run: nothing written"),
+            "{said}{err}"
+        );
+        assert!(!Path::new(&out).exists());
+        if ask[0] == "--from-image" {
+            assert!(said.contains("3 outside their range"), "{said}");
+            assert!(
+                said.contains("[0, 0]: 10.0 deg -> 20.0 deg  (outside their range"),
+                "{said}"
+            );
+        }
+    }
+}
+
+/// ICA-280: a value past my table's limit is held there with both numbers said, read through the other version's own
+/// definition, where the map has another name; another unit is refused, and so are options that do not go together.
+#[test]
+fn a_copy_past_the_limit_says_both_numbers_and_other_units_are_refused() {
+    let h = Home::new("copylimit");
+    let mut other = std::fs::read(h.path("stock.bin")).unwrap();
+    other[0x18] = 140;
+    let from = h.path("other.bin");
+    std::fs::write(&from, &other).unwrap();
+    let limited = DEF.replace("<units>deg</units>", "<units>deg</units><max>60</max>");
+    let theirs = h.path("theirs.xdf");
+    std::fs::write(&theirs, DEF.replace("<title>Spark", "<title>Ignition")).unwrap();
+    std::fs::write(h.path("test.xdf"), limited).unwrap();
+    let ask = [
+        "--from-image",
+        from.as_str(),
+        "--from-def",
+        &theirs,
+        "--from-map",
+        "Ignition",
+    ];
+    let mut want = MAP;
+    want[8] = 120;
+    assert_eq!(h.set("held.bin", &ask), want);
+    let (img, def) = (h.path("stock.bin"), h.path("test.xdf"));
+    let mut a = vec!["set", &img, &def, "Spark", "--dry-run"];
+    a.extend(ask);
+    let (ok, said, _) = h.run(&a);
+    assert!(
+        ok && said.contains("theirs is 70.0 deg: past what this table takes, held at 60.0 deg"),
+        "{said}"
+    );
+
+    std::fs::write(&theirs, DEF.replace("<units>deg", "<units>ms")).unwrap();
+    let e = h.refused("no.bin", &["--from-image", &from, "--from-def", &theirs]);
+    assert!(e.contains("not the same unit"), "{e}");
+    let e = h.refused("no.bin", &["--from-image", &from, "--add", "1"]);
+    assert!(e.contains("no VALUE"), "{e}");
+    let e = h.refused("no.bin", &["--add", "1", "--with-axes"]);
+    assert!(e.contains("--from-image"), "{e}");
+}

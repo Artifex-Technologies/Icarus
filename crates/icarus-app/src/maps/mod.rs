@@ -1,8 +1,9 @@
 //! The Maps page: a definition and an image opened (with a second image or a version to compare), the list of maps, a
 //! map's cells, 2D graph or 3D surface (`table.rs`, `surface.rs`), editing a cell or a rectangle of them with the
 //! buttons and keys, and the edit history (`edit.rs`, ICA-137), opening the files (`load.rs`), the image's versions
-//! (`versions.rs`), and finding maps: the category tree, the search, the filters and favorites (`find.rs`, ICA-138).
+//! (`versions.rs`), copying a map from another image (`copy.rs`, ICA-280), and finding maps: the category tree, the search, the filters and favorites (`find.rs`, ICA-138).
 
+mod copy;
 mod edit;
 mod find;
 mod guard;
@@ -109,6 +110,8 @@ pub(crate) struct Maps {
     hex: hex::HexView,
     /// Emissions classification, the sidecar's soft limits, verification and the Review (ICA-135, ICA-140).
     guard: guard::GuardState,
+    /// Copying the map shown from another image (ICA-280).
+    copy: copy::CopyFrom,
 }
 
 /// The image's edits as the page shows them: the byte ranges changed and how many maps they touch, as of the edit
@@ -245,6 +248,7 @@ impl Maps {
             warnings: Vec::new(),
             hex: hex::HexView::new(),
             guard: guard::GuardState::default(),
+            copy: copy::CopyFrom::default(),
         }
     }
 
@@ -659,6 +663,7 @@ impl Maps {
             edited,
             box_units,
             guard,
+            copy,
             ..
         } = self;
         let (Some(def), Some(rom_mut)) = (def.as_ref(), rom.as_mut()) else {
@@ -1054,6 +1059,18 @@ impl Maps {
                     us,
                 );
                 edit::axis_bar(ui, def, e, look, &mut edit, us);
+                copy::panel(
+                    ui,
+                    pal,
+                    def,
+                    rom,
+                    (i, e),
+                    cell.map(|a| Block::new(a, sel_end.unwrap_or(a))),
+                    history.revision(),
+                    copy,
+                    &mut edit,
+                    us,
+                );
                 element_view(
                     ui,
                     pal,
@@ -1219,6 +1236,16 @@ impl Maps {
                     })
                     .map_err(|x| format!("Not pasted: {x}")),
                 _ => Ok(String::new()),
+            },
+            MapEdit::CopyMap(plan, what) => match e {
+                Some(e) => history
+                    .record(def, rom, Some(e), &what, &time, |rom| {
+                        def.copy_map(rom, e, &plan)?;
+                        guard::soft_check(def, rom, e, guard, plan.block)
+                    })
+                    .map(|_| format!("\"{}\" {what}: {}", e.title, plan.summary()))
+                    .map_err(|x| format!("Not copied: {x}")),
+                None => Ok(String::new()),
             },
             MapEdit::MapToStock => match e.and_then(data_of).and_then(|d| def.span(d)) {
                 Some(r) => kept(history.record(def, rom, e, "back to stock", &time, |rom| {
