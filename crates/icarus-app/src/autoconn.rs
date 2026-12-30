@@ -466,6 +466,8 @@ mod tests {
     /// speed, named by what it says it is and written by its stable `/dev/serial/by-id/...` name where it has one: sure
     /// only when its product string names an OBD adapter (the OBDLink EX's manufacturer string is "ScanTool.net LLC",
     /// which names none: the product decides); a tuner is none.
+    // Linux only: its USB folders have a colon in their names
+    #[cfg(unix)]
     #[test]
     fn usb_adapters_are_the_obd_cables_plugged_in() {
         let root = icarus_obd::TestDir::new("app-usb");

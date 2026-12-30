@@ -8930,7 +8930,7 @@ mod guest_window {
     #[test]
     fn the_windows_own_writers_keep_nothing_under_the_guest_switch() {
         let home = TestHome::new("guest-window");
-        let vehicles = home.dir.join("Documents/Icarus/Vehicles");
+        let vehicles = icarus_obd::folders::documents_in(&home.dir).join("Vehicles");
         let (mut app, worker) = window();
         until(&mut app, "the connection at start", |a| a.link == Link::On);
         assert!(!app.guest && !icarus_obd::guest::on());
