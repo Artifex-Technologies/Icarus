@@ -278,9 +278,7 @@ const AIRBAG_ACRONYMS: &[&str] = &[
 /// - Stellantis 18DAC0F1, answering from 18DAF1C0: the "srs" entry of the Jeep Cherokee in opendbc's car fingerprints
 ///   (github.com/commaai/opendbc).
 ///
-/// 744 is not on this list but on `SHARED_CAN`. GM's 247 is a lead no independent public source has confirmed yet, so it is
-/// not listed: on that make, whose profile names no airbag module, a module of unknown kind gets identity only instead
-/// (`moddata::Gates::unknown_kind`, `clear::refused_on`).
+/// 744 and GM's 247 are not on this list but on `SHARED_CAN`.
 const SRS_CAN: &[(u32, u32)] = &[
     (0x780, 0x788),
     (0x781, 0x789),
@@ -295,9 +293,12 @@ const SRS_CAN: &[(u32, u32)] = &[
 /// Request IDs that are the airbag module's on some makes and another module's on others: 744 is the airbag module on
 /// Chrysler, Dodge, Jeep and Ram (nine cars in opendbc's fingerprints, answering from 4C4) and on Peugeot and Citroen
 /// (ludwig-v/arduino-psa-diag, answering from 644), and the climate control on a Nissan Leaf (answering from 764).
-/// Fenced by request ID on the makes whose profile names it an airbag module, and wherever the make is not known; by those
-/// two answer IDs on every make (`moddata::Gates`).
-pub(crate) const SHARED_CAN: &[u32] = &[0x744];
+/// 247 is GM's sensing and diagnostic module, answering from 647 (a public GMLAN header, github.com/mattatcha/gmlan, and the
+/// readme of github.com/launchBuilt/launch-built-tuned-trial, which names the SDM there); BMW's module 47 answers from 647 too, so it is not on the
+/// list for every make.
+/// Fenced by request ID on the makes whose profile names it an airbag module, and wherever the make is not known; by their
+/// answer IDs on every make (`moddata::Gates`).
+pub(crate) const SHARED_CAN: &[u32] = &[0x744, 0x247];
 /// Pairs of the airbag list that are another module's on some makes: 7D2 is Hyundai's and Kia's airbag module and Toyota's
 /// hybrid computer (opendbc's Toyota firmware queries, where the airbag module is 780). Data reads go there only on a make
 /// whose own profile names that other module, with the vehicle's make known (`moddata::Gates`); nothing that writes, tests
