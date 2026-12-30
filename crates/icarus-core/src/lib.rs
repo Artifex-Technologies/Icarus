@@ -25,6 +25,7 @@ pub mod table;
 pub mod tasks;
 pub mod tires;
 pub mod version;
+pub mod winols;
 pub mod xdf;
 
 /// A test's own scratch folder in the system's temporary folder, made empty when made and removed when dropped (so a

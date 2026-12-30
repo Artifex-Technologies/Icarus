@@ -170,10 +170,16 @@ tune that changes it shows every map that uses it as changed. Formulas that use 
 element that is missing or not a single value, are left out with the reason; a cell whose formula no longer depends on the
 stored number (a linked value of 0 in `X*Y`) is refused.
 
+**From WinOLS.** Icarus reads the map list WinOLS exports (Project, Export CSV/JSON map list; pick all columns) and a WinOLS
+script (`begin_insert_map`), as a definition like any other. Its map pack (`.kp`) and DAMOS files (`.dam`) have no public
+description, so Icarus does not read them: WinOLS opens both and exports the list. The list holds no map data, only where each
+map is, so it needs the image it was made for; a map that uses what the manual does not explain (a reciprocal, an inverted
+map, a mirrored axis) is left out by name.
+
 **Edits refused while a check is open.** A value shown wrong would be stored wrong, so an element whose reading rests on
 something not yet checked against the program its format comes from is shown but not edited: `icarus set` and the Maps
 page (Set, - and +, a switch, and every edit of many cells: the whole edit, nothing written) refuse it, saying why and
-naming the check. Three such checks are open:
+naming the check. Four such checks are open:
 
 - **ICA-54**, an XDF element whose values come from a formula that uses another value (a `VAR` of type `link` or
   `address`): its own values, one of its stored axes, or a linked axis whose element has such a formula. I have not yet
@@ -186,6 +192,8 @@ naming the check. Three such checks are open:
 - **ICA-147**, an EcuFlash or RomRaider 3D map of more than one row and column: the order of its values (a row at a
   time, or a column at a time with `swapxy`) is read as public descriptions of the format give it. I have not yet
   compared it with EcuFlash or RomRaider on a real image.
+- **ICA-311**, any map from a WinOLS map list or script: its maker's manual gives neither the order of a map's values nor
+  an example of the list. I have not yet compared one with what WinOLS shows.
 
 An XDF element with neither (a value whose formula is in X alone, even one another formula uses) is edited as before. A
 check is lifted by listing it in `icarus_core::def::CHECKS_DONE`.

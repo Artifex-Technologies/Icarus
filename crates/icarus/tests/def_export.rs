@@ -292,3 +292,47 @@ fn show_set_and_export_read_an_ecuflash_definition() {
         ECUFLASH_BASE
     );
 }
+
+/// ICA-285 through the command: a WinOLS map list is read by `def` and `show`, and a value of it is not set while the
+/// check of its order (ICA-311) is open.
+#[test]
+fn a_winols_map_list_is_shown_and_not_edited() {
+    let dir = icarus_obd::TestDir::new("winols");
+    let (list, image) = (dir.join("maps.csv"), dir.join("image.bin"));
+    std::fs::write(
+        &list,
+        "Name;Typ;DataOrg;Spalten;Zeilen;Feldwerte.Faktor;Feldwerte.StartAddr\nMade-up curve;eEindim;eByte;3;1;0,5;4\n",
+    )
+    .unwrap();
+    std::fs::write(&image, [0u8, 0, 0, 0, 20, 40, 60, 0]).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_icarus"))
+            .args(args)
+            .env("HOME", &*dir)
+            .output()
+            .unwrap()
+    };
+    let (list, image) = (list.to_str().unwrap(), image.to_str().unwrap());
+    let shown = run(&["show", image, list, "Made-up curve"]);
+    let text = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.status.success() && text.contains("30"), "{text}");
+    let before = std::fs::read(image).unwrap();
+    let out = dir.join("out.bin");
+    let set = run(&[
+        "set",
+        image,
+        list,
+        "Made-up curve",
+        "12",
+        "--row",
+        "0",
+        "--col",
+        "0",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let err = String::from_utf8_lossy(&set.stderr).into_owned();
+    assert!(!set.status.success() && err.contains("ICA-311"), "{err}");
+    assert_eq!(std::fs::read(image).unwrap(), before);
+    assert!(!out.exists());
+}

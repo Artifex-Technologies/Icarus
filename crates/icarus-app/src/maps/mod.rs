@@ -563,7 +563,7 @@ impl Maps {
             .num_columns(3)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
-                let name = ui.label("Definition (.xdf, .a2l, .xml)");
+                let name = ui.label("Definition (.xdf, .a2l, .xml, WinOLS .csv)");
                 ui.add(egui::TextEdit::singleline(&mut self.def_path).desired_width(520.0))
                     .labelled_by(name.id);
                 toggle(ui, "Definitions...", Pick::Definition);
