@@ -5294,16 +5294,16 @@ mod tests {
    1.200       6F1  EF 03 22 40 03 00 00 00
    1.210       612  F1 04 62 40 03 07 00 00
 ";
-        // GM: 241 and 242 read, answered on 641 and 642
+        // GM: 241 and 24A read, answered on 641 and 64A
         let gm = "\
    0.100       241  03 22 00 0C 00 00 00 00
    0.110       641  05 62 00 0C 1A F8 00 00
-   0.200       242  03 22 19 40 00 00 00 00
-   0.210       642  04 62 19 40 05 00 00 00
+   0.200       24A  03 22 19 40 00 00 00 00
+   0.210       64A  04 62 19 40 05 00 00 00
 ";
         for (make, log, want) in [
             ("bmw", bmw, ["6F1.12", "6F1.18"]),
-            ("gm", gm, ["241", "242"]),
+            ("gm", gm, ["241", "24A"]),
         ] {
             let o = Options {
                 file_name: format!("{make}.log"),
@@ -5323,7 +5323,7 @@ mod tests {
                     imp.left_out
                 );
             }
-            // GM's profile names no airbag module, so a module of unknown kind gets no request: refused for that, and not for
+            // GM's profile names the airbag module of some models only, so a module of unknown kind gets no request: refused for that, and not for
             // its ID. BMW's names the engine and the transmission, which keep theirs (ICA-305)
             let mut gated = imp.clone();
             gate_imported(&mut gated, &profiles);
