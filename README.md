@@ -1711,7 +1711,8 @@ bytes are edited, and the warnings: the maps in the definition not edited while 
 size than the definition's, a sidecar that did not read (a checksum description that lists none counts as unknown).
 
 A save for a module (checksums known) needs the Review first: every changed map from old to new with the percent, the
-maps classified as emissions equipment marked, and whether the definition's limits are verified (by hash, from the Review);
+maps classified as emissions equipment marked, a changed cell that sticks out from the ones around it named (a typing slip;
+the map shows it with a "?" and an amber edge, and nothing stops me keeping it), and whether the definition's limits are verified (by hash, from the Review);
 its note is kept in the version file. A definition's sidecar can add a warning band per map (crossing it needs a typed
 reason), a level, a live-value name and plain-word help, and only ever narrows the definition's limits.
 
