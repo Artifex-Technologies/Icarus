@@ -301,6 +301,24 @@ pub(crate) fn element_view(
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
                     (a.min(*x), b.max(*x))
                 });
+            // the edits that stick out from their neighbors (ICA-281), against the stock this map was read with
+            let odd = if cmp.is_none() && !rom.changes().is_empty() {
+                let key = (t as *const _ as usize, us, stock_key.0);
+                let stock = match &look.ghost {
+                    Some((k, z)) if *k == key => z.clone(),
+                    _ => {
+                        let stock = Rom::new(rom.original().to_vec());
+                        let z = Rc::new(mapunits::table(def, &stock, t, us).ok().map(|o| o.z));
+                        look.ghost = Some((key, z.clone()));
+                        z
+                    }
+                };
+                (*stock)
+                    .as_ref()
+                    .map_or(vec![], |s| icarus_core::review::odd_cells(s, &v.z))
+            } else {
+                vec![]
+            };
             egui::ScrollArea::both()
                 .id_salt("table")
                 .auto_shrink([false, false])
@@ -342,6 +360,7 @@ pub(crate) fn element_view(
                                                 != rom.read_original(at, t.z.cell).ok()
                                         });
                                     let flagged = overlay.as_ref().map(|o| &o.shown.notes[r][c]);
+                                    let is_odd = odd.contains(&(r, c));
                                     let chosen = *cell == Some((r, c));
                                     let in_block = chosen_block.is_some_and(|b| b.contains((r, c)));
                                     let frame = egui::Frame::new()
@@ -365,6 +384,8 @@ pub(crate) fn element_view(
                                             Stroke::new(2.0, Color32::from_white_alpha(170))
                                         } else if flagged.is_some_and(|f| !f.is_empty()) {
                                             Stroke::new(2.0, pal.red)
+                                        } else if is_odd {
+                                            Stroke::new(3.0, pal.amber)
                                         } else if edited {
                                             Stroke::new(2.0, pal.accent)
                                         } else if other.is_some() {
@@ -401,6 +422,9 @@ pub(crate) fn element_view(
                                             if look.trace.now() == Some((r, c)) {
                                                 text.push_str("\n\u{2022} live");
                                             }
+                                            if is_odd {
+                                                text.push_str(" ?");
+                                            }
                                             if let Some(o) = &overlay {
                                                 text.push_str(&format!(
                                                     "\n{} pts",
@@ -430,6 +454,13 @@ pub(crate) fn element_view(
                                     let resp = match flagged.filter(|f| !f.is_empty()) {
                                         Some(f) => resp.on_hover_text(f.join("\n")),
                                         None => resp,
+                                    };
+                                    let resp = if is_odd {
+                                        resp.on_hover_text(
+                                            "Sticks out from the cells around it: is it what you meant?",
+                                        )
+                                    } else {
+                                        resp
                                     };
                                     if let (Some(x), None) = (change, other) {
                                         let _ = resp.on_hover_text(format!(

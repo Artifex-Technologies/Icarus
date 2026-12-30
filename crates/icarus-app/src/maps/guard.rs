@@ -340,17 +340,24 @@ pub(crate) fn review_ui(
             egui::CollapsingHeader::new(head)
                 .id_salt(("review", m.title.as_str()))
                 .show(ui, |ui| {
-                    for c in m.cells.iter().take(64) {
+                    // (those that stick out first, so the limit below never hides one)
+                    let (odd, rest): (Vec<_>, Vec<_>) = m.cells.iter().partition(|c| c.odd);
+                    for c in odd.into_iter().chain(rest).take(64) {
                         let pct = c.percent.map_or(String::new(), |p| format!(" ({p:+.1}%)"));
+                        let (note, color) = if c.odd {
+                            ("; sticks out from the cells around it", pal.amber)
+                        } else {
+                            ("", pal.text)
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "row {} column {}: {} to {} {}{pct}",
-                                c.row + 1,
-                                c.col + 1,
+                                "{}: {} to {} {}{pct}{note}",
+                                c.place(),
                                 icarus_core::def::fmt_num(c.old, m.decimals),
                                 icarus_core::def::fmt_num(c.new, m.decimals),
                                 m.units
                             ))
+                            .color(color)
                             .small(),
                         );
                     }

@@ -1954,7 +1954,8 @@ definition itself, a recipe (`kind = "recipe"`) for the family of ECUs the defin
   so for an unverified one; no Task uses it.
 - **Review.** A save for a module (checksums known) is possible only after the Review has been shown for the edits as
   they are: every changed map, old to new and percent (`review::build`, from `Rom::changes`), emissions-classified maps
-  marked, a note kept in the version file with the Review's lines. The Review is built once per change of the edits (not
+  marked, changed cells that stick out from their neighbors named (`review::odd_cells`, ICA-281: outside the neighbors'
+  range by more than twice that range and a twentieth of the map's), a note kept in the version file with the Review's lines. The Review is built once per change of the edits (not
   every frame). A soft-limit reason is used up by the edit it covered; crossings are worked out again from the image after
   any change (hex edit, undo, redo), so one whose bytes were put back is dropped and one made outside the cell box says
   no reason was typed. "Shown" means on screen for a frame at least.
