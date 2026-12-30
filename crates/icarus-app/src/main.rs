@@ -2,6 +2,9 @@
 //! as dealer tools show them), live values with graphs, actuator tests, module settings, learning from another tool, the
 //! bus, and maps from an image and a definition (with what a tune changed). Yggdrasil's look (yggdrasil-ui).
 
+// a released window on Windows opens no console beside it
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod autoconn;
 mod cards;
 mod channels;
@@ -3288,7 +3291,7 @@ impl App {
                 }
                 if let Some(p) = &self.last_report {
                     if ui.button("Open the last one").on_hover_text(p).clicked() {
-                        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                        open_file(p);
                     }
                 }
             });
@@ -5927,7 +5930,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&name).monospace());
                         if ui.small_button("Open").clicked() {
-                            let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                            open_file(p);
                         }
                         if sarina
                             && ui
@@ -6175,7 +6178,7 @@ impl App {
         }
         match action {
             Some(("open", p, _)) => {
-                let _ = std::process::Command::new("xdg-open").arg(&p).spawn();
+                open_file(&p);
             }
             Some((kind @ ("lock" | "unlock"), _, vin)) => {
                 let vin = vin.display().to_string();
@@ -7677,6 +7680,16 @@ impl LearnSetting {
     }
 }
 
+/// Opens a file or folder of mine with the program this computer has for it.
+fn open_file(path: impl AsRef<std::ffi::OsStr>) {
+    let with = if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(with).arg(path).spawn();
+}
+
 fn main() -> eframe::Result {
     icarus_obd::backup::install_guard();
     icarus_obd::ifacelock::set_purpose("the Icarus window");
@@ -8917,7 +8930,7 @@ mod guest_window {
     #[test]
     fn the_windows_own_writers_keep_nothing_under_the_guest_switch() {
         let home = TestHome::new("guest-window");
-        let vehicles = home.dir.join("Documents/Icarus/Vehicles");
+        let vehicles = icarus_obd::folders::documents_in(&home.dir).join("Vehicles");
         let (mut app, worker) = window();
         until(&mut app, "the connection at start", |a| a.link == Link::On);
         assert!(!app.guest && !icarus_obd::guest::on());
@@ -9778,6 +9791,7 @@ mod adapter_choice {
     /// ICA-234: the GPS source and "with GPS positions" are kept and a window opened later starts with them; the GPS
     /// source's port is never offered or taken as an OBD adapter, also when it is named through a symlink.
     #[test]
+    #[cfg(unix)]
     fn the_gps_setting_is_kept_and_its_port_is_no_adapter() {
         let home = TestHome::new("ica234-gps");
         let port = home.dir.join("ttyUSB9");
@@ -9890,6 +9904,7 @@ mod adapter_choice {
         end(app, worker, home);
     }
 
+    #[cfg(unix)]
     /// A port and a link to it (as udev's `/dev/serial/by-id/...` is), both in the test's own home.
     fn port_and_link(home: &TestHome, port: &str, link: &str) -> (String, String) {
         let p = home.dir.join(port);
@@ -9906,6 +9921,7 @@ mod adapter_choice {
     /// The third review's regression: a listen-only device is never talked through by its link. Its listen entry by
     /// port and its candidate by link: not offered, and the worker refuses a connection to it with nothing opened; the
     /// reverse (an entry by link, an adapter by port) the same.
+    #[cfg(unix)]
     #[test]
     fn a_listen_only_device_is_not_talked_through_by_its_link() {
         let home = TestHome::new("ica233-listen-link");
@@ -9946,6 +9962,7 @@ mod adapter_choice {
     /// The third review: an adapter held from memory is asked of the gate when a button connects it too ("Scan my
     /// vehicle", Connect with the field as remembered), and told how to open it anyway; one I typed is opened when I
     /// ask, and on the tries again only while the device seen when I typed it is still at the port.
+    #[cfg(unix)]
     #[test]
     fn a_remembered_port_is_gated_on_a_button_and_a_typed_one_while_its_device_stays() {
         let home = TestHome::new("ica233-button");
@@ -10058,6 +10075,7 @@ mod adapter_choice {
 
     /// The third review: the owner's remembered file in its old form (a port path) passes the gate for the adapter on
     /// it, connects, and is rewritten to the adapter's stable name; the list shows that adapter once, marked remembered.
+    #[cfg(unix)]
     #[test]
     fn an_old_form_remembered_port_becomes_its_stable_name() {
         let home = TestHome::new("ica233-old-form");
@@ -10080,6 +10098,7 @@ mod adapter_choice {
     /// ICA-233's fourth review: an adapter named at start (`icarus-app --adapter PORT@38400`) on a USB-serial chip whose
     /// product string does not name it an OBD adapter is opened as named, and after a drop it is tried again: the
     /// device that answered is the one kept for the tries again (none was seen when it was named).
+    #[cfg(unix)]
     #[test]
     fn a_named_adapter_on_a_plain_chip_is_tried_again_after_a_drop() {
         let home = TestHome::new("ica233-named-chip");
@@ -10119,6 +10138,7 @@ mod adapter_choice {
 
     /// ICA-233's fourth review: the remembered file in its old form (a port path) is not rewritten while two OBD
     /// adapters are plugged in (after a reboot the one at that port may be the other), and the connection goes on.
+    #[cfg(unix)]
     #[test]
     fn an_old_form_remembered_port_is_left_with_two_adapters_plugged_in() {
         let home = TestHome::new("ica233-old-form-two");
@@ -10148,6 +10168,7 @@ mod adapter_choice {
     /// The package build's failure (2026-12-08): on a busy computer the first connection can come before the scout's
     /// first look at USB. The old-form remembered port connects with nothing seen on USB yet; when the look comes, the
     /// adapter is known by its stable name and the file is rewritten to it, as when the look came first.
+    #[cfg(unix)]
     #[test]
     fn a_connection_before_the_first_look_takes_its_stable_name_from_it() {
         let home = TestHome::new("late-look-old-form");
@@ -10170,6 +10191,7 @@ mod adapter_choice {
 
     /// The same order for an adapter named at start on a plain USB-serial chip: the device the first look finds at its
     /// port is the one kept for the tries again after a drop.
+    #[cfg(unix)]
     #[test]
     fn a_named_adapter_connected_before_the_first_look_is_tried_again_by_its_stable_name() {
         let home = TestHome::new("late-look-named-chip");
@@ -10243,6 +10265,7 @@ mod adapter_choice {
 
     /// ICA-233's fourth review: "Scan my vehicle" takes an adapter I typed as Connect does (mine to open, the device seen
     /// then kept for the tries again), so a typed port on a plain USB-serial chip is opened, not refused by the gate.
+    #[cfg(unix)]
     #[test]
     fn scan_my_vehicle_opens_a_typed_adapter() {
         let home = TestHome::new("ica233-scan-typed");

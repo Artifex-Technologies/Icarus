@@ -513,7 +513,6 @@ fn run_windows(
 
 /// The serial ports Windows lists. Whether one can be opened is not known without opening it, so it is not said.
 fn com_ports(ports: Result<Vec<crate::winports::ComPort>, String>) -> Check {
-    use crate::winports::On;
     const T: &str = "Adapters";
     let ports = match ports {
         Ok(p) => p,
@@ -531,10 +530,7 @@ fn com_ports(ports: Result<Vec<crate::winports::ComPort>, String>) -> Check {
         .lines()
         .map(str::to_string)
         .collect();
-    let usable = ports
-        .iter()
-        .filter(|p| p.on != On::Other && p.known().is_none_or(|k| k.speed.is_some()))
-        .count();
+    let usable = crate::winports::offered(&ports).len();
     if usable > 0 {
         let s = if usable == 1 { "" } else { "s" };
         return Check::new(

@@ -17,7 +17,11 @@ icarus-obd = { path = "../icarus-obd" }
 # turns a dependency's defaults on when any crate asks for them (Yggdrasil docs/CONTRACTS.md)
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
 # Yggdrasil's shared look (palette, title bar), from its public repository at a fixed commit
-yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "1b7a93798b66e92488de8736b6c0fa86fd1f943d" }
+yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "db69fd6fbda5ce67f7a44e20cfd1cb1ed80e1a18" }
+
+# the named pipe a second start hands its arguments over (single.rs), and the session it is named by
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop"] }
 
 [dev-dependencies]
 # ICA-225: this crate's tests keep out of the real home (HOME/XDG only a test's own temp folder; icarus-obd's lib.rs

@@ -23,7 +23,7 @@ env:
 
 jobs:
   windows:
-    name: Build and test (all but the window)
+    name: Build and test
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -35,34 +35,32 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable --version
 
-      # The window needs Yggdrasil's library, whose repository Windows cannot check out yet (YGG-767: file names with a
-      # colon), and Cargo fetches it even when only another crate is built. So the window is left out here until then, and
-      # so is --locked: without it Cargo.lock has entries nobody uses, which Cargo takes out (the versions stay).
-      - name: Leave the window out for now (YGG-767)
-        shell: bash
-        run: |
-          sed -i 's|, "crates/icarus-app"||' Cargo.toml
-          grep '^members' Cargo.toml
-
       - name: Build icarus-core
-        run: cargo +stable build -p icarus-core
+        run: cargo +stable build --locked -p icarus-core
       - name: Test icarus-core
         if: ${{ !cancelled() }}
-        run: cargo +stable test -p icarus-core --no-fail-fast
+        run: cargo +stable test --locked -p icarus-core --no-fail-fast
 
       - name: Build icarus-obd
         if: ${{ !cancelled() }}
-        run: cargo +stable build -p icarus-obd
+        run: cargo +stable build --locked -p icarus-obd
       - name: Test icarus-obd
         if: ${{ !cancelled() }}
-        run: cargo +stable test -p icarus-obd --no-fail-fast
+        run: cargo +stable test --locked -p icarus-obd --no-fail-fast
 
       - name: Build the icarus command
         if: ${{ !cancelled() }}
-        run: cargo +stable build -p icarus
+        run: cargo +stable build --locked -p icarus
       - name: Test the icarus command
         if: ${{ !cancelled() }}
-        run: cargo +stable test -p icarus --no-fail-fast
+        run: cargo +stable test --locked -p icarus --no-fail-fast
+
+      - name: Build the window
+        if: ${{ !cancelled() }}
+        run: cargo +stable build --locked -p icarus-app
+      - name: Test the window
+        if: ${{ !cancelled() }}
+        run: cargo +stable test --locked -p icarus-app --no-fail-fast
 
       # the tests keep out of the real folders, so the program itself is asked once where it keeps its files on Windows
       # (ICA-165): the doctor only reads
@@ -70,7 +68,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          cargo +stable build -q -p icarus
+          cargo +stable build --locked -q -p icarus
           target/debug/icarus.exe doctor > doctor.txt || true
           cat doctor.txt
           grep -F 'settings: %USERPROFILE%\AppData\Roaming\icarus' doctor.txt

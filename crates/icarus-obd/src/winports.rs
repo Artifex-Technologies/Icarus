@@ -56,6 +56,32 @@ impl ComPort {
     }
 }
 
+/// The ports an OBD adapter can be on, as the window offers them: how each is written for `--adapter`, and its name. A
+/// built-in port, and one of a tuner Icarus does not use on Windows, is left out.
+pub fn offered(ports: &[ComPort]) -> Vec<(String, String)> {
+    ports
+        .iter()
+        .filter(|p| p.on != On::Other && p.known().is_none_or(|k| k.speed.is_some()))
+        .map(|p| {
+            let speed = p
+                .known()
+                .and_then(|k| k.speed)
+                .map(|s| format!("@{s}"))
+                .unwrap_or_default();
+            let what = p.known().map_or(p.name.as_str(), |k| k.name);
+            let over = if p.on == On::Bluetooth {
+                " (Bluetooth)"
+            } else {
+                ""
+            };
+            (
+                format!("COM{}{speed}", p.number),
+                format!("{what} on COM{}{over}", p.number),
+            )
+        })
+        .collect()
+}
+
 /// What `icarus devices` says of these ports.
 pub fn listing(ports: &[ComPort]) -> String {
     if ports.is_empty() {
@@ -230,6 +256,17 @@ mod tests {
             assert!(said.contains(want), "{want}: {said}");
         }
         assert!(!said.contains("--adapter COM4"));
+        // the window offers the same ones, and no built-in port
+        let built_in = ComPort::of("Communications Port (COM1)", r"ACPI\PNP0501").unwrap();
+        let there = offered(&[
+            of(3, r"FTDIBUS\COMPORT&VID_0403&PID_6015"),
+            of(4, r"USB\VID_0403&PID_CC4D"),
+            of(9, r"BTHENUM\{00001101}"),
+            built_in,
+        ]);
+        let specs: Vec<&str> = there.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(specs, ["COM3@115200", "COM9"]);
+        assert_eq!(there[1].1, "USB Serial Port on COM9 (Bluetooth)");
         assert!(listing(&[]).contains("No serial port"));
     }
 
