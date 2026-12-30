@@ -44,7 +44,7 @@ It works with ELM327 and OBDLink adapters (USB, Bluetooth, Wi-Fi), Linux CAN int
 - **Tests and settings.** Run a part for as long as you hold the button; change a module's setting, with the old value kept.
 - **Maps.** Open a tune with its definition, compare it, edit it, and save it as a new file.
 
-<p align="center"><img src="docs/screenshots/modules.png" width="860" alt="Modules: the engine, transmission and brake computers, each with its part number and codes"></p>
+<p align="center"><img src="docs/screenshots/modules.png" width="860" alt="Modules: each module with its part number, software and codes in plain words; the engine computer shown"></p>
 <p align="center"><sub>Each module's identity and codes, with where to start looking.</sub></p>
 
 <p align="center"><img src="docs/screenshots/tuning.png" width="860" alt="Tuning: live values beside a spark map, the cell in use outlined"></p>
