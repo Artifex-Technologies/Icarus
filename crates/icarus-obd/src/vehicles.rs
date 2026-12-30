@@ -66,6 +66,10 @@ pub struct Profile {
     /// ID: `[bus]` with `"0AA" = "wheel speeds"`; the Bus page shows the name beside the ID (`bus_names`).
     #[serde(default)]
     pub bus: BTreeMap<String, String>,
+    /// What a public list says is at an address on some models (`[[listed]]` entries): a name to show, and nothing more
+    /// (`Listed`).
+    #[serde(default)]
+    pub listed: Vec<Listed>,
     /// Actuator tests (`[[test]]` entries; see `actuator`).
     #[serde(default, rename = "test")]
     pub tests: Vec<crate::actuator::TestDef>,
@@ -269,6 +273,43 @@ pub struct ModuleAddr {
     /// profiles only: Icarus never writes it into a user's file, which an older Icarus must still read.
     #[serde(default)]
     pub same_as: Option<u32>,
+}
+
+/// A module a public list names on some models of the make, which Icarus has not met (ICA-292). Only a name to show: such an
+/// address is not among the modules a scan asks, and the gates count the module as unnamed, so one behind a gateway stays
+/// at its identity read (`moddata::Gates`) until its file says what it is.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Listed {
+    pub tx: u32,
+    /// Its address byte, when it is behind a gateway.
+    #[serde(default)]
+    pub ext: Option<u8>,
+    pub name: String,
+    /// The models the list is of, in words.
+    pub models: String,
+    /// Where it came from (`Profile`'s rule for `source`).
+    pub source: String,
+}
+
+impl Listed {
+    /// "listed as smart key (Toyota bZ4X; from SOURCE)".
+    pub fn says(&self) -> String {
+        format!(
+            "listed as {} ({}; from {})",
+            self.name, self.models, self.source
+        )
+    }
+}
+
+impl Profile {
+    /// What a public list says is at this address, where the profile itself names no module there.
+    pub fn listed_at(&self, tx: u32, ext: Option<u8>) -> Option<&Listed> {
+        if self.modules.iter().any(|m| m.tx == tx && m.ext == ext) {
+            return None;
+        }
+        self.listed.iter().find(|l| l.tx == tx && l.ext == ext)
+    }
 }
 
 /// The answer IDs the profile `p` marks as one module (`ModuleAddr::same_as`): (this one's, the other's), the other's by
@@ -972,6 +1013,16 @@ fn merge(base: &mut Profile, user: Profile) {
     }
     base.codes.extend(user.codes);
     base.bus.extend(user.bus);
+    for l in user.listed {
+        match base
+            .listed
+            .iter_mut()
+            .find(|b| b.tx == l.tx && b.ext == l.ext)
+        {
+            Some(b) => *b = l,
+            None => base.listed.push(l),
+        }
+    }
     for t in user.tests {
         match base.tests.iter_mut().find(|b| b.name == t.name) {
             Some(b) => *b = t,
@@ -2497,6 +2548,40 @@ mod tests {
             let e = parse("x", "test", &format!("name = \"X\"\n[bus]\n{bad}\n")).unwrap_err();
             assert!(e.contains("[bus]"), "{bad}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod listed {
+    use super::*;
+
+    /// ICA-292: a listed module is a name to show: no scan asks it, no gate or fence counts it as known.
+    #[test]
+    fn a_listed_module_is_shown_and_never_asked() {
+        let all = builtin();
+        let p = all.iter().find(|p| p.id == "toyota").unwrap();
+        assert_eq!(p.listed.len(), 28);
+        let asked = candidates(p);
+        let fence = crate::fence::Fence::of(&all);
+        let mut seen = std::collections::BTreeSet::new();
+        for l in &p.listed {
+            assert!(seen.insert((l.tx, l.ext)), "{l:?} twice");
+            assert!(!l.models.is_empty() && !l.source.is_empty(), "{l:?}");
+            assert_eq!(p.listed_at(l.tx, l.ext), Some(l), "named already");
+            assert!(
+                !asked.iter().any(|a| a.tx == l.tx && a.ext == l.ext),
+                "{l:?}"
+            );
+            if let Some(e) = l.ext {
+                assert!(!fence.names_behind(l.tx, e), "{l:?}");
+            }
+        }
+        // where the profile names the module itself, its name stands
+        assert_eq!(p.listed_at(0x750, Some(0x40)), None);
+        assert_eq!(
+            p.listed_at(0x750, Some(0xB5)).unwrap().says(),
+            "listed as smart key (Toyota bZ4X, Subaru Solterra, Lexus RZ; from github.com/kezarjg/etnga-obd)"
+        );
     }
 }
 
