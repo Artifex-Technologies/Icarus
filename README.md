@@ -57,7 +57,7 @@ It works with ELM327 and OBDLink adapters (USB, Bluetooth, Wi-Fi), Linux CAN int
 - **Tests and module settings:** the ones Icarus ships are tried on simulated vehicles.
 - **Writing a tune to a vehicle:** Icarus does not do it. It comes only after a full backup and a bench computer
   ([the rules](docs/DESIGN.md)).
-- **Windows:** not yet.
+- **Windows:** nothing to download yet. It builds and passes its tests there; no real adapter has been tried on it.
 
 ## What it will not do
 

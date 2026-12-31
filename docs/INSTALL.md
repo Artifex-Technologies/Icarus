@@ -117,4 +117,4 @@ Rust (stable), Linux. Dependencies: `roxmltree` (XML) and `libc`. The window's t
 
 ## Version
 
-`VERSION` is Icarus's own version (1.1.0 since 2026-12-16; 1.0.0, its first numbered release, came on 2026-11-11); its package is `icarus-git` `VERSION-<build number>`. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
+`VERSION` is Icarus's own version (1.2.0 since 2026-12-30; 1.1.0 came on 2026-12-16 and 1.0.0, its first numbered release, on 2026-11-11); its package is `icarus-git` `VERSION-<build number>`. How the numbers work and how to make a release: [Labyrinth_OS docs/VERSIONING.md](https://github.com/Artifex-Technologies/Labyrinth_OS/blob/main/docs/VERSIONING.md).
