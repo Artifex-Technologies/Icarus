@@ -48,6 +48,7 @@ when something is to be done, what to do:
 | Files | where the settings, the action log, the garage, the recordings and the reports are |
 
 ```sh
+icarus --version                    # which Icarus this is
 icarus doctor                       # everything above; ends with an error when something is to fix
 icarus doctor --adapter bt:AA:BB:CC:DD:EE:FF
                                     # and the adapter itself: its ID (ATI), an STN's chip and device line (STI, STDI),

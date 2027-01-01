@@ -498,6 +498,7 @@ Interfaces:
                                              only with --broadcast
   icarus devices                             the tuners and interfaces plugged in (SCT, COBB, HP Tuners, CP210x/FTDI
                                              cables...), what each is and whether Icarus can open it; nothing is sent
+  icarus --version                           which Icarus this is (icarus version is the versions of a map)
   icarus doctor [--adapter A]                check my setup in one go: adapters and who may open them (the uucp
                                              group, the udev rule), Bluetooth and a paired OBD adapter, who holds an
                                              adapter, notices and tones, the installed version, units, the Read-Only
@@ -1000,6 +1001,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 "{}",
                 cables_text(&args[1..], &icarus_obd::vehicles::current())?
             );
+            Ok(())
+        }
+        // `icarus version` is a map's versions; the program's own is asked by the flag only
+        Some("-V" | "--version") => {
+            println!("icarus {}", icarus_obd::doctor::BUILD_VERSION);
             Ok(())
         }
         Some("-h" | "--help" | "help") | None => {
