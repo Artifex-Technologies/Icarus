@@ -3212,7 +3212,8 @@ fn scan_lines(elm: &mut dyn Link, args: &Args, out: &mut dyn FnMut(String)) -> R
                 vehicles::find(&all, "generic")?.clone()
             }
         },
-    };
+    }
+    .for_vehicle(vin.as_deref());
     let list = if args.opt("sweep").is_some() {
         uds::sweep_on(&all, Some(&profile.id), elm.protocol())
     } else {
@@ -3507,7 +3508,7 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     if !uds::at_module(elm, &m, |l| uds::present(l, tx, m.rx())).map_err(e)? {
         return Err(format!("nothing answered at {id}"));
     }
-    let read = uds::read_module(elm, &m).map_err(e)?;
+    let mut read = uds::read_module(elm, &m).map_err(e)?;
     // the VIN it keeps beside the vehicle's (09 02): one that is not the vehicle's is masked (ICA-178)
     let obd = j1979::vins(elm).unwrap_or_else(|why| {
         eprintln!("note: the VIN (09 02) could not be read ({why})");
@@ -3515,7 +3516,12 @@ fn obd_module(elm: &mut dyn Link, args: &Args) -> Result<(), String> {
     });
     let profile = obd
         .first()
-        .and_then(|v| vehicles::for_vin(&profiles(), &v.1).cloned());
+        .and_then(|v| Some(vehicles::for_vin(&profiles(), &v.1)?.for_vehicle(Some(&v.1))));
+    read.addr.checked = profile.as_ref().is_some_and(|p| {
+        p.modules.iter().any(|k| {
+            k.checked && (k.tx, k.rx(), k.ext) == (read.addr.tx, read.addr.rx(), read.addr.ext)
+        })
+    });
     let vins = icarus_obd::vincheck::of_scan(
         &obd,
         &[(read.addr.rx(), read.addr.ext, read.identity.as_slice())],
@@ -5850,8 +5856,8 @@ fn learn_session(
     an.finish();
     let modules = vin
         .as_deref()
-        .and_then(|v| vehicles::for_vin(all, v))
-        .map(vehicles::candidates)
+        .and_then(|v| Some(vehicles::for_vin(all, v)?.for_vehicle(Some(v))))
+        .map(|p| vehicles::candidates(&p))
         .unwrap_or_default();
     let text = icarus_obd::learning::session_text(&an, &source, &vehicle, &modules);
     let dir = logs(vin.as_deref())?;

@@ -70,6 +70,10 @@ pub struct Profile {
     /// (`Listed`).
     #[serde(default)]
     pub listed: Vec<Listed>,
+    /// The models on which modules were seen answering at this profile's addresses (`[[answered]]` entries): the addresses
+    /// count as checked there, and on no other model of the make (`Profile::for_vehicle`).
+    #[serde(default)]
+    pub answered: Vec<Answered>,
     /// Actuator tests (`[[test]]` entries; see `actuator`).
     #[serde(default, rename = "test")]
     pub tests: Vec<crate::actuator::TestDef>,
@@ -262,7 +266,8 @@ pub struct ModuleAddr {
     /// words are kept as written.
     #[serde(default)]
     pub kind: String,
-    /// True once Icarus has seen the module answer there on a real vehicle.
+    /// True once Icarus has seen the module answer there on a real vehicle, whatever its model (`Profile::answered` is for
+    /// one model only).
     #[serde(default)]
     pub checked: bool,
     /// Where the entry came from (`Profile`'s rule for `source`).
@@ -292,6 +297,16 @@ pub struct Listed {
     pub source: String,
 }
 
+/// Addresses of the profile's modules that answered on a real vehicle of one model (ICA-1).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Answered {
+    /// The model's name, matched as the first words of the vehicle's ("Tacoma").
+    pub model: String,
+    /// The request IDs that answered, each one of the profile's own modules.
+    pub modules: Vec<u32>,
+}
+
 impl Listed {
     /// "listed as smart key (Toyota bZ4X; from SOURCE)".
     pub fn says(&self) -> String {
@@ -303,6 +318,28 @@ impl Listed {
 }
 
 impl Profile {
+    /// The profile for the vehicle with this VIN: the addresses seen answering on its model are checked ones. Its model is
+    /// the one it has in the garage, else the one its VIN names; with neither, nothing more is checked.
+    pub fn for_vehicle(&self, vin: Option<&str>) -> Profile {
+        self.for_model(crate::garage::model(vin).as_deref())
+    }
+
+    /// `for_vehicle` by the model's name.
+    fn for_model(&self, model: Option<&str>) -> Profile {
+        let mut p = self.clone();
+        let name = model_words(model.unwrap_or_default());
+        for a in &self.answered {
+            let words = model_words(&a.model);
+            if words.is_empty() || !name.starts_with(&words) {
+                continue;
+            }
+            for m in &mut p.modules {
+                m.checked |= m.ext.is_none() && !m.on_ms_can() && a.modules.contains(&m.tx);
+            }
+        }
+        p
+    }
+
     /// What a public list says is at this address, where the profile itself names no module there.
     pub fn listed_at(&self, tx: u32, ext: Option<u8>) -> Option<&Listed> {
         if self.modules.iter().any(|m| m.tx == tx && m.ext == ext) {
@@ -512,6 +549,11 @@ pub fn parse(id: &str, source: &str, text: &str) -> Result<Profile, String> {
                  on 11-bit IDs",
                 r.name, r.from, r.to, r.answer_offset
             ));
+        }
+    }
+    for a in &p.answered {
+        if model_words(&a.model).is_empty() {
+            return Err(format!("{source}: an [[answered]] entry names no model"));
         }
     }
     for (id, name) in &p.bus {
@@ -1058,6 +1100,7 @@ fn merge(base: &mut Profile, user: Profile) {
     }
     base.codes.extend(user.codes);
     base.bus.extend(user.bus);
+    base.answered.extend(user.answered);
     for l in user.listed {
         match base
             .listed
@@ -2540,6 +2583,65 @@ mod tests {
             vec![crate::actuator::Condition::Stationary]
         );
         assert!(problems.iter().any(|p| p.contains("not 11-bit")));
+    }
+
+    /// ICA-1: the addresses that answered on a Tacoma are checked there and on no other Toyota, nor with no model known.
+    #[test]
+    fn an_address_is_checked_on_the_model_it_answered_on() {
+        let all = builtin();
+        let toyota = all.iter().find(|p| p.id == "toyota").unwrap();
+        let checked = |model: Option<&str>| -> Vec<u32> {
+            let p = toyota.for_model(model);
+            let mut ids: Vec<u32> = p
+                .modules
+                .iter()
+                .filter(|m| m.checked)
+                .map(|m| m.tx)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let want = [0x700, 0x701, 0x780, 0x7B0, 0x7C0, 0x7C4, 0x7E0, 0x7E1];
+        assert_eq!(checked(Some("Tacoma")), want);
+        assert_eq!(checked(Some("tacoma TRD 3.5L V6")), want);
+        for other in [
+            None,
+            Some(""),
+            Some("Tundra"),
+            Some("Corolla Cross"),
+            Some("New Tacoma"),
+        ] {
+            assert!(checked(other).is_empty(), "{other:?}");
+        }
+        // the addresses asked are the same either way: only the mark differs
+        let asked = |p: &Profile| {
+            candidates(p)
+                .iter()
+                .map(|m| (m.tx, m.ext))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(asked(toyota), asked(&toyota.for_model(Some("Tacoma"))));
+        // every address named is one of the profile's modules, in each built-in profile
+        for p in &all {
+            for a in &p.answered {
+                for id in &a.modules {
+                    assert!(
+                        p.modules.iter().any(|m| m.tx == *id && m.ext.is_none()),
+                        "{} {id:X}",
+                        p.id
+                    );
+                }
+            }
+        }
+        // a module behind a gateway's address is not meant by the gateway's own
+        let p = parse("x", "test", "name = \"X\"\n[[module]]\ntx = 0x750\next = 0x40\nname = \"body\"\n[[answered]]\nmodel = \"Kart\"\nmodules = [0x750]\n").unwrap();
+        assert!(!p.for_model(Some("Kart")).modules[0].checked);
+        assert!(parse(
+            "x",
+            "test",
+            "name = \"X\"\n[[answered]]\nmodel = \" \"\nmodules = []\n"
+        )
+        .is_err());
     }
 
     #[test]

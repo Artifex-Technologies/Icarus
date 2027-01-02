@@ -1594,8 +1594,8 @@ pub(crate) fn run_paced(
                     };
                     let modules = vin
                         .as_deref()
-                        .and_then(|v| vehicles::for_vin(&profiles, v))
-                        .map(vehicles::candidates)
+                        .and_then(|v| Some(vehicles::for_vin(&profiles, v)?.for_vehicle(Some(v))))
+                        .map(|p| vehicles::candidates(&p))
                         .unwrap_or_default();
                     let text = learning::session_text(&a, &what, &vehicle, &modules);
                     // nothing is learned from a guest's vehicle (ICA-172): the session is shown, not saved
@@ -2782,7 +2782,7 @@ fn scan(
         None => {
             let vin = j1979::vin(elm).map_err(e)?;
             match vin.as_deref().and_then(|v| vehicles::for_vin(profiles, v)) {
-                Some(p) => p.clone(),
+                Some(p) => p.for_vehicle(vin.as_deref()),
                 None => vehicles::find(profiles, "generic")?.clone(),
             }
         }
