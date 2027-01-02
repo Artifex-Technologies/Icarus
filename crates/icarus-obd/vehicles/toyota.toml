@@ -1,5 +1,5 @@
 # Toyota, Lexus, Scion. Each entry says where it came from (`source`); `checked` turns true once Icarus has seen the
-# module answer there.
+# module answer there on any model, and `[[answered]]` names the addresses seen answering on one model only.
 name = "Toyota / Lexus / Scion"
 wmi = ["JT", "2T", "3T", "4T", "5T", "JTM"]
 makes = ["Toyota", "Lexus", "Scion", "Daihatsu"]
@@ -9,6 +9,11 @@ automatic transmission, so 7E1 may stay silent."""
 # Toyota's modules keep bit maps of their local identifiers at 21 00, 21 20, 21 40..., as I understand them (I have
 # opened no document of Toyota's for it): `icarus obd module ID --discover` walks those maps on this make only.
 local_id_maps = true
+
+# Seen answering on my Tacoma; the other models' stay unchecked.
+[[answered]]
+model = "Tacoma"
+modules = [0x7E0, 0x7E1, 0x700, 0x701, 0x7B0, 0x780, 0x7C0, 0x7C4]
 
 [[module]]
 tx = 0x7E0
